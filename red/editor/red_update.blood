@@ -1,0 +1,305 @@
+// `red update` as a program of its own, for :update and the daily check, from src/editor/update.rs.
+// Without a desktop app, :update always starts it here.
+namespace red.editor
+
+priv const UPDATE_CHECK_INTERVAL: u64 = 24 * 60 * 60 * 1_000_000_000
+priv const UPDATE_STARTUP_DELAY: u64 = 1_000_000_000
+priv const UPDATE_NOTICE_KEY: str = "red-update-available"
+/// The updater prints one line. Never keep more than this of a program that prints on and on.
+priv const UPDATE_OUTPUT_BYTES: u64 = 64 * 1024
+priv const UPDATE_EVENTS_PER_TICK: u64 = 32
+
+@derive(Default)
+priv struct RedUpdate {
+    priv executable: Option<std.path.OsPath> = .None
+    priv check_stamp: Option<std.path.OsPath> = .None
+    priv check_after: Option<u64> = .None
+    priv pending: Option<PendingUpdate> = .None
+}
+
+priv struct PendingUpdate {
+    priv id: red.system.children.Id
+    priv kind: UpdateWorker
+    priv notification: Option<red.config.NotificationId>
+    priv stdout: Vec<u8> = []
+    priv stderr: Vec<u8> = []
+    priv more_events: bool = false
+}
+
+@derive(Copy, Eq, Show)
+priv enum UpdateWorker {
+    /// Scheduled `red update --check`.
+    Check
+    /// Scheduled `red update --auto`.
+    Auto
+    /// `red update`, because the user asked for it.
+    Install
+}
+
+priv struct UpdateResult {
+    priv success: bool
+    priv message: str
+}
+
+@derive(Copy, Eq, Show)
+priv enum BackgroundUpdate {
+    /// Nothing that the user needs to see: up to date, deferred, or a failed check.
+    Quiet
+    Available
+    Installed
+    /// An installation nobody asked for failed, and the current version is still in place.
+    Failed
+}
+
+/// Tells the editor where its own program is. With releases to look for, it also plans the daily check.
+pub fn Editor.enable_updates(
+    mut editor: Editor,
+    move executable: std.path.OsPath,
+    cache: std.path.OsPath,
+    now: u64
+) {
+    if red.update.has_releases() && editor.settings.config.updates.mode != .Off {
+        let digest = red.system.publication.hex_digest(executable.view_of())
+        editor.updates.check_stamp = .Some(cache.join_str("$digest.stamp"))
+        editor.updates.check_after = .Some(now.saturating_add(UPDATE_STARTUP_DELAY))
+    }
+    editor.updates.executable = .Some(move executable)
+}
+
+priv fn start_red_update(mut editor: Editor, services: Services) needs { ChildAdmission, std.sys.Fs } {
+    let now = services.now
+    if editor.updates.pending.is_some() {
+        set_legacy_message(mut editor.notifications, .Some("A Red update is already running"), now.monotonic)
+        return
+    }
+    let .Some(executable) = editor.updates.executable else {
+        let message = "Could not locate the running Red executable"
+        set_notification_message(mut editor.notifications, .Error, .Some(message), now.monotonic)
+        return
+    }
+    let begun = try editor.notifications.notifications.begin_progress(
+        .Editor, .Text("red-update"), red.config.MessageContent.new("Updating Red"), .UserInitiated, now
+    )
+    match begun {
+        .Err(error) => {
+            let message = "Could not start Red update: ${error.message()}"
+            set_notification_message(mut editor.notifications, .Error, .Some(message), now.monotonic)
+        },
+        .Ok(id) => start_update_worker(mut editor, executable, .Install, .Some(id), services),
+    }
+}
+
+priv fn start_update_worker(
+    mut editor: Editor,
+    executable: std.path.OsPath,
+    kind: UpdateWorker,
+    notification: Option<red.config.NotificationId>,
+    services: Services
+) needs { ChildAdmission, std.sys.Fs } {
+    let started: Result<red.system.children.Id, str> = match services.children {
+        .None => .Err("child program service unavailable"),
+        .Some(host) => match try host.service().start(update_worker_spec(executable, kind), .None) {
+            .Ok(id) => .Ok(id),
+            .Err(error) => .Err(link_launch_error(error)),
+        },
+    }
+    match started {
+        .Ok(id) => editor.updates.pending = .Some(PendingUpdate { id, kind, notification }),
+        .Err(reason) => {
+            let result = UpdateResult { success: false, message: "Could not start Red update: $reason" }
+            finish_update(mut editor, kind, notification, result, services.now)
+        },
+    }
+}
+
+priv fn update_worker_spec(executable: std.path.OsPath, kind: UpdateWorker) -> red.system.children.Spec {
+    let argv: Vec<std.bytes.Bytes> = [std.path.OsPath.into_bytes(executable.clone()), program_argument("update")]
+    match kind {
+        .Check => argv.push(program_argument("--check")),
+        .Auto => argv.push(program_argument("--auto")),
+        .Install => {},
+    }
+    red.system.children.Spec { argv: move argv }
+}
+
+/// Starts the daily check when it's due, and takes the answer of a program that is done. Never waits.
+priv fn service_red_update(
+    mut editor: Editor,
+    services: Services
+) -> bool needs { ChildAdmission, std.sys.Fs, std.os.Libc } {
+    start_background_check_if_due(mut editor, services)
+    let .Some(host) = services.children else { return false }
+    let .Some(taken) = std.mem.take(mut editor.updates.pending) else { return false }
+    let pending = move taken
+    let result = drain_update_worker(mut pending) { id => try host.service().next(id) }
+    let .Some(ended) = result else {
+        editor.updates.pending = .Some(move pending)
+        return false
+    }
+    finish_update(mut editor, pending.kind, pending.notification, ended, services.now)
+    true
+}
+
+priv fn drain_update_worker(
+    mut pending: PendingUpdate,
+    next: red.system.children.Id -> Result<Option<red.system.children.Event>, red.system.children.Error>
+) -> Option<UpdateResult> {
+    pending.more_events = false
+    for _ in 0..UPDATE_EVENTS_PER_TICK {
+        match move next(pending.id) {
+            .Ok(.None) => return .None,
+            .Ok(.Some(.Output { stream, message })) => match stream {
+                .Stdout => keep_update_output(mut pending.stdout, message.bytes),
+                .Stderr => keep_update_output(mut pending.stderr, message.bytes),
+            },
+            .Ok(.Some(.Finished(report))) => {
+                if update_run_error(report) is .Some(reason) {
+                    return .Some(UpdateResult { success: false, message: "Could not start Red update: $reason" })
+                }
+                return .Some(UpdateResult {
+                    success: report.status == .Some(.Code(0)),
+                    message: update_message(pending.stdout, pending.stderr)
+                })
+            },
+            .Err(_) => return .Some(UpdateResult {
+                success: false, message: "Red update worker stopped unexpectedly"
+            }),
+            .Ok(.Some(_)) => {},
+        }
+    }
+    pending.more_events = true
+    .None
+}
+
+/// Without its whole output, nobody knows what the update did. Rust's Command::output fails then as well.
+priv fn update_run_error(report: red.system.children.Completion) -> Option<str> {
+    if report.error is .Some(error) { return .Some(link_launch_error(error)) }
+    if report.stdout_error is .Some(error) { return .Some("$error") }
+    if report.stderr_error is .Some(error) { return .Some("$error") }
+    if report.cleanup != .Reaped { return .Some("${report.cleanup}") }
+    .None
+}
+
+priv fn keep_update_output(mut output: Vec<u8>, bytes: [u8]) {
+    output.push_bytes(bytes[..std.num.min(bytes.len(), UPDATE_OUTPUT_BYTES - output.len())])
+}
+
+priv fn update_message(stdout: [u8], stderr: [u8]) -> str {
+    let text = std.text.from_utf8_lossy(if stdout.is_empty() { stderr } else { stdout })
+    let message = red.text.unicode_utils.trim_text(text)
+    if message.is_empty() { "Red update produced no output" } else { message.to_owned() }
+}
+
+priv fn start_background_check_if_due(
+    mut editor: Editor,
+    services: Services
+) needs { ChildAdmission, std.sys.Fs, std.os.Libc } {
+    if editor.updates.pending.is_some() { return }
+    let now = services.now
+    if !(editor.updates.check_after is .Some(due) && now.monotonic >= due) { return }
+    editor.updates.check_after = .Some(now.monotonic.saturating_add(UPDATE_CHECK_INTERVAL))
+    let .Some(stamp) = editor.updates.check_stamp else { return }
+    let .Some(executable) = editor.updates.executable else { return }
+    let kind: UpdateWorker = if editor.settings.config.updates.mode == .Auto { .Auto } else { .Check }
+    match try claim_daily_check(stamp, now.wall) {
+        .Ok(true) => start_update_worker(mut editor, executable, kind, .None, services),
+        .Ok(false) => {},
+        .Err(error) => {
+            let reason = red.system.utils.io_message(error.kind)
+            let result = UpdateResult { success: false, message: "Could not claim Red update check: $reason" }
+            finish_update(mut editor, kind, .None, result, now)
+        },
+    }
+}
+
+/// Several editors can run at once, but only one of them looks for a release each day.
+priv fn claim_daily_check(
+    path: std.path.OsPath,
+    now: std.time.Timestamp
+) -> bool needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    if path.parent() is .Some(parent) {
+        std.sys.Fs.make_dir_all(std.path.OsPath.from_bytes(parent).to_str_lossy())?
+    }
+    let file = std.sys.Fs.open_mode_os(path, .ReadWriteCreateNoFollow, 0o600)?
+    let claim = red.system.private_storage.WorkspaceLock.try_lock_file(move file)?
+    let .Some(lock) = claim else { return false }
+    defer { let _ = (try red.system.private_storage.WorkspaceLock.release(move lock)).is_ok() }
+    let stamp = red.system.private_storage.WorkspaceLock.file(lock)
+    // Anything else than a time counts as no time, so that a damaged stamp doesn't stop the checks for good.
+    let contents: Option<Option<str>> = try red.system.file_io.read_bounded_text(stamp, 0, 64)
+    let seconds = std.num.max(now.ns, 0).to_u64() / 1_000_000_000
+    if contents is .Some(.Some(text)) {
+        let next: Option<u64> = try std.num.parse_u64(red.text.unicode_utils.trim_text(text))
+        if next is .Some(second) && second > seconds { return false }
+    }
+    std.sys.Fs.truncate(stamp, 0)?
+    // The reading above has moved the file's own position.
+    let _ = stamp.pwrite("${seconds + UPDATE_CHECK_INTERVAL / 1_000_000_000}\n", 0) catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, "")
+    }
+    true
+}
+
+priv fn finish_update(
+    mut editor: Editor,
+    kind: UpdateWorker,
+    notification: Option<red.config.NotificationId>,
+    result: UpdateResult,
+    now: red.config.NotificationTime
+) needs { std.sys.Fs } {
+    if kind == .Install {
+        finish_manual_update(mut editor.notifications, notification, result, now)
+    } else {
+        finish_background_update(mut editor, kind, result, now)
+    }
+}
+
+priv fn finish_manual_update(
+    mut notifications: Notifications,
+    notification: Option<red.config.NotificationId>,
+    result: UpdateResult,
+    now: red.config.NotificationTime
+) {
+    let .Some(id) = notification else { return }
+    let outcome: red.config.ProgressOutcome = if result.success { .Succeeded } else { .Failed }
+    let content = red.config.MessageContent.new(result.message.clone()).with_details(result.message.clone())
+    let _ = notifications.notifications.finish_progress(id, outcome, move content, now) ?? ()
+    notifications.last_error = if result.success { .None } else { .Some(result.message.clone()) }
+}
+
+priv fn finish_background_update(
+    mut editor: Editor,
+    kind: UpdateWorker,
+    result: UpdateResult,
+    now: red.config.NotificationTime
+) needs { std.sys.Fs } {
+    match background_outcome(kind, result) {
+        .Quiet => {
+            if !result.message.is_empty() { log_session_error(editor.settings, now, "Red update", result.message) }
+        },
+        .Failed => log_session_error(
+            editor.settings, now, "Red automatic update failed (will retry)", result.message
+        ),
+        .Available => {
+            let message = "${result.message}. Run :update to install."
+            set_quiet_message(mut editor.notifications, .Some(message), now.monotonic)
+        },
+        .Installed => {
+            let details = "This session keeps running Red $RED_VERSION until you restart it. Set [updates] mode = \"notify\" to install releases yourself."
+            let notice = red.config.Notice.new(.Editor, .Info, result.message.clone())
+                .with_key(.Text(UPDATE_NOTICE_KEY.clone()))
+                .with_attention(.RequiresAcknowledgment)
+                .with_details(details)
+            if (try editor.notifications.notifications.publish(move notice, now)) is .Err(error) {
+                log_session_error(editor.settings, now, "could not publish Red update notice", error.message())
+            }
+        },
+    }
+}
+
+priv fn background_outcome(kind: UpdateWorker, result: UpdateResult) -> BackgroundUpdate {
+    if !result.success { return if kind == .Auto { .Failed } else { .Quiet } }
+    if result.message.starts_with(red.update.AVAILABLE_PREFIX) { return .Available }
+    if result.message.starts_with(red.update.INSTALLED_PREFIX) { return .Installed }
+    .Quiet
+}

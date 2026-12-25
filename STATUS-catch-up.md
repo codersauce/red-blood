@@ -1,16 +1,57 @@
 # The fifth port session: catching up with red
 
-On branch `catch-up` in `~/code/red-port.catch-up`. The first session owns `STATUS.md`, `main` and all merges. Last updated 2026-12-24.
+On the branches `catch-up` and `audit-core-*` in `~/code/red-port.catch-up`. The first session owns `STATUS.md`, `main` and all merges. Last updated 2026-12-25.
 
-**Ready to merge:** nothing yet. N1 needs the new pin at the same time, see "Before the merge".
+**Ready to merge:** nothing new. `audit-core-8` is in PR 18. W23 is on `cleanup-unlocked` and waits for Ada's review. `catch-up` isn't ready: N1, W13 and W14 need the new pin at the same time, see "Before the merge".
 
-**Now:** N1 to N9 of `CATCHUP.md` are done. The audit's points for the core come first, agreed with the adviser, on branches of their own from `main`:
+**Now, agreed with the owners on 2026-12-25:** W13 (Windows line endings) and W14 (registers) on `catch-up`, because they change what the pin's recordings expect. Then W12, W1 to W4, and W6 and W10 once the plugin session's next PR is on `main`.
 
-- **PR 4** (B4, A3) is on `main`.
-- **PR 6** (`audit-core-2`) has `:w ~bob/x` and Ctrl-P without the starting folder, A4, B2, B12, B13, B14 and the completions for PowerShell and Elvish.
-- **`audit-core-3`** has B15, B16 and B17, and becomes a PR once PR 6 is in.
+**The audit's entries are all done** (`AUDIT.md` in `~/code/red-port.audit`). PR 13 with `audit-core-6` is on `main`. **Now: the rest of `CATCHUP.md`,** where N1 to N9 are done on `catch-up`.
 
-**Next:** the W rows, as their owners merge, and the new pin.
+| | Entry | Who | State |
+|---|---|---|---|
+| 1 | B27, a second window comes up empty | this session | on `audit-core-6`. The title row of the panes was missing there as well, because restoring threw away the bars of plugins |
+| 2 | B22, suggestions in Markdown | this session | on `audit-core-6` |
+| 3 | B30, false warning about crash recovery | this session, agreed with the first one | on `audit-core-6`, reviewed by Ada |
+| 4 | B31, the view jumps in Markdown | this session | on `audit-core-6`, reviewed by Ada. Jumps, `gv`, undo and searches came after that, and had a second review (`tasks/catchup-jumps-review.md`) |
+| 5 | A8, server and formatter in the status line | this session | on `audit-core-6` |
+| | A8, "agent working" | Port agents write `statusline_agent_activity`, this session shows it | on `audit-core-7` |
+| 6 | B25, B26, and B33's line in `PLAN.md` | this session | on `audit-core-6` |
+| | B23 | this session, told Port syntax | on `audit-core-6` |
+| | B1, B24, rest of B32 | this session, told Port plugins | on `audit-core-7`, with 42 new sessions of Rust red (`plugins/noticed.jsonl`) |
+| | B28 | Port plugins, on `phase-7-rest` | written there |
+| | B3, B8 to B11, B18 to B21, B29 | the first session | on `main` |
+
+**Playing recordings quickly:** `blood build red.editor.recordings.play --dev -o FILE` takes 15 seconds, and `FILE [--plugins] --file NAME --all` then plays a file in a few seconds. `blood run` compiles each time and needs up to 9 GB for that, so `tools/limited --gb 8` can stop it before a session starts.
+
+**Left over from B31:** a few motions still count the raw rows in Markdown: `%`, moving by one character across lines, `H`/`M`/`L`, sentences and paragraphs, and `selection.blood`. In a narrow window they may scroll differently than Rust red. I do them on a branch of their own.
+
+**Random keys against Rust red on 2026-12-24** (`tools/compare-keys`, seeds of `random_run`, the same on `main` and here):
+
+| Texts | Runs | Differ on `main` | Differ here |
+|---|---|---|---|
+| all kinds, `--colors --edit`, from 9000 | 150 | 9 | the same 9 |
+| only Markdown, drawn, moving, from 20000 | 120 | 25 | 8 |
+| only Markdown, drawn, editing, from 30000 | 100 | 19 | 3 |
+
+- Known: the indentation that goes away after `o` and `Up` (`BUGS.md`), in 9035, 9062, 9107, 9143, and probably in 9096 and 30421 too. 9085 is probably `gv` after changing a word, which `PLAN.md` lists.
+- Not looked into, view or cursor in Markdown: 20559, 20923, 20947, 20962, 21062, 21071, 30522, 30769.
+- **For Port syntax,** not looked into, only colors: 9020 (YAML, after `.`), 9056 and 9116 (`main.rs`, in Visual mode after an edit), 20621 and 20822 (Markdown). All five are on `main` too.
+
+**On `main` (PR 16): W20 and W5.** `preferences.json` has the lock of Rust red, and only the saver's thread writes it. Each save carries a copy of the window's preferences and of what the file got last, so a failed one is part of the next. `red/StorageSet` and `red/StorageDelete` get their answer after the write. In a real terminal, a `kill -9` right after the answer lost nothing. As in the newer Rust red, values of other windows that a save finds in the file don't get into this window's copy.
+
+**On `audit-core-8`: W21 and W22,** with `phase-7-programs` merged.
+
+- **W21:** a new client gets the detached editor right after the last one has left. With the owner stopped for a moment, the build before was still refusing the new client 10 times out of 10, and this one never does. An editor that has quit lets nobody in any more.
+- **W22:** a detached session says that `red --resume` opens what its last owner left unsaved. `tools/check-sessions` kills an owner to check that.
+- **The wheel in Markdown,** broken since PR 14 or 15, and nobody noticed, because no test played `markdown.jsonl`. `suite_tests.blood` plays it now, and also `pictures`, `found`, `prompt` and `dialogs`.
+- **Reviewed twice by Ada.** I left three of the last seven points: a client that's attached doesn't always hear it when another one stops the session, and unsure recovery data counts as unsaved. Both are as in Rust red. And a session that's itself called `NAME-UUID` can show the message of `NAME`.
+
+**W23** is written on `cleanup-unlocked`, with its own notes in the status file there.
+
+**Merged:** PR 4, PR 6, PR 7, PR 13 and PR 16.
+
+**Then:** the other W rows, as their owners merge, and the new pin.
 
 The pin in `PLAN.md` and the shared recordings stay as they are. They change in one step, together with the first session, and I tell the adviser before that.
 
@@ -19,6 +60,13 @@ The pin in `PLAN.md` and the shared recordings stay as they are. They change in 
 Before each area I read the same list in the other four status files.
 
 - `CATCHUP.md` and `STATUS-catch-up.md` (new)
+- **For W20 and W5:** `red/preferences_writer.blood`, `red/editor/prompt/{history,picker_history}.blood`, `red/editor/prompt/saves.blood` (new), `red/editor/plugins/{settings,session_data,panel_sizes,programs}.blood`, a few lines in `red/editor/{run_loop,interactive_turns}.blood`, `red/editor/detached/turn.blood`, `red/editor/agent/trust.blood` and `red/program.blood`
+- **For W21 and W22:** `red/detach/{server,connection}.blood`, `red/detach/attachment.blood` (new), then `red/startup.blood`, `red/session/`, `red/editor/notifications/publish.blood`, `tools/check-sessions`, `markdown_wheel` in `red/editor/markdown/travel.blood` and `red/editor/recordings/suite_tests.blood`
+- **For W23:** `red/session/{old_sessions,unlocked_sessions}.blood` and their tests, `red/assets/own_folder.blood`, `red/session_writer.blood`, one line in `red/program.blood`, `tools/check-recovery`
+- **For W13 and W14:** `red/editor/file_vim.blood` and `file_vim/`, new `file_vim/registers.blood`, `red/editor/edit/{registers,positions,system_clipboard}.blood`, `red/editor/actions/{edits,lines}.blood`, `red/editor/input/{key_to_action,modes,macros}.blood`, `red/editor/state/{input,registers}.blood`
+- **On `audit-core-7`:** `red/editor/buffer/actions.blood`, `red/editor/plugins/snapshots.blood`, `red/editor/file_vim/{apply,commands}.blood`, `red/editor/events/finish.blood`, `tools/recorder/record-editor-plugins`
+- **For the audit:** `red/plugin/runtime/reload.blood`, `red/editor/completion/request.blood`, `red/editor/rendering/statusline/`, `red/editor/{languages/objects,motions/named_mark,actions/edits,search/substitute,multi_cursor/rendering,diagnostics/draw}.blood`
+- `red/onboarding/preferences/`, `red/system/save/`, `red/config/later.blood`
 - `vimlet/engine/`, `vimlet/motion/`, `pkg/vimlet_host/` (N1)
 - `red/editor/rendering/highlights.blood`, `red/editor/selection.blood`, `red/editor/file_vim/targets.blood`, and the call of `selected_text` in `mouse/operators.blood` and `rendering/statusline/bar.blood` (N2)
 - `red/editing/register.blood` (N3) and `red/text/buffer/disk.blood` (N4)
@@ -51,6 +99,8 @@ The numbers are the rows in `CATCHUP.md`. Nothing here is urgent. Each session c
 - **The newer red has a whole project root of its own**, `.rust/next/port`, a copy of this project with `next.patch` applied (6dd12f0a). Every recorder works there as usual, and none can overwrite the shared recordings.
 - **`vimlet-lines.patch` is no longer needed, and `red-lines.patch` is a lot shorter.** I first thought that the newer red has all of improvement 32. The recordings showed that it still drops a lone `\r` at the end of a file.
 - **New answers go into a `next` folder next to the shared ones**, as whole files. A test that asks for changed behavior reads that file, so it still checks every row.
+
+- **One writer for `preferences.json`** (`audit-core-4`). Ada found nine ways to lose a change. Instead of repairing each, I took over red's own way from 5f3015d7f, and only the saver's thread writes.
 
 ## For the user
 

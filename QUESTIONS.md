@@ -1,8 +1,14 @@
 # Questions for the next stop
 
 1. A second push to the public repo, once there's more to fix than the newer checkout action?
+2. Where should the port's own releases come from, and who signs them? `:update` needs an address and a public key. It can wait until the port gets packaged.
 
 ## Decided
+
+On 2026-12-25:
+
+- **`:s foo` stays as it is,** in Rust red and in the port. It saves the text to a new file named `foo`.
+- **Old recovery folders without a lock:** the port deletes them as Rust red does, with exactly its conditions: from before 0.17, more than 30 days old, and no unsaved work. In doubt, a folder stays. Only in the port's own folder, never in the one that Rust red uses. Port catch-up does it (W23 of `CATCHUP.md`).
 
 On 2026-12-24:
 

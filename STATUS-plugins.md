@@ -1,54 +1,39 @@
 # The third port session: phase 7, "Plugins"
 
-On branch `phase-7` in `~/code/red-port.plugins`. The first session owns `STATUS.md`, `main` and all merges. Last updated 2026-12-24.
+On branch `phase-7-programs` in `~/code/red-port.plugins`. The first session owns `STATUS.md`, `main` and all merges. Last updated 2026-12-25.
 
-**Ready to merge:** PR #2, once its run passes. It brings panels, trees, workspaces and dialogs of plugins, their requests for files, searches and Git, `red plugin test` and `try`, packages that load at startup, plugins that are programs of their own, keys that wait for them, and two fixes for detached sessions.
+**Ready to merge:** the PR of `phase-7-programs`, once its CI run is green. It has `main` at 2fa8a593, so its run also covers PRs 14, 15 and 16. On this Mac check, lint, the tests of the changed packages, `check-editor`, `check-sessions` and all 357 plugin sessions pass. It brings:
 
-- **It fixes five of the seven tests that fail on `main`:** the four in `red/plugin` that need the plugin editor, and the one about ages. The two in `red/system/children` that only fail on Linux stay, Port syntax has their fix.
-- **On this Mac,** on top of `main` at e8b910ff: check, lint, the release build, `tools/check-editor`, `tools/check-sessions` and all 115 tests of `red/editor/plugins` pass. Seven of the nine tests that replay recordings ran into their time limit at a load of 50 to 90. No recorded screen differed, and the PR's run repeats them.
+- **The review of how red handles requests from program plugins,** by a Claude agent that hadn't seen the code. Of its eight findings six are repaired: two crashes from huge numbers, typing that froze while large answers came in, programs that went on after a closed window, and missing limits. One is the same in Rust red on purpose (companions get red's whole environment, improvement 3), and stored values are Port catch-up's.
+- **Red ends in order after `kill`, a hangup or a closed window,** with a second review by Ada and its repairs.
+- **101 recorded cases of programs that go wrong:** 54 calls to the companion of a package, and 47 programs that a plugin starts itself. They showed four small mistakes in the errors of the port, now repaired. Three calls to companions differ on purpose, see "Decided overnight".
 
-**Merged into `main`:** dc778f0. The program loads plugins, and they change text, draw over it, keep their data and get time to finish.
+**Merged into `main`:**
 
-**Now:** the screens of the package manager, on the branch `phase-7-packages` until `phase-7` is merged. 15 of their 47 recordings pass so far. Many of the others reload the languages at the end, which comes with the second session's `phase-6-reload`. Until then such a change says that the reload failed.
+- **PR #12** (9cac8209): what `red --resume` gives back to plugins (B28), and the four scenes for improvement 22.
+- **PR #8** (9c435c9c): the screens of the package manager and of the language tools, what plugins ask of language servers, `:plugin-status`, and the mode and cursor that plugins hear of after `o` and `O`. All 47 + 24 + 8 new recorded sessions match Rust red, with one exception for the system's own words, see "Decided overnight".
+- **PR #2** (5ead1e21), all of `phase-7`: panels, trees, workspaces and dialogs of plugins, files, searches and Git, `red plugin test` and `try`, packages that load at startup, plugins that are programs of their own, and keys that wait for them.
 
-**Next:** the package manager's reload of languages once `phase-6-reload` is on `main`, then what plugins ask of language servers.
+**With Port catch-up:** B27, B1, B24, B32, the plugin half of B23, and removing `Later.Plugins`. **With the fourth session:** agents' calls and events.
 
 ## Files I'm changing
 
-Before each area I read the same list at the top of `STATUS.md` and `STATUS-syntax.md`.
+Before each area I read the same list at the top of `STATUS.md` and `STATUS-syntax.md`. Everything from PR #8 is on `main`, so its files are free again.
 
-- `red/plugin/`, `pkg/lua`, and `red/assets/lua_catalog.blood`
-- `tools/recorder/red_parts/plugins.rs` and `plugins/` (new), their lines in `red_parts/mod.rs`, the plugin host's lines in `red.patch`, and `red-panels.patch` (new) with its lines in `setup` and `save-patch`. Also `tools/recorder/record-parts` (`RED_QUICK=1` records with a faster build, and an interrupted run cleans up)
-- `red/ui/markdown/` and `red/ui/text_link.blood` (new), agreed with the second session, which builds hover and completion on them. Also their recorder, `tools/recorder/red_parts/rendered.rs`
-- `pkg/unicode` (new: `words.blood`, its tables and recordings), `tools/recorder/crates` and `record-crates`
-- In `red/text/buffer/names.blood` only `lowercase_name`, which is public now
-- `red/cli/plugins.blood`, `red/system/executable.blood` (new), and a few lines in `red/cli.blood` and `red/utilities.blood`: the commands for writing plugins (agreed with the second session).
-- `tools/recorder/`: new are `editor_plugins.rs`, `record-editor-plugins` and `plugins/`. A few lines each in `red.rs`, `replay.rs`, `record-red`, `setup` and `red.patch`
-- **In `red/editor`** new files in `plugins/`, and `state/plugins.blood`. **A few lines each that connect them,** after the signatures are there: `state/{editor,later}.blood`, `construct.blood`, `events/{changes,finish,runtime,process,batches}.blood`, `documents/{changes,buffers}.blood`, `actions/{dispatch,search}.blood`, `prompt/commands.blood`, `save/write.blood`, `file_watch/conflicts.blood`, `edit_history.blood`, `service_background.blood`, `rendering/{content,gutter,overlays,window_bar,frame}.blood`, `mouse/gestures.blood`, `run_loop.blood`, `recordings/{read,play}.blood`, and `red/program.blood`
-- **Also in `red/editor`, a few lines each:** `diagnostics/draw.blood`, `notifications/persistent.blood`, `keyboard_shortcuts.blood`, `prompt/{command_line,completion}.blood`, `actions/{execute,pickers,files}.blood`, `input/{key_actions,enter_mode}.blood`, `file_vim/apply.blood`, `geometry/window_layout.blood`, `state/{documents,services}.blood`, `rendering/motion.blood`, `recordings/{state,compare,editor,suite,cli,choose,disk}.blood`, `search/substitute_tests.blood`
-- `tools/test-parts` (new)
-- **Loading plugins in the program,** agreed with the first session: `run_loop.blood`, `events/batches.blood`, `state/{picker_driver,children}.blood`, their tests, and a check in `tools/check-editor`
-- For the theme browser: `theme_browser.blood` and its tests, `events/appearance.blood`, `state/pickers.blood`, the few lines that tell plugins about it
-- **Connecting panels and workspaces:** `panes/`, `geometry/window_layout.blood`, `windows.blood`, `state/{screen,later,services}.blood`, `actions/{windows,dispatch,app,pickers}.blood`, `events/{runtime,process,finish}.blood`, `mouse/gestures.blood`, `rendering/{frame,cursor,motion}.blood`, `themes.blood`, `session/{restore,snapshot,workspace_session}.blood`, `keyboard_shortcuts.blood`, `run_loop.blood`, `recordings/play.blood`. In many other files only the services at the head of a function change, because another layout can wrap a panel's text again. Also `red/onboarding/preferences/storage.blood`
-- **For the dialogs of plugins:** `plugins/dialogs.blood` (new), `state/pickers.blood`, and `red/ui/file_picker/replayed.blood` (new, only for replays)
-- `red/syntax/live.blood`: a new call `share_languages`, so that panels color code with the languages that are loaded
-- `prompt/ex_commands.blood` for `:panel-layout-reset`, `state/sessions.blood` and `session/` for the panels in a saved session
-- **For files, searches and Git:** `state/{children,services,documents}.blood`, `run_loop.blood`, `interactive_turns.blood` (one line less), `documents/open.blood`, `save/write.blood`, `directory/{git_status,listing,watchers}.blood`, `workspace_search.blood` and its tests, `search/pattern.blood`. Outside of the editor `red/search/{pattern,refusals}.blood`, `red/text/buffer/{buffer,directory}.blood`, `red/system/workspace_paths/{cache,discover}.blood`, one service in `red/program.blood`, `tools/recorder/record-crates`
-- **For programs of plugins, packages and detached sessions:** new are `plugins/{program_requests,waiting}.blood`, `plugin_recordings/asker.blood`, `red/startup_packages.blood` and `red/plugin/runtime/companions.blood`. A few lines each in `red/startup.blood`, `rendering/statusline/{bar,segment}.blood`, `edit/system_clipboard.blood`, `documents/buffers.blood`, `detached/{core,turn}.blood`, `turn.blood`, `interactive_turns.blood`, `run_loop.blood`, `state/{input,paint_trace}.blood`, `input/{key_actions,macro_play}.blood`, `repeat/replay.blood`, `file_vim/apply.blood`, `prompt/commands.blood`, `events/process.blood`, `red/program_sessions.blood`, `tools/check-sessions`, `tools/check-editor` and `tools/recorder/red.rs`
-- **For the package manager, on `phase-7-packages`:** new are `red/editor/{plugin_manager,package_actions,pack_tools}/`. A few lines each in `actions/dispatch.blood`, `prompt/ex_commands.blood` (`:plugins`, `:LspSetup`, `:LspStatus`, `:LspInstall`, `:LspUpdate`), `state/editor.blood`, `plugins/{work,commands,background,notices}.blood`, `plugin_recordings/player.blood` and `recordings/suite.blood`. Also `tools/recorder/record-packages` and `red/fixtures/plugins/packages.jsonl`
-- Not yet: calls to language servers
+- **`red/editor`:** `plugins/{program_limits,program_requests,notices,lifecycle}.blood`, `run_loop.blood` (`run_with_programs`), `interactive_turns.blood` (two lines), `session/snapshot.blood` (`finish_session_writes`)
+- **Elsewhere:** `red/plugin/{companion,process,rpc,panel,workspace}`, `red/program.blood`, `red/program_signals.blood` (new), `red/program_sessions.blood`, `red/onboarding/preferences/storage.blood` (`plugin_storage_bytes`), `tools/check-editor`, `tools/recorder/red_parts/plugins`
 
 The fourth session, `phase-10` in `/Users/fcoury/code/red-port.agents`, writes `red/agent` and `red/providers`. I read its list in `STATUS-agents.md` too. Agents' calls and events are its area.
 
 ## For the other sessions
 
-- **First:** a833daf2 fixes two bugs of detached sessions. Panels of plugins stayed blank there, and calls for files got no answer. For that I changed `detached/{core,turn}.blood`, `turn.blood` and `red/program_sessions.blood`. `tools/check-sessions` has a new check for it, which also passes with Rust red.
-- **First:** `tools/recorder/setup` has to run once after the merge, because the recorder changed.
-- **Second:** `setup_language_server` in `pack_tools/setup.blood` is what your hint can call. `reload_package_languages` in `pack_tools/dialogs.blood` waits for your `reload_languages`.
-- **Second:** `Later.WorkspaceIndex` in `red/config/later.blood` has no use any more.
-- **Fourth:** ead55ffe is on `main`, so the recording `paths` counts again, and all 10 sessions of `files` are compared.
+- **All, about signals on Linux:** the kernel gives a signal to any thread that doesn't block it, and Blood's `Signals.open` only blocks it on the thread that opens the watcher. Another thread then ends red at once, with its programs still running. So `run_until_asked` in `red/program.blood` blocks the watched signals before any other thread starts (`hold_signals` in `red/program_signals.blood`), and `end_by_signal` unblocks them again. Whoever watches another signal has to add it there. macOS doesn't need it.
+- **Second:** the port opens native grammars with `RTLD_NOW`, Rust red with `RTLD_LAZY` (seen in `native_install`). A grammar that lacks a function is refused at once here, and in Rust red only fails when the function is called.
+- **Fourth:** `state/pickers.blood` and `plugins/{dialogs,requests}.blood` are yours for the composer.
 
 ## For the morning
+
+- **A damaged package stops red 0.17.0 from starting,** also `red --resume`, and even if the package is disabled. `red plugin remove ID` helps. At the top of `BUGS.md`, confirmed with your installed version.
 
 - **363 of Git's file monitors run on this Mac and use 1.9 GB of memory.** Your Git settings switch them on for every repository, and each one keeps running until its folder is deleted. Most belong to repositories and worktrees in `~/code`, a few to temporary folders of Claude sessions. I didn't stop any. `git fsmonitor--daemon stop` in a repository ends its monitor.
 
@@ -84,6 +69,23 @@ On 2026-12-24 the user let me decide some things alone until morning. Each one i
 - **The spinner in the recording `conversation` has the recorder's clock now.** The user agreed. Rust red read the real clock there, so after 200 ms the recording still showed the first picture. One row in one step changed, step 23. All other sessions are the same to the byte. Commit b1ab4ed4.
 - **I corrected my recording of a program's storage.** It couldn't show that a plugin removed something. One step changed, in the session `storage`. Commit dfb0c74e.
 
+- **If a package changes while you decide about it, the port asks again or refuses.** Rust red approves or removes whatever is there by then, without a word (`BUGS.md`). Ada found it in the review. No recording shows the difference, because it takes a second editor. Commit 671062ce.
+
+- **Plugins hear when the window scrolls sideways.** Rust red never tells them, because it only draws after the event (`BUGS.md`). It's what the event is for, and following Rust red would leave plugins with a wrong column. The recording that showed it plays with wrapped lines now, and a test of the port covers this case.
+
+- **In step 7 of the recorded session `native_install`, the system's own words aren't compared.** red tries to load a grammar there that isn't a library, and macOS and Linux explain that differently. A replay has no real file there either. Everything around the explanation still has to match, in the error and in the message, and there has to be one. The recording is unchanged, and a test checks that no other step gets the exception. The coordinating session decided this on 2026-12-24, and you can overrule it. Commit 795cefed.
+
+- **Red ends in order after `kill`, a hangup or a closed window.** Rust red ends at once and loses the last words, and in the port programs of plugins would have stayed. Red gets five seconds, then the signal ends it. After `nohup` a hangup stays ignored. Agreed with the first session. Commits 5b1a7fbd and the one after a8e9086b.
+- **Limits for broken plugins:** 100 documents without a name, 8 MB of stored values, 64 messages per plugin, and 16 MB of progress reports of a companion. Without them such a plugin can use up the memory. Commit 5b1a7fbd.
+- **Large messages of programs are decoded outside the main thread.** Before, typing could freeze for more than 15 seconds while a plugin sent large answers, now a letter takes up to 0.05. Commit 286ec4a5.
+- **What a companion says without being asked isn't the next answer,** and one that closed its output starts again. Rust red hands over the wrong answer or fails the call. The three recorded cases are named in the test. Commit a8e9086b.
+
+**Known and left as it was before** (from Ada's review of the endings): if red gets a `kill` while it's still repeating the journal after `--resume` and hangs for five seconds, the next `--resume` shows the older snapshot and puts the journal aside in `failed-journals`. And a `kill` in the middle of writing a file that must be overwritten in place can leave it cut off, if the write takes longer than five seconds.
+
+**If red itself is stuck, its programs can stay:** when red can't end within the five seconds after a `kill` or a closed window, for example because a disk doesn't answer, the signal ends it before it has stopped the programs of its plugins. The text is saved before that.
+
+**A harmless difference in one message:** if a program plugin sends more than 8 MB in one message, the port stops it like Rust red, but may add what the program then wrote to its error output, such as a Python traceback about the closed pipe.
+
 ## Questions for you
 
 - **A leftover in the jail:** a stopped job left the folder `worktrees/red-port.plugins-registry-rpc` there, and `codex-job clean` doesn't see it any more. It only takes space. I renamed the task instead of going around the script.
@@ -98,7 +100,7 @@ On 2026-12-24 the user let me decide some things alone until morning. Each one i
 | D. Registry | 120 walks | done | done | done |
 | E. Small models, tree | walks | done | done | done |
 | F. File operations | 866 operations | done | done | done |
-| G. Programs | Rust's tests | done | done | done |
+| G. Programs | Rust's tests, 101 cases that go wrong | done | done | done |
 | I. Panels | 96 walks | done | done | done, all walks pass |
 | Markdown view and links in text | 4,064 links, 2,009 renderings | done | done | done, all renderings pass |
 | J. Workspaces | 48 walks | done | done | done, all walks pass |

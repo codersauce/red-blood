@@ -1,0 +1,139 @@
+// `:languages reload` from src/editor.rs:3331. Everything that can fail comes first, so a bad config changes nothing.
+namespace red.editor
+
+/// Checked and ready to take the place of the old languages.
+priv linear struct NewLanguages {
+    priv loaded: red.config.LoadedConfig
+    priv registry: red.syntax.highlighter.LanguageRegistry
+    priv store: red.syntax.highlighter.LanguageStore
+}
+
+priv fn reload_languages_action(mut editor: Editor, services: Services) needs { ActionServices } {
+    match (try reload_languages(mut editor, services)) {
+        .Ok(count) => {
+            let message = "reloaded $count configured language${if count == 1 { "" } else { "s" }}"
+            set_legacy_message(mut editor.notifications, .Some(move message), services.now.monotonic)
+        },
+        .Err(error) => {
+            let message = "Language reload failed: ${error.message}. Fix configuration and retry :languages reload."
+            report_issue(mut editor.notifications, "languages", message, services.now)
+        },
+    }
+}
+
+/// Replaces the languages, and restarts only those servers whose settings have changed. Returns how many languages the
+/// config has.
+priv fn reload_languages(mut editor: Editor, services: Services) -> u64 needs { ActionServices } fails { Error } {
+    let NewLanguages { loaded, registry, store } = load_languages(editor.settings, editor.themes.roots)?
+    let (config, diagnostics) = loaded.take()
+    reroute_documents(mut editor, config.lsp, services)
+    let count = config.languages.len()
+    editor.settings.indentation = indentation_rules(config)
+    editor.settings.config.languages = move config.languages
+    editor.settings.config.filetypes = move config.filetypes
+    editor.settings.config.package_language_ids = move config.package_language_ids
+    editor.settings.config.package_tools = move config.package_tools
+    editor.settings.config.lsp = move config.lsp
+    editor.settings.config.formatting = move config.formatting
+    editor.settings.config.commenting = move config.commenting
+    editor.settings.config.indentation = move config.indentation
+    editor.servers.hints.clear()
+    editor.servers.reports.unsaved = true
+    retire_language_issues(mut editor.notifications)
+    editor.set_config_diagnostics(move diagnostics, .Clean, services.now)
+
+    editor.syntax.registry = move registry
+    editor.syntax.filetypes.clear()
+    editor.syntax.pending.clear()
+    editor.syntax.bracket_match_cache = .None
+    editor.syntax.reloaded = .Some(std.sync.next_unique_id())
+    if services.picker_colors is .Some(colors) { replace_preview_languages(colors, move store.share()) }
+    red.syntax.Trees.replace_languages(move store)
+    editor.changes.viewport_rules_changed = true
+    editor.layout.layout_cache.clear()
+    editor.screen.force_full_redraw = true
+    editor.screen.surface_color_change = .Languages
+    count
+}
+
+priv fn load_languages(
+    settings: Settings,
+    roots: red.assets.Roots
+) -> NewLanguages needs { EditorHost } fails { Error } {
+    let bundled = red.assets.Bundled.open() catch {
+        std.Malformed { .. } => fail Error { message: "invalid embedded runtime index" }
+    }
+    let loaded = red.config.Config.load_user_file(
+        mut bundled, roots, settings.config_path, settings.language_config_overrides
+    ) catch { error => fail Error { message: error.message } }
+    if loaded.recovery is .WholeFileFallback {
+        fail Error { message: "configuration is invalid; the previous languages remain active" }
+    }
+    red.language.finalize_language_configuration(mut loaded, roots.config_dir) catch {
+        error => fail Error { message: error.message }
+    }
+    for problem in loaded.diagnostics {
+        if problem.path.starts_with("languages.") || problem.path.starts_with("filetypes") {
+            fail Error { message: "${problem.message}; the previous languages remain active" }
+        }
+    }
+    let registry = red.language.registry(loaded.config, roots.config_dir) catch { error => fail Error { message: error.details } }
+    let store = red.language.language_store(loaded.config, roots.config_dir) catch {
+        error => fail Error { message: error.details }
+    }
+    NewLanguages { loaded: move loaded, registry: move registry, store: move store }
+}
+
+/// Documents move to the servers of the new settings. A server that stays doesn't notice.
+/// Rust red goes back to the old settings if a server can't start. Here that only shows after the reload.
+priv fn reroute_documents(
+    mut editor: Editor,
+    config: red.config.LspConfig,
+    services: Services
+) needs { ServerDocuments } {
+    let old = red.language.manager_config(editor.settings.config.lsp)
+    let new = red.language.manager_config(config)
+    let affected: Set<str> = Set.new()
+    for file in editor.servers.manager.reconfigure(new.clone()) { let _ = affected.insert(file.clone()) }
+    editor.servers.cargo_changed = true
+    renew_report_load(mut editor.servers.cache)
+    for index in 0..editor.documents.buffers.len() {
+        let buffer: view red.text.buffer.Buffer = editor.documents.buffers[index]
+        let .Ok(.Some(uri)) = try learn_uri(mut editor.servers, buffer) else { continue }
+        let file = server_file(uri)
+        let lookup = editor.servers.manager.discover(file)
+        let known = editor.servers.opened.contains(uri)
+        let moves = affected.contains(file) || known && lookup.is_some()
+        if move lookup is .Some(found) { editor.servers.lookups.push(move found) }
+        if known && !moves {
+            // Its project can be another one by now, for example because Cargo.toml has changed.
+            if editor.servers.manager.recheck(file) is .Some(again) {
+                editor.servers.lookups.push(move again)
+                let _ = change_name(mut editor.servers, buffer.id()) { mut name => name.renamed = true }
+            }
+            continue
+        }
+        if moves {
+            let _ = editor.servers.opened.remove(uri)
+            let _ = retain_producers(mut editor.servers.reports, uri) { key =>
+                red.lsp.launch_config(old, key) == red.lsp.launch_config(new, key)
+            }
+            let _ = change_name(mut editor.servers, buffer.id()) { mut name => name.renamed = true }
+        }
+        if (try open_server_document(mut editor.servers, buffer, uri)) is .Err(error) {
+            report_server_failure(mut editor.notifications, error, services.now.monotonic)
+        }
+        if moves && !editor.servers.manager.is_discovering(file) {
+            let _ = forget_foreign_reports(mut editor.servers, buffer.id(), file, uri)
+        }
+    }
+}
+
+/// What red said about formatters and servers was about the old settings.
+priv fn retire_language_issues(mut notifications: Notifications) {
+    resolve_issue(mut notifications, .Editor, "languages")
+    let retired = [record.id for record in notifications.notifications.records()
+        if record.source is .Editor && record.key is .Some(.Text(key))
+            && (key.starts_with("formatter:") || key.starts_with("lsp:"))]
+    for id in retired { resolve_notification(mut notifications, id) }
+}

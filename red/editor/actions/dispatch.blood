@@ -37,6 +37,24 @@ priv fn dispatch_actions_before_commands(
             if motion is .JumpToMark { .. } | .JumpBack | .JumpForward {
                 return .Some(execute_jump_motion(mut editor, motion, services, mut step)?)
             }
+            if motion is .RestoreLastVisualSelection {
+                step.add_to_history = false
+                let restored = restore_last_visual_selection(mut editor)
+                if !restored {
+                    let why: str = "last visual selection is not set"
+                    set_legacy_message(mut editor.notifications, .Some(move why), services.now.monotonic)
+                }
+                step.damage = merge_damage(step.damage, if restored { .Layout } else { .Cursor })
+                return .Some(.Continue)
+            }
+            if motion is .GoToLine(_) | .MoveTo(_, _) | .MoveToFilePercent(_) | .SetCursor(_, _) {
+                execute_position_motion(mut editor, motion, mut step)
+                // A click can lead to a file that no server knows yet, such as another split of a restored session.
+                if motion is .SetCursor(_, _) {
+                    let _ = open_shown_document(mut editor, active_index(editor.documents), services)?
+                }
+                return .Some(.Continue)
+            }
             .Some(dispatch_motion(mut editor, action, services.now, mut step))
         },
         .TextMotions(motion) if motion is .MoveToNextCall | .MoveToPreviousCall | .MoveToNextFunction
@@ -63,9 +81,10 @@ priv fn execute_action_inner_body(
     if execute_file_or_native_action(mut editor, action, services, mut step)? is .Some(outcome) {
         return outcome
     }
-    editor.screen.half_page_keeps_screen_row = false
-    let counted_dot = step.count > 0 && action is .Edits(.RepeatLastChange)
-    if !counted_dot && (!(action is .App(.CloseDialog)) || !code_action_picker_is_open(editor)) {
+    // Rust hands these to Vimlet or to the macro directly, so only what they repeat is an action.
+    let counted = step.count > 0 && action is .Edits(.RepeatLastChange | .PlayMacro(_))
+    if !counted { editor.screen.half_page_keeps_screen_row = false }
+    if !counted && (!(action is .App(.CloseDialog)) || !code_action_picker_is_open(editor)) {
         if editor.notifications.last_error.is_some() { step.damage = .Cursor }
         set_legacy_message(mut editor.notifications, .None, services.now.monotonic)
     }
@@ -160,9 +179,6 @@ priv fn dispatch_remaining_actions(
             clear_link_destination(mut editor)
             .Continue
         },
-        // The browser's internal picker emits query notifications even without a plugin owner.
-        .Plugins(.NotifyPlugins(topic, _)) if editor.dialogs.current_dialog is .Some(.ThemeBrowser(_))
-            && topic.starts_with("picker:") && red.config.disabled(.Plugins) => .Continue,
         .App(app) => execute_app_action(mut editor, app, services, mut step)?,
         .MultiCursor(item) => execute_multi_cursor_action(mut editor, item, services, mut step)?,
         .Search(search) => execute_search_action(mut editor, search, services, mut step)?,
@@ -193,19 +209,33 @@ priv fn dispatch_remaining_actions(
                 step.damage = .Everything
                 return .Continue
             }
-            execute_plugins(mut editor, plugins, services, mut step)
+            execute_plugins(mut editor, plugins, services, mut step)?
         },
         .Onboarding(onboarding) => execute_onboarding(mut editor, onboarding, services, mut step)?,
+        .Agent(.AgentUnsavedEditChoice(_) | .AgentNativeApproval { .. } | .ConfirmCodexWorkspace { .. }) => {
+            if action is .Agent(answer) && agent_errand(answer) is .Some(errand) { editor.agents.errands.push(errand) }
+            step.add_to_history = false
+            .Continue
+        },
+        .Agent(comment) if is_comment_action(comment) => {
+            execute_inline_comment_action(mut editor, comment, services, mut step)?
+            .Continue
+        },
         .Agent(.OpenTextPanelTurnActions | .CopyTextPanelTurn { .. } | .ReuseTextPanelPrompt { .. }) => {
             let assert .Agent(turn) = action
             execute_text_panel_turn(mut editor, turn, services, mut step)
         },
         .Pickers(picker) => execute_pickers(mut editor, picker, services, mut step)?,
-        .Language(.ExploreCommand(command)) if ex_trim(command) is "help" | "?" => {
+        .Language(.ExploreCommand(command)) => {
             step.add_to_history = false
-            let commands = [command.clone() for command in plugin_commands(editor.plugins)]
-            open_explore_shortcuts(mut editor, commands)
-            set_quiet_message(mut editor.notifications, .Some("Keyboard shortcuts."), services.now.monotonic)
+            step.damage = .Everything
+            let message = explore_command(mut editor, ex_trim(command), services)?
+            set_quiet_message(mut editor.notifications, .Some(move message), services.now.monotonic)
+            .Continue
+        },
+        .Language(.LanguageTool(generation, choice)) => {
+            step.add_to_history = false
+            choose_tool(mut editor, generation, choice, services)
             step.damage = .Everything
             .Continue
         },
@@ -230,6 +260,11 @@ priv fn dispatch_remaining_actions(
             | .RespondLspWorkspaceEdit { .. }) => {
             let assert .Language(edit) = action
             execute_server_edit_action(mut editor, edit, services, mut step)?
+            .Continue
+        },
+        .Language(.ReloadLanguages) => {
+            step.damage = .Everything
+            reload_languages_action(mut editor, services)
             .Continue
         },
         .Language(.GoToDefinition) => {
@@ -308,7 +343,6 @@ priv fn dispatch_motion(
         markdown: active_markdown(editor.markdown, editor.screen),
         mouse_allows_line_end: editor_mouse_allows_line_end(editor),
         documents: editor.documents, settings: editor.settings, mode: editor.input.mode, break_indent: options,
-        inline_comments: has_inline_comments(editor, current_buffer(editor.documents).id()),
         expanded_markdown: expanded_markdown_active(editor),
         tables_or_blocks: markdown_tables_or_blocks_active(editor)
     }

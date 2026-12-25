@@ -1,11 +1,12 @@
-// Plugin values from src/preferences.rs. Only the map goes on disk. Keep
-// changed keys until publication succeeds, including removals and nulls.
+// Plugin values from src/preferences.rs. Only the map goes on disk. Setting and removing change the window's copy, and
+// the saver writes it at the end of the turn (saving.blood).
 namespace red.onboarding.preferences
 
 @derive(Default)
 pub struct PluginValues {
     priv values: Map<str, std.json.Value>
-    priv changed: Set<str>
+    /// Goes up with each change, so that nobody has to compare the values.
+    priv changes: u64
 }
 
 impl std.Json for PluginValues {
@@ -18,7 +19,7 @@ impl std.Json for PluginValues {
     }
 
     fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
-        PluginValues { values: std.Json.from_json_at(bytes, mut at, depth)?, changed: [] }
+        PluginValues { values: std.Json.from_json_at(bytes, mut at, depth)?, changes: 0 }
     }
 
     fn absent() -> Self fails { std.json.Bad } { PluginValues.default() }
@@ -33,50 +34,57 @@ pub fn PreferencesStore.plugin_storage(
     store.preferences.plugin_storage.values.get_view("$plugin:$key")
 }
 
-/// Sets and immediately persists a plugin-owned preference value.
+/// How much all values of a plugin take in the file, without their names.
+pub fn PreferencesStore.plugin_storage_bytes(store: PreferencesStore, plugin: str) -> u64 {
+    let bytes: u64 = 0
+    store.preferences.plugin_storage.values.for_each { key, value =>
+        if key.starts_with("$plugin:") { bytes += value.encode().len() }
+    }
+    bytes
+}
+
+/// Sets a plugin-owned preference value. The next save writes it even if this window takes it for the file's value,
+/// because another window may have saved something else in the meantime.
 pub fn PreferencesStore.set_plugin_storage(
     mut store: PreferencesStore,
     plugin: str,
     key: str,
     move value: std.json.Value
-) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
-    if store.preferences.plugin_storage.changed.is_empty()
-        && store.plugin_storage(plugin, key) is .Some(old) && old == value { return }
-    store.preferences.plugin_storage.insert("$plugin:$key", move value)
-    save_plugin_storage(mut store)?
+) {
+    let name = "$plugin:$key"
+    let _ = store.restored.remove(name)
+    note_saved_value(mut store, name, .None)
+    if store.plugin_storage(plugin, key) is .Some(old) && old == value { return }
+    store.preferences.plugin_storage.insert(move name, move value)
+    store.needs_save = true
 }
 
-/// Deletes and immediately persists a plugin-owned preference value.
-pub fn PreferencesStore.remove_plugin_storage(
+/// The same for a value that a plugin stores when red ends. One that this window already has doesn't count as a change,
+/// so another window's newer value stays.
+pub fn PreferencesStore.set_plugin_storage_on_exit(
     mut store: PreferencesStore,
     plugin: str,
-    key: str
-) -> bool needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    key: str,
+    move value: std.json.Value
+) {
+    if store.plugin_storage(plugin, key) is .Some(old) && old == value { return }
+    store.set_plugin_storage(plugin, key, move value)
+}
+
+/// Deletes a plugin-owned preference value. Another window's value that this one never saw stays.
+pub fn PreferencesStore.remove_plugin_storage(mut store: PreferencesStore, plugin: str, key: str) -> bool {
     let name = "$plugin:$key"
-    let removed = store.preferences.plugin_storage.values.remove(name).is_some()
-    if !removed && store.preferences.plugin_storage.changed.is_empty() { return false }
-    let _ = store.preferences.plugin_storage.changed.insert(move name)
-    save_plugin_storage(mut store)?
-    removed
+    let .Some(value) = store.preferences.plugin_storage.values.remove(name) else { return false }
+    let _ = store.restored.remove(name)
+    note_saved_value(mut store, name, .Some(move value))
+    store.preferences.plugin_storage.changes += 1
+    store.needs_save = true
+    true
 }
 
-/// Flushes deferred preferences and ordered exit-hook values in one write.
-pub fn PreferencesStore.flush_plugin_storage(
-    mut store: PreferencesStore,
-    move updates: Vec<(str, str, std.json.Value)>
-) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
-    for (plugin, key, value) in move updates {
-        store.preferences.plugin_storage.insert("$plugin:$key", move value)
-    }
-    save_plugin_storage(mut store)?
-}
-
-/// Writes what's pending now, such as a panel's new size, instead of leaving it to the saver.
-/// After a failure it stays pending, so the next write takes it along.
-pub fn PreferencesStore.save_pending(
-    mut store: PreferencesStore
-) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
-    save_plugin_storage(mut store)?
+/// Another number than before means other values.
+pub fn PreferencesStore.plugin_storage_changes(store: PreferencesStore) -> u64 {
+    store.preferences.plugin_storage.changes
 }
 
 /// Returns an opaque copy suitable for co-snapshotting with editor recovery.
@@ -84,86 +92,42 @@ pub fn PreferencesStore.plugin_storage_snapshot(store: PreferencesStore) -> Map<
     store.preferences.plugin_storage.values.clone()
 }
 
-/// Restores opaque plugin values without deleting keys written after the snapshot.
-pub fn PreferencesStore.merge_plugin_storage_snapshot(
-    mut store: PreferencesStore,
-    snapshot: Map<str, std.json.Value>
-) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+/// Changes what this window takes for the file's value, so that the next save sees a difference. That's also true for a
+/// copy that the saver still has.
+priv fn note_saved_value(mut store: PreferencesStore, name: str, value: Option<std.json.Value>) {
+    note_value(mut store.saved, name, value)
+    if store.on_its_way.take() is .Some(copy) {
+        let changed = move copy
+        note_value(mut changed, name, value)
+        store.on_its_way = .Some(move changed)
+    }
+}
+
+priv fn note_value(mut prefs: Preferences, name: str, value: Option<std.json.Value>) {
+    if value is .Some(known) {
+        prefs.plugin_storage.values.insert(name.clone(), known.clone())
+    } else {
+        let _ = prefs.plugin_storage.values.remove(name)
+    }
+}
+
+/// Restores opaque plugin values without deleting keys written after the snapshot. Another window may have written one
+/// that this window doesn't know, so in the file they only fill gaps, too.
+pub fn PreferencesStore.merge_plugin_storage_snapshot(mut store: PreferencesStore, snapshot: Map<str, std.json.Value>) {
     snapshot.for_each { key, value =>
         if !store.preferences.plugin_storage.values.contains(key) {
             store.preferences.plugin_storage.insert(key.clone(), value.clone())
+            let _ = store.restored.insert(key.clone())
+            store.needs_save = true
         }
     }
-    save_plugin_storage(mut store)?
 }
 
 pub fn PluginValues.insert(mut storage: PluginValues, move key: str, move value: std.json.Value) {
-    let _ = storage.changed.insert(key.clone())
+    storage.changes += 1
     storage.values.insert(move key, move value)
 }
 
 pub fn PluginValues.get(storage: PluginValues, key: str) -> std.json.Value fails { NotFound } {
     storage.values.get(key)?
-}
-
-// The host call must observe persistence errors before it returns. Merge with
-// the latest private record so unrelated preferences survive another window.
-priv fn save_plugin_storage(mut store: PreferencesStore) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
-    if store.path is .Some(path) {
-        let lock = plugin_storage_lock(path)?
-        defer std.sys.Fs.close_quiet(move lock)
-        let prefs = read_private<Preferences>(path) catch {
-            std.sys.IoError { kind: .NotFound, .. } => Preferences.default(),
-            std.json.Bad { .. } => Preferences.default(),
-            _ => ?,
-        }
-        for edit in store.pending { let _ = apply_edit(mut prefs, edit) }
-        for key in store.preferences.plugin_storage.changed.items_view() {
-            if store.preferences.plugin_storage.values.get_view(key) is .Some(value) {
-                prefs.plugin_storage.values.insert(key.clone(), value.to_owned())
-            } else {
-                let _ = prefs.plugin_storage.values.remove(key)
-            }
-        }
-        let staged = std.sys.AtomicFile.create_os(path, 0o600)?
-        if (try staged.write_all(std.json.encode_pretty(prefs))) is .Err(error) {
-            std.sys.AtomicFile.abort(move staged)
-            fail error
-        }
-        std.sys.AtomicFile.commit(move staged)?
-        store.pending.clear()
-    }
-    store.preferences.plugin_storage.changed.clear()
-}
-
-/// The saver's thread or another red may be writing right now. That takes a few milliseconds.
-priv const STORAGE_LOCK_LIMIT: u64 = 250_000_000
-
-// Share the preferences saver's sibling lock through the read and rename.
-// A writer that stays busy leaves the changes pending for the next call.
-priv fn plugin_storage_lock(
-    path: std.path.OsPath
-) -> std.os.Fd needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
-    let .Some(leaf) = path.file_name() else { fail std.sys.io(.Invalid, path.to_str_lossy()) }
-    let parent = if path.parent() is .Some(bytes) && !bytes.is_empty() {
-        std.path.OsPath.from_bytes(bytes)
-    } else { std.path.OsPath.from_str(".") }
-    if (try std.sys.Fs.stat_follow_os(parent)).is_err() {
-        let .Ok(name) = try parent.to_str() else { fail std.sys.io(.Invalid, parent.to_str_lossy()) }
-        std.sys.Fs.make_dir_all(name)?
-    }
-    let name = std.bytes.Bytes.new()
-    name.push_byte('.')
-    name.push_bytes(leaf)
-    name.push_str(".red-lock")
-    let sibling = parent.join(name)
-    let file = std.sys.Fs.open_mode_os(sibling, .ReadWriteCreateNoFollow, 0o600)?
-    errdefer std.sys.Fs.close_quiet(move file)
-    if std.sys.Fs.stat_fd(file)?.kind != .File { fail std.sys.io(.Invalid, sibling.to_str_lossy()) }
-    let limit = std.sys.Clock.now().saturating_add(STORAGE_LOCK_LIMIT)
-    while (try std.sys.Fs.lock(file, .ExclusiveNonBlocking)) is .Err(error) {
-        if error.kind != .WouldBlock || std.sys.Clock.now() >= limit { fail error }
-        std.sys.Clock.sleep(std.time.millis(1))
-    }
-    move file
 }

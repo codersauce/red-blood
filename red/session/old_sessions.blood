@@ -209,7 +209,10 @@ priv fn preferred_session(
 ) -> PreferredSession needs { std.sys.Fs, std.os.Libc } fails { Error } {
     check_session_root(directory)?
     let root = SessionStore.new(directory.clone())
-    let pinned = open_read_directory(root)?
+    let pinned = open_read_directory(root) catch {
+        Error.Io(io) if io.kind == .NotFound => fail .Invalid("no session snapshots found"),
+        error => fail error,
+    }
     defer close_directory(move pinned)
     let stores: Vec<SessionStore> = [move root]
     for name in move session_entries(pinned)? {
@@ -234,25 +237,88 @@ priv fn preferred_session(
     move best
 }
 
+/// Whether an earlier owner of the detached session `session` left unsaved work that no editor has open, for example
+/// after a crash. A folder that can't be read stays as it is, and only `unreadable` says so.
+/// From SessionStore::for_detached_owner in the newer src/session.rs. There, all owners of a session start in the
+/// same folder. Here each has its own.
+pub fn SessionStore.has_unsaved_detached_work(
+    directory: std.path.OsPath,
+    session: str,
+    mut unreadable: Vec<CleanupFailure>
+) -> bool needs { std.sys.Fs, std.os.Libc } fails { Error } {
+    check_session_root(directory)?
+    let pinned = open_read_directory(SessionStore.new(directory.clone())) catch {
+        Error.Io(io) if io.kind == .NotFound => return false,
+        error => fail error,
+    }
+    defer close_directory(move pinned)
+    for name in move session_entries(pinned)? {
+        if !is_detached_owner(name.to_str_lossy(), session) { continue }
+        let store = SessionStore { directory: directory.join_path(name), namespace_root: .Some(directory.clone()) }
+        let unsaved = holds_unclaimed_work(store) catch {
+            error => {
+                unreadable.push(CleanupFailure { path: store.directory.clone(), error: move error })
+                false
+            }
+        }
+        if unsaved { return true }
+    }
+    false
+}
+
+/// `detached-NAME` is from Rust red, `detached-NAME-UUID` from here. A session can also be called `NAME-2`.
+priv fn is_detached_owner(owner: str, session: str) -> bool {
+    let shared = "detached-$session"
+    if owner == shared { return true }
+    owner.starts_with("$shared-") && (try std.Uuid.parse(owner[shared.len() + 1..])).is_ok()
+}
+
+/// Only looks. A claim lasts for a moment, to see if an editor has the folder open, so that it's in nobody's way.
+priv fn holds_unclaimed_work(store: SessionStore) -> bool needs { std.sys.Fs, std.os.Libc } fails { Error } {
+    if is_open_elsewhere(store)? { return false }
+    let ranked = rank_if_any(store) catch {
+        Error.Io(io) if io.kind == .NotFound => return false,
+        error => fail error,
+    }
+    // An owner that ended before its first snapshot has lost nothing.
+    ranked is .Some(session) && session.rank.unsaved
+}
+
+priv fn is_open_elsewhere(store: SessionStore) -> bool needs { std.sys.Fs, std.os.Libc } fails { Error } {
+    let .Some(claim) = claim_for_editor(store, .Cleanup) catch {
+        // Red before 0.17 made no lock. A folder that has just been deleted has nothing to read either.
+        Error.Io(io) if io.kind == .NotFound => return false,
+        error => fail error,
+    } else { return true }
+    EditorClaim.release(move claim)?
+    false
+}
+
 priv fn rank_session(
     store: SessionStore
 ) -> PreferredSession needs { std.sys.Fs, std.os.Libc } fails { Error } {
+    let .Some(session) = move rank_if_any(store)? else { fail .Invalid("no session snapshots found") }
+    session
+}
+
+priv fn rank_if_any(
+    store: SessionStore
+) -> Option<PreferredSession> needs { std.sys.Fs, std.os.Libc } fails { Error } {
     let directory = open_read_directory(store)?
     defer close_directory(move directory)
-    let .Some(selected) = select(.Recover, directory)? else { fail .Invalid("no session snapshots found") }
+    let .Some(selected) = select(.Recover, directory)? else { return .None }
     let snapshot = move selected.snapshot
-    let interrupted = (try entry_metadata(directory, REPLAY_MARKER)) is .Ok(.Some(_)) | .Err(_)
+    let interrupted = is_interrupted(directory, snapshot)
     let unsaved = if interrupted { true }
-    else if snapshot.journal.is_none() &&
-        !snapshot.legacy_extensions.contains(JOURNAL_FIELD) &&
-        (try entry_metadata(directory, JOURNAL_NAME)) is .Ok(.None) {
+    else if snapshot.journal.is_none() && !snapshot.legacy_extensions.contains(JOURNAL_FIELD) {
+        // From Rust red. A journal next to it is older, see begin_replay.
         has_unsaved_work(snapshot)
     } else { journal_work(store, snapshot) != .Clean }
     let rank = SessionRank {
         interrupted, unsaved, saved_at_ms: snapshot.saved_at_ms, generation: snapshot.generation
     }
     let directory_id = open_file_identity(directory.directory)?
-    PreferredSession { store: store.clone(), snapshot: move snapshot, rank, directory_id }
+    .Some(PreferredSession { store: store.clone(), snapshot: move snapshot, rank, directory_id })
 }
 
 priv fn has_unsaved_work(snapshot: SessionSnapshot) -> bool {

@@ -48,7 +48,10 @@ priv layer RecordedWallClock: std.sys.Clock needs { std.sys.Clock } {
 }
 
 /// The recorded editor had no terminal that takes the clipboard, so red kept the text and said so.
-priv layer DetachedClipboard: Clipboard {
+priv layer DetachedClipboard: Clipboard, Interrupts {
+    // Nobody sits at the keys here.
+    fn pressed() -> bool { false }
+
     fn is_available() -> bool { true }
     fn read_text() -> Option<str> { .None }
     fn copy_text(
@@ -56,6 +59,50 @@ priv layer DetachedClipboard: Clipboard {
         mut _output: std.bytes.Bytes
     ) -> red.system.clipboard.CopyOutcome fails { clipboard.Error } {
         fail clipboard.Error { message: "clipboard delivery requires an attached client" }
+    }
+}
+
+/// Red writes down when it installed a package. The recorder's clock stood still for that, also after a wait.
+priv layer PackageClock: std.sys.Clock needs { std.sys.Clock } {
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: REPLAY_TIME } }
+    ..
+}
+
+/// Where the recorder's `use_config_folder` made its programs executable.
+priv const PROGRAM_FOLDERS: [str; 3] = ["bin/", "home/.local/bin/", "home/go/bin/"]
+
+/// Without a `config` folder a recording never touches packages. Nothing asks the real catalog.
+priv fn set_recorded_environment(recording: Recording) needs { std.sys.Env.TestControl } {
+    std.sys.Env.TestControl.set("RED_PLUGIN_CATALOG_URL", "http://localhost/none.json")
+    if !records_packages(recording) { return }
+    let folder = recorded_folder(recording)
+    for (name, place) in [
+        ("XDG_CONFIG_HOME", "config"), ("HOME", "home"), ("RUSTUP_HOME", "rust"), ("CARGO_HOME", "rust")
+    ] { std.sys.Env.TestControl.set(name, "$folder/$place") }
+    std.sys.Env.TestControl.set("PATH", "$folder/bin:/usr/bin:/bin")
+}
+
+priv fn records_packages(recording: Recording) -> bool {
+    recording.files.keys_view().any({ name => name.starts_with("config/") })
+}
+
+priv fn make_recorded_programs(
+    recording: Recording
+) needs { std.sys.Fs, red.plugin.filesystem.EntryFiles } fails { Error } {
+    if !records_packages(recording) { return }
+    // Some package needs a shell. Every Mac and every Linux has it, but the recording's folder stands for the whole disk.
+    let shell: Map<str, str> = Map.new()
+    shell.insert("sh", "")
+    install_recorded_files("/bin", shell)?
+    recording.files.for_each { name, _ =>
+        if !PROGRAM_FOLDERS.any({ folder => name.starts_with(folder) }) { return }
+        let program = std.path.OsPath.from_str("${recorded_folder(recording)}/$name")
+        red.plugin.filesystem.EntryFiles.set_permissions(program, 0o755) catch {
+            error => fail Error { message: error.message }
+        }
+    }
+    red.plugin.filesystem.EntryFiles.set_permissions(std.path.OsPath.from_str("/bin/sh"), 0o755) catch {
+        error => fail Error { message: error.message }
     }
 }
 
@@ -67,7 +114,8 @@ priv fn wants_plugin_replay(recording: Recording) -> bool {
 priv fn report_plugin_recording(
     disk: PlayedDisk,
     recording: Recording,
-    shared: std.json.Value
+    shared: std.json.Value,
+    setup: Option<red.lsp.Initialization>
 ) needs {
     ReplayHost, PluginTestTime, red.plugin.ModuleFiles, lua.Vm, red.system.executable.Native, trash.Unix,
     std.tasks.Tasks
@@ -79,7 +127,10 @@ priv fn report_plugin_recording(
             DiskInFolder(disk), ModulesInFolder(disk), EntriesInFolder(disk), RenamesInFolder(disk),
             RecordedPluginClock, ReplayedAskers(programs), HeardAskers(programs), DetachedClipboard, NoTrash, NoGit,
             std.sys.Poll.Live
-        } { try play_plugin_recording(recording, shared) }
+        } {
+            // Approved grammars belong to the recording's disk too.
+            provide { red.lsp.grammar.ApprovalStorage } { try play_plugin_recording(recording, shared, setup) }
+        }
     }
     let _ = Mutex.into_inner(move programs)
     match outcome {
@@ -90,7 +141,8 @@ priv fn report_plugin_recording(
 
 priv fn play_plugin_recording(
     recording: Recording,
-    shared: std.json.Value
+    shared: std.json.Value,
+    setup: Option<red.lsp.Initialization>
 ) needs {
     ReplayHost, red.plugin.PluginHost, PluginTestTime, red.system.executable.Native, PluginFileWorker,
     PluginStatusWorker, std.sys.Poll, ReplayedPrograms
@@ -99,10 +151,12 @@ priv fn play_plugin_recording(
     let services = Services {
         buffer_ids: red.text.buffer.BufferIds.new(), window_ids: red.editing.window.WindowIds.new(), now: replayed_now()
     }
-    // The recorder made the buffers before it went to this folder, so red thinks that their files are new.
+    // Without servers the recorder made the buffers before it went to this folder, so red thinks that their files are new.
+    if setup.is_some() { install_recorded_files(recorded_folder(recording), recording.files)? }
     let editor = build_replay_editor(recording, shared, services)?
-    install_recorded_files(recorded_folder(recording), recording.files)?
-    editor.git.working_directory = std.path.OsPath.from_str("/red")
+    if setup.is_none() { install_recorded_files(recorded_folder(recording), recording.files)? }
+    make_recorded_programs(recording)?
+    if setup.is_none() { editor.git.working_directory = std.path.OsPath.from_str("/red") }
     if recording.config is .Some(key) && shared.get_view(key) is .Some(config)
         && config.get_view("log_file") is .Some(log) { editor.settings.config.log_file = log.as_str() }
     replay_set(mut editor, recording.state)?
@@ -118,7 +172,7 @@ priv fn play_plugin_recording(
             lent.pickers = .Some(host)
             lent.plugin_work = .Some(work)
             lent.workspace_search = .Some(search)
-            play_plugin_steps(mut editor, recording, move expected, mut lent)?
+            play_plugin_steps(mut editor, recording, move expected, setup, mut lent)?
         }
     }
     PickerHost.close(move host)
@@ -134,6 +188,7 @@ priv fn play_plugin_steps(
     mut editor: Editor,
     recording: Recording,
     move expected: Expected,
+    setup: Option<red.lsp.Initialization>,
     mut services: Services
 ) needs { PluginReplay } fails { Error } {
     let folder = recorded_folder(recording)
@@ -141,6 +196,10 @@ priv fn play_plugin_steps(
         frame: Frame.new(services.now),
         painter: Painter.new(recording.size.0.to_u64(), recording.size.1.to_u64())
     }
+    let script = Mutex.new(StandIns {})
+    defer { let _ = Mutex.into_inner(move script) }
+    let arrived = Arrived {}
+    if setup is .Some(servers) { editor.connect_language_servers(servers.clone()) }
     check_replay_frame(mut editor, mut drawing, expected, .None, recording.styles, folder, services)?
     editor.plugins.program = .Some("/red")
     let runtime = create_plugin_runtime(editor)?
@@ -150,7 +209,9 @@ priv fn play_plugin_steps(
         // The parent needs the current input even if the next call traps.
         std.sys.Stdio.eprintln("step ${i + 1}")
         let step: view ReplayStep = recording.steps[i]
-        let result = play_plugin_input(mut editor, mut runtime, step.input, mut services)?
+        let result = if setup.is_some() {
+            play_plugins_with_servers(mut editor, mut runtime, script, mut arrived, step.input, mut services)?
+        } else { play_plugin_input(mut editor, mut runtime, step.input, mut services)? }
         read_replayed_preview(mut editor)
         // Plugins can ask for the log's name, but the recorded editor never opened it.
         try {
@@ -159,8 +220,44 @@ priv fn play_plugin_steps(
             std.sys.IoError { path, kind } => fail Error { message: "$path ${kind.message()}" }
         }
         advance_expected(mut expected, step, recording.styles.len())?
+        expected.system_words = has_system_words(recording.name, i + 1)
         check_replay_frame(mut editor, mut drawing, expected, result, recording.styles, folder, services)?
+        check_sent_messages(script, step.sent)?
     }
+}
+
+/// Rust red hears the servers between the plugins' timers and what they ask, all in one turn.
+priv fn play_plugins_with_servers(
+    mut editor: Editor,
+    mut runtime: red.plugin.Runtime,
+    script: Mutex<StandIns>,
+    mut arrived: Arrived,
+    input: ReplayInput,
+    mut services: Services
+) -> Option<str> needs { PluginReplay } fails { Error } {
+    // As start_language_servers does.
+    if input is .Plugins {
+        let shown = active_index(editor.documents)
+        let _ = open_shown_document(mut editor, shown, services)?
+    }
+    let result: Option<str> = .None
+    // This also moves the clock of a step that waits.
+    if replay_server_input(script, input) {
+        services.now = replayed_now()
+        begin_replayed_scans(mut editor, services)
+        begin_plugin_turn(mut editor, mut runtime, services)?
+        deliver_server_events(mut editor, script, mut arrived, services)?
+        finish_plugin_turn(mut editor, mut runtime, services)?
+        if take_deferred_quit(mut editor) { result = .Some("quit") }
+    } else { result = play_plugin_input(mut editor, mut runtime, input, mut services)? }
+    exchange_with_servers(mut editor, script, mut arrived, services)?
+    // In Rust red a plugin hears at once that there's no server.
+    for _ in 0..REPLAYED_ROUNDS {
+        if editor.plugins.notes.is_empty() { return result }
+        service_plugin_background(mut editor, mut runtime, services)?
+        exchange_with_servers(mut editor, script, mut arrived, services)?
+    }
+    fail Error { message: "plugins never stopped asking" }
 }
 
 priv fn play_plugin_input(
@@ -195,7 +292,7 @@ priv fn play_plugin_input(
             answer_replayed_requests(mut editor, mut runtime, services)?
             take_deferred_quit(mut editor)
         },
-        .Lookup(_) | .Set(_) | .Server(_) | .ServerFails(_) => {
+        .Lookup(_) | .Set(_) | .Server(_) | .ServerFails(_) | .Write(_) | .Explored => {
             fail Error { message: "this input doesn't work with plugins" }
         },
     }
@@ -216,7 +313,7 @@ priv fn answer_replayed_requests(
     let assert .Some(search) = services.workspace_search
     service_plugin_background(mut editor, mut runtime, services)?
     for _ in 0..REPLAYED_ROUNDS {
-        work.run_waiting()
+        provide { PackageClock } { work.run_waiting() }
         search.run_waiting()
         if work.is_idle() && search.is_idle() && ReplayedPrograms.are_heard() { return }
         service_plugin_background(mut editor, mut runtime, services)?

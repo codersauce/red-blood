@@ -1,0 +1,136 @@
+// Programs that plugins start, recorded from src/plugin/process.rs by tools/recorder/red_parts/plugins/processes.rs.
+namespace red.plugin
+
+test "a plugin hears what became of the program it started" {
+    provide { LivePrograms } {
+        let failed: Vec<str> = []
+        for line in std.sys.Fs.read_text("red/plugin/fixtures/processes.jsonl")?.lines() {
+            let recording = std.json.Value.parse(line)?
+            if needs_mac(recording) { continue }
+            let answer = with_plugin_service({ children, wake => replay_process(children, wake, recording)? })?
+            let expected = recording.get("answer")?
+            if author_sorted(answer) != author_sorted(expected) {
+                failed.push("${recording_text(recording, "name")}: ${answer.encode()}\n  expected: ${expected.encode()}")
+            }
+        }
+        for text in failed { std.sys.Stdio.eprintln(text) }
+        assert failed.is_empty()
+    }
+}
+
+/// The recordings are from a Mac. There the shell runs a program without a first line, and Linux refuses it.
+priv fn needs_mac(recording: std.json.Value) -> bool {
+    std.os.linux() && recording_text(recording, "name") == "no first line"
+}
+
+priv fn replay_process(
+    children: red.system.children.Service,
+    wake: std.sync.Channel<bool>,
+    recording: std.json.Value
+) -> std.json.Value needs { std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Fs } fails { Error, std.sys.IoError, NotFound } {
+    let dir = std.r#test.TempDir.new()?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let root = std.sys.Fs.resolve(dir.path())?
+    // The same as FILES in the recorder.
+    for (name, text, mode) in [
+        ("plain", "text\n", 0o644u32), ("script", "#!/bin/sh\necho from a script\n", 0o755),
+        ("lost", "#!/no/such/shell\n", 0o755), ("bare", "echo without a first line\n", 0o755)
+    ] {
+        let file = std.sys.Fs.open_os(std.path.OsPath.from_str("$root/$name"), .CreateNew)?
+        defer std.sys.Fs.close_quiet(move file)
+        std.sys.Fs.write_all(file, text)?
+        std.sys.set_file_mode(file, mode)?
+    }
+    let permissions: std.BTreeMap<str, red.config.PluginPermissions> = std.BTreeMap.new()
+    if recording.get("allowed")? is .List(_) {
+        permissions.insert("test", red.config.PluginPermissions { process: recorded_texts(recording, "allowed", root) })
+    }
+    provide { PluginPrograms.Live(children, .None) } {
+        let manager = ProcessManager.new(move permissions)
+        defer ProcessManager.shutdown(move manager)
+        let id = manager.spawn("test", recorded_options(recording, root)) catch {
+            error => {
+                let refused = std.json.object()
+                refused.push("refused", .Str(error.message.replace(root, "{folder}")))
+                refused.push("active", std.json.Value.from_i64(manager.active_process_count("test").to_i64()))
+                return refused.finish()
+            }
+        }
+        let kill = recording.get_view("kill").is_some()
+        let events = recorded_events(mut manager, wake, id, kill)?
+        recorded_process_answer(events, manager.active_process_count("test"), root)
+    }
+}
+
+priv fn recorded_options(recording: std.json.Value, root: str) -> ProcessSpawnOptions {
+    let options = ProcessSpawnOptions {
+        command: recording_text(recording, "command").replace("{folder}", root),
+        args: recorded_texts(recording, "args", root), raw_output: recording.get_view("raw").is_some()
+    }
+    if recording.get_view("cwd").is_some() {
+        options.cwd = .Some(std.path.OsPath.from_str(recording_text(recording, "cwd").replace("{folder}", root)))
+    }
+    if recording.get_view("stdin").is_some() { options.stdin = .Some(expand_runs(recording_text(recording, "stdin"))) }
+    if recording.get_view("env") is .Some(env) && env is .Object { keys, .. } {
+        for i in 0..keys.len() { options.env.insert(keys[i].clone(), recording_text(env, keys[i])) }
+    }
+    options
+}
+
+priv fn recorded_texts(recording: std.json.Value, name: str, root: str) -> Vec<str> {
+    let texts: Vec<str> = []
+    if recording.get_view(name) is .Some(.List(items)) {
+        for i in 0..items.len() {
+            let assert .Str(text) = items[i].clone()
+            texts.push(text.replace("{folder}", root))
+        }
+    }
+    texts
+}
+
+/// Kills the program after its first line, if the recording did.
+priv fn recorded_events(
+    mut manager: ProcessManager,
+    wake: std.sync.Channel<bool>,
+    id: str,
+    kill: bool
+) -> Vec<ProcessEvent> needs { Mailboxes, std.sys.Clock } fails { Error } {
+    let end = std.sys.Clock.now() + EXIT_WAIT_NS
+    let events: Vec<ProcessEvent> = []
+    let asked = !kill
+    loop {
+        let batch = manager.poll_events()
+        while (try batch.remove(0)) is .Ok(event) { events.push(move event) }
+        if events.any({ event => event is .Exit { .. } }) {
+            manager.kill("test", id)?
+            return events
+        }
+        if !asked && !events.is_empty() {
+            asked = true
+            manager.kill("test", id)?
+        }
+        wait_for_program(wake, end)?
+    }
+}
+
+priv fn recorded_process_answer(events: Vec<ProcessEvent>, active: u64, root: str) -> std.json.Value {
+    let stdout: Vec<std.json.Value> = []
+    let stderr: Vec<std.json.Value> = []
+    let errors: Vec<std.json.Value> = []
+    let ended: std.json.Value = .Null
+    for event in events {
+        match event {
+            .Stdout { line, .. } => stdout.push(shorten_runs(.Str(line.clone()), root)),
+            .Stderr { line, .. } => stderr.push(shorten_runs(.Str(line.clone()), root)),
+            .Error { message, .. } => errors.push(.Str(message.clone())),
+            .Exit { code, .. } => if code is .Some(number) { ended = std.json.Value.from_i64(number.to_i64()) },
+        }
+    }
+    let answer = std.json.object()
+    answer.push("stdout", .List(move stdout.items))
+    answer.push("stderr", .List(move stderr.items))
+    answer.push("errors", .List(move errors.items))
+    answer.push("code", ended)
+    answer.push("active", std.json.Value.from_i64(active.to_i64()))
+    answer.finish()
+}

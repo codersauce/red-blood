@@ -1,0 +1,181 @@
+// Calls to helper programs that go wrong, recorded from src/plugin/companion.rs by tools/recorder/red_parts/plugins/companions.rs.
+namespace red.plugin
+
+priv const COMPANION_RECORDINGS: str = "red/plugin/fixtures/companions.jsonl"
+
+// What a helper says without being asked isn't an answer to the next call, and a helper that closed its output can't
+// answer any more. Rust red hands the first over as the answer and fails the call for the second. The port starts the
+// helper again, so the next call gets its own answer.
+priv const STARTED_AGAIN: str = r#"[{"ok":true,"progress":[],"result":1},{"ok":true,"progress":[],"result":1}]"#
+
+priv fn starts_again(name: str) -> bool {
+    ["speaks unasked", "closes its output", "says a lot unasked"].any({ each => each == name })
+}
+
+test "a plugin hears what went wrong with its helper program" {
+    provide { LivePrograms } {
+        let failed: Vec<str> = []
+        for line in std.sys.Fs.read_text(COMPANION_RECORDINGS)?.lines() {
+            let recording = std.json.Value.parse(line)?
+            if needs_mac(recording) { continue }
+            let answers = with_plugin_service({ children, wake => replay_companion(children, wake, recording)? })?
+            let name = recording_text(recording, "name")
+            let expected = if starts_again(name) { std.json.Value.parse(STARTED_AGAIN)? } else { recording.get("answers")? }
+            if author_sorted(answers) != author_sorted(expected) {
+                failed.push("$name: ${answers.encode()}\n  expected: ${expected.encode()}")
+            }
+        }
+        for text in failed { std.sys.Stdio.eprintln(text) }
+        assert failed.is_empty()
+    }
+}
+
+priv fn replay_companion(
+    children: red.system.children.Service,
+    wake: std.sync.Channel<bool>,
+    recording: std.json.Value
+) -> std.json.Value needs {
+    std.sys.Clock, std.sys.Fs, std.os.Libc, std.r#test.Asserts
+} fails { Error, std.sys.IoError, red.system.publication.Error, red.assets.Error, std.os.Errno, NotFound } {
+    let dir = package_test_root()?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let config = std.path.OsPath.from_str(std.sys.Fs.resolve(dir.path())?)
+    build_recorded_companion(config, recording)?
+    let owner = if recording.get_view("owner") is .Some(.Str(name)) { name.clone() } else { "test" }
+    let answers: Vec<std.json.Value> = []
+    provide { PluginPrograms.Live(children, .None) } {
+        let manager = CompanionManager.new(config)
+        defer CompanionManager.shutdown(move manager)
+        let assert .List(calls) = recording.get("calls")?
+        for i in 0..calls.len() {
+            let call: view std.json.Value = calls[i]
+            pump_companion(mut manager, wake, (call.get("wait")?.as_u64() ?? 0) * 1_000_000)
+            let params = call.get("params")?
+            if params is .Str(text) { params = .Str(expand_runs(text)) }
+            let timeout = call.get("timeout")?.as_u64().map { move ms => ms * 1_000_000 }
+            let outcome = recorded_reply(mut manager, wake, owner, recording_text(call, "method"), move params, timeout)?
+            answers.push(shorten_runs(companion_payload(move outcome), config.to_str_lossy()))
+        }
+    }
+    let data = config.join_str("plugin-data").join_str("test")
+    assert on_disk(data) == (recording.get("data")? == .Bool(true))
+    .List(move answers.items)
+}
+
+priv fn build_recorded_companion(
+    config: std.path.OsPath,
+    recording: std.json.Value
+) needs { std.sys.Fs, std.os.Libc } fails {
+    std.sys.IoError, red.system.publication.Error, red.assets.Error, std.os.Errno, NotFound
+} {
+    let package = recording_text(recording, "package")
+    if package == "none" { return }
+    // Rust red leaves a package that's installed from a folder where it is.
+    let root = config.join_str("source")
+    let source = package_header("test", "Test companion", "0.1.0", CURRENT_API)
+    source.push(if package == "no companion" {
+        "\n[languages.test]\nextensions = [\"test\"]\n[languages.test.grammar]\nbuiltin = \"rust\"\n"
+    } else { "\n[companion]\ncommand = \"helper\"\n" })
+    write_file(root, red.assets.plugin_manifest.PLUGIN_MANIFEST_FILE, source)?
+    let record = PluginInstallRecord {
+        schema_version: 1, id: plugin_id("test")?, version: plugin_version("0.1.0")?,
+        enabled: package != "disabled", source: .Path(root.clone()), package_root: root.clone(), installed_at_ms: 0
+    }
+    write_file(config.join_str("plugins").join_str("test"), INSTALL_RECORD_FILE, encode_record(record)?)?
+    let helper = root.join_str("helper")
+    if recording.get("helper")? is .Str(script) {
+        let file = std.sys.Fs.open_os(helper, .CreateNew)?
+        defer std.sys.Fs.close_quiet(move file)
+        std.sys.Fs.write_all(file, script)?
+        std.sys.set_file_mode(file, (recording.get("mode")?.as_u64() ?? 0).to_u32())?
+    }
+    match package {
+        "folder" => std.sys.Fs.make_dir_all(helper.to_str_lossy())?,
+        "link outside" => {
+            let outside = config.join_str("outside")
+            std.sys.Fs.write_os(outside, [])?
+            std.os.symlink(outside.to_str_lossy(), helper.to_str_lossy())?
+        },
+        _ => {},
+    }
+}
+
+/// What a helper does between two calls arrives in the main loop too.
+priv fn pump_companion(
+    mut manager: CompanionManager,
+    wake: std.sync.Channel<bool>,
+    wait_ns: u64
+) needs { CompanionCalls, std.r#test.Asserts } {
+    let end = std.sys.Clock.now() + wait_ns
+    loop {
+        assert manager.poll_events().is_empty()
+        let now = std.sys.Clock.now()
+        if now >= end { return }
+        let _ = wake.recv_timeout(end - now)
+    }
+}
+
+priv fn recorded_reply(
+    mut manager: CompanionManager,
+    wake: std.sync.Channel<bool>,
+    owner: str,
+    method: str,
+    move params: std.json.Value,
+    timeout: Option<u64>
+) -> Result<CompanionCallResult, Error> needs { CompanionCalls } fails { Error } {
+    let ticket = manager.call(owner, method, move params, timeout) catch { error => return .Err(error) }
+    let end = std.sys.Clock.now() + EXIT_WAIT_NS
+    loop {
+        let completions = manager.poll_events()
+        if (try completions.pop()) is .Ok(reply) {
+            if reply.ticket != ticket { fail Error { message: "an answer to another call" } }
+            return move reply.result
+        }
+        let now = std.sys.Clock.now()
+        if now >= end { fail Error { message: "no answer to $method" } }
+        let until = std.num.min(end, manager.next_deadline() ?? end)
+        if until > now { let _ = wake.recv_timeout(until - now) }
+    }
+}
+
+priv fn recording_text(value: std.json.Value, name: str) -> str {
+    if value.get_view(name) is .Some(.Str(text)) { text.clone() } else { "" }
+}
+
+/// `{x*1000}` stands for a thousand x.
+priv fn expand_runs(text: str) -> str {
+    if !(text.starts_with("{x*") && text.ends_with("}")) { return text.clone() }
+    "x".repeat(std.num.parse_u64(text[3..text.len() - 1]) ?? 0)
+}
+
+priv fn shorten_runs(value: std.json.Value, config: str) -> std.json.Value {
+    match value {
+        .Str(text) => .Str(shorten_text(text.replace(config, "{config}"))),
+        .List(items) => {
+            let told: Vec<std.json.Value> = []
+            for i in 0..items.len() { told.push(shorten_runs(items[i], config)) }
+            .List(move told.items)
+        },
+        .Object { keys, values } => {
+            let told = std.json.object()
+            for i in 0..keys.len() { told.push(keys[i], shorten_runs(values[i], config)) }
+            told.finish()
+        },
+        other => other.clone(),
+    }
+}
+
+/// All long runs in the recordings are of one-byte characters.
+priv fn shorten_text(text: str) -> str {
+    if text.len() <= 1000 { return text.clone() }
+    let bytes = std.bytes.of_str(text)
+    let told = ""
+    let at: u64 = 0
+    while at < bytes.len() {
+        let end = at + 1
+        while end < bytes.len() && bytes[end] == bytes[at] { end += 1 }
+        if end - at > 1000 { told.push("{${text[at..at + 1]}*${end - at}}") } else { told.push(text[at..end]) }
+        at = end
+    }
+    told
+}

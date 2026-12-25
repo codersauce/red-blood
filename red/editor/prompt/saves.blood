@@ -1,0 +1,180 @@
+// Who waits for a save of preferences.json, and what they do with its result. The saver writes one copy at a time
+// (improvement 4), so everything that changes until the next one is saved together. Rust red saves each change at once
+// and reads the result there (src/preferences.rs:728).
+namespace red.editor
+
+/// Why the preferences need saving. If that fails, this decides who gets to know.
+priv enum SaveReason {
+    Command
+    Search
+    /// Lessons, the welcome and the release notes.
+    Onboarding
+    CopilotHint
+    PanelLayout(str)
+    PanelReset
+    Trust
+    /// A plugin has set or removed a value.
+    Plugin(str)
+    /// Values from before a crash or an update, with the name for the log.
+    Recovery(str)
+    /// A plugin that's a program of its own waits for the answer to its request.
+    Program(ProgramAnswer)
+    /// Quitting saves in any case.
+    Quit
+}
+
+priv struct ProgramAnswer {
+    priv owner: str
+    priv reply: red.plugin.RpcReplyToken
+    priv result: std.json.Value
+    priv error: Option<str> = .None
+}
+
+/// What a job writes.
+@derive(Eq, Show)
+pub enum PreferencesPart {
+    Shared
+    Filters(red.onboarding.preferences.PickerFilterSlot)
+}
+
+pub struct PreferencesJob {
+    pub part: PreferencesPart
+    pub job: red.system.save.Job<red.onboarding.preferences.Change>
+}
+
+pub struct PreferencesResult {
+    pub part: PreferencesPart
+    /// Why the file is still the old one.
+    pub error: Option<str>
+}
+
+priv fn request_save(mut preferences: Preferences, move reason: SaveReason) {
+    preferences.reasons.push(move reason)
+}
+
+/// Hand the next requested save to the host. A picker's filters have a file of their own and never wait.
+pub fn Editor.take_preferences_job(mut editor: Editor) -> Option<PreferencesJob> {
+    next_job(mut editor.prompt.preferences)
+}
+
+priv fn next_job(mut preferences: Preferences) -> Option<PreferencesJob> {
+    if preferences.ready.pop_front() is .Some(filters) { return .Some(move filters) }
+    if preferences.reasons.is_empty() || preferences.store.saving() { return .None }
+    let job = preferences.store.take_job()
+    shared_job(mut preferences, move job)
+}
+
+priv fn last_job(mut preferences: Preferences) -> Option<PreferencesJob> {
+    if preferences.ready.pop_front() is .Some(filters) { return .Some(move filters) }
+    let job = preferences.store.take_last_job()
+    shared_job(mut preferences, move job)
+}
+
+priv fn shared_job(
+    mut preferences: Preferences,
+    move job: Option<red.system.save.Job<red.onboarding.preferences.Change>>
+) -> Option<PreferencesJob> {
+    let .Some(change) = move job else { return .None }
+    preferences.waiting = std.mem.take(mut preferences.reasons)
+    .Some(PreferencesJob { part: .Shared, job: move change })
+}
+
+/// Tell everybody who waited for these saves.
+pub fn Editor.preferences_ended(
+    mut editor: Editor,
+    move results: Vec<PreferencesResult>,
+    now: red.config.NotificationTime
+) needs { std.sys.Fs } {
+    for result in results {
+        if result.part is .Filters(slot) {
+            editor.prompt.preferences.store.filters_written(slot)
+            if result.error is .Some(message) {
+                log_session_error(editor.settings, now, "failed to save picker filters", message)
+            }
+            continue
+        }
+        editor.prompt.preferences.store.save_ended(result.error.is_none())
+        let waited = std.mem.take(mut editor.prompt.preferences.waiting)
+        for reason in move waited { settle_reason(mut editor, move reason, result.error, now) }
+    }
+    // Setting a value that's there already changes nothing, so no save is coming that could answer. After a failure,
+    // one is: whoever asks then gets an attempt of their own.
+    let preferences: view Preferences = editor.prompt.preferences
+    if !preferences.store.needs_save() && !preferences.store.saving() {
+        let done = std.mem.take(mut editor.prompt.preferences.reasons)
+        for reason in move done { settle_reason(mut editor, move reason, .None, now) }
+    }
+}
+
+priv fn settle_reason(
+    mut editor: Editor,
+    move reason: SaveReason,
+    error: Option<str>,
+    now: red.config.NotificationTime
+) needs { std.sys.Fs } {
+    if reason is .Program(held) {
+        let answer = held.clone()
+        answer.error = error.clone()
+        editor.prompt.preferences.answers.push(move answer)
+        return
+    }
+    if error is .Some(message) {
+        report_failed_save(mut editor, reason, message, now)
+    } else if reason is .Plugin(_) {
+        resolve_issue(mut editor.notifications, .Editor, "plugin-storage")
+    }
+}
+
+priv fn report_failed_save(
+    mut editor: Editor,
+    reason: SaveReason,
+    message: str,
+    now: red.config.NotificationTime
+) needs { std.sys.Fs } {
+    let event = match reason {
+        .Command => "failed to save command history",
+        .Search => "failed to save search history",
+        .Onboarding => "failed to save tutorial and welcome state",
+        .CopilotHint => "failed to persist Copilot setup hint",
+        .PanelLayout(id) => "failed to save panel layout for ${red.text.debug_string(id)}",
+        .PanelReset => {
+            let issue = "Unable to save panel layout reset: $message. Repair preference-file permissions and retry :panel-layout-reset."
+            report_issue(mut editor.notifications, "panel-layout", issue, now)
+            "failed to reset panel layout preferences"
+        },
+        .Trust => {
+            set_routine_warning(
+                mut editor.notifications,
+                .Some("Workspace trust applies only to this Red session. Could not save preferences."), now.monotonic
+            )
+            "failed to save workspace trust"
+        },
+        .Plugin(owner) => {
+            let issue = "Could not save data of plugin $owner: $message. Check the free disk space and the permissions of Red's preferences.json."
+            report_issue(mut editor.notifications, "plugin-storage", issue, now)
+            "could not save data of plugin $owner"
+        },
+        .Recovery(name) => name.clone(),
+        .Quit => "failed to save preferences",
+        .Program(_) => return,
+    }
+    log_session_error(editor.settings, now, event, message)
+    note_change(mut editor.changes, .Everything)
+}
+
+/// At the start of a turn, so that it paints what a failed save has to say.
+priv fn receive_preferences(mut editor: Editor, now: red.config.NotificationTime) needs { PreferencesWriter, std.sys.Fs } {
+    editor.preferences_ended(PreferencesWriter.ended(false), now)
+}
+
+priv fn submit_preferences(mut editor: Editor) needs { PreferencesWriter } {
+    while editor.take_preferences_job() is .Some(request) { PreferencesWriter.submit(move request) }
+}
+
+/// The last save before quitting. Red waits for it.
+priv fn finish_preferences(mut editor: Editor, now: red.config.NotificationTime) needs { PreferencesWriter, std.sys.Fs } {
+    editor.preferences_ended(PreferencesWriter.ended(true), now)
+    request_save(mut editor.prompt.preferences, .Quit)
+    while last_job(mut editor.prompt.preferences) is .Some(request) { PreferencesWriter.submit(move request) }
+    editor.preferences_ended(PreferencesWriter.ended(true), now)
+}

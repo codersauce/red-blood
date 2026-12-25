@@ -1,0 +1,135 @@
+// Who hears of a failed save, and when the next one starts.
+namespace red.editor
+
+priv const NOW: red.config.NotificationTime = red.config.NotificationTime {
+    monotonic: 5, wall: std.time.Timestamp { ns: 0 }
+}
+
+/// Nothing writes the jobs, so the tests decide how they end.
+priv fn unwritten_editor() -> Editor needs { InputTestHost } fails { Error } {
+    let editor = input_editor(input_services())?
+    let path = std.path.OsPath.from_str("/nonexistent/preferences.json")
+    editor.prompt.preferences.store = red.onboarding.preferences.PreferencesStore.load(path)
+    editor
+}
+
+priv fn end_save(mut editor: Editor, error: Option<str>) needs { std.sys.Fs } {
+    editor.preferences_ended([PreferencesResult { part: .Shared, error: error.clone() }], NOW)
+}
+
+priv fn notices(editor: Editor) -> Vec<str> {
+    [record.content.summary.clone() for record in editor.notifications.notifications.records()]
+}
+
+test "one save runs at a time, and the next takes everything that has changed since" {
+    provide { InputTestHost } {
+        let editor = unwritten_editor()?
+        assert editor.take_preferences_job().is_none()
+        record_command_history(mut editor.prompt.preferences, "one")
+        assert editor.take_preferences_job() is .Some(request) && request.part == .Shared
+        record_command_history(mut editor.prompt.preferences, "two")
+        record_search_history(mut editor.prompt.preferences, "three")
+        assert editor.take_preferences_job().is_none()
+        end_save(mut editor, .None)
+        assert editor.take_preferences_job().is_some()
+        assert editor.prompt.preferences.waiting.len() == 2
+        end_save(mut editor, .None)
+        assert editor.take_preferences_job().is_none() && editor.prompt.preferences.waiting.is_empty()
+    }
+}
+
+// With plugin_data_that_cannot_be_saved_is_reported_and_kept of the newer src/editor.rs
+test "a plugin's failed save is reported once, and setting the same value tries again" {
+    provide { InputTestHost } {
+        let editor = unwritten_editor()?
+        let services = input_services()
+        for _ in 0..2 {
+            let _ = plugin_settings_request(mut editor, "words", .SetStorage { key: "count", value: .Bool(true) }, services)?
+            assert editor.take_preferences_job().is_some()
+            assert editor.take_preferences_job().is_none()
+            end_save(mut editor, .Some("no space left"))
+            assert editor.take_preferences_job().is_none()
+            assert notices(editor).len() == 1 && notices(editor)[0]
+                == "Could not save data of plugin words: no space left. Check the free disk space and the permissions of Red's preferences.json."
+            assert plugin_storage_value(editor, "words", "count") == .Some(.Bool(true))
+        }
+        let _ = plugin_settings_request(mut editor, "words", .SetStorage { key: "count", value: .Bool(true) }, services)?
+        assert editor.take_preferences_job().is_some()
+        end_save(mut editor, .None)
+        assert !editor.notifications.notifications.records().any { record => !record.is_dismissed() }
+        // The file has it now, so the same value once more needs no save, and nobody waits for one.
+        let _ = plugin_settings_request(mut editor, "words", .SetStorage { key: "count", value: .Bool(true) }, services)?
+        editor.preferences_ended([], NOW)
+        assert editor.prompt.preferences.reasons.is_empty() && editor.take_preferences_job().is_none()
+    }
+}
+
+test "a failed panel reset and a failed trust show their messages" {
+    provide { InputTestHost } {
+        let editor = unwritten_editor()?
+        editor.prompt.preferences.store.trust_native_codex("/work")
+        request_save(mut editor.prompt.preferences, .PanelReset)
+        request_save(mut editor.prompt.preferences, .Trust)
+        assert editor.take_preferences_job().is_some()
+        assert notices(editor).is_empty()
+        end_save(mut editor, .Some("permission denied"))
+        assert notices(editor).any { text =>
+            text == "Unable to save panel layout reset: permission denied. Repair preference-file permissions and retry :panel-layout-reset."
+        }
+        let assert .Some(shown) = editor.notifications.transient_message
+        assert shown.text == "Workspace trust applies only to this Red session. Could not save preferences."
+    }
+}
+
+test "a picker's filters don't wait for the shared file" {
+    provide { InputTestHost } {
+        let editor = unwritten_editor()?
+        record_command_history(mut editor.prompt.preferences, "one")
+        assert editor.take_preferences_job().is_some()
+        let slot = editor.prompt.preferences.store.picker_filter_slot(std.path.OsPath.from_str("/work"), .Files)
+        let assert .Some(job) = slot.save(mut editor.prompt.preferences.store, .Bool(true))
+        editor.prompt.preferences.ready.push_back(PreferencesJob { part: .Filters(slot.clone()), job: move job })
+        assert editor.take_preferences_job() is .Some(request) && request.part == .Filters(slot.clone())
+        editor.preferences_ended([PreferencesResult { part: .Filters(move slot), error: .None }], NOW)
+        assert editor.prompt.preferences.store.saving()
+    }
+}
+
+test "whoever asks during a save that fails gets an attempt of their own" {
+    provide { InputTestHost } {
+        let editor = unwritten_editor()?
+        let services = input_services()
+        let request: red.plugin.HostCall = .SetStorage { key: "count", value: .Bool(true) }
+        let _ = plugin_settings_request(mut editor, "words", request.clone(), services)?
+        assert editor.take_preferences_job().is_some()
+        let _ = plugin_settings_request(mut editor, "words", request.clone(), services)?
+        end_save(mut editor, .Some("no space left"))
+        // Nobody has told the second request that it worked, and the notice is still there.
+        assert editor.prompt.preferences.reasons.len() == 1 && notices(editor).len() == 1
+        assert editor.notifications.notifications.records().any { record => !record.is_dismissed() }
+        assert editor.take_preferences_job().is_some()
+        end_save(mut editor, .None)
+        assert !editor.notifications.notifications.records().any { record => !record.is_dismissed() }
+        assert editor.take_preferences_job().is_none()
+
+        // Deleting what this window doesn't have, after a failure
+        let _ = plugin_settings_request(mut editor, "words", .SetStorage { key: "count", value: .Null }, services)?
+        assert editor.take_preferences_job().is_some()
+        end_save(mut editor, .Some("no space left"))
+        delete_plugin_storage_value(mut editor, "words", "unknown")
+        assert editor.prompt.preferences.store.needs_save()
+    }
+}
+
+test "the last save happens without a reason, and nobody misses its failure" {
+    provide { InputTestHost } {
+        let editor = unwritten_editor()?
+        assert editor.take_preferences_job().is_none()
+        request_save(mut editor.prompt.preferences, .Quit)
+        assert last_job(mut editor.prompt.preferences).is_some()
+        assert last_job(mut editor.prompt.preferences).is_none()
+        assert editor.prompt.preferences.waiting.any { reason => reason is .Quit }
+        end_save(mut editor, .Some("no space left"))
+        assert editor.prompt.preferences.store.needs_save()
+    }
+}

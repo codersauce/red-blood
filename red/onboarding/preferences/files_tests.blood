@@ -14,7 +14,8 @@ priv fn publish(
         assert false
         return
     }
-    assert settings == .Preferences
+    let slot = path.to_str_lossy().contains("/picker-filters/")
+    assert settings == if slot { red.system.save.Settings.Slot } else { .Preferences }
     let parent = std.path.parent(path.to_str_lossy()) ?? "."
     std.sys.Fs.make_dir_all(parent)?
     let current: Option<Vec<u8>> = try {
@@ -32,6 +33,13 @@ priv fn publish(
     std.sys.AtomicFile.commit(move staged)?
 }
 
+priv fn save(
+    mut store: PreferencesStore
+) needs { std.r#test.Asserts, std.sys.Fs } fails { std.sys.IoError, red.system.save.MergeError } {
+    publish(store.take_job())?
+    store.save_ended(true)
+}
+
 test "saving creates preferences file" {
     provide { std.sys.SystemFs } {
         let dir = preferences_directory()?
@@ -39,7 +47,7 @@ test "saving creates preferences file" {
         let path = std.path.OsPath.from_str(dir.join("preferences.json")?)
         let store = PreferencesStore.load(path)
         store.record_command("write")
-        publish(store.take_job())?
+        save(mut store)?
         assert std.sys.Fs.read_text_os(path)?.contains("write")
     }
 }
@@ -51,9 +59,9 @@ test "saved command history reloads in order" {
         let path = std.path.OsPath.from_str(dir.join("preferences.json")?)
         let store = PreferencesStore.load(path)
         store.record_command("write")
-        publish(store.take_job())?
+        save(mut store)?
         store.record_command("quit")
-        publish(store.take_job())?
+        save(mut store)?
         let reloaded = PreferencesStore.load(path)
         assert reloaded.command_history().eq(["write", "quit"])
     }
@@ -67,7 +75,7 @@ test "saved picker history reloads by key" {
         let store = PreferencesStore.load(path)
         store.record_picker_query("find_files", "src")
         store.record_picker_query("buffers", "main")
-        publish(store.take_job())?
+        save(mut store)?
         let reloaded = PreferencesStore.load(path)
         assert reloaded.picker_history("find_files").eq(["src"])
         assert reloaded.picker_history("buffers").eq(["main"])
@@ -82,9 +90,9 @@ test "removed picker history does not reload or clear other keys" {
         let store = PreferencesStore.load(path)
         store.record_picker_query("picker:802", "legacy agent prompt")
         store.record_picker_query("find_files", "src")
-        publish(store.take_job())?
+        save(mut store)?
         store.remove_picker_history("picker:802")
-        publish(store.take_job())?
+        save(mut store)?
         let reloaded = PreferencesStore.load(path)
         assert reloaded.picker_history("picker:802").is_empty()
         assert reloaded.picker_history("find_files").eq(["src"])
@@ -100,7 +108,7 @@ test "search history reloads in order" {
         store.record_command("write")
         store.record_search("alpha")
         store.record_search(" beta ")
-        publish(store.take_job())?
+        save(mut store)?
         let reloaded = PreferencesStore.load(path)
         assert reloaded.search_history().eq(["alpha", " beta "])
         assert reloaded.command_history().eq(["write"])
@@ -119,7 +127,7 @@ test "saving agent transcript creates owner only preferences" {
         std.sys.write_text(path.to_str()?, std.json.encode(prefs))?
         let store = PreferencesStore.load(path)
         store.record_command("write")
-        publish(store.take_job())?
+        save(mut store)?
         assert std.sys.Fs.stat_os(path)?.mode & 0o777 == 0o600
         assert std.sys.Fs.read_text_os(path)?.contains("private response")
         let reloaded = PreferencesStore.load(path)
@@ -155,8 +163,8 @@ test "two windows append in publication order and keep unrelated edits" {
         first.record_search("alpha")
         second.record_search("alpha")
         second.record_search(" beta ")
-        publish(first.take_job())?
-        publish(second.take_job())?
+        save(mut first)?
+        save(mut second)?
         let reloaded = PreferencesStore.load(path)
         assert reloaded.search_history().eq(["alpha", " beta "])
         assert reloaded.command_history().eq(["write"])
@@ -172,8 +180,8 @@ test "the history limit applies to the merged result" {
         let second = PreferencesStore.load(path)
         for index in 0..100u64 { first.record_search("pattern-$index") }
         for index in 100..105u64 { second.record_search("pattern-$index") }
-        publish(first.take_job())?
-        publish(second.take_job())?
+        save(mut first)?
+        save(mut second)?
         let reloaded = PreferencesStore.load(path)
         let history = reloaded.search_history()
         assert history.len() == 100
@@ -189,16 +197,17 @@ test "a writer stopped before rename leaves the previous history intact" {
         let path = std.path.OsPath.from_str(dir.join("preferences.json")?)
         let store = PreferencesStore.load(path)
         store.record_command("write")
-        publish(store.take_job())?
+        save(mut store)?
         let original = std.sys.Fs.read_text_os(path)?
         assert store.record_command_deferred("quit")
         assert store.command_history().eq(["write", "quit"])
         let job = store.take_job()
         provide { Fs.StopAtRename } {
-            assert publication_error(job.clone())? == .Some(.Other(std.os.ENOSPC))
+            assert publication_error(move job)? == .Some(.Other(std.os.ENOSPC))
         }
         assert std.sys.Fs.read_text_os(path)? == original
-        publish(move job)?
+        store.save_ended(false)
+        publish(store.take_last_job())?
         let reloaded = PreferencesStore.load(path)
         assert reloaded.command_history().eq(["write", "quit"])
     }
@@ -225,7 +234,11 @@ test "picker filters share a checkout but keep other records independent" {
         let content = std.json.decode<std.json.Value>(r#"{"ignored":true,"regex":false}"#)?
         let files = std.json.decode<std.json.Value>(r#"{"hidden":true,"ignored":true}"#)?
         let nested_content = first.picker_filter_slot(nested, .Content)
-        publish(nested_content.save(mut first, content.clone()))?
+        let job = nested_content.save(mut first, content.clone())
+        // What's still on its way counts already.
+        assert nested_content.load(first)? == .Some(content.clone())
+        publish(move job)?
+        first.filters_written(nested_content)
         let project_files = second.picker_filter_slot(project, .Files)
         publish(project_files.save(mut second, files.clone()))?
         let reopened = PreferencesStore.load(config)
@@ -242,6 +255,8 @@ test "picker filters share a checkout but keep other records independent" {
             r#"{"hidden":false,"ignored":false,"follow":false,"regex":true}"#
         )?
         publish(nested_content.save(mut second, defaults.clone()))?
+        second.filters_written(nested_content)
+        assert nested_content.load(first)? == .Some(defaults.clone())
         assert content_at_root.load(reopened)? == .Some(defaults)
         assert linked_content.load(second)? == .Some(follow)
         assert reopened.picker_filter_slot(project, .Files).load(reopened)? == .Some(files)
@@ -278,7 +293,7 @@ test "confirmed workspace is remembered without trusting its parent or siblings"
         let root = std.sys.Fs.resolve(dir.path())?
         let store = PreferencesStore.load(path)
         store.trust_native_codex(root)
-        publish(store.take_job())?
+        save(mut store)?
         let saved = PreferencesStore.load(path)
         assert saved.trusts_native_codex(root)
         assert !saved.trusts_native_codex(std.path.parent(root)?)
@@ -296,7 +311,7 @@ test "the first Learn Red lesson records completion" {
         let id = "essentials.find-your-footing.v1"
         let store = PreferencesStore.load(path)
         store.complete_learn_lesson(id)
-        publish(store.take_job())?
+        save(mut store)?
         assert PreferencesStore.load(path).learn_lesson_completed(id)
     }
 }

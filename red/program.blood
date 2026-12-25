@@ -49,17 +49,27 @@ priv layer Workers.Live(
     }
 }
 
+priv const KEYS_PER_LOOK: u64 = 64
+
+priv struct TypedEarly {
+    priv events: std.VecDeque<tty.Event> = std.VecDeque.new()
+}
+
 /// Improvement 7. One reader serves input, keyboard negotiation and cleanup.
 /// Utility commands never open this layer. Keep the wake handle for workers
 /// before moving the reader in. Join them before dropping the layer.
-pub layer Terminal.Live(move reader: tty.Reader, crash_notice: str): red.editor.Terminal, red.editor.InputSource, red.editor.JobControl
+pub layer Terminal.Live(move reader: tty.Reader, crash_notice: str, ending: view Ending): red.editor.Terminal, red.editor.InputSource, red.editor.Interrupts, red.editor.JobControl
     needs { tty.InputServices, std.os.ExitCleanup, std.sys.Stdio, std.sys.Env, std.sys.ProcSys } {
     // Layer operations borrow their state. Only this layer locks the reader.
     let input: Mutex<tty.Reader> = Mutex.new(move reader)
     defer close_reader(move input)
+    // What came while the editor was busy. Newer keys wait behind it.
+    let early: Mutex<TypedEarly> = Mutex.new(TypedEarly {})
 
     /// Improvement 7. Check the tty descriptors for hangup when reconciling size.
     fn size() -> (u16, u16) fails { red.editor.Error } {
+        // Also while the terminal is still there, the main loop then leaves it in order.
+        if ending.asked() { fail red.editor.Error { message: "asked to end" } }
         // With no requested events poll reports only hangup, error or a closed fd.
         for fd in [0i32, 1i32] {
             let result = std.os.term_poll(fd, 0, 0)
@@ -115,8 +125,23 @@ pub layer Terminal.Live(move reader: tty.Reader, crash_notice: str): red.editor.
     /// Improvement 7. Poll the reader once. Read only on true. On false
     /// return None so the loop can service wakes as well as timeouts.
     fn read(timeout_ns: u64) -> Option<tty.Event> fails { red.editor.Error } {
+        if early.with({ typed => typed.events.pop_front() }) is .Some(event) { return .Some(move event) }
         let result = input.with { source => try poll_input(mut source, timeout_ns) }
         (move result)?
+    }
+
+    fn pressed() -> bool {
+        if ending.asked() { return true }
+        early.with { typed =>
+            for _ in 0..KEYS_PER_LOOK {
+                // Without a terminal nobody waits for the rest. The main loop reports it at its next read.
+                let .Ok(next) = input.with({ source => try poll_input(mut source, 0) }) else { return true }
+                let .Some(event) = move next else { return false }
+                if red.editor.is_interrupt(event) { return true }
+                typed.events.push_back(move event)
+            }
+            false
+        }
     }
 
     /// Improvement 7. Stop only after a successful leave.
@@ -130,11 +155,12 @@ pub layer Terminal.Live(move reader: tty.Reader, crash_notice: str): red.editor.
 
 pub bundle Host = {
     tty.InputServices, std.os.ExitCleanup, std.sys.SystemStdio, std.sys.ProcSys,
-    std.sys.SystemEnv, std.sys.SystemFs, red.assets.Data, red.filetype.Callback.Disabled,
+    std.sys.SystemEnv, std.sys.SystemFs, red.assets.Data, red.plugin.Callback.Lua,
     red.startup.WorkingDirectory, red.assets.AccountHome, std.tasks.PoolTasks, tty.WakeSys, red.editor.RenameHost,
     std.sys.Random.Live, std.sys.SystemProcess, clipboard.PasteboardSys, red.lsp.grammar.ApprovalStorage, red.syntax.highlighter.Queries,
     std.sys.Poll.Live, std.sys.Net.Live, std.sys.Unix.Live, std.sys.FsSys, red.session.ipc.EndpointNative, std.os.KqueueSys,
-    red.system.children.Native, red.system.executable.Native, trash.Unix, lua.Vm
+    red.system.children.Native, red.system.executable.Native, trash.Unix, lua.Vm,
+    minisign.Monocypher
 }
 
 /// The manifest entry grants host services to exactly one startup path.
@@ -148,7 +174,7 @@ pub fn start() -> u8 needs { Host } {
         std.sys.Stdio.eprintln(error.message)
         return 2
     }
-    if error.message == BROKEN_STDOUT { return 141 }
+    if error.message == red.cli.BROKEN_STDOUT { return 141 }
     print_error(error)
     1
 }
@@ -164,17 +190,26 @@ priv fn run(
         .Version => write_stdout("red ${red.cli.VERSION}\n")?,
         .Run(options) => {
             options.validate_utility_args()?
+            let task = options.task()
+            // An update runs this check in a program that isn't installed yet, so it leaves the settings alone.
+            if task == .SelfCheck {
+                print_self_check()?
+                return
+            }
             let notice = settle_own_folder()
             // Only the editor can show a notice.
-            if !options.opens_editor() && notice is .Some(text) { std.sys.Stdio.eprintln(text) }
-            if options.utility_requested() { run_utility(options)? }
-            else if options.core_session is .Some(session) { run_owner(options, session)? }
-            else if options.attach is .Some(session) { attach(session)? }
-            else if options.stop is .Some(session) { stop(session)? }
-            else if options.detach is .Some(session) { detach(options, session)? }
-            else {
-                options.folder_notice = move notice
-                run_editor(options)?
+            if task != .Editor && notice is .Some(text) { std.sys.Stdio.eprintln(text) }
+            match task {
+                .SelfCheck => {},
+                .Utility => run_utility(options)?,
+                .Attach(session) => attach(session)?,
+                .Stop(session) => stop(session)?,
+                .Detach(session) => detach(options, session)?,
+                .Owner(session) => run_owner(options, session)?,
+                .Editor => {
+                    options.folder_notice = move notice
+                    run_editor(options)?
+                },
             }
         },
     }
@@ -206,10 +241,60 @@ priv fn parse_args(
 
 /// Capture the wake handle before lending the terminal to the interactive loop.
 priv fn run_editor(args: red.cli.Args) needs { Host } fails { red.editor.Error } {
-    let reader = tty.Reader.open() catch { error => fail terminal_error(error) }
+    let reader = tty.Reader.open() catch {
+        error => {
+            red.startup.check_without_terminal(args)?
+            fail red.editor.Error { message: red.system.utils.io_message(error.kind) }
+        }
+    }
     let waker = reader.waker()
     defer tty.Waker.release(move waker)
-    provide { Terminal.Live(move reader, CRASH_NOTICE.clone()) } { run_editor_inner(args, waker)? }
+    let ending = Ending {}
+    let result = try run_until_asked(move reader, args, waker, ending)
+    if ending.asked() { end_by_signal(ending) }
+    (move result)?
+}
+
+/// Signals are watched before the terminal changes, and until red has put it back.
+priv fn run_until_asked(
+    move reader: tty.Reader,
+    args: red.cli.Args,
+    waker: tty.Waker,
+    ending: Ending
+) needs { Host } fails { red.editor.Error } {
+    let (poller, ended) = red.editor.open_picker_driver() catch { error => {
+        close_reader(move Mutex.new(move reader))
+        fail error
+    } }
+    let slot = Mutex.new<Option<std.sys.Poller>>(.Some(move poller))
+    let signals = watched_signals()
+    let mask = hold_signals(signals)
+    let ready = std.sync.Channel.new<bool>(1)
+    let result = scope {
+        let watching = fork {
+            provide { std.sys.Signals.Live } { watch_for_end(slot, signals, ending, waker, ready) }
+        }
+        // Without a watcher a signal ends red at once.
+        let _ = ready.recv() catch { std.sync.ChannelClosed { .. } => false }
+        let result = try run_in_terminal(move reader, args, waker, ending)
+        ended.wake()
+        std.tasks.Task.join_ok(move watching)
+        move result
+    }
+    restore_signals(mut mask)
+    std.sync.Channel.release(move ready)
+    std.sys.Waker.release(move ended)
+    assert Mutex.into_inner(move slot).is_none()
+    (move result)?
+}
+
+priv fn run_in_terminal(
+    move reader: tty.Reader,
+    args: red.cli.Args,
+    waker: tty.Waker,
+    ending: Ending
+) needs { Host } fails { red.editor.Error } {
+    provide { Terminal.Live(move reader, CRASH_NOTICE.clone(), ending) } { run_editor_inner(args, waker)? }
 }
 
 /// Prepare the editor before starting workers. Provide Workers with the
@@ -217,7 +302,7 @@ priv fn run_editor(args: red.cli.Args) needs { Host } fails { red.editor.Error }
 priv fn run_editor_inner(
     args: red.cli.Args,
     waker: tty.Waker
-) needs { Host, red.editor.Terminal, red.editor.InputSource, red.editor.JobControl } fails { red.editor.Error } {
+) needs { Host, red.editor.Terminal, red.editor.InputSource, red.editor.Interrupts, red.editor.JobControl } fails { red.editor.Error } {
     let host = red.editor.SessionHost.new()
     let result = try run_prepared_editor(args, waker, host, .None)
     if (try red.editor.SessionHost.close(move host)) is .Err(error) { print_error(error) }
@@ -231,7 +316,7 @@ priv fn run_prepared_editor(
     waker: tty.Waker,
     host: red.editor.SessionHost,
     sleeper: Option<view tty.Sleeper>
-) needs { Host, red.editor.Terminal, red.editor.InputSource, red.editor.JobControl } fails { red.editor.Error } {
+) needs { Host, red.editor.Terminal, red.editor.InputSource, red.editor.Interrupts, red.editor.JobControl } fails { red.editor.Error } {
     let services = red.editor.Services {
         session: .Some(host),
         buffer_ids: red.text.buffer.BufferIds.new(), window_ids: red.editing.window.WindowIds.new(),
@@ -239,15 +324,15 @@ priv fn run_prepared_editor(
     }
     let (editor, logger) = prepare_with_notice(args, services)?
     defer red.startup.close_logger(move logger)
+    if (try red.update.canonical_executable()) is .Ok(program) {
+        editor.enable_updates(program, red.config.Config.path("cache/updates"), services.now.monotonic)
+    }
     let bound = bind_owner(args)?
     defer close_bound(move bound)
-    let writer = host.writer()?
     let requests: view std.sync.Channel<red.editor.WriterRequest> = host.requests
     let replies = host.replies.sink()
     defer std.sync.Sink.release(move replies)
-    if requests.try_send(.Start(move writer)).is_err() {
-        fail red.editor.Error { message: "session writer stopped before startup" }
-    }
+    host.start_writer()?
     scope {
         let task = fork { write_sessions(requests, replies, waker) }
         defer std.tasks.Task.join_ok(move task)
@@ -359,7 +444,7 @@ priv fn run_with_workers(
     session: Option<red.session.ipc.BoundSession>,
     sleeper: Option<view tty.Sleeper>
 ) needs {
-    Host, red.editor.Terminal, red.editor.InputSource, red.editor.JobControl, red.syntax.Trees
+    Host, red.editor.Terminal, red.editor.InputSource, red.editor.Interrupts, red.editor.JobControl, red.syntax.Trees
 } fails { red.editor.Error } {
     let requests = std.sync.Channel.unbounded<DetectionJob>()
     let replies = std.sync.Channel.unbounded<red.editor.FiletypeReply>()
@@ -375,7 +460,7 @@ priv fn run_with_workers(
     let (saver, worker) = red.system.save.Saver.new<red.onboarding.preferences.Change>()
     defer red.system.save.Worker.close(move worker)
     scope {
-        let writer = fork { write_preferences(worker) }
+        let writer = fork { write_preferences(worker, waker) }
         defer std.tasks.Task.join_ok(move writer)
         let watcher = fork { red.editor.run_file_watch_worker(files.requests, files.sender, waker) }
         defer std.tasks.Task.join_ok(move watcher)
@@ -385,7 +470,7 @@ priv fn run_with_workers(
         defer red.system.clipboard.ClipboardProvider.close(move provider)
         provide {
             Workers.Live(sender, replies, files), red.editor.Clipboard.Live(provider),
-            HistoryWriter(move saver, logger)
+            PreferencesSaver(move saver, waker, logger)
         } {
             // The joins above wait for these queues, and the editor only closes them once it runs.
             defer red.editor.Workers.shutdown()
@@ -398,13 +483,13 @@ priv fn detect_filetypes(
     requests: std.sync.Channel<DetectionJob>,
     replies: std.sync.Sink<red.editor.FiletypeReply>,
     waker: tty.Waker
-) needs { std.sys.Fs, tty.WakeSys } {
+) needs { std.sys.Fs, tty.WakeSys, red.filetype.Callback } {
     defer replies.close()
     let work = red.filetype.Work.new()
     while (try requests.recv()) is .Ok(job) {
         if requests.is_closed() { return }
         let name: Option<view str> = if job.request.name is .Some(path) { .Some(path) } else { .None }
-        let detection = provide { red.filetype.FileFacts.LocalFiles, red.filetype.Callback.Disabled } {
+        let detection = provide { red.filetype.FileFacts.LocalFiles } {
             job.registry.resolve_filetype(mut work, name, .String(job.text), job.request.input)
         }
         let reply = red.editor.FiletypeReply { request: move job.request, detection }

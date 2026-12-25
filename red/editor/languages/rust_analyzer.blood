@@ -1,0 +1,149 @@
+// Installs a missing rust-analyzer, once the user has confirmed it. From src/editor/rust_analyzer_recovery.rs.
+namespace red.editor
+
+/// Rustup's own message fits many times.
+priv const INSTALL_ERROR_BYTES: u64 = 64 * 1024
+
+priv struct RustAnalyzerRecovery {
+    /// A server's key can have another problem after a retry, so an offer belongs to its message.
+    priv offers: Vec<RustAnalyzerOffer> = []
+    priv install: Option<red.system.children.Id> = .None
+    /// What the running installation has said on stderr.
+    priv errors: Vec<u8> = []
+}
+
+priv fn report_missing_rust_analyzer(
+    mut editor: Editor,
+    key: str,
+    toolchain: str,
+    rustup_home: Option<str>,
+    now: red.config.NotificationTime
+) {
+    let summary = "rust-analyzer is missing for $toolchain. Open :messages to install and retry."
+    let notice = red.config.Notice.new(move .Editor, .Error, summary.clone())
+        .with_key(.Text("lsp:$key"))
+        .with_details("Workspace $key\nRustup could not find rust-analyzer for $toolchain.")
+    let known: view red.config.NotificationCenter = editor.notifications.notifications
+    editor.servers.recovery.offers.retain { offer =>
+        known.get(offer.id) is .Some(record) && !record.is_dismissed()
+    }
+    let .Ok(id) = try editor.notifications.notifications.publish(move notice, now) else {
+        let remedy = "Install rust-analyzer for $toolchain in the server's rustup home, then run :languages reload"
+        set_routine_error(mut editor.notifications, .Some(remedy), now.monotonic)
+        return
+    }
+    let version = if editor.notifications.notifications.get(id) is .Some(record) { record.content_version } else { 0 }
+    editor.servers.recovery.offers.retain { offer => offer.id != id }
+    editor.servers.recovery.offers.push(RustAnalyzerOffer {
+        id, version, toolchain: toolchain.clone(), rustup_home: rustup_home.clone()
+    })
+    set_routine_error(mut editor.notifications, .Some(summary), now.monotonic)
+}
+
+priv fn rust_analyzer_offer(
+    recovery: RustAnalyzerRecovery,
+    record: red.config.Notification
+) -> Option<RustAnalyzerOffer> {
+    if record.is_dismissed() { return .None }
+    for offer in recovery.offers {
+        if offer.id == record.id && offer.version == record.content_version { return .Some(offer.clone()) }
+    }
+    .None
+}
+
+priv fn install_words(offer: RustAnalyzerOffer) -> Vec<str> {
+    ["rustup", "component", "add", "rust-analyzer", "--toolchain", offer.toolchain.clone()]
+}
+
+priv fn install_spec(offer: RustAnalyzerOffer) -> red.system.children.Spec {
+    let changes: Vec<std.sys.EnvEntryBytes> = []
+    if offer.rustup_home is .Some(home) {
+        changes.push(std.sys.EnvEntryBytes { key: program_argument("RUSTUP_HOME"), value: program_argument(home) })
+    }
+    red.system.children.Spec {
+        argv: [program_argument(word) for word in install_words(offer)], env: .Inherit(move changes), stdout: .Null
+    }
+}
+
+priv fn install_rust_analyzer(
+    mut editor: Editor,
+    offer: RustAnalyzerOffer,
+    services: Services
+) needs { ChildAdmission } {
+    if editor.servers.recovery.install.is_some() { return }
+    close_messages(mut editor.notifications, mut editor.dialogs)
+    let .Some(host) = services.children else {
+        report_failed_install(mut editor.notifications, "child program service unavailable", services.now)
+        return
+    }
+    match (try host.service().start(install_spec(offer), .None)) {
+        .Ok(id) => {
+            editor.servers.recovery.install = .Some(id)
+            editor.servers.recovery.errors.clear()
+            set_quiet_message(mut editor.notifications, .Some("Installing rust-analyzer…"), services.now.monotonic)
+        },
+        .Err(error) => report_failed_install(mut editor.notifications, link_launch_error(error), services.now),
+    }
+}
+
+priv fn report_failed_install(mut notifications: Notifications, reason: str, now: red.config.NotificationTime) {
+    report_issue(mut notifications, "rustup:install", "Could not install rust-analyzer. $reason", now)
+}
+
+/// True if the installation has ended. The servers then start again.
+priv fn service_rust_analyzer_install(
+    mut editor: Editor,
+    host: ChildHost,
+    services: Services
+) -> bool needs { ActionServices } {
+    let .Some(id) = editor.servers.recovery.install else { return false }
+    loop {
+        match (try host.service().next(id)) {
+            .Ok(.None) => return false,
+            .Ok(.Some(.Output { stream: .Stderr, message })) => {
+                editor.servers.recovery.errors.append_move(message.bytes.clone())
+                editor.servers.recovery.errors.truncate(INSTALL_ERROR_BYTES)
+            },
+            .Ok(.Some(.Finished(report))) => {
+                finish_rust_analyzer_install(mut editor, failed_install(report, editor.servers.recovery.errors), services)
+                return true
+            },
+            .Ok(.Some(_)) => continue,
+            .Err(error) => {
+                finish_rust_analyzer_install(mut editor, .Some(link_launch_error(error)), services)
+                return true
+            },
+        }
+    }
+}
+
+/// None if rustup has installed it.
+priv fn failed_install(report: red.system.children.Completion, errors: [u8]) -> Option<str> {
+    if report.status is .Some(.Code(0)) { return .None }
+    if report.status is .None && report.error is .Some(error) { return .Some(link_launch_error(error)) }
+    let status = shell_exit(report.status ?? .Unknown)
+    .Some("$status ${std.text.from_utf8_lossy(errors).trim()}")
+}
+
+priv fn finish_rust_analyzer_install(
+    mut editor: Editor,
+    failure: Option<str>,
+    services: Services
+) needs { ActionServices } {
+    editor.servers.recovery.install = .None
+    editor.servers.recovery.errors.clear()
+    if failure is .Some(reason) {
+        report_failed_install(mut editor.notifications, reason, services.now)
+        return
+    }
+    resolve_issue(mut editor.notifications, .Editor, "rustup:install")
+    match (try reload_languages(mut editor, services)) {
+        .Ok(_) => set_quiet_message(
+            mut editor.notifications, .Some("Installed rust-analyzer. Retrying language servers…"), services.now.monotonic
+        ),
+        .Err(error) => report_issue(
+            mut editor.notifications, "languages",
+            "Installed rust-analyzer but reload failed. ${error.message}. Retry :languages reload.", services.now
+        ),
+    }
+}

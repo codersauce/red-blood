@@ -13,6 +13,7 @@ use red::config::Config;
 use red::editor::recorder::{plugins, use_scripted_servers, Recording};
 use red::editor::Editor;
 use red::lsp::{LspClient, LspManager};
+use red::preferences::PreferencesStore;
 use red::theme::Theme;
 
 /// Rust red's biggest functions need a lot of stack in debug builds.
@@ -79,6 +80,20 @@ impl Drop for Folder {
     }
 }
 
+/// Makes a repository with everything in the folder. The settings of the user don't count.
+fn commit(folder: &Path) -> anyhow::Result<()> {
+    for arguments in ["init -q -b main", "add -A", "-c user.name=red -c user.email=red@example.com commit -q -m start"] {
+        let git = std::process::Command::new("git")
+            .args(arguments.split(' '))
+            .current_dir(folder)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .status()?;
+        anyhow::ensure!(git.success(), "git {arguments}");
+    }
+    Ok(())
+}
+
 async fn replay(text: &str) -> anyhow::Result<()> {
     let given = serde_json::from_str::<Recording>(text)?.start.folder;
     let folder = Folder::new(given.as_deref())?;
@@ -93,8 +108,13 @@ async fn replay(text: &str) -> anyhow::Result<()> {
         std::fs::create_dir_all(path.parent().unwrap())?;
         std::fs::write(path, text)?;
     }
-    let stand_ins = start.folder.is_some() && !plugins::wanted(&recording);
-    plugins::begin(stand_ins || plugins::wanted(&recording));
+    if start.repository {
+        commit(folder.path())?;
+    }
+    let with_plugins = plugins::wanted(&recording);
+    let stand_ins = start.folder.is_some() && (!with_plugins || plugins::wants_servers(&recording));
+    plugins::begin(stand_ins || with_plugins);
+    red::buffer::NEXT_BUFFER_ID.store(1, std::sync::atomic::Ordering::Relaxed);
     let buffers = if stand_ins {
         // Like a user who starts red with these files. The recordings of one process are played one after the other.
         std::env::set_current_dir(folder.path())?;
@@ -108,6 +128,7 @@ async fn replay(text: &str) -> anyhow::Result<()> {
         // Reading a config adds the built-in servers again, also those that the test left out.
         config.lsp.servers.retain(|name, _| servers.contains_key(name));
     }
+    config.package_language_ids.extend(start.package_languages.iter().cloned());
     let theme = match &start.theme {
         Some(theme) if theme.get("tokenColors").is_some() => red::theme::recorder::parse(&theme.to_string())?,
         Some(theme) => serde_json::from_value(theme.clone())?,
@@ -120,8 +141,18 @@ async fn replay(text: &str) -> anyhow::Result<()> {
     } else {
         Box::new(mock_lsp::MockLsp)
     };
-    let mut editor = Editor::test_with_size(lsp, width, height, config, theme, buffers)?;
+    // Red keeps its own settings only if the recording has a file for them.
+    let preferences = if start.files.contains_key("preferences.json") {
+        PreferencesStore::load(folder.path().join("preferences.json"))
+    } else {
+        PreferencesStore::in_memory()
+    };
+    let mut editor = Editor::test_with_size_and_preferences(lsp, width, height, config, theme, buffers, preferences)?;
     editor.test_disable_terminal_output();
+    if start.files.contains_key("config.toml") {
+        // What `:languages reload` reads.
+        editor.set_language_reload_source(folder.path().join("config.toml"), Vec::new());
+    }
     editor.replay_set(&start.state)?;
     if plugins::wanted(&recording) {
         return plugins::play(editor, &recording, folder.path()).await;

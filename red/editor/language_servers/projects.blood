@@ -1,0 +1,168 @@
+// Tells language servers which files of their projects other programs create, change and delete.
+// The native half of src/lsp/workspace_watch.rs. Rust runs a thread and a watch per server. Here one worker has a single
+// stream for all projects. It keeps a folder until the last server is gone, so that no server disturbs another one.
+namespace red.editor
+
+/// How long a change can wait until the servers hear of it.
+priv const PROJECT_PUMP_NS: u64 = 100_000_000
+
+/// How long only the folders of open files are looked at after the system's watch has failed.
+priv const WATCH_RETRY_NS: u64 = 10_000_000_000
+
+/// Changes per message. Each server gets one message per pump, so a branch switch with 100,000 files doesn't flood it.
+priv const MAX_FILE_CHANGES: u64 = 4_096
+
+/// A server has started, has opened a file, or is gone.
+pub struct ProjectChange {
+    priv source: red.lsp.LspRequestSource
+    priv change: red.lsp.WatchCommand
+}
+
+priv struct WatchedProject {
+    priv source: red.lsp.LspRequestSource
+    priv root: str
+    /// How the system spells the folder. It can differ from the project's own name for it, for example after a link.
+    priv native: str
+    priv watcher: red.lsp.WorkspaceFileWatcher
+}
+
+/// Even without the system's help, red looks at the folders of open files once a second.
+pub fn ServerHost.watch_projects(
+    host: ServerHost,
+    waker: tty.Waker
+) needs { std.sys.Fs, std.sys.Clock, std.os.Libc, tty.WakeSys } {
+    watch_projects_until_closed(host, .Some(waker))
+}
+
+/// Tests have no terminal to wake.
+priv fn watch_projects_until_closed(
+    host: ServerHost,
+    waker: Option<tty.Waker>
+) needs { std.sys.Fs, std.sys.Clock, std.os.Libc, tty.WakeSys } {
+    let projects: Vec<WatchedProject> = []
+    while !host.projects.is_closed() {
+        if projects.is_empty() {
+            let .Ok(first) = try host.projects.recv() else { return }
+            change_projects(mut projects, first)
+            continue
+        }
+        // The filter of a project refuses these names anyway, and they can hold thousands of folders.
+        let config = watch.Config { ignore: ["node_modules", ".git", "target"], ..watch.Config.new() }
+        if (try watch_with_stream(host, mut projects, move config, waker)) is .Err(error) {
+            tell_watch_trouble(host, "workspace file watcher error: ${error.kind.message()}", waker)
+            let retry = std.sys.Clock.now().saturating_add(WATCH_RETRY_NS)
+            while !host.projects.is_closed() && std.sys.Clock.now() < retry {
+                wait_for_projects(host, mut projects)
+                tell_file_changes(host, mut projects, [], waker)
+            }
+        }
+    }
+}
+
+/// Ends when no project is left.
+priv fn watch_with_stream(
+    host: ServerHost,
+    mut projects: Vec<WatchedProject>,
+    move config: watch.Config,
+    waker: Option<tty.Waker>
+) needs { std.sys.Fs, std.sys.Clock, std.os.Libc, tty.WakeSys } fails { std.sys.IoError } {
+    let stream = watch.Watch.open(move config)?
+    defer watch.Watch.close(move stream)
+    // Folders and whether the system watches them. A failed one is tried again with the next server for it.
+    let folders: Map<str, bool> = Map.new()
+    let problems: u64 = 0
+    while !projects.is_empty() && !host.projects.is_closed() {
+        // One at a time. On Linux this walks through all folders, and the others shouldn't have to wait for all of them.
+        if first_unwatched(projects, folders) is .Some(folder) {
+            let watched = stream.attach(folder).is_some()
+            if !watched { tell_watch_trouble(host, "could not watch workspace $folder", waker) }
+            folders.insert(folder, watched)
+        }
+        let events: Vec<watch.Event> = []
+        let _ = stream.next_batch(mut events, 0)?
+        let overflows: Vec<watch.Overflow> = []
+        let lost = stream.take_overflow(mut overflows)
+        if lost > 0 || stream.watch_errors() != problems {
+            // As in Rust red, nobody can say which changes are missing. The folders of open files get looked at anyway.
+            problems = stream.watch_errors()
+            tell_watch_trouble(host, "the system has dropped changes of files, or can't watch all folders", waker)
+        }
+        tell_file_changes(host, mut projects, events, waker)
+        for folder in wait_for_projects(host, mut projects) {
+            if folders.get_cloned(folder) == .Some(false) { let _ = folders.remove(folder) }
+        }
+    }
+}
+
+priv fn first_unwatched(projects: [WatchedProject], folders: Map<str, bool>) -> Option<str> {
+    for project in projects { if !folders.contains(project.native) { return .Some(project.native.clone()) } }
+    .None
+}
+
+/// Gives the folders of new servers.
+priv fn wait_for_projects(
+    host: ServerHost,
+    mut projects: Vec<WatchedProject>
+) -> Vec<str> needs { std.sys.Fs, std.sys.Clock } {
+    let started: Vec<str> = []
+    let next = host.projects.recv_timeout(PROJECT_PUMP_NS).ok()
+    while next is .Some(change) {
+        change_projects(mut projects, change)
+        if change.change is .Start { .. } { started.push(projects[projects.len() - 1].native.clone()) }
+        next = host.projects.try_recv().ok()
+    }
+    started
+}
+
+priv fn change_projects(mut projects: Vec<WatchedProject>, step: ProjectChange) needs { std.sys.Fs, std.sys.Clock } {
+    let ProjectChange { source, change } = step
+    match change {
+        .Start { root, config } => {
+            let name = root.to_str_lossy()
+            projects.push(WatchedProject {
+                source: source.clone(), native: native_folder(name), root: move name,
+                watcher: red.lsp.WorkspaceFileWatcher.new(root, config)
+            })
+        },
+        .Document(path) => {
+            for project in mut projects { if project.source == source { project.watcher.watch_document(path) } }
+        },
+        .Stop => projects.retain { project => project.source != source },
+    }
+}
+
+/// Without links. Linux refuses to watch a link, and reports a folder only under the first name that it was given.
+priv fn native_folder(name: str) -> str needs { std.sys.Fs } {
+    if std.os.macos() { return std.sys.pal_watch_darwin_canonical(name) ?? name.clone() }
+    std.sys.Fs.resolve(name) ?? name.clone()
+}
+
+priv fn tell_watch_trouble(host: ServerHost, message: str, waker: Option<tty.Waker>) needs { tty.WakeSys } {
+    if host.done.try_send(.WatchTrouble(message.clone())).is_ok() && waker is .Some(bell) { bell.wake() }
+}
+
+priv fn tell_file_changes(
+    host: ServerHost,
+    mut projects: Vec<WatchedProject>,
+    events: [watch.Event],
+    waker: Option<tty.Waker>
+) needs { std.sys.Fs, std.sys.Clock, tty.WakeSys } {
+    for project in mut projects {
+        let hints: Vec<red.lsp.WatchEvent> = []
+        for event in events {
+            if !file_watch_matches(event.path, project.native) { continue }
+            // The package has replaced invalid UTF-8, so this could be the name of another file.
+            if event.path.contains("\u{FFFD}") { continue }
+            let path = std.path.OsPath.from_str("${project.root}${event.path[project.native.len()..]}")
+            hints.push(match event.kind {
+                .Create => .Created(move path),
+                .Update => .Changed(move path),
+                .Delete => .Deleted(move path),
+            })
+        }
+        let changes = project.watcher.take_changes(hints, MAX_FILE_CHANGES)
+        if changes.is_empty() { continue }
+        let news = ProjectAnswer.Files { source: project.source.clone(), changes: move changes }
+        if host.done.try_send(move news).is_ok() && waker is .Some(bell) { bell.wake() }
+    }
+}

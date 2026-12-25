@@ -1,0 +1,270 @@
+// The calls of an agent that the editor answers at once. From src/editor.rs:9004 and 9756.
+//
+// Reading never opens or shows a file. Writing goes through the buffer, but leaves the user where they are. Only the
+// calls that navigate move the user, and those the agent makes to show them something.
+namespace red.editor
+
+/// Runs a call and answers it. Returns what the agent hears.
+priv fn run_agent_tool(
+    mut editor: Editor, mut provider: red.providers.AgentProvider, call: AgentCall, services: Services
+) -> Result<std.json.Value, str> needs { ActionServices } {
+    let result = try answer_agent_tool(mut editor, provider, call, services)
+    let told: Result<std.json.Value, str> = match result {
+        .Ok(value) => .Ok(value.clone()),
+        .Err(Error { message }) => .Err(message.clone()),
+    }
+    provider.answer_tool(call.ticket, told.clone())
+    move told
+}
+
+priv fn answer_agent_tool(
+    mut editor: Editor, provider: red.providers.AgentProvider, call: AgentCall, services: Services
+) -> std.json.Value needs { ActionServices } fails { Error } {
+    if call.request.call is .OpenFile { .. } | .SelectText { .. } | .RunEditorAction { .. } {
+        editor.agents.follow = Follow {}
+        return dispatch_agent_tool(mut editor, provider, call, services)?
+    }
+    let place = active_buffer_view(editor.documents, editor.screen)
+    let result = try dispatch_agent_tool(mut editor, provider, call, services)
+    if current_buffer(editor.documents).id() != place.id {
+        restore_active_view(mut editor, place)
+        settle_agent_view(mut editor)
+        note_change(mut editor.changes, .Everything)
+    }
+    result?
+}
+
+priv fn dispatch_agent_tool(
+    mut editor: Editor, provider: red.providers.AgentProvider, call: AgentCall, services: Services
+) -> std.json.Value needs { ActionServices } fails { Error } {
+    if !provider.is_tool_live(call.ticket, call.request) {
+        fail Error { message: "the tool call ended before dispatch" }
+    }
+    let .Some(known_root) = editor.agents.root else { fail Error { message: "no agent workspace is active" } }
+    let root = known_root.clone()
+    match call.request.call {
+        .ReadFile { path, start_line, line_count } => {
+            let file = agent_tool_path(editor, root, path)?
+            read_agent_file(editor, file, start_line, line_count, services)?
+        },
+        .WriteFile { path, expected_revision, content } => {
+            let file = writable_agent_path(editor, root, path)?
+            apply_agent_contents(mut editor, provider, call, file, expected_revision, content.clone(), services)?
+        },
+        .ApplyEdits { path, expected_revision, edits } => {
+            let file = writable_agent_path(editor, root, path)?
+            let index = select_agent_buffer(mut editor, file, expected_revision, services)?
+            let contents = red.agent.apply_text_edits(editor.documents.buffers[index].contents(), edits) catch {
+                red.agent.ToolError { message } => fail Error { message: move message }
+            }
+            apply_agent_contents(mut editor, provider, call, file, expected_revision, move contents, services)?
+        },
+        .CreateDirectory { path } => create_agent_directory(mut editor, root, path)?,
+        .GetEditorState => agent_editor_state(editor),
+        .OpenFile { path, position, target } => {
+            let split: red.config.OpenLocationTarget = match target {
+                .Current => .Current,
+                .Horizontal => .Horizontal,
+                .Vertical => .Vertical,
+            }
+            show_agent_place(mut editor, agent_tool_path(editor, root, path)?, position, split, services)?
+            settled_agent_state(mut editor)
+        },
+        .SelectText { path, range, kind } => {
+            show_agent_place(mut editor, agent_tool_path(editor, root, path)?, range.start, .Current, services)?
+            select_agent_text(mut editor, range, kind, services)?
+            settled_agent_state(mut editor)
+        },
+        .RunEditorAction { action } => {
+            let _ = editor.execute(agent_action(action), services)?
+            settled_agent_state(mut editor)
+        },
+        // Still to port: src/editor/agent_annotations.rs and src/editor/agent_plugins.rs.
+        .AddAnnotations { .. } | .DismissAnnotations { .. } | .PluginCommand { .. } | .PluginHelp { .. }
+            | .PluginCheck { .. } => fail Error { message: UNPORTED_TOOL },
+        .LspStatus { .. } | .LspDiagnostics(_) | .LspPrepareRename(_) | .LspPreviewRename { .. }
+            | .LspApplyEdit { .. } => fail Error { message: "LSP calls require the asynchronous dispatcher" },
+        .InlineContext { .. } => fail Error { message: "inline context must use its request-bound dispatcher" },
+        .ApproveNative { .. } => fail Error { message: "approval requires a dialog" },
+    }
+}
+
+/// Rust red draws here. That also brings the cursor back onto the text and the selection to the cursor, which the
+/// agent sees in its answer and with its next call.
+priv fn settle_agent_view(mut editor: Editor) needs { ActionServices } {
+    let _ = settle_editor_view(mut editor)
+    if is_visual(editor.input.mode) { update_action_selection(mut editor, false) }
+}
+
+priv fn settled_agent_state(mut editor: Editor) -> std.json.Value needs { ActionServices } {
+    settle_agent_view(mut editor)
+    agent_editor_state(editor)
+}
+
+/// An open file has its live text, with the user's unsaved changes. Another one is read from the disk.
+priv fn read_agent_file(
+    editor: Editor, path: std.path.OsPath, start_line: u64, line_count: u64, services: Services
+) -> std.json.Value needs { std.sys.Fs, std.sys.Env } fails { Error } {
+    let file = document_path(path.to_str_lossy())?
+    let exists = file_exists(file)
+    let open = file_buffer_index(editor.documents, file)
+    if open.is_none() && !exists {
+        return plugin_object([
+            ("content", .Str("")), ("end_line", plugin_number(0)), ("exists", .Bool(false)),
+            ("line_truncated", .Bool(false)), ("next_line", .Null), ("revision", plugin_number(0)),
+            ("start_line", plugin_number(1)), ("truncated", .Bool(false)),
+        ])
+    }
+    let (contents, revision) = if open is .Some(index) {
+        (editor.documents.buffers[index].contents(), editor.documents.buffers[index].revision())
+    } else {
+        let name = file.to_str_lossy()
+        red.text.buffer.refuse_pipe(file) catch { red.text.buffer.Error { message } => fail Error { message: move message } }
+        let buffer = red.text.buffer.Buffer.load_or_create(services.buffer_ids, .Some(name)) catch {
+            red.text.buffer.Error { message } => fail Error { message: move message }
+        }
+        let text = buffer.contents()
+        let token = agent_disk_revision(text)
+        (move text, token)
+    }
+    let page = agent_file_page(contents, start_line, line_count)
+    if page.line_truncated {
+        fail Error { message: "source line exceeds the 256 KiB read limit and cannot be paged" }
+    }
+    plugin_object([
+        ("content", .Str(page.content.clone())), ("end_line", plugin_number(page.end_line)),
+        ("exists", .Bool(exists)), ("line_truncated", .Bool(false)),
+        ("next_line", if page.next_line is .Some(line) { plugin_number(line) } else { .Null }),
+        ("revision", plugin_number(revision)), ("start_line", plugin_number(page.start_line)),
+        ("truncated", .Bool(page.truncated)),
+    ])
+}
+
+priv fn create_agent_directory(
+    mut editor: Editor, root: std.path.OsPath, named: str
+) -> std.json.Value needs { std.sys.Fs, std.os.Libc } fails { Error } {
+    let path = checked_agent_path(editor, root, named, .Directory)?
+    refuse_protected_path(root, path)?
+    let created = red.lsp.secure_create_workspace_directory(root, path) catch {
+        error => fail Error { message: error.message() }
+    }
+    if !created.is_empty() { invalidate_workspace_paths(mut editor.documents, path) }
+    let name = path.to_str_lossy()
+    plugin_object([
+        ("already_exists", .Bool(created.is_empty())),
+        ("created", plugin_list([std.json.Value.Str(folder.to_str_lossy()) for folder in created])),
+        ("ok", .Bool(true)), ("path", .Str(statusline_strip_prefix(name, root) ?? name)),
+    ])
+}
+
+/// Goes there like a jump of the user, so that they can go back.
+priv fn show_agent_place(
+    mut editor: Editor, path: std.path.OsPath, position: red.agent.EditorPosition,
+    target: red.config.OpenLocationTarget, services: Services
+) needs { ActionServices } fails { Error } {
+    let place = red.config.PluginLocation {
+        path: path.to_str_lossy(), line: position.line, column: position.character, column_encoding: .Utf16
+    }
+    let _ = editor.execute(.Files(.OpenLocation(move place, target)), services)?
+}
+
+/// Selects a range of the shown file. An empty range only moves the cursor.
+priv fn select_agent_text(
+    mut editor: Editor, range: red.agent.EditorLspRange, kind: red.agent.EditorSelectionKind, services: Services
+) needs { ActionServices } fails { Error } {
+    let contents = current_buffer(editor.documents).contents()
+    let from = agent_text_offset(contents, range.start)?
+    let to = agent_text_offset(contents, range.end)?
+    if from > to && kind != .Block {
+        fail Error { message: "character and line selections must end at or after their start" }
+    }
+    let start = range.start
+    let end = range.end
+    let start_x = agent_column(editor.documents, start.line, start.character)
+    if from == to {
+        editor.input.mode = .Normal
+        editor.selection.selection = .None
+        editor.selection.selection_start = .None
+        let _ = editor.execute(.Motions(.SetCursor(start_x, start.line)), services)?
+        return
+    }
+    // The end of a range lies behind its last character. At the start of a line, that's the end of the one before.
+    let last_line = end.line
+    let end_x: u64 = 0
+    if end.character == 0 && end.line > start.line && kind != .Block {
+        last_line -= 1
+        end_x = red.text.unicode_utils.grapheme_len(agent_line(editor.documents, last_line)).saturating_sub(1)
+    } else {
+        end_x = agent_column(editor.documents, end.line, end.character).saturating_sub(1)
+    }
+    editor.input.mode = match kind {
+        .Character => .Visual,
+        .Line => .VisualLine,
+        .Block => .VisualBlock,
+    }
+    editor.selection.selection_start = .Some(red.editing.window.Point { x: start_x, y: start.line })
+    editor.selection.selection = .Some(Rect { x0: start_x, y0: start.line, x1: end_x, y1: last_line })
+    let _ = editor.execute(.Motions(.SetCursor(end_x, last_line)), services)?
+}
+
+priv fn agent_action(name: red.agent.EditorActionName) -> red.config.Action {
+    match name {
+        .GoToDefinition => .Language(.GoToDefinition),
+        .Hover => .Language(.Hover),
+        .RefreshDiagnostics => .Language(.RefreshDiagnostics),
+        .SignatureHelp => .Language(.SignatureHelp),
+        .JumpBack => .Motions(.JumpBack),
+        .JumpForward => .Motions(.JumpForward),
+        .NextBuffer => .Files(.NextBuffer),
+        .PreviousBuffer => .Files(.PreviousBuffer),
+        .NextAnnotation => .Agent(.NextInlineComment),
+        .PreviousAnnotation => .Agent(.PreviousInlineComment),
+        .NextOverlappingAnnotation => .Agent(.NextOverlappingInlineComment),
+        .PreviousOverlappingAnnotation => .Agent(.PreviousOverlappingInlineComment),
+    }
+}
+
+priv fn agent_tool_path(
+    editor: Editor, root: std.path.OsPath, named: str
+) -> std.path.OsPath needs { std.sys.Fs } fails { Error } {
+    checked_agent_path(editor, root, named, .File)?
+}
+
+priv fn writable_agent_path(
+    editor: Editor, root: std.path.OsPath, named: str
+) -> std.path.OsPath needs { std.sys.Fs } fails { Error } {
+    let path = checked_agent_path(editor, root, named, .File)?
+    refuse_protected_path(root, path)?
+    path
+}
+
+/// Inside the workspace, and no secret unless the user allows those.
+priv fn checked_agent_path(
+    editor: Editor, root: std.path.OsPath, named: str, kind: red.system.workspace_access.PathKind
+) -> std.path.OsPath needs { std.sys.Fs } fails { Error } {
+    let allowed = editor.settings.config.agent.allow_sensitive_paths
+    red.system.workspace_access.resolve_agent_tool_path_kind(root, named, kind, allowed) catch {
+        error => fail Error { message: error.message() }
+    }
+}
+
+priv fn refuse_protected_path(root: std.path.OsPath, path: std.path.OsPath) fails { Error } {
+    red.system.workspace_access.ensure_agent_writable_path(root, path) catch {
+        error => fail Error { message: error.message() }
+    }
+}
+
+priv fn agent_text_offset(text: str, at: red.agent.EditorPosition) -> u64 fails { Error } {
+    red.agent.editor_byte_offset(text, at) catch {
+        red.agent.ToolError { message } => fail Error { message: move message }
+    }
+}
+
+priv fn agent_line(documents: Documents, line: u64) -> str {
+    let .Some(text) = current_buffer(documents).line_text(line) else { return "" }
+    text.as_str().to_owned()
+}
+
+priv fn agent_column(documents: Documents, line: u64, utf16_column: u64) -> u64 {
+    utf16_to_grapheme(agent_line(documents, line), utf16_column)
+}

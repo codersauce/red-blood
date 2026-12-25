@@ -3,7 +3,9 @@
 namespace red.editor
 
 priv bundle ReplayServices = { ReplayHost, red.syntax.Trees }
-priv bundle ReplayHost = { EditorHost, ServerClock, std.sys.Stdio, red.syntax.highlighter.Installation }
+priv bundle ReplayHost = {
+    EditorHost, ServerClock, std.sys.Stdio, red.syntax.highlighter.Installation, red.system.children.Programs
+}
 
 // 2026-01-01 12:00:00 UTC. A replay never samples the host clocks.
 priv const REPLAY_TIME: i64 = 1_767_268_800_000_000_000
@@ -17,31 +19,37 @@ priv struct ReplayDrawing {
 priv fn play_recording(
     recording: Recording,
     shared: std.json.Value,
-    setup: Option<red.lsp.Initialization>
+    setup: Option<red.lsp.Initialization>,
+    children: Option<view ChildHost>
 ) needs { ReplayHost, std.tasks.Tasks } fails { Error } {
     if !recording.changed_directly.is_empty() {
         fail Error { message: "unreplayable direct changes ${recording.changed_directly}" }
     }
     let expected = initial_expected(recording)?
+    let explorer = ExploreHost.new()
+    defer ExploreHost.close(move explorer)
     let services = Services {
         buffer_ids: red.text.buffer.BufferIds.new(), window_ids: red.editing.window.WindowIds.new(),
-        now: red.config.NotificationTime { monotonic: 0, wall: std.time.Timestamp { ns: REPLAY_TIME } }
+        now: red.config.NotificationTime { monotonic: 0, wall: std.time.Timestamp { ns: REPLAY_TIME } },
+        children, explore: .Some(explorer)
     }
     let folder = recorded_folder(recording)
     install_recorded_files(folder, recording.files)?
+    if recording.repository { commit_recorded_files(folder)? }
     if recording.folder.is_none() { install_linked_files(recording.linked)? }
     let editor = build_replay_editor(recording, shared, services)?
     replay_set(mut editor, recording.state)?
     let trees = editor.open_trees(false)?
     provide { red.syntax.Trees.Live(move trees) } {
-        if records_theme_settings(recording) {
+        if writes_settings(recording) {
             play_with_settings(mut editor, recording, move expected, setup, mut services)?
         } else { play_steps(mut editor, recording, move expected, setup, mut services)? }
     }
 }
 
-priv fn records_theme_settings(recording: Recording) -> bool {
-    recording.actions.contains("ThemeBrowser") || recording.actions.contains("SetTheme")
+priv fn writes_settings(recording: Recording) -> bool {
+    recording.files.contains("preferences.json") || recording.actions.contains("ThemeBrowser")
+        || recording.actions.contains("SetTheme")
 }
 
 priv fn play_with_settings(
@@ -90,9 +98,13 @@ priv fn play_steps(
         // The parent needs the current input even if the next call traps.
         std.sys.Stdio.eprintln("step ${i + 1}")
         let step: view ReplayStep = recording.steps[i]
-        if step.input is .Wait(milliseconds) { services.now.monotonic += milliseconds * 1_000_000 }
+        if step.input is .Wait(milliseconds) {
+            // The program has looked at the messages before, so it knows when one ends.
+            let _ = notification_presentation_changed(mut editor, services.now.monotonic)
+            services.now.monotonic += milliseconds * 1_000_000
+        }
         let result = if recording.folder.is_some() {
-            replay_with_servers(mut editor, script, mut arrived, step, services)?
+            replay_with_servers(mut editor, script, mut arrived, step, folder, services)?
         } else { replay_input(mut editor, step.input, services)? }
         advance_expected(mut expected, step, recording.styles.len())?
         if editor.dialogs.picker.is_some() { replay_outline_colors(mut editor)? }
@@ -107,9 +119,11 @@ priv fn replay_with_servers(
     script: Mutex<StandIns>,
     mut arrived: Arrived,
     step: ReplayStep,
+    folder: str,
     services: Services
 ) -> Option<str> needs { ReplayServices } fails { Error } {
     let result: Option<str> = .None
+    if step.input is .Write(files) { install_recorded_files(folder, files)? }
     if replay_server_input(script, step.input) {
         deliver_server_events(mut editor, script, mut arrived, services)?
     } else {
@@ -134,13 +148,25 @@ priv fn build_replay_editor(
     services: Services
 ) -> Editor needs { ReplayHost } fails { Error } {
     let config = recording_config(shared, recording.config)?
+    for language in recording.package_languages { let _ = config.package_language_ids.insert(language.clone()) }
     let theme = recording_theme(shared, recording.theme)?
     let buffers = recorded_buffers(recording, services)?
-    let editor = Editor.test_with_size(
+    // Red keeps its own settings only if the recording has a file for them.
+    let preferences = red.onboarding.preferences.PreferencesStore.in_memory()
+    if recording.folder is .Some(folder) && recording.files.contains("preferences.json") {
+        preferences = red.onboarding.preferences.PreferencesStore.load(std.path.OsPath.from_str("$folder/preferences.json"))
+    }
+    let editor = Editor.test_with_size_and_preferences(
         services, recording.size.0.to_u64(), recording.size.1.to_u64(),
-        move config, move theme, move buffers
+        move config, move theme, move buffers, move preferences
     )?
-    if recording.folder.is_some() { return editor }
+    if recording.folder is .Some(folder) {
+        if recording.files.contains("config.toml") {
+            // What `:languages reload` reads.
+            editor.set_language_reload_source(std.path.OsPath.from_str("$folder/config.toml"), [])
+        }
+        return editor
+    }
     // The recorder ran in red's own checkout. Drawing looks for the branch, and files elsewhere have none.
     let git = "${red.system.utils.get_workspace_path().to_str_lossy()}/.git"
     try {
@@ -154,7 +180,7 @@ priv fn recorded_buffers(
     recording: Recording,
     services: Services
 ) -> Vec<red.text.buffer.Buffer> needs { ReplayHost } fails { Error } {
-    if recording.folder.is_none() || wants_plugin_replay(recording) {
+    if !has_stand_in_servers(recording) {
         return [red.text.buffer.Buffer.new(services.buffer_ids, pair.0.clone(), pair.1.clone())
             for pair in recording.buffers]
     }
@@ -181,7 +207,8 @@ priv fn replay_input(
             editor.service_background(services)?
             false
         },
-        .Server(_) | .ServerFails(_) | .Wait(_) | .Answers(_) | .Plugins => {
+        .Explored => try { finish_exploring(mut editor, services)? },
+        .Server(_) | .ServerFails(_) | .Write(_) | .Wait(_) | .Answers(_) | .Plugins => {
             fail Error { message: "no servers or plugins in this recording" }
         },
         .Set(parts) => {
@@ -220,14 +247,41 @@ priv fn check_replay_frame(
 ) needs { ReplayServices } fails { Error } {
     // Rust writes down the state first. Then it draws, which also settles the view.
     settle_picker(mut editor)
-    prepare_whole_frame(mut editor, mut drawing.frame, services.now)
+    prepare_whole_frame(mut editor, mut drawing.frame, services.now, .None, services.explore)
     let cursor = editor.render_cursor_position(drawing.frame)
     let state = observe_editor(editor, cursor)?
     if settle_editor_view(mut editor) { note_change(mut editor.changes, .Layout) }
     let full = paint_full_and_check_damage(mut editor, mut drawing, services)?
+    save_replayed_preferences(mut editor, services.now)?
     let files = observe_files(folder)?
     compare_recording(expected, result, state, full, styles, files)?
     replay_equal("graphics", expected.graphics, observe_graphics(mut editor)?)?
+}
+
+/// Rust red saves them at once. The port's program has a thread for that. Only what the editor has asked for gets saved,
+/// so that a missing request shows.
+priv fn save_replayed_preferences(
+    mut editor: Editor,
+    now: red.config.NotificationTime
+) needs { std.sys.Fs } fails { Error } {
+    while editor.take_preferences_job() is .Some(request) {
+        save_replayed_job(request.job)?
+        editor.preferences_ended([PreferencesResult { part: request.part, error: .None }], now)
+    }
+}
+
+priv fn save_replayed_job(
+    job: red.system.save.Job<red.onboarding.preferences.Change>
+) needs { std.sys.Fs } fails { Error } {
+    let .Update { path, change, .. } = job else { return }
+    let file = path.to_str_lossy()
+    try {
+        let current = std.sys.Fs.read(file)?
+        std.sys.Fs.write(file, red.system.save.Change.apply(change, .Some(current))?)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail Error { message: "$file ${kind.message()}" },
+        red.system.save.MergeError { message } => fail Error { message: "$file $message" },
+    }
 }
 
 /// Rust reads and colors the preview of a picker while it draws. The port's program has two threads for that.
@@ -262,7 +316,7 @@ priv fn paint_full_and_check_damage(
 ) -> red.ui.RenderBuffer needs { ReplayServices } fails { Error } {
     let size = editor.screen.size
     let full = red.ui.RenderBuffer.new(size.0.to_u64(), size.1.to_u64(), red.theme.Style.default())
-    prepare_whole_frame(mut editor, mut drawing.frame, services.now)
+    prepare_whole_frame(mut editor, mut drawing.frame, services.now, .None, services.explore)
     editor.paint_headless(drawing.frame, mut drawing.painter)
     let _ = editor.render(drawing.frame, mut full)
 

@@ -1,0 +1,129 @@
+// Keeps what `:explore` knows in step with the open buffers. From src/editor/explore_ui.rs.
+namespace red.editor
+
+/// Also what preparing a frame has.
+priv bundle ExploreSync = { std.sys.Env, std.sys.Fs, red.filetype.Callback, red.syntax.Trees }
+
+/// What `:explore` waits for. What it knows is in Documents.
+priv struct ExploreWork {
+    priv index: Option<IndexRun> = .None
+    priv parsing: Option<BufferParse> = .None
+    /// Follows after `parsing`. Only the newest counts.
+    priv next: Option<BufferParse> = .None
+}
+
+priv struct BufferParse {
+    priv key: str
+    priv buffer: red.text.buffer.BufferId
+    priv revision: u64
+    priv language: str
+}
+
+priv fn waits_for(parse: Option<BufferParse>, key: str, revision: u64) -> bool {
+    parse is .Some(wanted) && wanted.key == key && wanted.revision == revision
+}
+
+priv fn explore_sidebar_columns(documents: Documents, window: red.editing.window.Window) -> u64 {
+    if !documents.explore.enabled || !window.active { return 0 }
+    red.syntax.explore.sidebar_columns(window.inner_width())
+}
+
+priv fn explore_chrome_rows(documents: Documents, window: red.editing.window.Window) -> u64 {
+    if !documents.explore.enabled || !window.active || window.inner_height() < 8 { 0 } else { 1 }
+}
+
+/// Files have the same key in the index, in the trail and here.
+priv fn explore_file_key(documents: Documents) -> str needs { std.sys.Fs } {
+    let buffer = current_buffer(documents)
+    if buffer.file is .Some(file) {
+        // Blood 0.0.22 refuses the borrowed name itself (BUGS.md, issue #1610).
+        let name = file.clone()
+        return red.syntax.explore.normalize_path(name)
+    }
+    "buffer:${buffer.id().as_u64()}"
+}
+
+/// Reads the current buffer again if it has changed. A worker does that for long ones.
+priv fn sync_explore_buffer(mut editor: Editor, host: Option<view ExploreHost>) needs { ExploreSync } {
+    if !editor.documents.explore.enabled { return }
+    let key = explore_file_key(editor.documents)
+    let revision = current_buffer(editor.documents).revision()
+    if editor.documents.explore.is_current(key, revision) { return }
+    if waits_for(editor.explore.parsing, key, revision) || waits_for(editor.explore.next, key, revision) { return }
+
+    let language = current_language_id(editor.documents, editor.settings, mut editor.syntax)
+    let bytes = current_buffer(editor.documents).byte_len()
+    if bytes > red.syntax.explore.MAX_SOURCE_BYTES {
+        return outline_huge_buffer(mut editor.documents, move key, revision, language)
+    }
+    if bytes > red.syntax.explore.INLINE_PARSE_BYTES && language is .Some(id) {
+        let buffer = current_buffer(editor.documents).id()
+        editor.explore.next = .Some(BufferParse { key: move key, buffer, revision, language: id.clone() })
+        return start_buffer_parse(mut editor, host)
+    }
+    explore_now(mut editor.documents, key, language)
+}
+
+priv fn explore_now(mut documents: Documents, key: str, language: Option<str>) needs { red.syntax.Trees } {
+    let wanted: Option<view str> = if language is .Some(id) { .Some(id) } else { .None }
+    // The buffer stays where it is, next to what's known about it.
+    let session = std.mem.replace(mut documents.explore, not_exploring())
+    red.syntax.Trees.explore(mut session, red.syntax.explore.SyncInput {
+        key, language: wanted, buffer: current_buffer(documents)
+    })
+    documents.explore = move session
+}
+
+/// Even a worker would take too long to parse it, but headings are found quickly.
+priv fn outline_huge_buffer(mut documents: Documents, move key: str, revision: u64, language: Option<str>) {
+    let buffer = current_buffer(documents)
+    let outline: Option<Vec<red.syntax.markdown_outline.MarkdownHeading>> = if language is .Some("markdown") {
+        .Some(red.syntax.markdown_outline.headings(buffer.contents()))
+    } else { .None }
+    let note = if outline.is_some() && buffer.byte_len() > red.syntax.markdown_outline.MAX_DOCUMENT_BYTES {
+        "file is too large for the outline"
+    } else { "file is too large for the explore parse" }
+    documents.explore.install_outline(move key, revision, note, move outline)
+}
+
+/// Hands the newest long buffer to the worker, unless it's still busy.
+priv fn start_buffer_parse(mut editor: Editor, host: Option<view ExploreHost>) needs { ExploreSync } {
+    if editor.explore.parsing.is_some() { return }
+    let .Some(worker) = host else { return }
+    let .Some(wanted) = editor.explore.next.take() else { return }
+    // It changed or closed while the worker was busy. The next frame asks again for what it shows by then.
+    let .Some(index) = buffer_index(editor.documents, wanted.buffer) else { return }
+    if editor.documents.buffers[index].revision() != wanted.revision { return }
+    let prepared = red.syntax.Trees.prepare_parse(editor.documents.buffers[index], wanted.language) ?? .None
+    let .Some(job) = move prepared else {
+        // Nothing to wait for. This only notes that red has no grammar.
+        if index == active_index(editor.documents) {
+            explore_now(mut editor.documents, wanted.key, .Some(wanted.language.clone()))
+        }
+        return
+    }
+    let sent = worker.unparsed.send(ParseRequest { key: wanted.key.clone(), job: move job })
+    match move sent {
+        .Ok(_) => editor.explore.parsing = .Some(move wanted),
+        .Err(.Closed(request) | .Full(request)) => {
+            // red is ending. The job goes back, and a tree that's still right stays.
+            let ParseRequest { job, .. } = move request
+            let _ = red.syntax.Trees.finish_parse(editor.documents.buffers[index], wanted.language, move job)
+        },
+    }
+}
+
+/// True if a worker has finished. Even an answer that comes too late needs a frame, which asks for what it shows by then.
+priv fn poll_buffer_parse(mut editor: Editor, host: ExploreHost) -> bool needs { ExploreSync, langpack.Runtime } {
+    let .Ok(answer) = host.parsed.try_recv() else { return false }
+    let ParseAnswer { parsed, job } = move answer
+    let finished = editor.explore.parsing.take()
+    if finished is .Some(parse) && buffer_index(editor.documents, parse.buffer) is .Some(index) {
+        let right = red.syntax.Trees.finish_parse(editor.documents.buffers[index], parse.language, move job)
+        if right && index == active_index(editor.documents) && parsed.key == explore_file_key(editor.documents) {
+            editor.documents.explore.install_analysis(move parsed)
+        }
+    } else { red.syntax.document.ParseJob.close(move job) }
+    start_buffer_parse(mut editor, .Some(host))
+    true
+}

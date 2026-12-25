@@ -1,0 +1,123 @@
+// Closing the terminal's window or a plain `kill` ends red in order, as if the terminal were gone: unsaved text stays
+// recoverable, and red stops the programs of plugins, language servers and agents. Rust red ends at once. There the
+// closed window also ends its programs, which run in red's process group, while here they have groups of their own
+// (improvement 3). `kill` leaves them behind in Rust red.
+namespace red.program
+
+/// From the signal to the end. After that the signal does what it always did.
+priv const ENDING_TIME_NS: u64 = 5_000_000_000
+
+/// Zero until a signal asks red to end.
+pub struct Ending { priv signal: Atomic<i32> = Atomic.new(0) }
+
+pub fn Ending.asked(ending: Ending) -> bool { ending.signal.load(.Acquire) != 0 }
+
+/// `nohup` and some service managers start programs with a signal ignored. It stays ignored.
+priv fn watched_signals() -> Vec<std.sys.Signal> needs { std.sys.ProcSys } {
+    let watched: Vec<std.sys.Signal> = []
+    for signal in [std.sys.Signal.Hup, std.sys.Signal.Term] {
+        let before = std.sys.ProcSys.signal(signal.number(), std.sys.SIG_IGN)
+        let _ = std.sys.ProcSys.signal(signal.number(), before)
+        if before != std.sys.SIG_IGN { watched.push(signal) }
+    }
+    watched
+}
+
+/// Linux gives a signal to any thread that doesn't block it, and the watcher only blocks it on its own. Threads that start
+/// after this block it too. Children start with an empty mask (red/system/children/launch.blood). Returns the mask before.
+priv fn hold_signals(signals: [std.sys.Signal]) -> std.sys.SigSet needs { std.sys.ProcSys } {
+    let before = std.sys.SigSet { words: [0u64; 16] }
+    if !std.os.linux() { return before }
+    let held = signal_set(signals)
+    let _ = std.sys.ProcSys.sigmask(std.sys.SIG_BLOCK, mut held, mut before)
+    before
+}
+
+priv fn restore_signals(mut before: std.sys.SigSet) needs { std.sys.ProcSys } {
+    if !std.os.linux() { return }
+    let held = before
+    let _ = std.sys.ProcSys.sigmask(std.sys.SIG_SETMASK, mut before, mut held)
+}
+
+priv fn signal_set(signals: [std.sys.Signal]) -> std.sys.SigSet {
+    let set = std.sys.SigSet { words: [0u64; 16] }
+    for signal in signals { set.words[0] |= 1u64 << (signal.number() - 1).to_u64() }
+    set
+}
+
+/// Runs on a thread of its own, because the main thread may be stuck. `ready` hears when signals are watched.
+priv fn watch_for_end(
+    slot: Mutex<Option<std.sys.Poller>>,
+    signals: [std.sys.Signal],
+    ending: Ending,
+    waker: tty.Waker,
+    ready: std.sync.Channel<bool>
+) needs { std.sys.Signals, std.sys.Clock, std.sys.Poll, std.sys.ProcSys, std.sys.FsSys, tty.WakeSys } {
+    let assert .Some(taken) = slot.with { poller => poller.take() }
+    let poller = move taken
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    let opened = try std.sys.Signals.open([signal for signal in signals])
+    let .Ok(watcher) = move opened else {
+        // Then a signal ends red at once, as in Rust red.
+        let _ = ready.try_send(false)
+        return
+    }
+    let late = wait_for_end(mut poller, watcher, ending, waker, ready)
+    // Red ends next, whether or not this one closes.
+    let _ = (try std.sys.SignalWatcher.close(move watcher)).is_ok()
+    if late { end_by_signal(ending) }
+}
+
+/// True if a signal came and red didn't end in time.
+priv fn wait_for_end(
+    mut poller: std.sys.Poller,
+    watcher: std.sys.SignalWatcher,
+    ending: Ending,
+    waker: tty.Waker,
+    ready: std.sync.Channel<bool>
+) -> bool needs { std.sys.Signals, std.sys.Clock, std.sys.Poll, tty.WakeSys } {
+    let added = if std.sys.Signals.poll_fd(watcher) is .Some(fd) {
+        (try std.sys.Poll.register_fd(mut poller, fd, SIGNAL_TOKEN, std.sys.Interest.of(.Readable))).is_ok()
+    } else { false }
+    let _ = ready.try_send(added)
+    if !added { return false }
+
+    let events: Vec<std.sys.PollEvent> = []
+    while !ending.asked() {
+        events.clear()
+        if (try std.sys.Poll.wait(mut poller, mut events, .None)).is_err() { return false }
+        if events.any({ event => event.token == ENDED_TOKEN }) { return false }
+        if (try std.sys.Signals.try_recv(watcher)) is .Ok(.Some(signal)) {
+            ending.signal.store(signal.number(), .Release)
+            waker.wake()
+        }
+    }
+    // Only the end of the editor counts now, not another signal.
+    if std.sys.Signals.poll_fd(watcher) is .Some(fd) {
+        // Otherwise another signal only wakes the wait below.
+        let _ = (try std.sys.Poll.deregister_fd(mut poller, fd)).is_ok()
+    }
+    let deadline = std.sys.Clock.now().saturating_add(ENDING_TIME_NS)
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= deadline { return true }
+        events.clear()
+        // Another signal, such as the one for a new window size, interrupts the wait.
+        let waited = try std.sys.Poll.wait(mut poller, mut events, .Some(deadline - now))
+        if events.any({ event => event.token == ENDED_TOKEN }) { return false }
+        if waited.is_err() { std.sys.Clock.sleep(std.time.millis(10)) }
+    }
+}
+
+priv const SIGNAL_TOKEN: std.sys.Token = std.sys.Token { raw: 0 }
+priv const ENDED_TOKEN: std.sys.Token = std.sys.Token { raw: 1 }
+
+/// So that a shell or a script sees what ended red. Nobody catches the signal any more.
+priv fn end_by_signal(ending: Ending) needs { std.sys.ProcSys, std.sys.FsSys } {
+    let number = ending.signal.load(.Acquire)
+    let default_action: u64 = 0
+    let _ = std.sys.ProcSys.signal(number, default_action)
+    // Threads start with the signal blocked on Linux.
+    if std.os.linux() { restore_signals(mut std.sys.SigSet { words: [0u64; 16] }) }
+    let _ = std.sys.ProcSys.kill(std.sys.FsSys.getpid(), number)
+}

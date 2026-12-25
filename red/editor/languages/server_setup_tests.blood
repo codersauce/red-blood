@@ -1,0 +1,135 @@
+// The tests of src/editor/server_setup.rs and src/editor/rust_analyzer_recovery.rs, and what the port adds to them.
+namespace red.editor
+
+/// One open file whose server isn't installed.
+priv fn missing_server_stage(
+    dir: str,
+    script: Mutex<StandIns>
+) -> LateStage needs { ReplayServices, std.sys.Env.TestControl } fails { Error, std.sys.IoError, red.text.buffer.Error } {
+    let stage = late_stage(dir)?
+    let bundled = red.assets.Bundled.open() catch { std.Malformed { .. } => fail Error { message: "assets" } }
+    let text = r#"
+theme = "mocha.json"
+[keys]
+[languages.k1]
+extensions = ["zz"]
+[languages.k1.lsp]
+command = "/missing/k1lsp"
+[lsp.servers.k1]
+command = "/missing/k1lsp"
+documents = [{ language_id = "zz", file_extensions = ["zz"] }]
+"#
+    let config = red.config.Config.from_toml_with_overrides(mut bundled, text, []) catch {
+        red.config.Error { message, .. } => fail Error { message: message.clone() }
+    }
+    let _ = config.package_language_ids.insert("k1")
+    stage.editor.settings.config = move config
+    let template = std.sys.Fs.read("red/assets/bundled/initialize.json")?
+    stage.editor.connect_language_servers(red.lsp.Initialization { template: move template, process_id: 1 })
+    run(mut stage, .Language(.RefreshDiagnostics))?
+    for _ in 0..2 { deliver_server_events(mut stage.editor, script, mut stage.arrived, stage.services)? }
+    stage
+}
+
+test "missing_server_hint_is_quiet_clickable_and_document_scoped" {
+    provide { LateHost } {
+        provide { LateRoom } {
+            let dir = save_test_directory()?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let script = Mutex.new(StandIns {})
+            defer { let _ = Mutex.into_inner(move script) }
+            let stage = missing_server_stage(dir.path(), script)?
+            let now = stage.services.now
+            assert stage.editor.dialogs.current_dialog.is_none()
+            assert stage.editor.notifications().inbox_counts(now.monotonic).needs_acknowledgment == 0
+            assert message_bottom_row(stage.editor, stage.services).trim_end() == "K1 server missing · [Set up] · :LspSetup"
+            let assert .Some(key) = failed_server(stage.editor)
+            let hints = stage.editor.servers.hints.values_view_mut()
+            hints[0].found = true
+            assert message_bottom_row(stage.editor, stage.services).trim_end() == "K1 server found · [Enable] · :LspSetup"
+
+            let click = tty.Event.Mouse(tty.MouseEvent {
+                kind: .Down(.Left), column: 20, row: 23, modifiers: tty.KeyModifiers.NONE
+            })
+            stage.editor.input.waiting_command = .Some("2")
+            let assert .Some(.Single(.Plugins(.PluginManagerSelect(choice)))) = stage.editor.handle_event(click, now)?
+            assert stage.editor.input.waiting_command.is_none()
+            assert choice == "setup:k1"
+            assert server_setup_language(mut stage.editor) == .Some("k1")
+
+            // Another file has no part in it.
+            let path = "${dir.path()}/a.zz"
+            stage.editor.documents.buffers[0].file = .Some("${dir.path()}/other.txt")
+            let _ = learn_uri(mut stage.editor.servers, stage.editor.documents.buffers[0])?
+            assert server_setup_click(stage.editor, click, now).is_none()
+            assert message_bottom_row(stage.editor, stage.services).trim_end() == ""
+            stage.editor.documents.buffers[0].file = .Some(path)
+            let _ = learn_uri(mut stage.editor.servers, stage.editor.documents.buffers[0])?
+
+            stage.editor.screen.size.0 = 15
+            assert message_bottom_row(stage.editor, stage.services).trim_end() == "[Enable]"
+            set_routine_error(mut stage.editor.notifications, .Some("Save failed"), now.monotonic)
+            assert message_bottom_row(stage.editor, stage.services).trim_end().contains("Save failed")
+            let at_the_button = tty.Event.Mouse(tty.MouseEvent {
+                kind: .Down(.Left), column: 2, row: 23, modifiers: tty.KeyModifiers.NONE
+            })
+            assert server_setup_click(stage.editor, at_the_button, now).is_none()
+            set_legacy_message(mut stage.editor.notifications, .None, now.monotonic)
+            assert server_setup_click(stage.editor, at_the_button, now).is_some()
+
+            dismiss_server_setup(mut stage.editor)
+            assert message_bottom_row(stage.editor, stage.services).trim_end() == ""
+            report_startup_failure(mut stage.editor, key, "retry failed", now)
+            assert message_bottom_row(stage.editor, stage.services).trim_end() == "[Set up]"
+            resolve_issue(mut stage.editor.notifications, .Editor, "lsp:$key")
+            assert message_bottom_row(stage.editor, stage.services).trim_end() == ""
+        }
+    }
+}
+
+test "only the message that offers rust-analyzer can install it" {
+    provide { InputTestHost } {
+        let services = input_services()
+        let editor = mouse_test_editor(services, 100, 32, "hello", .None)?
+        report_missing_rust_analyzer(mut editor, "rust:/project", "1.99.1-aarch64-apple-darwin", .None, services.now)
+        open_messages(mut editor, 0)
+        handle_message_action(mut editor, .Install, services)
+        assert confirms_install(editor)
+        handle_message_action(mut editor, .CancelInstall, services)
+        assert !confirms_install(editor)
+        handle_message_action(mut editor, .Install, services)
+        report_issue(mut editor.notifications, "lsp:rust:/project", "different failure", services.now)
+        handle_message_action(mut editor, .ConfirmInstall, services)
+        assert editor.servers.recovery.install.is_none()
+        assert !confirms_install(editor)
+    }
+}
+
+priv fn confirms_install(editor: Editor) -> bool {
+    editor.notifications.message_browser is .Some(browser) && browser.confirming_install.is_some()
+}
+
+test "rustup gets the server's own folder" {
+    provide { InputTestHost } {
+        let services = input_services()
+        let editor = mouse_test_editor(services, 100, 32, "hello", .None)?
+        report_missing_rust_analyzer(mut editor, "rust:/project", "stable", .Some("/tmp/Red user's toolchains"), services.now)
+        let spec = install_spec(editor.servers.recovery.offers[0])
+        let words = [std.text.from_utf8_lossy(word.view_of()) for word in spec.argv]
+        assert words == ["rustup", "component", "add", "rust-analyzer", "--toolchain", "stable"]
+        let assert .Inherit(changes) = spec.env
+        assert changes.len() == 1 && changes[0].value.view_of().eq(b"/tmp/Red user's toolchains")
+    }
+}
+
+test "a failed installation says why" {
+    let completion = red.system.children.Completion {
+        status: .Some(.Code(1)), error: .None, input_error: .None, stdout_error: .None, stderr_error: .None, cleanup: .Reaped
+    }
+    assert failed_install(completion, b"error: no network\n") == .Some("exit status: 1 error: no network")
+    completion.status = .Some(.Code(0))
+    assert failed_install(completion, b"info: done\n").is_none()
+    completion.status = .None
+    completion.error = .Some(.Spawn(std.os.ENOENT))
+    assert failed_install(completion, b"") == .Some("No such file or directory (os error 2)")
+}

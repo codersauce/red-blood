@@ -1,5 +1,6 @@
 // Connects the running editor to real language servers. From src/editor.rs:9505 and src/main.rs:337.
-// Rust starts a task per server. Here one worker reads long answers for all of them, and another finds the servers.
+// Rust starts a task per server. Here one worker reads long answers for all of them, another finds the servers,
+// and a third one watches their projects.
 namespace red.editor
 
 /// Nothing wakes the editor once it has given the terminal back, so it looks again after this time.
@@ -12,25 +13,40 @@ priv const ATTACHED_PER_ROUND: u64 = 4
 priv const GOODBYE_NS: u64 = 5_000_000_000
 
 /// One per running editor, next to its ChildHost, which owns the programs.
-/// Fork read_answers and find_servers, and shut down before joining them.
+/// Fork read_answers, find_servers and watch_projects, and shut down before joining them.
 pub struct ServerHost {
     priv decoder: red.system.json_rpc.Decoder
-    priv lookups: std.sync.Channel<red.lsp.Discovery>
-    priv found: std.sync.Channel<FoundServers>
+    priv work: std.sync.Channel<ProjectWork>
+    priv projects: std.sync.Channel<ProjectChange>
+    priv done: std.sync.Channel<ProjectAnswer>
 }
 
-priv struct FoundServers {
-    priv lookup: red.lsp.Discovery
-    priv launches: Result<Vec<red.lsp.ServerLaunch>, red.lsp.LspError>
+/// What needs the root of a project, which only the worker may look for.
+priv enum ProjectWork {
+    ForgetCargo
+    FindServers(red.lsp.Discovery)
+    Reports(ReportWork)
+}
+
+priv enum ProjectAnswer {
+    Servers { lookup: red.lsp.Discovery, launches: Result<Vec<red.lsp.ServerLaunch>, red.lsp.LspError> }
+    Reports(ReportAnswer)
+    Files { source: red.lsp.LspRequestSource, changes: Vec<red.lsp.WorkspaceFileChange> }
+    /// For the log.
+    WatchTrouble(str)
 }
 
 pub fn ServerHost.new() -> ServerHost {
     ServerHost {
         decoder: red.system.json_rpc.Decoder.new(),
-        lookups: std.sync.Channel.unbounded<red.lsp.Discovery>(),
-        found: std.sync.Channel.unbounded<FoundServers>()
+        work: std.sync.Channel.unbounded<ProjectWork>(),
+        projects: std.sync.Channel.unbounded<ProjectChange>(),
+        done: std.sync.Channel.unbounded<ProjectAnswer>()
     }
 }
+
+/// For red.lsp.ServerPrograms.Live.
+pub fn ServerHost.decoder(host: ServerHost) -> view red.system.json_rpc.Decoder from { host } { host.decoder }
 
 /// Decodes answers that would hold up the editor.
 pub fn ServerHost.read_answers(host: ServerHost, waker: tty.Waker) needs { std.tasks.Tasks, tty.WakeSys } {
@@ -47,25 +63,49 @@ pub fn ServerHost.read_answers(host: ServerHost, waker: tty.Waker) needs { std.t
 }
 
 /// Looks for the servers of a file and the root of its project, which can take a while, since Cargo may have to run.
+/// Also reads and writes the reports that red keeps for each project.
 pub fn ServerHost.find_servers(
     host: ServerHost,
     children: red.system.children.Service,
     waker: tty.Waker
-) needs { std.sys.Env, red.assets.lua_catalog.SdkFiles, red.system.children.Host, tty.WakeSys } {
+) needs {
+    std.sys.Env, std.sys.Fs, std.sys.Clock, std.os.Libc, red.system.file_io.RenameSys,
+    red.assets.lua_catalog.SdkFiles, red.system.children.Host, tty.WakeSys
+} {
     let cache = red.lsp.CargoRoots.default()
     let lua_sdk: Option<std.path.OsPath> = .None
+    let store = ReportStore.default()
     provide { red.system.children.Programs.Shared(children) } {
-        while (try host.lookups.recv()) is .Ok(lookup) {
-            if host.lookups.is_closed() { return }
-            let launches = try red.lsp.prepare_launches(lookup, mut cache, lua_sdk)
-            if lua_sdk.is_none() && launches is .Ok(found) && found.any({ launch => launch.wants_lua_sdk() }) {
-                lua_sdk = write_lua_sdk()
-                launches = try red.lsp.prepare_launches(lookup, mut cache, lua_sdk)
+        while (try host.work.recv()) is .Ok(next) {
+            let answer = match move next {
+                // red quits and only wants to keep what it knows.
+                .FindServers(_) | .Reports(.Load(_)) if host.work.is_closed() => continue,
+                .ForgetCargo => {
+                    cache = red.lsp.CargoRoots.default()
+                    continue
+                },
+                .FindServers(lookup) => find_servers_of(move lookup, mut cache, mut lua_sdk),
+                .Reports(work) => ProjectAnswer.Reports(do_report_work(work, mut store)),
             }
-            if host.found.try_send(FoundServers { lookup: move lookup, launches: move launches }).is_err() { return }
+            if host.done.try_send(move answer).is_err() { return }
             waker.wake()
         }
     }
+}
+
+priv fn find_servers_of(
+    move lookup: red.lsp.Discovery,
+    mut cache: red.lsp.CargoRoots,
+    mut lua_sdk: Option<std.path.OsPath>
+) -> ProjectAnswer needs {
+    std.sys.Fs, std.sys.Env, red.system.children.Programs, red.assets.lua_catalog.SdkFiles
+} {
+    let launches = try red.lsp.prepare_launches(lookup, mut cache, lua_sdk)
+    if lua_sdk.is_none() && launches is .Ok(found) && found.any({ launch => launch.wants_lua_sdk() }) {
+        lua_sdk = write_lua_sdk()
+        launches = try red.lsp.prepare_launches(lookup, mut cache, lua_sdk)
+    }
+    .Servers { lookup: move lookup, launches: move launches }
 }
 
 /// What red offers to plugins, as a file for the Lua server. Without it, the server only knows Lua itself.
@@ -77,15 +117,17 @@ priv fn write_lua_sdk() -> Option<std.path.OsPath> needs { red.assets.lua_catalo
 
 /// Only signals. Also right if the editor never started.
 pub fn ServerHost.shutdown(host: ServerHost) {
-    host.lookups.close()
+    host.work.close()
+    host.projects.close()
     host.decoder.shutdown()
 }
 
 pub fn ServerHost.close(move host: ServerHost) {
-    let ServerHost { decoder, lookups, found } = move host
+    let ServerHost { decoder, work, projects, done } = move host
     red.system.json_rpc.Decoder.close(move decoder)
-    std.sync.Channel.release(move lookups)
-    std.sync.Channel.release(move found)
+    std.sync.Channel.release(move work)
+    std.sync.Channel.release(move projects)
+    std.sync.Channel.release(move done)
 }
 
 /// Runs the editor with its servers. They hear that it quits, and get a moment to end by themselves.
@@ -94,20 +136,24 @@ priv fn run_with_servers(
     mut services: Services,
     children: red.system.children.Service,
     servers: ServerHost,
+    agent_files: red.providers.AgentFileQueue,
     logger: Option<red.system.logger.Logger>
 ) needs {
     ActionServices, Terminal, InputSource, JobControl, Workers, PreferencesWriter, ShellWorkers, PluginSupport,
     std.sys.FsSys
 } fails { Error } {
     services.servers = .Some(servers)
-    provide { red.lsp.ServerPrograms.Live(children, servers.decoder) } {
+    provide {
+        red.lsp.ServerPrograms.Live(children, servers.decoder),
+        red.system.json_rpc.MessagePrograms.Live(children, servers.decoder), red.providers.AgentFiles.Queue(agent_files)
+    } {
         let result = try {
             start_language_servers(mut editor, services)?
             if logger is .Some(handle) {
                 editor.run_logged(mut services, move handle.share())?
             } else { editor.run(mut services)? }
         }
-        say_goodbye(mut editor)
+        end_language_servers(mut editor, services)
         (move result)?
     }
 }
@@ -132,25 +178,68 @@ priv fn serve_language_servers(
 ) needs { ActionServices, red.lsp.ServerPrograms } fails { Error } {
     let .Some(host) = services.servers else { return }
     let attached: u64 = 0
-    while attached < ATTACHED_PER_ROUND && host.found.try_recv() is .Ok(answer) {
-        let FoundServers { lookup, launches } = move answer
-        editor.attach_language_servers(lookup, move launches, services)
+    while attached < ATTACHED_PER_ROUND && host.done.try_recv() is .Ok(answer) {
+        match move answer {
+            .Servers { lookup, launches } => editor.attach_language_servers(lookup, move launches, services),
+            .Reports(done) => editor.finish_report_work(move done, services),
+            .WatchTrouble(message) => log_session_error(editor.settings, services.now, "lsp", message),
+            .Files { source, changes } => editor.servers.manager.watched_files(source, changes) catch {
+                error => report_server_failure(mut editor.notifications, error, services.now.monotonic)
+            },
+        }
         attached += 1
     }
     let turn = red.lsp.Turn {}
     editor.service_language_servers(mut turn, services)?
-    for lookup in move editor.take_server_lookups() { let _ = host.lookups.try_send(move lookup) }
-    editor.servers.next_round = if turn.again || turn.remaining == 0 || attached == ATTACHED_PER_ROUND { .Some(0) } else { turn.deadline }
+    serve_copilot(mut editor, mut turn, services)
+    if std.mem.replace(mut editor.servers.cargo_changed, false) { let _ = host.work.try_send(.ForgetCargo) }
+    for lookup in move editor.take_server_lookups() { let _ = host.work.try_send(.FindServers(move lookup)) }
+    for work in move editor.take_report_work(services.now.monotonic, false) { let _ = host.work.try_send(.Reports(move work)) }
+    for change in move std.mem.take(mut editor.servers.projects) { let _ = host.projects.try_send(move change) }
+    editor.servers.next_round = if turn.again || turn.remaining == 0 || attached == ATTACHED_PER_ROUND { .Some(0) } else {
+        next_report_work(editor.servers.cache, turn.deadline)
+    }
+}
+
+/// Writes the reports for the next start, and lets the servers end by themselves.
+priv fn end_language_servers(
+    mut editor: Editor,
+    services: Services
+) needs { ServerDocuments, red.lsp.ServerPrograms } {
+    stop_copilot(mut editor.copilot)
+    end_copilot_programs(mut editor.copilot)
+    let .Some(servers) = services.servers else { return }
+    for work in move editor.take_report_work(services.now.monotonic, true) {
+        let _ = servers.work.try_send(.Reports(move work))
+    }
+    say_goodbye(mut editor, servers, services)
+}
+
+priv fn later(now: red.config.NotificationTime, passed: u64) -> red.config.NotificationTime {
+    let wall = std.time.Timestamp { ns: now.wall.ns + passed.to_i64() }
+    red.config.NotificationTime { monotonic: now.monotonic + passed, wall }
 }
 
 /// The terminal belongs to the shell again, so nothing here may read it or show anything.
-priv fn say_goodbye(mut editor: Editor) needs { red.lsp.ServerPrograms, std.sys.Clock } {
+/// The worker may still need Cargo to write the reports, so red waits for that too before it stops all programs.
+priv fn say_goodbye(
+    mut editor: Editor,
+    host: ServerHost,
+    services: Services
+) needs { red.lsp.ServerPrograms, std.sys.Clock, std.sys.Fs } {
     editor.servers.manager.shutdown()
-    let end = std.sys.Clock.now().saturating_add(GOODBYE_NS)
+    let start = std.sys.Clock.now()
+    let end = start.saturating_add(GOODBYE_NS)
     loop {
         let turn = red.lsp.Turn {}
         while editor.servers.manager.poll(mut turn).is_some() {}
-        if editor.servers.manager.closed() || std.sys.Clock.now() >= end { return }
+        let passed = std.sys.Clock.now() - start
+        log_server_lines(mut editor, later(services.now, passed))
+        while host.done.try_recv() is .Ok(answer) {
+            if move answer is .Reports(done) { editor.finish_report_work(move done, services) }
+        }
+        let finished = editor.servers.manager.closed() && editor.servers.cache.writes == 0
+        if finished || std.sys.Clock.now() >= end { return }
         if !turn.again { std.sys.Clock.sleep(std.time.nanos(GOODBYE_TICK_NS)) }
     }
 }

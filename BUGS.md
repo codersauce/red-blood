@@ -8,11 +8,62 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 
 - **Five of the 12 problems in red 0.17.0** listed in [PLAN.md](PLAN.md#problems-in-rust-red-that-the-port-fixes): a stuck language server freezes the editor, a reload during a save loses that save and makes `:q` hang, a plugin that can't save ends the editor, a crash while saving can empty the settings file, and a stuck plugin helper holds up quitting. The first three are confirmed with `probes/redproblems/run.py`, the last two suspected.
 
+### red 0.17.0: closing the window or `kill` loses the last words and leaves the terminal broken
+
+- **Where:** there's no handler for it in `src/`.
+- **What happens:** after `kill PID`, a closed session or Ctrl-C from outside, the shell stays in raw mode on the editor's screen. The same goes for `kill -TSTP` while red is paused. `reset` helps.
+- **What gets lost:** what you typed since the last snapshot, also when you close the terminal's window. Type a few words, wait two seconds, close the window: `red --resume` shows the text without them. A plugin's program that ignores its closed input goes on running after `kill`.
+- **Status:** confirmed by the session that audited the port, and the lost words by Port plugins with the installed red.
+- **The port** puts the terminal back, stops its programs and keeps every word. It has five seconds for that.
+
 ### red 0.17.0: Ctrl-O and Ctrl-I stop working after "Go to definition" without a language server
 
 - **Where:** `Action::GoToDefinition` in `src/editor.rs:20293` and `completed_definition` in `:10045`. Without a server that knows definitions, the request gets the number 0, and red waits for its answer forever. If a server answers with an error, red never forgets the request either.
 - **What happens:** press `gd` in a file without a language server, such as a text file, or while the server refuses to answer. From then on, `Ctrl-O` and `Ctrl-I` do nothing in any file until red restarts, because red keeps them for after the answer. A later `gd` that works doesn't help. No text is lost.
 - **Fix:** `tools/recorder/red-jumps.patch`: wait only for requests with a number, and count an error as an answer. Confirmed with the recordings `a_definition_without_a_server` and `a_definition_that_fails`. The port doesn't have the problem.
+
+### red 0.17.0: `:w ~name/file` and a deleted starting folder end the editor
+
+- **Where:** `src/editor/save.rs:879` for `:w` and `:saveas`. The error of a path that can't be resolved goes all the way up and ends red.
+- **What happens:** you type `:w ~bob/x`, with the home folder of somebody else. red ends with `Error: unsupported home path "~bob/x"`, also with unsaved text. `:w new.txt` and `Ctrl-P` do the same after the folder that red was started in has been deleted.
+- **Status:** confirmed with the installed red in an empty home. `red --resume` brought the text back.
+- **The port** shows the message and stays open.
+
+### red 0.17.0: a named pipe freezes the editor
+
+- **Where:** `read_disk_contents` in `src/buffer.rs:741`, and the reads for `:e` and `:diffdisk`. Opening a named pipe waits until another program opens it too.
+- **What happens:** after `:e pipe`, or when another program replaces your open file with a pipe, no key works any more, also with unsaved text.
+- **Shortest test:** `mkfifo pipe`, then `:e pipe`. To get out, run `echo > pipe` in another terminal.
+- **Status:** confirmed in both editors by the session that audited the port. `red --resume` works after a `kill`.
+- **The port** says "is a named pipe, not a file" and goes on. Only as an argument, as in `red <(git diff)`, it still reads one.
+
+### red 0.17.0: "Overwrite" can replace a version that you never saw
+
+- **Where:** `open_disk_conflict_dialog` in `src/editor/file_watch.rs:357`. The answer is a forced save, which doesn't look at the file again.
+- **What happens:** `:diffdisk` shows how the file on disk differs from yours. While you read, another program saves it once more. The dialog keeps showing the old difference, and `y` overwrites the newer text without a word.
+- **Status:** confirmed in both editors by the same session.
+- **The port** asks again, with the new difference.
+
+### red 0.17.0: `:s foo` saves the text to a new file
+
+- **Where:** `src/editor.rs:15595` and `src/command.rs:135`. With a space after it, `s` counts as the short form of `saveas`.
+- **What happens:** in Vim, `:s foo` is a mistyped substitution. Red writes the whole text to a new file `foo`, and the buffer is called `foo` from then on, so the next `:w` doesn't reach the file you opened.
+- **Status:** confirmed in both editors by the same session. A file that exists isn't overwritten.
+- **The port** does the same. You decided on 2026-12-25 that it stays in both.
+
+### red 0.17.0: Ctrl-C during a long repeat types stray letters
+
+- **Where:** `src/editor/file_vim/apply.rs:39` and `src/editor.rs:12806`. Ctrl-C ends the current round of a counted `.`, but not the count itself. Every round that's left still plays its first key.
+- **What happens:** type `ix Escape`, then `50000.`, and press Ctrl-C after a second. 1,659 rounds were done, and red then put 48,341 stray `i`s into the text. It also took 7 more seconds.
+- **Status:** confirmed with the release build, twice.
+- **Until it's fixed:** press `u` after such a Ctrl-C, and look at the text before you save.
+- **Fix:** leave the count's loop when the replay is cancelled, as the loop of a macro does.
+- **The port** stops at once and keeps the rounds that were done.
+
+### red 0.17.0: typing in front of a block changes only its first line
+
+- **What happens:** `Ctrl-v jj I X Escape` should write "X" in front of three lines. If the list of suggestions opens meanwhile, as it does by default, only the first line gets it. The cause is the bug below, "after a list was open, arrow keys and Delete do nothing until you leave Insert".
+- **Status:** confirmed by the same session. The port does it right.
 
 ### red 0.17.0: starting a detached session again after a crash deletes its unsaved text
 
@@ -160,6 +211,16 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **Status:** confirmed by calling `load_user_toml`. The second case is read in the code.
 - **The port** reports the mistake, as you approved. The valid actions of the group count. Found by Astra in the job `config-actions`.
 
+### red 0.17.0: one damaged package stops red from starting, even if it's disabled
+
+- **Where:** `inventory` in `src/plugin/package.rs:1159`. It reads the manifest of every installed package and gives up at the first one that it can't read. `finalize_runtime_config` in `src/startup.rs:169` passes that error on, and red ends. `active_packages` leaves out the disabled ones only after that.
+- **What happens:** a package's `red-plugin.toml` is missing or has a mistake in it. For a package installed with `--path`, it's enough to rename or delete your folder. red then ends with `Error: failed to read plugin manifest …`, whatever file you open. `red --resume` ends too, so after a crash you can't get to your unsaved text. `red plugin list` fails with the same message, which doesn't name the package or say what helps.
+- **Shortest test:** `red plugin install --path DIR`, `red plugin disable ID`, rename `DIR`, `red a.txt`.
+- **Status:** confirmed with the installed red in an empty home, with a missing folder and with a broken manifest.
+- **Until it's fixed:** `red plugin remove ID` still works. The ID is the folder's name in `~/.config/red/plugins`.
+- **Fix:** at the start, leave out a package that can't be read, and say so in a message that names it. Don't read the manifests of disabled ones there.
+- **The port** still does the same, tried with a build of this branch. Found by Ada in the review `plugins-review-session-data`.
+
 ### red 0.17.0: a full disk can cut off the file you save
 
 - **Where:** `write_contents` in `src/buffer.rs:912`. It overwrites the file in place, and only then sets its new length.
@@ -197,6 +258,30 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **What happens:** in the first lesson of `:tutorial`, you type `i`, a letter, Escape and `u`, as asked. The letter goes away, but the tour stays at the same step.
 - **Status:** confirmed with the release build. `:tutorial next` skips the step. Learn Red (`:learn`) isn't affected, because its lessons don't use vimlet's keys.
 - **The port** notices the undo and goes on.
+
+### red 0.17.0: `--self-check` passes with an unreadable theme
+
+- **Where:** `bundled_theme_files` in `src/assets.rs:327` leaves out a built-in theme that isn't valid UTF-8, and `src/self_check.rs` only looks at the files it gets.
+- **What happens:** a release with such a file would pass its own check, and the theme would be missing. No theme is damaged today. Read in the code by Ada, not tried.
+- **The port** does the same.
+
+### red 0.17.0: Ctrl or Alt with a letter types the letter in Insert mode
+
+- **Where:** `src/editor.rs:17123`.
+- **What happens:** `Ctrl-w`, `Ctrl-u` and `Ctrl-r` type "w", "u" and "r". In Vim they delete a word, delete the line and insert a register. `Ctrl-c` types "c" and doesn't leave Insert mode. The docs don't mention it, and anyone used to Vim runs into it within minutes.
+- **Status:** confirmed in both editors by the session that audited the port. The port does the same. Whether red should follow Vim here is a decision for you.
+
+### red 0.17.0: one folder without read permission breaks the file picker
+
+- **Where:** `src/workspace_paths.rs:245`.
+- **What happens:** in a small project the list is empty. In one with 6,000 files only a part of them shows up, a different one each time, so files are missing without a clear sign.
+- **Status:** confirmed in both editors by the same session.
+
+### red 0.17.0: a setting for one plugin can stop the pickers for symbols and references
+
+- **Where:** `plugins/lsp_symbols.lua:48`. Any `[plugin_config.X]` of your own replaces red's whole default table, and `lsp_symbols` ends at the start because its part is gone.
+- **What happens:** for example, `[plugin_config.barbecue]` with one setting is enough.
+- **Status:** confirmed in both editors by the same session.
 
 ### red 0.17.0: a lesson of Learn Red swallows what other parts of red still had to do
 
@@ -270,6 +355,15 @@ Read in the code by Ada, not tried in red.
 - **Status:** confirmed with red's own code in the recorder, not in a terminal.
 - **The port** starts the line at its beginning. Found by `tools/compare-keys --edit`, seeds 70216 and 70283.
 
+### red 0.17.0: a comment above a long last line hides the cursor
+
+- **Where:** `reveal_last_wrapped_line` in `src/editor.rs:28465`. It scrolls down row by row until the end of the file's last line is in view. A comment above that line goes together with the line's first row, and the cursor can be in that row.
+- **What happens:** the last line wraps, has a comment above it, and both don't fit into the window. With the cursor at the start of the line, red scrolls it out of view, scrolls back at the next step, and so on. The cursor is drawn on a wrong row.
+- **Test:** a window of 30 by 9 with `wrap`, and a file that ends with a line of 109 characters and an empty line. Put a comment of two lines on the empty line and delete it with `d G`, so the comment moves to the long line.
+- **Status:** confirmed with red's own code in the recorder (walk 93 of `red/editor/fixtures/inline_comments.jsonl`), not in a terminal.
+- **Fix:** `tools/recorder/red-comments.patch`: the line's first row stays when the cursor is in it. Only that one walk of 120 changed.
+- **The port** does the same as the patched red.
+
 ### red 0.17.0: `dd` can delete two lines at a form feed
 
 - **Where:** red's text buffer uses `ropey` with its default features (`Cargo.toml:122`), which also end a line at VT, FF, NEL, U+2028, U+2029 and a lone `\r`. vimlet's `line_end` (`src/text.rs:101`) only ends one at `\n`.
@@ -311,17 +405,40 @@ Read in the code by Ada, not tried in red.
 - **Status:** confirmed for the function, but red's settings don't run into it. They're written with `toml_edit`, which turns every `\r\n` into `\n` first.
 - **The port** keeps the line endings as they are. Found by Ada in the job `signatures-system`.
 
+### red 0.17.0: plugins don't hear when a long line scrolls the window sideways
+
+- **Where:** `ensure_cursor_visible` in `src/editor.rs:28494` moves the window while red draws. For keys, red draws after `notify_editor_event_changes` (line 7644) has told the plugins.
+- **What happens:** with `wrap = false`, `$` in a long line scrolls the text sideways, but there's no `viewport:changed`. Plugins also keep reading the old `vleft`, until something else refreshes it.
+- **Status:** confirmed by a recording.
+- **The port** sends the event, with the right column.
+
+### red 0.17.0: a package that's replaced at the wrong moment gets another one's approval, or is removed
+
+- **Where:** `Action::PluginManagerTrustConsent` in `src/editor/package_actions.rs:381`, and `apply_plugin_manager_operation` in `src/editor.rs:341`.
+- **What happens:** the question about native grammars reads the package's name first and the digests of its files second. If another red installs a different version in between, the question shows the old name with the new files, and "Approve exact bytes" approves the new ones. "Remove" and "Disable" only know the package's ID, so they also hit a version that arrived after you opened the list.
+- **Status:** suspected. It takes two editors, and for the first one a moment of a few milliseconds.
+- **The port** asks again if the package has just changed, and refuses to remove or switch off another version than the one you chose. Found by Ada in the review of the package screens.
+
+### red 0.17.0: a value that a plugin has deleted can come back after a crash
+
+- **Where:** `merge_plugin_storage_snapshot` in `src/preferences.rs:564`, called at `src/editor.rs:27555`. After a crash, it adds every value of the session's snapshot that `preferences.json` lacks. It can't tell a deleted value from a lost one.
+- **What happens:** a plugin deletes a value with `red/StorageDelete`. That's in `preferences.json` at once, but the snapshot is up to five seconds older, or more if nothing on the screen has changed since. If red crashes before the next one, `red --resume` puts the deleted value back, also on disk. Only plugins that are programs of their own can delete values, the ones in Lua have no call for it.
+- **Shortest test:** install red's `examples/rpc-hello-plugin` (its `red_api` has to be raised to `^0.23.0`). Type something, run `:RpcStorage`, type again, and wait seven seconds. Then run `:RpcStorageClear`, `kill -9` red within half a second, and start `red --resume`. `rpc-hello:count` is back in `preferences.json`.
+- **Status:** confirmed with the installed red in an empty home. With seven seconds between deleting and the crash, the value stayed deleted.
+- **Fix:** note in `preferences.json` which values were deleted, and leave those out when a session is restored.
+- **The port** does the same. Found by Ada in the review `plugins-review-session-data`.
+
 ### red 0.17.0: an empty preview can be edited
 
 - **Where:** `insert_str` in `src/buffer.rs:1009`. It takes another path for an empty text, which doesn't ask whether the buffer is read-only, while line 1098 does.
 - **Status:** suspected. Nothing in red seems to call it for a preview.
 - **The port** keeps it. Found by Ada in the job `signatures-text`.
 
-### red 0.17.0: `[picker.icons]` counts as an unknown setting in some configs
+### red 0.17.0: `[picker.icons]` can never be set
 
 - **Where:** `known_schema_path` in `src/config.rs:2110`. It knows `picker.icons.style`, but not the table `picker.icons` itself.
-- **What happens:** as soon as red reads a config setting by setting, because of `[keys.normal]` for example, it reports the table as unknown and ignores it.
-- **Status:** confirmed by a recording.
+- **What happens:** red reports the table as unknown and ignores it, in every config.
+- **Status:** confirmed by a recording, and in both editors by the session that audited the port.
 - **The port** keeps it, since its answers have to match. Found by Ada in the job `signatures-config`.
 
 ### red 0.17.0: smaller mistakes confirmed by recordings or small tests
@@ -347,6 +464,18 @@ None of them loses work, and the port does the same unless noted.
 | `src/plugin/package.rs`, `set_enabled`, `remove` | Before the first installation, `red plugin disable NAME` says that it can't claim the packages folder, not that NAME isn't installed. |
 | `src/tutorial.rs`, the tutorial's practice text | The practice file shows `println!(\"Total: {}\", …)` with the backslashes, because a raw string in the Rust escapes its quotes. The port shows the same. |
 | `src/cli.rs:327` | `red plugin install OWNER/REPO --catalog-url URL` ignores the URL without a word, although the option needs `--catalog`. |
+| `src/main.rs` | A start that fails because there's no terminal still writes a complete session. The next `red --resume` then opens the file of that start. The port leaves nothing. |
+| `src/config.rs:2723` | Saving the layout of the status line deletes the comments above `[statusline]`, also those at the top of the file if it's the first table. The port only loses the ones directly above it. |
+| `src/config.rs` | Wrong kinds of value, such as `plugin_config = 3`, are ignored without a message. |
+| `src/editor/rendering.rs:3874` | The message of a problem covers the label of a Markdown alert, as in "ℹ Not■ problem 7". |
+| `src/editor.rs`, `--resume` | After a crash, a file that you hadn't changed comes back with its old text if another program changed it meanwhile. After a second `--resume` nothing says that it's old. `:w` refuses, so nothing gets overwritten. |
+| `src/ui/completion.rs:861` | After `co; co`, with the list of suggestions open in between, the list doesn't come back until Enter or Escape. |
+| Not searched | The first typed character removes the background of the current line. It's back after Enter or Escape. |
+| `src/editor/mouse.rs` | The wheel over another window that can't scroll any further makes it the active one, but the status line shows that only after the next key. The port shows it at once. |
+| `src/cli.rs:172` | `red completions bash` ends with status 101 if its output is a pipe that's closed already. The port ends quietly. |
+| `src/editor/learning.rs:34` | Wrong arguments for `:tutorial` and `:learn` show nothing, because the usage text is never drawn. The port does the same. |
+
+- **`:explore` in a window of five rows or less** still makes room for its sidebar, but paints nothing there. The stripe has the terminal's own colors instead of the theme's (`explore_sidebar_rect` in `src/editor/explore_ui.rs:651`). The port does the same for now.
 
 ### red 0.17.0: smaller mistakes read in the code
 
@@ -381,7 +510,7 @@ None of them loses work, and the port does the same unless noted.
 | `src/plugin/package.rs:424` | A plugin's `companion.command` may be a link to a program outside the package. The check follows the link and doesn't look where it leads. Whoever installs a package trusts its program anyway, so little is lost. |
 | `src/grammar.rs:144` | A native grammar is a link to an approved file. Someone points the link to another file, which was never approved. With `trusted = true` in the settings, that counts as a first consent and the new file gets loaded, although red asks again when the content of the same file changes. |
 | `src/grammar.rs:227` | Approvals are kept by path, and bytes that aren't UTF-8 are replaced first. Two grammars whose names differ only in such bytes share one approval, but the content still has to match. |
-| `src/formatter.rs:35,161` | A file given as a bare name, such as `a`, has an empty folder, and the formatter can't start there. I didn't check whether the editor ever passes one. |
+| `src/formatter.rs:35,161` | A file given as a bare name, such as `a`, has an empty folder, and the formatter can't start there. That happens with every `:w NAME` or `:saveas NAME` in the current folder: the file gets saved, but unformatted, with "failed to launch formatter". The next plain `:w` formats it. The port does the same. |
 | `src/markdown_fence.rs:33` | The last line of a Markdown file loses a carriage return at its end when red looks for code blocks, even without a line feed after it. The port keeps it. |
 | `src/textobjects.rs:712` | In a query of your own, a capture on the line after its pattern, such as `(block)` and then `@function.outer`, gets lost. Text objects then find nothing. |
 | `src/explore/index.rs:448` | Code exploring overlooks a changed file whose name starts or ends with a space, because it trims the names that `git diff` prints. |
@@ -458,6 +587,10 @@ None of them loses work, and the port does the same unless noted.
 | `src/language_tools/store.rs` | Red never deletes an installed language tool. Each upgrade keeps the old folder, and "Forget" only drops the choice. Servers with their npm packages can take hundreds of megabytes each, in `~/.config/red/language-tools` or `$XDG_DATA_HOME/red/language-tools`. The port does the same, as recorded. |
 | `src/language_tools/profiles/selection.rs:271`, `src/rustup.rs:141` | Red says "Rustup installed rust-analyzer for …" after choosing a profile, even if the component was already there and red installed nothing. That happens if you install it yourself while red's question is open. Read in the code, not tested. The port does the same. |
 | `src/language_tools/store.rs:568`, `src/language_tools/mod.rs:224` | Choosing a program with *Locate* shows only its path in the question, and red reads the file after you confirm. If something replaces the file while the question is open, red selects the new one. Offers for servers that red found itself carry the hash across the question. Read in the code. The port does the same. |
+| `src/lsp/workspace_watch.rs:117`, notify's `fsevent.rs` | On a Mac, red tells a language server that a deleted file has changed, and that a changed file is new, if the file was created while red ran. macOS repeats old flags with each event, and notify turns them into several events whose last one wins. Even 25 seconds after the file was created. Most servers read the file again and notice. Confirmed with the release build and a stand-in server. The port looks at the disk and says what's true. |
+| `src/editor/diagnostic_cache.rs:316,354` | The problems that red keeps for its next start can look current although they aren't. If you fix a file outside red that isn't open, and red then writes down the problems of its project for another reason, it stores the old problem with the hash of the fixed file. After the next start the problem shows until the server is ready. Suspected by Ada from the code. The port does the same. |
+| `src/editor/diagnostic_cache.rs:183,351` | A server can have settings of its own for one project. If only those change, red still shows that server's old problems after a start, because it compares only the general settings. Suspected by Ada from the code. The port does the same. |
+| `src/editor/diagnostic_cache.rs:371,491` | Two editors in one project overwrite each other's kept problems, because each writes the whole file. After a start, some can be missing or old until the server is ready. Suspected by Ada from the code. The port does the same. |
 | `src/copilot.rs:146` | Copilot may see a file that's a link to a file that doesn't exist yet, even if the link leads out of the project or to an excluded name such as `.env`. Links to existing files are checked. So only text that you type into such a new file, before you save it, could reach Copilot. The port does the same, and a recording shows it for a link inside the project. |
 | `src/editor.rs:23490` | Deleting whole lines at the end of a file counts what's seen as one character but cuts by code points. If the last line has no line break and holds an `é` made of two code points, triple-clicking it in Insert mode and deleting leaves the accent behind. The port does the same. Not tested. |
 | `src/editor.rs:26662` | Deleting the lines of a comment at the end of a file keeps the line break before it. `jdgc` on `x` and `//`, with an empty last line, leaves a blank line. The port does the same. |
@@ -486,6 +619,8 @@ None of them loses work, and the port does the same unless noted.
 | `src/plugin/window_bar.rs:332,351` | In a window that's too narrow for a wide character, the bar above it skips that character and shows the text after it. Read in the code. The port does the same. |
 | `src/plugin/workspace.rs:1889` | In the Git status with two columns, a click on the preview without a document can select a file in the same screen row. A click below a diff can select its hidden last line. Read in the code. The port does the same. |
 | `src/plugin/companion.rs`, `process.rs` | If a plugin gets reloaded while its program is still sending, the new version can receive the old one's last output. Read in the code. The port drops that output, because it belongs to improvement 3. |
+| `src/plugin/companion.rs:225` | What a plugin's companion says without being asked, red takes as the answer to the next call. A companion that closed its output fails the next call instead of starting again. Recorded in `red/plugin/fixtures/companions.jsonl`. The port starts it again in both cases. |
+| `src/plugin/companion.rs:225`, `src/editor.rs` (`rpc_host_request`, `publish_plugin_issue`) | Nothing limits what a broken plugin can pile up: a companion's progress reports, documents without a name, stored values (the whole settings file is written for each) and messages, where one plugin can push out all others. Read in the code and tried with the port. The port has a limit for each. |
 | `src/plugin/filesystem.rs` | Between the check of a path and the change itself, another program could swap a folder for a link that leads out of the project. Read in the code, and only something hostile would do it. The port keeps the same order of checks. |
 | `src/plugin/runtime.rs` (reload) | When a plugin's reload fails, red goes back to the old version. What the old version's `state_export` changed in its own memory stays changed. Read in the code. The port does the same. |
 | `src/plugin/runtime.rs:1085` | A timer that a plugin starts while it exports its state for a reload still fires afterwards, although nobody owns it any more. Reported by a worker, read in the code. The port does the same. |
@@ -529,6 +664,7 @@ None of them loses work, and the port does the same unless noted.
 | `src/plugin/author/cli.rs:316` | In the results of `red plugin check`, the path of a file can keep the tab from the start of a traceback line. Reported by a worker, read in the code. The port does the same. |
 | `src/plugin/rpc.rs:892` | A JSON-RPC plugin may call a method whose name is only spaces, while red refuses to send one itself (line 487). The port does the same. |
 | `src/editor.rs:9837`, `src/plugin/registry.rs:1716`, `src/plugin/rpc_commands.rs:86` | A JSON-RPC plugin starts a command in file A, and you switch to file B, which has the same revision number. If the plugin's edit without a target and the command's result arrive together, B can get the edit. Read in the code, not tried. The port keeps the order. |
+| `src/file_io.rs:191` | On macOS, `openat` can answer "No such file" if somebody else creates the same file at that moment. red opens the locks of session folders that way, without a second attempt, so a red that shares such a folder could fail to start its snapshots. It's unlikely, because every editor has a folder of its own. In a C program with two threads it happened in 97% of the rounds. The port tries again. |
 
 ### vimlet 0.2.1: `o` mixes line endings in a Windows file
 
@@ -856,3 +992,26 @@ Found in 0.0.19. Issues #917, #717 and #1610 are still open in 0.0.22, and #917 
 - **What happens:** a notification that was borrowed with `Option.get()` had wrong contents when it was read.
 - **Status:** suspected, not confirmed by a small test yet.
 - **The port** matches on the value with `is .Some(...)` instead.
+
+### `blood build` refuses to load an atomic value through a borrowed field
+
+- **Where:** the compiler, error `invalid_bir (rule 33)`
+- **What happens:** `scan.stopping.load(.Relaxed)` passes `blood check` if `stopping` is a `view Atomic<bool>` in a struct. The build then stops, without a place in the code. With `Option<view Atomic<bool>>`, `check` refuses it too.
+- **Status:** seen in 0.0.22 with `red/syntax/explore/index/scan.blood`, no small test yet.
+- **The port** passes the field to a small function that loads it (`is_set`).
+
+### A failed `let assert` inside a loop over moved values reports a double free
+
+- **Where:** the compiler, in the cleanup before the program ends
+- **What happens:** in `for note in move notes()`, inside `if note is .Event(event)`, a `let assert` that fails frees the note twice. The program ends anyway, but the message says `double_free` instead of which `let assert` failed. Leaving the loop with `return`, `break`, `fail` or a call's error is fine, and so is a plain `assert`.
+- **Shortest test:** an enum with a text in it, a `Vec` of three such values, and `let assert` on another case of the enum in that loop.
+- **Status:** confirmed in 0.0.22 with a small test. No issue filed.
+- **The port** needs nothing, since the program ends in both cases.
+
+### An ignore rule with a slash in only one of its braces counts for each alternative by itself
+
+- **Where:** the package `walk`, `Ignore.add_line_range`
+- **What happens:** `!{public/a.key,b.key}` allows a `b.key` in any folder. In the crate that Rust red uses, a slash anywhere ties the whole pattern to the top folder, so only the topmost `b.key` is allowed. `private\/` excludes nothing, where Rust's crate reads it as `private/`.
+- **Shortest test:** the rules `*.key` and `!{public/a.key,b.key}`, and the file `private/b.key`.
+- **Status:** confirmed for Copilot's `excluded_patterns`, found by Ada. Git itself knows no braces. No issue filed.
+- **The port** matches the patterns for Copilot with code of its own (`red/lsp/copilot/exclusions.blood`), which agrees with Rust red on 34,000 random lists. The agents' check of `.gitignore` files in `red/system/workspace_access.blood` still uses `walk`.

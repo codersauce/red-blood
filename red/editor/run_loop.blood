@@ -7,9 +7,11 @@ pub service JobControl {
     fn suspend() fails { Error }
 }
 
-/// The host submits without waiting and drains its saver after terminal restoration.
+/// The host submits without waiting, and wakes the loop when a save has ended.
 pub service PreferencesWriter {
     fn submit(move request: PreferencesJob)
+    /// The results since the last call, in order. With `wait`, those of all jobs.
+    fn ended(wait: bool) -> Vec<PreferencesResult>
 }
 
 /// Reconcile missed SIGWINCH and check for hangup at least this often.
@@ -17,7 +19,7 @@ priv const TERMINAL_SIZE_RECONCILE_INTERVAL: u64 = 100_000_000
 
 pub bundle InteractiveLoop = {
     ActionServices, Terminal, InputSource, JobControl, Workers, PreferencesWriter, red.lsp.ServerPrograms,
-    red.ui.FilterWorkers, red.system.children.Host
+    red.ui.FilterWorkers, red.system.children.Host, AgentPrograms, std.os.Libc
 }
 priv bundle PluginLoop = { InteractiveLoop, PluginTurn, red.system.executable.Native }
 
@@ -68,12 +70,15 @@ priv fn run_with_programs(
     mut services: Services,
     mut trace: Trace
 ) needs { InteractiveLoop, PluginSupport } fails { Error } {
+    let decoder: Option<view red.system.json_rpc.Decoder> = if services.servers is .Some(host) {
+        .Some(host.decoder())
+    } else { .None }
     provide {
-        red.plugin.ModuleFiles.Live, red.plugin.PluginClock.Live, red.plugin.PluginPrograms.Live(programs)
+        red.plugin.ModuleFiles.Live, red.plugin.PluginClock.Live, red.plugin.PluginPrograms.Live(programs, decoder)
     } { run_with_plugins(mut editor, mut services, mut trace)? }
 }
 
-/// The plugin host stays outside the editor, and closes after everything else ended.
+/// The plugin host and the agents' programs stay outside the editor. The host closes after everything else ended.
 priv fn run_with_plugins(
     mut editor: Editor,
     mut services: Services,
@@ -85,11 +90,15 @@ priv fn run_with_plugins(
     } }
     defer red.plugin.Runtime.close(move runtime)
     runtime.set_logger(trace.logger.share())
-    let result = try run_interactive(mut editor, mut runtime, mut services, mut trace)
+    let agents = agent_provider_of(editor)
+    let result = try run_interactive(mut editor, mut runtime, mut agents, mut services, mut trace)
     let startup = trace.startup.take()
     finish_span(trace, move startup)
     finish_events(mut trace)
-    finish_with_plugins(mut editor, mut runtime, services, trace)?
+    let dismissed = dismiss_agents(mut agents)
+    let finished = try finish_with_plugins(mut editor, mut runtime, services, trace)
+    end_agents(mut agents, editor.settings, services, dismissed)
+    (move finished)?
     (move result)?
 }
 
@@ -102,6 +111,7 @@ priv fn run_with_plugins(
 priv fn run_interactive(
     mut editor: Editor,
     mut runtime: red.plugin.Runtime,
+    mut agents: red.providers.AgentProvider,
     mut services: Services,
     mut trace: Trace
 ) needs { PluginLoop } fails { Error } {
@@ -132,31 +142,32 @@ priv fn run_interactive(
     // can be retired. After a failed first draw, SessionHost.close takes the marker
     // back, so that the next --resume repeats the journal.
     if editor.sessions.is_some() {
-        present_frame(mut editor, mut frame, mut painter, services.now, services.images, mut trace)?
+        present_frame(mut editor, mut frame, mut painter, services, mut trace)?
         note_notes_presented(mut editor)
         let startup = trace.startup.take()
         finish_span(trace, move startup)
-        start_session_after_draw(mut editor, services)?
+        start_session_after_draw(mut editor, services)
     }
 
-    interactive_turns(mut editor, mut runtime, mut services, mut trace, mut frame, mut painter, mut pending, mut last_size_check)?
+    interactive_turns(mut editor, mut runtime, mut agents, mut services, mut trace, mut frame, mut painter, mut pending, mut last_size_check)?
 }
 
 priv fn present_turn(
     mut editor: Editor,
     mut runtime: red.plugin.Runtime,
+    mut agents: red.providers.AgentProvider,
     services: Services,
     mut frame: Frame,
     mut painter: Painter,
     mut trace: Trace
-) needs { PluginTurn, Terminal, InputSource, red.lsp.ServerPrograms } fails { Error } {
+) needs { PluginTurn, Terminal, InputSource, red.lsp.ServerPrograms, red.providers.ProviderNeeds } fails { Error } {
     let background = start_span(trace, "editor:background")
-    let serviced = try service_plugin_background(mut editor, mut runtime, services)
+    let serviced = try service_plugins_and_agents(mut editor, mut runtime, mut agents, services)
     finish_span(trace, move background)
     (move serviced)?
     serve_language_servers(mut editor, services)?
     if prepare_turn_display(mut editor, services, frame) {
-        present_frame(mut editor, mut frame, mut painter, services.now, services.images, mut trace)?
+        present_frame(mut editor, mut frame, mut painter, services, mut trace)?
         note_notes_presented(mut editor)
         if trace.startup.is_some() {
             let startup = trace.startup.take()
@@ -204,6 +215,7 @@ priv fn drain_input(
         if processed.quit { return true }
         if serviced { break }
         if editor.input.macro_playback.is_some() || editor.screen.output.suspend_requested { break }
+        if agent_errand_waits(editor) { break }
         if processed.navigation {
             if processed.repeat_signature is .Some(signature) {
                 red.system.perf.increment(trace.perf, "repeated_motion_batches", 1)
@@ -259,12 +271,6 @@ priv fn publish(mut trace: Trace, label: str) needs { std.sys.Clock, std.sys.Fs 
     if move span is .Some(active) { trace.publishing.push(move active) }
 }
 
-priv fn submit_preferences(mut editor: Editor) needs { PreferencesWriter } {
-    while editor.take_preferences_job() is .Some(request) {
-        PreferencesWriter.submit(move request)
-    }
-}
-
 /// Restore terminal modes first. Shutdown must run even if cleanup fails.
 priv fn finish_interactive(
     mut editor: Editor,
@@ -315,7 +321,9 @@ priv fn save_on_shutdown(
     if services.pickers is .Some(host) { editor.shutdown_pickers(host) }
     flush_command_history(mut editor.prompt.preferences)
     submit_preferences(mut editor)
+    // The text comes first, because a slow disk could hold up the preferences.
     if editor.sessions.is_some() { finish_session_writes(mut editor, services) }
+    finish_preferences(mut editor, services.now)
     drop_practice_folder(mut editor, services.now)
 }
 
@@ -324,6 +332,7 @@ priv fn stop_services(mut editor: Editor, services: Services) needs { Workers } 
     if services.images is .Some(images) { images.shutdown() }
     if services.workspace_search is .Some(search) { search.shutdown() }
     if services.plugin_work is .Some(work) { work.shutdown() }
+    if services.explore is .Some(host) { host.shutdown() }
     if services.children is .Some(host) {
         // say_goodbye tells the language servers, so that their time starts when somebody listens to them.
         // run_with_children stops all programs after that.
@@ -388,12 +397,13 @@ priv fn suspend_interactive(
 priv fn replay_macro_turn(
     mut editor: Editor,
     mut runtime: red.plugin.Runtime,
+    mut agents: red.providers.AgentProvider,
     mut pending: std.VecDeque<tty.Event>,
     mut services: Services,
     mut frame: Frame,
     mut painter: Painter,
     mut trace: Trace
-) -> bool needs { PluginTurn, InputSource, Terminal } fails { Error } {
+) -> bool needs { PluginTurn, InputSource, Terminal, red.providers.ProviderNeeds } fails { Error } {
     if editor.changes.replay is .Idle {
         editor.changes.replay = .Active(ReplaySlice { started: services.now.monotonic })
     }
@@ -401,8 +411,8 @@ priv fn replay_macro_turn(
         let more = run_macro_slice(mut editor, mut runtime, mut pending, mut services)?
         if more && !editor.screen.output.suspend_requested {
             red.system.perf.increment(trace.perf, "edit:replay_slices", 1)
-            publish_plugin_replay_slice(mut editor, mut runtime, services)?
-            present_frame(mut editor, mut frame, mut painter, services.now, services.images, mut trace)?
+            publish_plugin_replay_slice(mut editor, mut runtime, mut agents, services)?
+            present_frame(mut editor, mut frame, mut painter, services, mut trace)?
         }
         more
     }
