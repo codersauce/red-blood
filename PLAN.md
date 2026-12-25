@@ -841,6 +841,7 @@ From phase 6:
 - A server that broke is gone. Rust red may report a second error of the same server.
 - **`:languages reload`:** servers that go say goodbye in the background, while Rust red waits for each, up to a second. If a server can't be told of an open file, the new settings stay and the error shows. Rust red goes back to the old ones. A save that waits for a formatter gets written without it (improvement 16).
 - When a detached session ends, its language servers are told. Rust red just kills them.
+- Each start of a detached session has a recovery folder of its own. In the newer Rust red, all starts share one until it holds unsaved work. The message about `red --resume` is the same. The owner takes 32 connections at once, and any more wait. Rust red has no limit.
 - In Markdown, the message of a problem starts behind the label of an alert (`> [!NOTE]`). Rust red draws it over the label (B23).
 - The log names the server in each line about language servers, and says how each one ended. `:di` writes the problems as JSON, sorted by file, where Rust red prints its own data types in any order.
 - **Copilot:** its program starts a moment after the first request, because the loop starts all programs. When `config.toml` has a syntax error, the message about `:Copilot enable` can name other tokens than Rust red's. To offer Copilot, red looks for its program at most once a second. Rust red looks after every key, which takes most of a millisecond.
