@@ -1,8 +1,8 @@
 # The fourth port session: phase 10, "Agents"
 
-On branch `phase-10-inline` in `~/code/red-port.agents`, with `main` at 053cb2e8 merged in. The first session owns `STATUS.md`, `main` and all merges. Last updated 2026-12-25, 10:25.
+On branch `phase-10-inline` in `~/code/red-port.agents`, with `main` at cc00d8cb merged in. The first session owns `STATUS.md`, `main` and all merges. Last updated 2026-12-25, 12:05.
 
-**Ready to merge:** nothing yet. The PR of `phase-10-inline` (parts 17 and 18) comes next. Parts 1 to 16 are on `main`.
+**Ready to merge:** the PR of `phase-10-inline` (parts 17 and 18), its last commit, once its run is green. On this Mac: `check` passes, and so do the 1,190 tests of the folders around it (run before PR 26 came in, which has no file in common). Three of them only passed when run on their own: one ran into the time limit of the recordings, and two can't run in the background of a shell, which switches off Ctrl-C. Parts 1 to 16 are on `main`.
 
 **What it has:**
 
