@@ -1,16 +1,13 @@
 # The third port session: phase 7, "Plugins"
 
-On branch `worker-ends` in `~/code/red-port.plugins`, on top of `phase-7-symbols` and `main` 3ab63958. The first session owns `STATUS.md`, `main` and all merges. Last updated 2026-12-25.
+On branch `worker-ends` in `~/code/red-port.plugins`, on top of `main` d5decc15. The first session owns `STATUS.md`, `main` and all merges. Last updated 2026-12-25.
 
-**In PR 29:** W7, W15 and the first part of W9, on `phase-7-symbols`.
-
-**Almost ready: `worker-ends`.**
+**Ready to merge: `worker-ends`, for PR 30.** Port core has read it.
 
 - **The worker of `red plugin check`, `test` and `try` ends by itself** when its red was killed, after 20 seconds at the latest. Rust red leaves it running (`BUGS.md`). A companion already ended with its input. The new check `killed_red` in `tools/check-editor` kills both parents with SIGKILL. It fails with the port before this and with Rust red.
 - **Nothing stays after a stopped run:** `tools/check-editor`, `record-author`, `red_command.py` (three recorders) and `compare-packs` run red under `tools/limited`, which ends everything that red started. A `timeout` of Python only ended the first process. `tools/crash-red` could wait forever for a killed editor whose output nobody read.
-- **Checked here:** `blood check`, lint, 74 tests of `red/plugin/author`, `red/cli` and `red/editor/agent`, `record-author --check`, and the recorders `record-plugins`, `record-languages` and `record-damaged-packages`, which changed no recording. The first 25 checks of `tools/check-editor` pass.
-- **All 36 checks of `tools/check-editor` pass,** in two parts, because the first run stopped at a memory limit of 16 GB that was too low for the three checks that compile. It's 40 now.
-- **Still open:** merging `main` with PR 29, and the CI (PR 30).
+- **Checked here:** `blood check`, lint, 74 tests of `red/plugin/author`, `red/cli` and `red/editor/agent`, `record-author --check`, and the recorders `record-plugins`, `record-languages` and `record-damaged-packages`, which changed no recording.
+- **All 36 checks of `tools/check-editor` passed before the merge with PR 29,** in two parts, because the first run stopped at a memory limit of 16 GB that was too low for the checks that compile. It's 40 now. After the merge: `killed_red` and `one_last_snapshot`, check, lint and the tests of `red/plugin/author` and `red/cli`. Port core runs all checks once on PR 30.
 
 **Waits for the pin:** the second part of W9 (179a881b on `symbols-after-pin`). "Document symbols" opens at once, so what you type goes into its filter. It changes the shared recording `lsp_symbols_document`.
 
@@ -30,6 +27,8 @@ On branch `worker-ends` in `~/code/red-port.plugins`, on top of `phase-7-symbols
 - **Still to do:** the calls and events of agents, which belong to phase 10.
 
 **Merged into `main`:**
+
+PR #29 (d5decc15): W7 (limits for slow text patterns), W15, and the first part of W9.
 
 PR #23 (053cb2e8): N20, N18 and N10. A damaged package no longer stops red, a value that a plugin deleted stays deleted after a crash, and the terminal comes back even if red ends late.
 
