@@ -21,7 +21,7 @@ Current at every start of an area. The other sessions read this first, and I rea
 
 - A2 changes `red/assets/{resolve,own_folder}.blood`, `red/program.blood`, `red/startup.blood`, one field in `red/cli.blood`, and tests that name the folder
 
-**Phase 11:** the tutorial, the lessons of Learn Red, the welcome and "what's new". Finished and on `main`. Ada has reviewed it four times, and what they found is fixed or listed under "Decided overnight". `:update` came after it, with `red update`, `--self-check`, `--agent-check`, `--runtime-files` and `--eject`. Ada reviewed `:update`. Only `--no-typecheck` still says "not ported yet".
+**Phase 11:** the tutorial, the lessons of Learn Red, the welcome and "what's new". Finished and on `main`. Ada has reviewed it four times, and what they found is fixed or listed under "Decided overnight". `:update` came after it, with `red update`, `--self-check`, `--agent-check`, `--runtime-files` and `--eject`. Ada reviewed `:update`. `--no-typecheck` and `red husk` say that this version has no Husk.
 
 - `red/update/` (new), `red/editor/{red_update,self_check}.blood` (new), `red/assets/{runtime_files,lua_bundle}.blood` (new), `red/cli/runtime_files.blood` (new), `red/{cli,utilities,program,program_sessions}.blood`
 - `red/session/journal/append.blood`, `red/editor/session/journal.blood` and `red/editor/service_background.blood` for B19
