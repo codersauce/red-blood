@@ -1,0 +1,117 @@
+#!/usr/bin/env python3
+"""Times what plugins cost, in both editors in turns, from what red itself logs with RED_PERF.
+
+    tools/time-plugins [--rounds 7] [--each] RUST_RED PORT
+
+Each round starts an editor with all plugins that come with red, in a home of its own, moves the cursor 200 times in
+red's largest source file, and quits. red's limits: a callback of its plugins takes less than 4 ms for 95 of 100, and
+starting them at most 25% longer than before. Numbers only mean something on a quiet Mac, so the load is printed too.
+The time that each editor logs for a key isn't here, because the port's ends after drawing and Rust red's before that.
+"""
+import argparse
+import collections
+import fcntl
+import os
+import pty
+import re
+import struct
+import subprocess
+import tempfile
+import termios
+import threading
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+SOURCE = ROOT / ".rust/red/src/editor.rs"
+TIMING = re.compile(r"\[PERF\] end id=\d+ t=\d+us (.*): (\d+)us")
+CONFIG = """log_file = "{log}"
+show_whats_new = false
+[clipboard]
+enabled = false
+[agent]
+command = "/nonexistent"
+claude_command = "/nonexistent"
+"""
+
+
+def answer(terminal):
+    """Takes what red draws, and answers when it asks what the terminal can do. Without that red waits two seconds."""
+    try:
+        while drawn := os.read(terminal, 1 << 20):
+            if b"\x1b[c" in drawn:
+                os.write(terminal, b"\x1b[?0u\x1b[?62;22c")
+    except OSError:
+        pass
+
+
+def play(binary, home):
+    """One session. Returns the log and the processor time in milliseconds."""
+    config, log = home / "config/red", home / "red.log"
+    config.mkdir(parents=True)
+    (config / "config.toml").write_text(CONFIG.format(log=log))
+    (config / "preferences.json").write_text('{"last_seen_version":"0.17.0","welcome_completed":true}')
+    environment = {"HOME": str(home), "PATH": "/usr/bin:/bin", "TERM": "xterm-256color", "RED_PERF": "trace",
+                   "XDG_CONFIG_HOME": str(home / "config")}
+    ours, theirs = pty.openpty()
+    fcntl.ioctl(theirs, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 120, 0, 0))
+    editor = subprocess.Popen([binary, "--config-override", "lsp.enabled = false", SOURCE], stdin=theirs, stdout=theirs,
+                              stderr=subprocess.DEVNULL, cwd=home, env=environment)
+    os.close(theirs)
+    threading.Thread(target=answer, args=(ours,), daemon=True).start()
+    try:
+        end = time.time() + 15
+        while not log.exists() or " startup:interactive:" not in log.read_text(errors="replace"):
+            if time.time() > end:
+                raise SystemExit(f"{binary} doesn't start")
+            time.sleep(0.02)
+        time.sleep(0.5)
+        for _ in range(200):
+            os.write(ours, b"j")
+            time.sleep(0.004)
+        time.sleep(0.3)
+        os.write(ours, b":qa!\r")
+        end = time.time() + 5
+        while not (ended := os.wait4(editor.pid, os.WNOHANG))[0]:
+            if time.time() > end:
+                raise SystemExit(f"{binary} doesn't quit")
+            time.sleep(0.005)
+        editor.returncode = os.waitstatus_to_exitcode(ended[1])
+    finally:
+        if editor.returncode is None:
+            editor.kill()
+            editor.wait()
+        os.close(ours)
+    return log.read_text(errors="replace"), (ended[2].ru_utime + ended[2].ru_stime) * 1000
+
+
+def main():
+    options = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    options.add_argument("--rounds", type=int, default=7)
+    options.add_argument("--each", action="store_true", help="also how long the port loads each plugin")
+    options.add_argument("rust", type=Path)
+    options.add_argument("port", type=Path)
+    options = options.parse_args()
+    found = {name: collections.defaultdict(list) for name in ("rust", "port")}
+    print("load", *(f"{each:.0f}" for each in os.getloadavg()))
+    for _ in range(options.rounds):
+        for name, times in found.items():
+            with tempfile.TemporaryDirectory() as home:
+                log, processor = play(getattr(options, name).resolve(), Path(home).resolve())
+            times["processor time"].append(processor * 1000)
+            for label, took in TIMING.findall(log):
+                times[label].append(int(took))
+    for label in ("startup:interactive", "startup:plugins", "notify cursor:moved", "processor time"):
+        for name, times in found.items():
+            values = sorted(times[label])
+            if not values:
+                raise SystemExit(f"{name} logs no {label}")
+            at = lambda share: values[(len(values) - 1) * share // 100] / 1000
+            print(f"{label:22} {name}  n={len(values):5}  fastest {at(0):7.2f}  middle {at(50):7.2f}  p95 {at(95):7.2f} ms")
+    for label, values in sorted(found["port"].items()):
+        if options.each and label.startswith("lua:load "):
+            print(f"{label:32} middle {sorted(values)[len(values) // 2] / 1000:7.2f} ms")
+
+
+if __name__ == "__main__":
+    main()
