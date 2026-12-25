@@ -8,13 +8,14 @@ For a session that starts fresh. Branch `speed`, worktree `/Users/fcoury/code/re
 
 **Repaired after the first review:** a snapshot's bytes are compared before it replaces the last one and before the journal gets shorter. The journal opens only on the snapshot that was checked. A claim ends when the session's folder or the one above becomes a link. The preferences are saved before the plugins' `before_exit`.
 
-**Left as it is after the second review** of 42876950 and 6131d617. Ada would have held the merge for these five points, and Port core decided that they stay:
+**Left as it is after the second review** of 42876950 and 6131d617. Ada would have held the merge for five points, and Port core decided that they stay. The reasons are in `STATUS.md`, under "The faster sessions of Port speed go in". Two of the points are new compared with `main`:
 
-1. **The journal opens on a snapshot that got damaged without a new stamp.** The writer has read those bytes right before, so the damage would have to happen within that moment. `main` reads the file once more here, so this window is new.
-2. **The trim trusts the stamps after it has read both snapshots.** `main` does too.
-3. **A rotation replaces a newer previous.json if its stamp is the same as before.** For that, another file would need the same file id, length and times. `main` reads previous.json each time, so this is new too. Closing it would cost one more read of the whole file for each snapshot.
-4. **A linked folder above the settings.** `resolved_config_dir` resolves it at each start. Tried out: the settings folder moved while red was running, and a link took its name. `--resume` brings back everything on `speed`, and on `main` (7f274bb0) it lost what was typed after the move.
-5. **A save of the preferences that's still running when red quits** holds back the newest changes until after `before_exit`. `main` does the same. They only get lost if a plugin hangs there too.
+- The journal opens on the snapshot that the writer has just read back, and doesn't read it once more.
+- A rotation trusts the stamp of a newer `previous.json`. Closing that would cost one more read of the whole file for each snapshot.
+
+Tried out for the point about linked folders: the settings folder moved while red was running, and a link took its name. `--resume` brings back everything on `speed`, and on `main` (7f274bb0) it lost what was typed after the move.
+
+**Next, on `speed-memory`:** damage that leaves a snapshot valid is noticed, but then accepted. `main` has the same gap. It's repaired there in 094915ba.
 
 **The journal's last sync when quitting stays.** Both say that it may be skipped if the same open journal has synced up to its end and nothing has happened to it since. That would be a change of its own.
 
