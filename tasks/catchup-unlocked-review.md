@@ -193,6 +193,213 @@ priv fn folder_chain(path: std.path.OsPath) -> Vec<std.sys.FileId> needs { std.s
 ## The other changes
 
 ```diff
+diff --git a/red/assets/own_folder.blood b/red/assets/own_folder.blood
+index 86769700..73b08e8b 100644
+--- a/red/assets/own_folder.blood
++++ b/red/assets/own_folder.blood
+@@ -35,6 +35,18 @@ pub fn copy_rust_settings(process: u64) -> Option<str> needs { std.sys.Env, std.
+     .Some(rust)
+ }
+ 
++/// Where Rust red can keep its settings and sessions on this account, whether or not the folders exist.
++pub fn rust_folders() -> Vec<std.path.OsPath> needs { std.sys.Env } {
++    let folders: Vec<std.path.OsPath> = []
++    if config_dir().parent() is .Some(base) {
++        folders.push(std.path.OsPath.from_bytes(base).join_str(RUST_FOLDER))
++    }
++    if std.sys.Env.var_bytes("HOME") is .Some(home) && !home.is_empty() {
++        folders.push(std.path.OsPath.from_bytes(home).join_str(".config").join_str(RUST_FOLDER))
++    }
++    folders
++}
++
+ priv fn copy_settings(from: str, to: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+     for name in ["config.toml", "preferences.json"] { copy_file(std.path.join(from, name), std.path.join(to, name))? }
+     copy_folder(std.path.join(from, "themes"), std.path.join(to, "themes"), true)?
+diff --git a/red/program.blood b/red/program.blood
+index 45a00aff..4f359bbf 100644
+--- a/red/program.blood
++++ b/red/program.blood
+@@ -332,9 +332,10 @@ priv fn run_prepared_editor(
+     let requests: view std.sync.Channel<red.editor.WriterRequest> = host.requests
+     let replies = host.replies.sink()
+     defer std.sync.Sink.release(move replies)
++    let rust_folders = red.assets.rust_folders()
+     host.start_writer()?
+     scope {
+-        let task = fork { write_sessions(requests, replies, waker) }
++        let task = fork { write_sessions(requests, replies, waker, rust_folders) }
+         defer std.tasks.Task.join_ok(move task)
+         defer requests.close()
+         let trees = editor.open_trees(true)?
+diff --git a/red/session/old_sessions.blood b/red/session/old_sessions.blood
+index ab8d406e..28ba40a0 100644
+--- a/red/session/old_sessions.blood
++++ b/red/session/old_sessions.blood
+@@ -31,7 +31,8 @@ priv struct PreferredSession {
+ priv struct OldSession {
+     priv store: SessionStore
+     priv directory_id: std.sys.FileId
+-    priv lock_id: std.sys.FileId
++    /// None if red before 0.17 wrote it.
++    priv lock_id: Option<std.sys.FileId>
+     priv saved_at_ms: u64
+     priv generation: u64
+     priv journal_end: Option<JournalPosition>
+@@ -54,10 +55,12 @@ pub struct CleanupReport {
+ /// collectors. Rank eligible clean owners by saved_at_ms then generation,
+ /// with owner bytes breaking ties. Keep the newest KEEP_CLEAN_SESSIONS.
+ /// Never treat a failed enumeration as an empty store or a partial ranking.
++/// Folders without a lock only count if `unlocked` is there.
+ pub fn cleanup_old_sessions(
+     config_dir: std.path.OsPath,
+     sessions: std.path.OsPath,
+-    observe: Step -> ()
++    observe: Step -> (),
++    unlocked: Option<UnlockedCleanup> = .None
+ ) -> CleanupReport needs { std.sys.Fs, std.os.Libc, red.system.file_io.RenameSys } fails { Error } {
+     let root_store = SessionStore.new(sessions.clone())
+     let root = open_read_directory(root_store)?
+@@ -75,7 +78,7 @@ pub fn cleanup_old_sessions(
+         let store = SessionStore.for_owner(sessions, owner)?
+         let metadata = std.sys.Fs.stat_os(store.directory) catch { error => fail .Io(error) }
+         if metadata.kind != .Dir { continue }
+-        match move (try cleanup_candidate(store)) {
++        match move (try cleanup_candidate(store, unlocked)) {
+             .Ok(.Some(candidate)) => candidates.push(move candidate),
+             .Ok(.None) => {},
+             .Err(error) => report.failures.push(CleanupFailure { path: move store.directory, error: move error }),
+@@ -90,7 +93,7 @@ pub fn cleanup_old_sessions(
+         require_same_file(current.directory, root.directory, "sessions directory")?
+         verify_lock(current, CLEANUP_LOCK, lock)?
+         let candidate = candidates[index]
+-        match move (try delete_old_session(config_dir, candidate, observe)) {
++        match move (try delete_candidate(config_dir, candidate, unlocked, observe)) {
+             .Ok(removed) => if removed { report.removed += 1 },
+             .Err(error) => report.failures.push(CleanupFailure {
+                 path: candidate.store.directory.clone(), error: move error
+@@ -100,6 +103,17 @@ pub fn cleanup_old_sessions(
+     move report
+ }
+ 
++priv fn delete_candidate(
++    config_dir: std.path.OsPath,
++    candidate: OldSession,
++    unlocked: Option<UnlockedCleanup>,
++    observe: Step -> ()
++) -> bool needs { std.sys.Fs, std.os.Libc, red.system.file_io.RenameSys } fails { Error } {
++    if candidate.lock_id.is_some() { return delete_old_session(config_dir, candidate, observe)? }
++    let .Some(rules) = unlocked else { return false }
++    delete_unlocked_session(config_dir, candidate, rules, observe)?
++}
++
+ /// Inspect both slots and the journal without executing events. Keep unknown
+ /// versions, invalid or unreadable files, markers, unresolved tails and
+ /// unsaved work. A suffix beyond the newest checkpoint stays until
+@@ -141,7 +155,7 @@ priv fn inspect_old_session(
+     verify_leaves(directory, leaves)?
+     .Some(OldSession {
+         store: claim.store.clone(), directory_id: open_file_identity(directory.directory)?,
+-        lock_id: open_file_identity(claim.lock.file())?, saved_at_ms: latest.saved_at_ms,
++        lock_id: .Some(open_file_identity(claim.lock.file())?), saved_at_ms: latest.saved_at_ms,
+         generation: latest.generation, journal_end, modified, leaves: move leaves
+     })
+ }
+@@ -162,7 +176,7 @@ priv fn delete_old_session(
+     let .Some(claim) = claim_for_editor(candidate.store, .Cleanup)? else { return false }
+     defer EditorClaim.release(move claim)?
+     if open_file_identity(claim.directory.directory)? != candidate.directory_id ||
+-        open_file_identity(claim.lock.file())? != candidate.lock_id { return false }
++        candidate.lock_id != .Some(open_file_identity(claim.lock.file())?) { return false }
+     let .Some(rotation) = session_lock(claim.directory, SNAPSHOT_LOCK, .ExistingLock)? else { return false }
+     defer release_session_lock(.Some(move rotation))?
+     observe(.Claimed)
+@@ -331,6 +345,10 @@ priv fn session_entries(
+ ) -> Vec<std.path.OsPath> needs { std.os.Libc } fails { Error } {
+     let dir = std.os.DirFd.from_raw(directory.directory.borrow().raw_fd())
+     defer { let _ = std.os.DirFd.into_raw(move dir) }
++    // Without this, a second look at an open folder starts where the first one ended, and finds it empty.
++    let _ = directory.directory.lseek(0, std.os.SEEK_SET) catch {
++        std.os.Errno { code } => fail .Io(std.sys.io_of(code, "session directory"))
++    }
+     let cursor = std.os.DirCursor.new()
+     let entries: Vec<std.path.OsPath> = []
+     let bytes = std.bytes.Bytes.new()
+@@ -364,10 +382,14 @@ priv fn recheck_session(
+ }
+ 
+ priv fn cleanup_candidate(
+-    store: SessionStore
++    store: SessionStore,
++    unlocked: Option<UnlockedCleanup>
+ ) -> Option<OldSession> needs { std.sys.Fs, std.os.Libc } fails { Error } {
+     let pending = claim_for_editor(store, .Cleanup) catch {
+-        Error.Io(io) if io.kind == .NotFound => return .None,
++        Error.Io(io) if io.kind == .NotFound => {
++            let .Some(rules) = unlocked else { return .None }
++            return unlocked_candidate(store, rules.now)?
++        },
+         _ => ?
+     }
+     let .Some(claim) = pending else { return .None }
+@@ -385,6 +407,14 @@ priv fn newest_first(a: OldSession, b: OldSession) -> Ordering {
+ // store alone. Remember metadata from before decoding even for the lock files.
+ priv fn clean_leaves(
+     directory: SnapshotWriteDirectory
++) -> Option<Map<str, std.sys.Stat>> needs { std.sys.Fs, std.os.Libc } fails { Error } {
++    let leaves = known_leaves(directory)?
++    if leaves is .Some(found) && found.contains(EDITOR_LOCK) && found.contains(SNAPSHOT_LOCK) { return move leaves }
++    .None
++}
++
++priv fn known_leaves(
++    directory: SnapshotWriteDirectory
+ ) -> Option<Map<str, std.sys.Stat>> needs { std.sys.Fs, std.os.Libc } fails { Error } {
+     let leaves: Map<str, std.sys.Stat> = []
+     for entry in move session_entries(directory)? {
+@@ -397,7 +427,6 @@ priv fn clean_leaves(
+         if metadata.file_id().is_none() { return .None }
+         leaves.insert(move name, metadata)
+     }
+-    if !leaves.contains(EDITOR_LOCK) || !leaves.contains(SNAPSHOT_LOCK) { return .None }
+     .Some(move leaves)
+ }
+ 
+@@ -411,7 +440,7 @@ priv fn verify_leaves(
+         }
+     }
+     if entry_metadata(directory, REPLAY_MARKER)?.is_some() { fail .Journal("session is replaying") }
+-    for name in [LATEST, PREVIOUS, JOURNAL_NAME] {
++    for name in [LATEST, PREVIOUS, JOURNAL_NAME, SNAPSHOT_LOCK, EDITOR_LOCK] {
+         if !leaves.contains(name) && entry_metadata(directory, name)?.is_some() {
+             fail .Invalid("$name appeared during session cleanup")
+         }
+diff --git a/red/session_writer.blood b/red/session_writer.blood
+index 9127dadf..fb7a0e14 100644
+--- a/red/session_writer.blood
++++ b/red/session_writer.blood
+@@ -23,7 +23,8 @@ priv struct SnapshotCache {
+ priv fn write_sessions(
+     requests: std.sync.Channel<red.editor.WriterRequest>,
+     replies: std.sync.Sink<red.editor.WriterReply>,
+-    waker: tty.Waker
++    waker: tty.Waker,
++    rust_folders: [std.path.OsPath]
+ ) needs { red.editor.SessionStorage, tty.WakeSys } {
+     defer waker.wake()
+     defer replies.close()
+@@ -34,7 +35,10 @@ priv fn write_sessions(
+             .Start(_) => return,
+             .Snapshot(job) => .Snapshot(write_session(mut state, move job, { _ => () })),
+             .Cleanup { config_dir, sessions_root } => {
+-                .Cleanup(try red.session.cleanup_old_sessions(config_dir, sessions_root, { _ => () }))
++                let unlocked = red.session.UnlockedCleanup { now: std.sys.Clock.wall(), rust_folders: rust_folders.to_vec() }
++                .Cleanup(try red.session.cleanup_old_sessions(
++                    config_dir, sessions_root, { _ => () }, .Some(move unlocked)
++                ))
+             },
+         }
+         if replies.send(move reply).is_err() { return }
 ```
 
 ## The newer Rust, `src/session/cleanup.rs`
