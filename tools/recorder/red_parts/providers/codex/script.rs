@@ -4,13 +4,15 @@ use std::{collections::HashMap, path::Path, time::Duration};
 use serde_json::{json, Value};
 use uuid::Uuid;
 
-use super::{super::super::Random, Policy, Session, NOW};
+use super::{super::super::{agents::images, Random}, Policy, Session, NOW};
 use crate::{
     agent_backend::{backend::*, ids::*, types::*},
     config::AgentCodexFeature,
 };
 
-const SESSIONS: usize = 260;
+const SESSIONS: usize = 320;
+/// From this one on, prompts bring pictures and Codex shows some. A prompt then has a list of them at its end.
+const PICTURES: usize = 260;
 
 pub async fn sessions(work: &Path) -> anyhow::Result<Vec<Value>> {
     let mut rows = vec![];
@@ -40,6 +42,7 @@ struct Script {
     named: u64,
     asked: i64,
     native: bool,
+    pictures: bool,
     /// Calls of tools that a thread may still answer to.
     approvals: Vec<(String, Value)>,
 }
@@ -56,7 +59,7 @@ async fn conversation(work: &Path, number: usize, mut random: Random) -> anyhow:
     session.sign_in().await?;
     let mut script = Script {
         random, session, steps: vec![], open: vec![], threads: vec![], running: HashMap::new(), sent: HashMap::new(),
-        turns: 0, named: 0, asked: 0, native, approvals: vec![],
+        turns: 0, named: 0, asked: 0, native, pictures: number >= PICTURES, approvals: vec![],
     };
     // Half of them start with a conversation that works, so that the rest has something to talk about.
     if number % 4 > 0 { script.open_conversation(number).await? }
@@ -229,11 +232,13 @@ impl Script {
         self.turns += 1;
         let context = self.chance(3).then(|| EditorContext { uri: "file:///w/a.rs".into(), text: "fn a() {}\n".into() });
         let recap = self.chance(5).then(|| "You: hi\nAgent: hello".to_string());
-        let told = json!([thread, self.turns, "Please é", context.as_ref().map(|context| json!([context.uri, context.text])), recap]);
-        let prompt = Prompt { text: "Please é".into(), context, recap, images: Vec::new() };
+        let mut told = json!(["command", "prompt", thread, self.turns, "Please é", context.as_ref().map(|context| json!([context.uri, context.text])), recap]);
+        let images = if self.pictures { images::some(&self.session.work, &mut self.random) } else { vec![] };
+        if self.pictures { told.as_array_mut().unwrap().push(json!(images)) }
+        let prompt = Prompt { text: "Please é".into(), context, recap, images };
         let result = self.session.backend.prompt(&SessionId::from_raw(thread.clone()), turn_id(self.turns), prompt);
         self.sent.insert(thread, self.turns);
-        self.note(json!(["command", "prompt", told[0], told[1], told[2], told[3], told[4]]), refusal(result)).await
+        self.note(told, refusal(result)).await
     }
 
     async fn command_inline(&mut self) -> anyhow::Result<()> {
@@ -409,6 +414,13 @@ impl Script {
 
     fn item_of_history(&mut self) -> Value {
         let id = self.name("item");
+        if self.pictures && self.chance(2) {
+            if self.chance(2) { return self.picture_item(&id) }
+            let mut content = vec![json!({"type": "text", "text": self.text()})];
+            content.extend(images::some(&self.session.work, &mut self.random).iter().map(|path| json!({"type": "localImage", "path": path})));
+            if self.chance(4) { content.push(json!({"type": "localImage"})) }
+            return json!({"type": "userMessage", "id": id, "content": content});
+        }
         match self.random.below(7) {
             0..=2 => {
                 let first = json!({"type": "text", "text": self.text()});
@@ -431,6 +443,25 @@ impl Script {
             }
             _ => json!({"type": "reasoning", "id": id}),
         }
+    }
+
+    /// A picture that Codex looked at or made.
+    fn picture_item(&mut self, id: &str) -> Value {
+        let (kind, field) = [("imageView", "path"), ("imageGeneration", "savedPath")][self.random.below(2)];
+        let mut item = json!({"type": kind, "id": id});
+        let name = self.pick(&["small.png", "a café shot.png", "missing.png"]);
+        match self.random.below(6) {
+            0 => {}
+            1 => item[field] = json!("pictures/small.png"),
+            _ => item[field] = json!(images::path(&self.session.work, name)),
+        }
+        match self.random.below(6) {
+            0 => item["status"] = json!("failed"),
+            1 => item["failure"] = json!({"message": "it broke"}),
+            2 => item["status"] = json!("completed"),
+            _ => {}
+        }
+        item
     }
 
     fn cursor(&mut self) -> Value { self.one_of(vec![json!(null), json!(null), json!("next"), json!("again"), json!("")]) }
@@ -540,6 +571,11 @@ impl Script {
             }
             params["changes"] = self.changes();
             return json!({"method": "item/fileChange/patchUpdated", "params": params});
+        }
+        if self.pictures && self.chance(2) {
+            let id = self.pick(&["p1", "p2", "p3", ""]);
+            params["item"] = self.picture_item(id);
+            return json!({"method": self.pick(&["item/started", "item/completed"]), "params": params});
         }
         params["item"] = match self.random.below(8) {
             0 => json!({"type": "reasoning", "id": "r1"}),
