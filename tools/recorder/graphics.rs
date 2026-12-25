@@ -40,6 +40,15 @@ pub(super) fn sent(editor: &Editor) -> Vec<String> {
     found
 }
 
+/// red decodes pictures in the background and draws again when one is ready, or when one that it had dropped is back.
+/// Returns whether there was something to wait for.
+pub(super) fn wait_for_pictures(editor: &Editor) -> bool {
+    let store = &mut editor.images.borrow_mut().store;
+    let before = store.epoch();
+    store.finish_loading();
+    store.epoch() != before
+}
+
 fn deletes(sequence: &str) -> bool {
     sequence.starts_with("kitty a=d")
 }
@@ -70,7 +79,7 @@ fn described(payload: &str) -> Vec<String> {
             let image = decode_image_bytes(&decoded(data)).expect("the picture that red just packed");
             found.push(format!("iterm2 {settings} {}x{} {}", image.width, image.height, checksum(&image.rgba)));
             rest = &rest[at + 1..];
-        } else if rest.starts_with("\u{1b}Pq") {
+        } else if rest.starts_with("\u{1b}P") {
             let at = end("\u{1b}\\") + 2;
             found.push(format!("sixel {at} {}", checksum(&rest.as_bytes()[..at])));
             rest = &rest[at..];

@@ -408,6 +408,12 @@ impl Editor {
         if width == 0 || self.render(&mut screen).is_err() {
             return Vec::new();
         }
+        while graphics::wait_for_pictures(self) {
+            screen = RenderBuffer::new(width, height, &Style::default());
+            if self.render(&mut screen).is_err() {
+                return Vec::new();
+            }
+        }
         let Some(recording) = &mut self.recorder.recording else {
             return Vec::new();
         };
