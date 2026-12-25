@@ -1,0 +1,179 @@
+// What a session file has of the agents, and what the pane and plugins hear of it when red starts.
+namespace red.editor
+
+priv const SESSION_TRANSCRIPT: str = "You: recover me\nAgent: retained\n"
+
+priv fn session_talk(folder: str) -> red.agent.AgentConversationSnapshot {
+    let conversation = red.agent.AgentConversationSnapshot.new("thread-recoverable", folder)
+    conversation.append_user("turn-1", "recover me")
+    conversation.append_agent_delta("turn-1", "retained")
+    conversation
+}
+
+/// What the next snapshot would have.
+priv fn agent_in_session(mut editor: Editor) -> red.session.SessionSnapshot needs { std.sys.Random, std.r#test.Asserts } fails { Error } {
+    if editor.sessions.is_none() { seed_capture(mut editor)? }
+    let assert .Some(manager) = editor.sessions
+    snapshot_metadata(editor, manager, store_time(0))?
+}
+
+priv fn stored_transcript(editor: Editor) -> Option<str> {
+    let key = scoped_plugin_storage_key(editor, "agent", "transcript")
+    editor.prompt.preferences.store.plugin_storage("agent", key)?.as_str()
+}
+
+test "a session keeps the conversation and its transcript, and the next red goes on with both" {
+    provide { InputTestHost } {
+        let editor = capture_editor(input_services(), "text\n")?
+        let talk = session_talk("/w")
+        set_conversation(mut editor.agents, .Some(talk.clone()))
+        let key = scoped_plugin_storage_key(editor, "agent", "transcript")
+        let stored = try editor.prompt.preferences.store.set_plugin_storage("agent", key, .Str(SESSION_TRANSCRIPT.clone()))
+        assert stored.is_ok()
+        let snapshot = agent_in_session(mut editor)?
+        assert snapshot.agent_session_resumable
+        assert snapshot.agent_transcript == .Some(SESSION_TRANSCRIPT.clone())
+
+        let next = capture_editor(input_services(), "text\n")?
+        restore_session_agent(mut next, snapshot, store_time(0))
+        assert next.agents.conversation == .Some(talk)
+        assert stored_transcript(next) == .Some(SESSION_TRANSCRIPT.clone())
+        assert next.notifications.last_error.is_none()
+        let again = agent_in_session(mut next)?
+        assert again.agent_conversation == snapshot.agent_conversation
+        assert again.agent_transcript == snapshot.agent_transcript
+    }
+}
+
+test "a conversation with the other agent stays out, and so does its transcript" {
+    provide { InputTestHost } {
+        let editor = capture_editor(input_services(), "text\n")?
+        set_conversation(mut editor.agents, .Some(session_talk("/w")))
+        let snapshot = agent_in_session(mut editor)?
+        snapshot.agent_transcript = .Some(SESSION_TRANSCRIPT.clone())
+
+        let claude = capture_editor(input_services(), "text\n")?
+        claude.settings.config.agent.backend = .Claude
+        restore_session_agent(mut claude, snapshot, store_time(0))
+        assert claude.agents.conversation.is_none()
+        assert stored_transcript(claude).is_none()
+        // Claude's own archive doesn't go into the session, because nobody could tell whose it is.
+        let key = scoped_plugin_storage_key(claude, "agent", "transcript")
+        let stored = try claude.prompt.preferences.store.set_plugin_storage("agent", key, .Str("You: hi\n"))
+        assert stored.is_ok()
+        let next = agent_in_session(mut claude)?
+        assert !next.agent_session_resumable
+        assert next.agent_conversation.is_none()
+        assert next.agent_transcript.is_none()
+    }
+}
+
+test "a transcript without a conversation comes back as an archive, and red says so" {
+    provide { InputTestHost } {
+        let editor = capture_editor(input_services(), "text\n")?
+        let snapshot = agent_in_session(mut editor)?
+        snapshot.agent_transcript = .Some(SESSION_TRANSCRIPT.clone())
+        restore_session_agent(mut editor, snapshot, store_time(0))
+        assert stored_transcript(editor) == .Some(SESSION_TRANSCRIPT.clone())
+        assert editor.notifications.last_error
+            == .Some("Recovered agent transcript as archived context; start a new session to continue")
+    }
+}
+
+// tests/editing.rs, crash_recovery_keeps_transcript_in_memory_when_preferences_are_unsafe
+test "a restored transcript stays in memory when the preferences are unsafe" {
+    provide { RestoreHost } {
+        let folder = std.r#test.TempDir.with_prefix("red-unsafe")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let root = std.sys.Fs.resolve(folder.path())?
+        let path = "$root/recovered.txt"
+        std.sys.write_text("$root/outside.json", "outside secret")?
+        std.sys.Fs.symlink("$root/outside.json", "$root/preferences.json")?
+        std.sys.write_text(path, "disk base\n")?
+        let snapshot = restore_recording("untouched")?
+        snapshot.buffers.truncate(1)
+        snapshot.buffers[0].path = .Some(path.clone())
+        snapshot.buffers[0].contents = "recovered text\n"
+        snapshot.buffers[0].dirty = true
+        snapshot.agent_transcript = .Some(SESSION_TRANSCRIPT.clone())
+        snapshot.agent_conversation = .Some(agent_payload_json(session_talk(root)))
+        snapshot.agent_session_resumable = true
+
+        let services = restore_test_services()
+        let editor = restore_test_editor(services, snapshot)?
+        editor.prompt.preferences.store = history_store(std.path.OsPath.from_str("$root/preferences.json"))
+        std.sys.write_text(path, "external change\n")?
+        let differences = editor.restore_session_snapshot(services, snapshot)?
+        assert differences.len() == 1
+        assert stored_transcript(editor) == .Some(SESSION_TRANSCRIPT.clone())
+        assert editor.agents.conversation == .Some(session_talk(root))
+        assert std.sys.Fs.read_text("$root/outside.json")? == "outside secret"
+        let message = editor.notifications.last_error ?? ""
+        assert message.contains("changed on disk")
+        assert message.contains("could not be persisted")
+    }
+}
+
+test "only a change of the agents, of comments or of stored values freezes the agents' part again" {
+    provide { InputTestHost } {
+        let editor = capture_editor(input_services(), "text\n")?
+        seed_capture(mut editor)?
+        let serial = session_serial(editor)
+        update_session_revisions(mut editor)
+        assert session_serial(editor) == serial
+        set_conversation(mut editor.agents, .Some(session_talk("/w")))
+        update_session_revisions(mut editor)
+        assert session_serial(editor) == serial + 1
+        editor.documents.comments.epoch += 1
+        update_session_revisions(mut editor)
+        assert session_serial(editor) == serial + 2
+        update_session_revisions(mut editor)
+        assert session_serial(editor) == serial + 2
+    }
+}
+
+priv fn session_serial(editor: Editor) -> u64 needs { std.r#test.Asserts } {
+    let assert .Some(manager) = editor.sessions
+    manager.serial
+}
+
+// editor.rs:9694
+test "at the start, the pane hears what it can go on with" {
+    provide { InputTestHost } {
+        // What an earlier red saved waits until the user needs it.
+        let editor = capture_editor(input_services(), "text\n")?
+        set_conversation(mut editor.agents, .Some(session_talk("/w")))
+        let store = red.agent.ConversationStore.new(std.path.OsPath.from_str("/nowhere"))
+        editor.agents.continuity = .Some(Continuity { store: move store, adopted_age: .Some("2 hours ago") })
+        announce_saved_agent(mut editor)
+        assert editor.agents.pane.session == .Some("thread-recoverable")
+        assert editor.agents.pane.resume_cwd == .Some("/w")
+        assert take_adopted_age(mut editor.agents).is_none()
+
+        // What a session brought goes on right away.
+        let restored = capture_editor(input_services(), "text\n")?
+        set_conversation(mut restored.agents, .Some(session_talk("/w")))
+        announce_saved_agent(mut restored)
+        assert restored.agents.pane.resume_cwd.is_none()
+        assert restored.agents.pane.phase == .Restoring
+
+        // An archive only gets told to the next agent.
+        let archived = capture_editor(input_services(), "text\n")?
+        let key = scoped_plugin_storage_key(archived, "agent", "transcript")
+        let stored = try archived.prompt.preferences.store.set_plugin_storage("agent", key, .Str("You: hi\n"))
+        assert stored.is_ok()
+        announce_saved_agent(mut archived)
+        assert archived.agents.pane.session.is_none()
+        assert archived.agents.pane.recap_pending
+    }
+}
+
+test "the main loop wakes up in time to save a conversation" {
+    let store = red.agent.ConversationStore.new(std.path.OsPath.from_str("/nowhere"))
+    let continuity = Continuity { store: move store }
+    assert conversation_save_due(continuity, 0, false) == 0
+    continuity.saved = .Some(SavedMark { revision: .Some(4), at: 50 })
+    assert conversation_save_due(continuity, 4, false) == std.u64.MAX
+    assert conversation_save_due(continuity, 5, false) == 50 + IDLE_SAVE_INTERVAL
+    assert conversation_save_due(continuity, 5, true) == 50 + STREAMING_SAVE_INTERVAL
+}

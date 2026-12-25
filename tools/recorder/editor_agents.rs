@@ -18,6 +18,7 @@ use crate::recorder::{lines, Random};
 
 mod annotations;
 mod comments;
+mod continuity;
 mod talks;
 pub use talks::hear;
 
@@ -36,6 +37,7 @@ pub fn run(folder: &Path) -> anyhow::Result<()> {
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     std::fs::write(folder.join("agent_calls.jsonl"), lines(runtime.block_on(calls())?))?;
     std::fs::write(folder.join("agent_annotations.jsonl"), lines(runtime.block_on(annotations::walks())?))?;
+    std::fs::write(folder.join("agent_continuity.jsonl"), lines(continuity::walks()?))?;
     // The wire to the program needs a thread that may wait.
     let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build()?;
     std::fs::write(folder.join("agent_talks.jsonl"), lines(runtime.block_on(talks::talks())?))?;
