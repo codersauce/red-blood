@@ -771,6 +771,8 @@ Each phase adds what it finds.
 - An `excludesFile` whose path has a space in it counts, as in Git. Rust red overlooks it.
 - Searching for a raw byte, such as `(?-u:\xFF)`, finds nothing. Rust red shows an error.
 - The cursor treats a few characters differently (checked). Blood and Rust agree on what counts as one character, except for 57 unassigned characters, and in broken Hindi or similar text, where a vowel-killing sign has no letter before it.
+- A named pipe is refused while the editor runs. Rust red waits until another program opens it, and freezes until then.
+- "Overwrite" in the dialog of `:diffdisk` asks once more if the file changed again meanwhile. Rust red overwrites the version that nobody saw.
 - `:update` finds no releases, because the port has none yet, and so nothing checks for them once a day.
 - Quitting during `:update` also stops the update. It either hasn't touched the installed program by then or has already replaced it. In Rust red the update goes on after red has ended.
 
@@ -810,13 +812,17 @@ From phase 5:
 - While you type inside a comment or a string, code with a syntax error elsewhere on the screen can change its colors. Rust red keeps the old ones until something makes it parse again.
 - If a language's color query fails, the text is shown without colors, and a message says why. In Rust red, the error ends the editor's current action.
 - When red stops a language server, a plugin's program or a `:!` command, what that program left running goes too. Rust red only stops the program itself, except for `:!` (improvement 3).
-- `red plugin install` doesn't suggest optional language tools afterwards. That comes in phase 6, with the language tools.
-- Lua packages can't be installed until phase 7, because checking them needs the Lua runtime. Packages with Husk are refused.
+- `red language check-indent` doesn't accept a fixture that's written as a list without names. serde_json does, although nobody writes them like that.
+- `red language` names the general usage after a mistake in the arguments. Rust red leaves out the options that don't matter for it.
+- `red language` refuses arguments that aren't UTF-8, as every other command does. Rust red takes them as file names.
+- On a Mac, a language server hears the folder of a project as it was typed, such as `~/CODE/red`. Rust red takes upper and lower case from the disk.
+- Packages with Husk are refused.
 
 From phase 6:
 
 - The problems of the last session show a moment after the first frame, because a worker reads them. If you type before that, they wait for the server. When red quits, the worker writes them while the servers say goodbye. Each version throws away what the other one kept, because they store a server's settings in another form.
 - **Files that other programs change:** one worker watches the projects of all servers, where Rust red has a thread for each. A renamed file is reported as deleted under its old name and created under its new one, where Rust red calls both changed. A file that's deleted and written again within a moment can be called created instead of changed. The same goes for a file on Linux that another program replaces by renaming a new one into its place, unless it's in the folder of an open file or red has reported it as created before. On Linux, starting the watch walks through all folders of a project. red waits for that if you quit in just that time, and Rust red doesn't.
+- **`:explore`:** one worker reads projects and another one long files, where Rust red starts a thread for each. red doesn't wait for a project when it quits, only for the parse of a long file. A click on a file whose language server is gone shows a warning, where Rust red passes the error on. A long file without a grammar shows its note at once, not after a parse in the background. The trail and the index look the same.
 - A rename or a code action is refused if one of its files was closed, or closed and opened again, since red asked. Rust red puts the edit into whatever text is there now (BUGS.md).
 - When a server's edit renames one file and changes another, the server hears of the change first and of the new name a moment later, because red looks for the new file's servers in the background. For each file, the order is right.
 - `Ctrl-O` and `Ctrl-I` keep working after "Go to definition" in a file without a language server, or after the server answered with an error. In Rust red, they do nothing from then on (`BUGS.md`). The recorder patches Rust red for that (`red-jumps.patch`).
@@ -828,6 +834,12 @@ From phase 6:
 - When a detached session ends, its language servers are told. Rust red just kills them.
 - The log names the server in each line about language servers, and says how each one ended. `:di` writes the problems as JSON, sorted by file, where Rust red prints its own data types in any order.
 - `ClearDiagnostics`, `BufferText`, `ShowProgress` and `DoPing` answer "not ported yet". Nothing in Rust red uses the first three. `DoPing` asks the servers for all symbols of the project, only to see whether they answer.
+
+From phase 7:
+
+- **Packages:** if another red replaces a package while you decide about it, the port asks again or refuses. Rust red removes or approves whatever is there by then (`BUGS.md`).
+- With `wrap = false`, plugins hear when the window scrolls sideways. Rust red doesn't tell them (`BUGS.md`).
+- When a plugin asks about a file without a language server, the answer can come a moment later, because red looks for servers in the background.
 
 ## Which Blood files each big Rust file becomes
 
@@ -1097,7 +1109,7 @@ The files are inside `red/editor/`. This table goes by function and type, becaus
 | `editor/agent_lsp.rs` | 1,369 | `red/editor/agent/lsp/` | `types` 1, `start` and `queries` 227, `messages` 616, `plan`\* 925, `rename`\* 1236 | 10 | 2, 16 |
 | `editor/agent_pane.rs` | 896 | `red/editor/agent/pane/` | `types` 1, `lifecycle` 194, `restore` 564 | 10 | 27 |
 | `editor/display_layout.rs` | 1,425 | `red/editor/display_layout/` | `inline_comments` 1 (phase 10), `options` 99, `images` 171 and 930, `concealment` 221, `segment` 372, `layout` 678, `lines` 984, `wrap` 1160 | 3 | 8 |
-| `editor/explore_ui.rs` | 1,478 | `red/editor/explore_ui/` | `commands` 1, `paint` 159 and 670, `sync` 216, `index` 399, `palette` 835, `sidebar` 969, `breadcrumb` 1249, `rows` 1342 | 5 | 15 |
+| `editor/explore_ui.rs` | 1,478 | `red/editor/explore_ui/` | `commands` 64, `view` 159 and 637, `sync` 216, `worker`, `index` 399, `paint` 670, 969 and 1249, `palette` 835, `rows` 1077 | 5 | 15 |
 | `editor/file_watch.rs` | 553 | `red/editor/file_watch/` | `watcher`\* 1, `conflicts`\* 316 | 3 | 2 |
 | `editor/inline_actions.rs` | 755 | `red/editor/inline/actions/` | `dispatch`, `submit` and `review` 1 | 10 | 26 |
 | `editor/inline_agent_outcomes.rs` | 615 | `red/editor/inline/agent_outcomes/` | `outcomes` 1, `views` 362 | 10 | 28 |

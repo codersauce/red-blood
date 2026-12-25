@@ -1,0 +1,215 @@
+// Answers of language servers in the form that plugins get. From src/editor.rs:25635 to 25861 and 29786.
+namespace red.editor
+
+priv struct PluginSymbol {
+    priv id: str
+    priv parent: Option<str>
+    priv name: str
+    priv detail: Option<str>
+    priv kind: i32
+    priv file: str
+    priv range: red.lsp.Range
+    priv selection: red.lsp.Range
+    priv depth: u64
+}
+
+/// Where a symbol is in the tree.
+priv struct SymbolPlace {
+    priv id: str
+    priv parent: Option<str>
+    priv depth: u64
+}
+
+priv fn plugin_server_answer(
+    mut editor: Editor,
+    question: PluginQuestion,
+    request: Option<view red.lsp.Request>,
+    answer: std.json.Value
+) -> Vec<(str, std.json.Value)> needs { std.sys.Env, std.sys.Fs } fails { Error } {
+    match question {
+        .Symbols { document, .. } => plugin_document_symbols(mut editor, document, answer)?,
+        .WorkspaceSymbols(_) => {
+            let symbols = workspace_symbols(answer)?
+            [
+                ("ok", .Bool(true)), ("total", plugin_number(symbols.len())), ("symbols", plugin_symbol_list(symbols))
+            ]
+        },
+        .References(_) => plugin_references(request, answer)?,
+        .Hints(_) => {
+            let file = if request is .Some(asked) && asked_uri(asked) is .Some(uri) { shown_server_file(uri) }
+                else { current_buffer(editor.documents).file.clone() ?? "" }
+            [("ok", .Bool(true)), ("file", .Str(move file)), ("hints", plugin_hints(answer)?)]
+        },
+    }
+}
+
+priv fn plugin_document_symbols(
+    mut editor: Editor,
+    asked: PendingLspEdit,
+    answer: std.json.Value
+) -> Vec<(str, std.json.Value)> needs { std.sys.Env, std.sys.Fs } fails { Error } {
+    let index = server_document_index(editor.documents, mut editor.servers, asked.buffer_id, asked.uri)
+    let .Some(at) = index else { fail Error { message: "document symbol response is no longer current" } }
+    if editor.documents.buffers[at].revision() != asked.revision {
+        fail Error { message: "document symbol response is no longer current" }
+    }
+    let file = shown_server_file(asked.uri)
+    let symbols: Vec<PluginSymbol> = []
+    if !answer.is_null() {
+        if !answer.is_array() { fail Error { message: "document symbol response was not an array" } }
+        for i in 0..answer.len() {
+            let .Some(value) = answer.at_view(i) else { break }
+            add_document_symbol(mut symbols, value, file, .None, 0, i)?
+        }
+    }
+    [
+        ("ok", .Bool(true)), ("file", .Str(move file)), ("buffer_index", plugin_number(at)),
+        ("document_id", plugin_number(asked.buffer_id.as_u64())), ("revision", plugin_number(asked.revision)),
+        ("total", plugin_number(symbols.len())), ("symbols", plugin_symbol_list(symbols))
+    ]
+}
+
+/// A symbol comes before its children. Servers may also send a flat list, where each symbol says which file it's in.
+priv fn add_document_symbol(
+    mut symbols: Vec<PluginSymbol>,
+    value: std.json.Value,
+    file: str,
+    parent: Option<str>,
+    depth: u64,
+    index: u64
+) needs { std.sys.Fs } fails { Error } {
+    let name = symbol_text(value, "name")?
+    let id = "${parent ?? "root"}:$index:$name"
+    let place = SymbolPlace { id: id.clone(), parent: parent.clone(), depth }
+    if value.get_view("location").is_some() {
+        symbols.push(symbol_with_location(value, place)?)
+        return
+    }
+    let range = symbol_range(value, "range", "range")?
+    let selection = (try symbol_range(value, "selectionRange", "selectionRange")).ok() ?? range
+    let detail: Option<str> = if value.get_view("detail") is .Some(text) { text.as_str() } else { .None }
+    symbols.push(PluginSymbol {
+        id: id.clone(), parent: parent.clone(), name, detail, kind: symbol_kind(value)?, file: file.clone(), range,
+        selection, depth
+    })
+    let .Some(children) = value.get_view("children") else { return }
+    if !children.is_array() { return }
+    for i in 0..children.len() {
+        let .Some(child) = children.at_view(i) else { break }
+        add_document_symbol(mut symbols, child, file, .Some(id.clone()), depth + 1, i)?
+    }
+}
+
+priv fn workspace_symbols(answer: std.json.Value) -> Vec<PluginSymbol> needs { std.sys.Fs } fails { Error } {
+    let symbols: Vec<PluginSymbol> = []
+    if answer.is_null() { return symbols }
+    if !answer.is_array() { fail Error { message: "workspace symbol response was not an array" } }
+    for i in 0..answer.len() {
+        let .Some(value) = answer.at_view(i) else { break }
+        let id = "root:$i:${symbol_text(value, "name")?}"
+        symbols.push(symbol_with_location(value, SymbolPlace { id, parent: .None, depth: 0 })?)
+    }
+    move symbols
+}
+
+priv fn symbol_with_location(
+    value: std.json.Value,
+    place: SymbolPlace
+) -> PluginSymbol needs { std.sys.Fs } fails { Error } {
+    let location = value.get_view("location")
+    let .Some(found) = location else { fail Error { message: "symbol information did not include a location" } }
+    if !found.is_object() { fail Error { message: "symbol information did not include a location" } }
+    let uri = symbol_text(found, "uri")?
+    let range = symbol_range(found, "range", "location.range")?
+    let kind = symbol_kind(value)?
+    let container: Option<str> = if value.get_view("containerName") is .Some(text) { text.as_str() } else { .None }
+    PluginSymbol {
+        id: place.id.clone(), parent: place.parent.clone(), name: symbol_text(value, "name")?, detail: container, kind,
+        file: shown_server_file(uri), range, selection: range, depth: place.depth
+    }
+}
+
+priv fn symbol_text(value: std.json.Value, key: str) -> str fails { Error } {
+    if value.get_view(key) is .Some(field) && field.as_str() is .Some(text) { return text }
+    fail Error { message: "missing string field `$key`" }
+}
+
+priv fn symbol_kind(value: std.json.Value) -> i32 fails { Error } {
+    let number: Option<i64> = if value.get_view("kind") is .Some(field) { field.as_i64() } else { .None }
+    let .Some(kind) = number else { fail Error { message: "missing numeric field `kind`" } }
+    if kind < 1 || kind > 26 { fail Error { message: "invalid symbol kind `$kind`" } }
+    kind.to_i32()
+}
+
+priv fn symbol_range(value: std.json.Value, key: str, label: str) -> red.lsp.Range fails { Error } {
+    let .Some(field) = value.get_view(key) else { fail Error { message: "missing range field `$label`" } }
+    red.plugin.read_server_range(field) catch { error => fail Error { message: error.message } }
+}
+
+priv fn plugin_symbol_list(symbols: [PluginSymbol]) -> std.json.Value {
+    let rows: Vec<std.json.Value> = []
+    for symbol in symbols {
+        rows.push(plugin_object([
+            ("id", .Str(symbol.id.clone())), ("parent_id", plugin_path_payload(symbol.parent)),
+            ("name", .Str(symbol.name.clone())), ("detail", plugin_path_payload(symbol.detail)),
+            ("kind", std.json.Value.from_i64(symbol.kind.to_i64())),
+            ("kind_name", .Str(red.lsp.SymbolKind.label(symbol.kind))), ("file", .Str(symbol.file.clone())),
+            ("range", plugin_range(symbol.range)), ("selection_range", plugin_range(symbol.selection)),
+            ("depth", plugin_number(symbol.depth))
+        ]))
+    }
+    plugin_list(move rows)
+}
+
+priv fn plugin_references(
+    request: Option<view red.lsp.Request>,
+    answer: std.json.Value
+) -> Vec<(str, std.json.Value)> needs { std.sys.Fs } fails { Error } {
+    let .Some(asked) = request else { fail Error { message: "references response did not include its request" } }
+    let .Some(uri) = asked_uri(asked) else {
+        fail Error { message: "references request did not include a text document" }
+    }
+    let .Ok(position) = try asked.params.get("position") else {
+        fail Error { message: "references request did not include a position" }
+    }
+    let rows: Vec<std.json.Value> = []
+    if !answer.is_null() {
+        let places = red.plugin.read_server_locations(answer) catch { error => fail Error { message: error.message } }
+        for place in places {
+            rows.push(plugin_object([
+                ("file", .Str(shown_server_file(place.uri))), ("range", plugin_range(place.range))
+            ]))
+        }
+    }
+    [
+        ("ok", .Bool(true)), ("file", .Str(shown_server_file(uri))), ("position", move position),
+        ("total", plugin_number(rows.len())), ("references", plugin_list(move rows))
+    ]
+}
+
+priv fn plugin_hints(answer: std.json.Value) -> std.json.Value fails { Error } {
+    if answer.is_null() { return plugin_list([]) }
+    let hints = red.plugin.read_inlay_hints(answer) catch { error => fail Error { message: error.message } }
+    let json = std.json.Value.parse(std.json.encode(hints)) catch {
+        std.json.Bad { .. } => fail Error { message: "invalid inlay hints" }
+    }
+    plugin_json(json)
+}
+
+priv fn plugin_range(range: red.lsp.Range) -> std.json.Value {
+    plugin_object([("start", plugin_position(range.start)), ("end", plugin_position(range.end))])
+}
+
+priv fn plugin_position(at: red.lsp.Position) -> std.json.Value {
+    plugin_object([("line", plugin_number(at.line)), ("character", plugin_number(at.character))])
+}
+
+priv fn asked_uri(request: red.lsp.Request) -> Option<str> {
+    request.params.get_view("textDocument")?.get_view("uri")?.as_str()
+}
+
+/// Files of this workspace go without its folder. What isn't a file keeps its whole address.
+priv fn shown_server_file(uri: str) -> str needs { std.sys.Fs } {
+    let .Ok(file) = try red.lsp.file_path(uri) else { return uri.clone() }
+    statusline_strip_prefix(file, red.system.utils.get_workspace_path()) ?? file
+}
