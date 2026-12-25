@@ -252,6 +252,13 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 
 - **The other seven of the 12 problems** are in the same table.
 
+### red 0.17.0: a line number of another file shows below an agent's edit
+
+- **Where:** `paint_agent_preview` in `src/editor/rendering.rs:2288`. If the window has no bar at the top, red makes room for the title and lowers the height by one. Then it clears the area from the old first row with the new height, so it misses the last row.
+- **What happens:** with Follow on, an agent changes a file that's shorter than the window. The last row of the preview still has the line number of the file underneath.
+- **Status:** seen in the recordings of Rust red (`red/editor/fixtures/agent_preview.jsonl`, walk 4).
+- **The port** does the same.
+
 ### red 0.17.0: on a Mac, an agent that checks a plugin gets cut-off paths of a folder that's already gone
 
 - **Where:** `plugin_check` in `src/editor/agent_plugins.rs` checks a copy of the plugin in a temporary folder, and then replaces the copy's path in the answer with the plugin's own.
