@@ -205,6 +205,12 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **Status:** confirmed with the release build. `:tutorial next` skips the step. Learn Red (`:learn`) isn't affected, because its lessons don't use vimlet's keys.
 - **The port** notices the undo and goes on.
 
+### red 0.17.0: `--self-check` passes with an unreadable theme
+
+- **Where:** `bundled_theme_files` in `src/assets.rs:327` leaves out a built-in theme that isn't valid UTF-8, and `src/self_check.rs` only looks at the files it gets.
+- **What happens:** a release with such a file would pass its own check, and the theme would be missing. No theme is damaged today. Read in the code by Ada, not tried.
+- **The port** does the same.
+
 ### red 0.17.0: a lesson of Learn Red swallows what other parts of red still had to do
 
 Read in the code by Ada, not tried in red.
@@ -388,7 +394,7 @@ None of them loses work, and the port does the same unless noted.
 | `src/plugin/package.rs:424` | A plugin's `companion.command` may be a link to a program outside the package. The check follows the link and doesn't look where it leads. Whoever installs a package trusts its program anyway, so little is lost. |
 | `src/grammar.rs:144` | A native grammar is a link to an approved file. Someone points the link to another file, which was never approved. With `trusted = true` in the settings, that counts as a first consent and the new file gets loaded, although red asks again when the content of the same file changes. |
 | `src/grammar.rs:227` | Approvals are kept by path, and bytes that aren't UTF-8 are replaced first. Two grammars whose names differ only in such bytes share one approval, but the content still has to match. |
-| `src/formatter.rs:35,161` | A file given as a bare name, such as `a`, has an empty folder, and the formatter can't start there. I didn't check whether the editor ever passes one. |
+| `src/formatter.rs:35,161` | A file given as a bare name, such as `a`, has an empty folder, and the formatter can't start there. That happens with every `:w NAME` or `:saveas NAME` in the current folder: the file gets saved, but unformatted, with "failed to launch formatter". The next plain `:w` formats it. The port does the same. |
 | `src/markdown_fence.rs:33` | The last line of a Markdown file loses a carriage return at its end when red looks for code blocks, even without a line feed after it. The port keeps it. |
 | `src/textobjects.rs:712` | In a query of your own, a capture on the line after its pattern, such as `(block)` and then `@function.outer`, gets lost. Text objects then find nothing. |
 | `src/explore/index.rs:448` | Code exploring overlooks a changed file whose name starts or ends with a space, because it trims the names that `git diff` prints. |

@@ -14,6 +14,8 @@ pub struct ChildHost {
     priv service: red.system.children.Service
     priv requests: std.sync.Channel<ShellRequest>
     priv replies: std.sync.Channel<ShellEvent>
+    priv unformatted: std.sync.Channel<FormatWork>
+    priv formatted: std.sync.Channel<Result<Option<red.syntax.formatter.FormattedDocument>, red.syntax.highlighter.Error>>
 }
 
 /// The host queues replace the Rust sender and receiver. Ordered shell
@@ -32,7 +34,9 @@ pub fn ChildHost.open() -> ChildHost needs { red.system.children.Setup } fails {
     ChildHost {
         service: move service,
         requests: std.sync.Channel.new(red.system.children.MAX_CHILDREN),
-        replies: std.sync.Channel.new(SHELL_EVENT_CAPACITY)
+        replies: std.sync.Channel.new(SHELL_EVENT_CAPACITY),
+        unformatted: std.sync.Channel.new(1),
+        formatted: std.sync.Channel.new(1)
     }
 }
 
@@ -67,6 +71,7 @@ pub fn ChildHost.serve(
 pub fn ChildHost.shutdown(host: ChildHost) {
     host.service.shutdown()
     host.end_jobs()
+    close_format_channels(host)
 }
 
 /// The first half of a shutdown. Programs that aren't jobs run on.
@@ -76,9 +81,11 @@ pub fn ChildHost.end_jobs(host: ChildHost) {
 
 /// Improvement 3. Consume the queues even if closing the poller fails.
 pub fn ChildHost.close(move host: ChildHost) needs { std.sys.Poll } fails { red.system.children.Error } {
-    let ChildHost { service, requests, replies } = move host
+    let ChildHost { service, requests, replies, unformatted, formatted } = move host
     std.sync.Channel.release(move requests)
     std.sync.Channel.release(move replies)
+    std.sync.Channel.release(move unformatted)
+    std.sync.Channel.release(move formatted)
     red.system.children.Service.close(move service)?
 }
 
@@ -107,9 +114,12 @@ pub fn Editor.run_with_children(
     let result = scope {
         let driver = fork { try host.serve(waker) }
         let shell = fork { run_shell_workers(host, waker) }
+        let formatting = fork {
+            // A worker can't read the live environment, only the copy from the start.
+            provide { std.sys.Env.Snapshot } { host.run_formatters() }
+        }
         let reading = fork { servers.read_answers(waker) }
         let finding = fork {
-            // A worker can't read the live environment, only the copy from the start.
             provide { std.sys.Env.Snapshot } { servers.find_servers(host.service, waker) }
         }
         let watching = fork { servers.watch_projects(waker) }
@@ -128,6 +138,7 @@ pub fn Editor.run_with_children(
         std.tasks.Task.join_ok(move finding)
         std.tasks.Task.join_ok(move reading)
         std.tasks.Task.join_ok(move plugins)
+        std.tasks.Task.join_ok(move formatting)
         std.tasks.Task.join_ok(move shell)
         let ended = std.tasks.Task.join_ok(move driver)
         report_child_cleanup(ended)
@@ -168,13 +179,16 @@ priv fn service_children(mut editor: Editor, services: Services) needs { ActionS
         service_link_openers(mut editor.link_openers, mut editor.notifications, host, now) {
         changed = true
     }
+    if service_red_update(mut editor, services) { changed = true }
+    if service_rust_analyzer_install(mut editor, host, services) { changed = true }
     if changed { note_change(mut editor.changes, .Everything) }
 }
 
 /// Improvement 7. Include an immediate deadline after a budgeted drain.
 priv fn child_events_pending(editor: Editor) -> bool {
     editor.shell_commands.more_events ||
-        (editor.git.pending_changes is .Some(pending) && pending.more_events)
+        (editor.git.pending_changes is .Some(pending) && pending.more_events) ||
+        (editor.updates.pending is .Some(update) && update.more_events)
 }
 
 priv fn serve_notifying(
