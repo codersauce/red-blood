@@ -17,10 +17,10 @@ On branch `phase-7-packages` in `~/code/red-port.plugins`. The first session own
 - **`:plugin-status` works now.** Its screen was there, but the command still said that it isn't ported, and long paths in it wrapped in other places. Eight new sessions, 1,176 steps.
 - **A gap from before is closed:** after `o` or `O`, plugins only heard of the text. Now they also hear of the mode and the cursor, as in Rust red.
 
-**Next, on `phase-7-rest`:**
+**The PR after it, `phase-7-rest`:**
 
-- **B28 of the audit: plugins get their data back after a crash,** and packages take over fields of old sessions. Finished and reviewed by Ada: three of the six findings are repaired, Port catch-up takes one, and two are the same in Rust red (`BUGS.md`).
-- **The check for improvement 22 is done:** four scenes, each from a plugin in Lua and from a program, lead to the same screens in Rust red and in the port.
+- **B28 of the audit: `red --resume` gives plugins back what they stored,** if `preferences.json` lost it, and packages take over fields of old sessions. Ada reviewed it. Three of the six findings are repaired, Port catch-up takes one, and two are the same in Rust red (`BUGS.md`).
+- **The check for improvement 22 is done:** four scenes, each from a plugin in Lua and from a program, lead to the same screens in Rust red and in the port. That's 8 new recorded sessions with 268 steps.
 - Port catch-up has B27, B1, B24, B32 and the plugin half of B23, and takes `Later.Plugins` away.
 
 ## Files I'm changing
