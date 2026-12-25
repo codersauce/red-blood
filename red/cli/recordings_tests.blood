@@ -1,0 +1,200 @@
+// Commands such as red plugin, as Rust red answers them. tools/recorder/red_command.py writes the recordings.
+namespace red.cli.recordings
+
+/// Everything but the streams and the environment, which each command gets anew.
+pub bundle Programs = {
+    red.plugin.Installation, red.plugin.ModuleFiles, red.plugin.AuthorExecutable, red.plugin.RunFixture,
+    red.syntax.highlighter.Queries, red.filetype.Callback, std.sys.Random, lua.Vm
+}
+
+pub bundle RealFiles = {
+    red.plugin.PackageFiles, red.plugin.ModuleFiles.Live, red.plugin.AuthorExecutable.Running,
+    red.plugin.RunFixture.Unavailable, red.system.executable.Native,
+    red.syntax.highlighter.Queries, red.plugin.Callback.Lua, std.sys.Random.Live, lua.Vm
+}
+
+@derive(std.Json)
+priv struct Recording {
+    priv name: str
+    priv mode: str
+    priv files: std.Map<str, str>
+    priv steps: Vec<Step>
+}
+
+/// Without a terminal, output and errors are apart. On a terminal, they share one stream.
+@derive(std.Json)
+priv struct Step {
+    priv args: Vec<str>
+    /// The command, if it isn't the one that the file is about.
+    priv verb: Option<str> = .None
+    /// What a pipe holds.
+    priv input: Option<str> = .None
+    /// What the user types.
+    priv answer: Option<str>
+    priv write: std.Map<str, str>
+    priv status: u8
+    priv stdout: Option<str> = .None
+    priv stderr: Option<str> = .None
+    priv terminal: Option<str> = .None
+}
+
+/// A terminal that keeps all output in one text and echoes what the user types.
+/// typed holds the answer backwards.
+priv layer Stdio.OneScreen(screen: Mutex<str>, typed: Mutex<Vec<u8>>): std.sys.Stdio {
+    fn write_out(bytes: [u8]) { screen.with { text => text.push(std.text.from_utf8_lossy(bytes)) } }
+    fn write_err_bytes(bytes: [u8]) { screen.with { text => text.push(std.text.from_utf8_lossy(bytes)) } }
+    fn eprintln(line: str) { screen.with { text => text.push("$line\n") } }
+    fn is_tty(_fd: i32) -> bool { true }
+    fn read_in(mut _into: std.bytes.Bytes) -> u64 { 0 }
+
+    fn read_in_max(mut into: std.bytes.Bytes, _max_bytes: u64) -> u64 {
+        let next = typed.with { left => (try left.pop()).ok() }
+        let .Some(byte) = next else { return 0 }
+        into.push_byte(byte)
+        screen.with { text => text.push(std.text.from_utf8_lossy([byte])) }
+        1
+    }
+}
+
+/// Returns the exit status. Rust's parser writes its own help for a wrong command line.
+priv fn answer(words: [str]) -> u8 needs { Programs, red.cli.language.ToolChanges, std.sys.Stdio, std.sys.Env } {
+    let result = match (try red.cli.Args.parse(words)) {
+        .Ok(.Run(red.cli.Args { command: .Some(.Plugin(command)), .. })) =>
+            try red.cli.plugins.run(command, red.plugin.PluginPackageManager.new(red.assets.config_dir())),
+        .Ok(.Run(red.cli.Args { command: .Some(.Language(command)), .. })) => try red.cli.language.run(command, []),
+        _ => return 2,
+    }
+    let .Err(error) = result else { return 0 }
+    let label = red.cli.style.paint(red.cli.style.BOLD_RED, "Error:", red.cli.style.color_enabled(2))
+    std.sys.Stdio.eprintln("$label ${error.message}")
+    1
+}
+
+priv fn answer_with_home(words: [str]) -> u8 needs { Programs, std.sys.Stdio, std.sys.Env, std.os.Libc } {
+    provide { AtOnce } { answer(words) }
+}
+
+/// Nothing from this Mac: neither its programs nor its settings.
+priv fn set_home(home: str) needs { std.sys.Env.TestControl } {
+    std.sys.Env.Test.set("HOME", home)
+    std.sys.Env.Test.set("XDG_CONFIG_HOME", "$home/config")
+    std.sys.Env.Test.set("PATH", "$home/bin")
+}
+
+/// Changes a tool at once. Only red itself listens for Ctrl-C.
+priv layer AtOnce: red.cli.language.ToolChanges needs { red.language.Install } {
+    fn apply(tool: red.language.Tool, action: red.language.Change) fails { red.language.ToolError } {
+        red.language.change(tool, action)?
+    }
+}
+
+priv fn write_files(
+    home: str,
+    files: std.Map<str, str>
+) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    for (recorded, text) in files.entries() {
+        let name = recorded.replace(RUST_CONFIG, "config/${red.assets.FOLDER}")
+        let path = std.path.OsPath.from_str("$home/$name")
+        if path.parent() is .Some(parent) { std.sys.Fs.make_dir_all(std.text.from_utf8_lossy(parent))? }
+        if text.starts_with("-> ") {
+            let target = in_folder(text[3..].clone(), home)
+            let created = try std.os.symlink(target, "$home/$name")
+            if created is .Err(error) { fail std.sys.io_of(error.code, name) }
+        } else {
+            std.sys.Fs.write_os(path, std.bytes.of_str(text))?
+            if text.starts_with("#!") { red.system.file_io.set_test_mode("$home/$name", 0o755)? }
+        }
+    }
+}
+
+priv fn in_folder(move text: str, home: str) -> str {
+    text.replace("{home}", home).replace(RUST_CONFIG, "config/${red.assets.FOLDER}")
+}
+
+/// Until the release, the port has a folder of its own (red/assets/own_folder.blood).
+priv const RUST_CONFIG: str = "config/red"
+
+/// Rust red ran in the home folder. The tests stay where they are, so both folders count as home.
+priv fn without_home(text: str, home: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    text.replace(home, "{home}").replace(std.sys.Fs.resolve(".")?, "{home}")
+        .replace("config/${red.assets.FOLDER}", RUST_CONFIG)
+}
+
+priv fn replay(
+    recording: Recording,
+    verb: str,
+    home: str,
+    mut differences: Vec<str>
+) needs { Programs, std.os.Libc } fails { std.sys.IoError, std.Malformed } {
+    write_files(home, recording.files)?
+    for i in 0..recording.steps.len() {
+        let step: view Step = recording.steps[i]
+        write_files(home, step.write)?
+        let words: Vec<str> = [if step.verb is .Some(other) { other.clone() } else { verb.clone() }]
+        for word in step.args { words.push(in_folder(word.clone(), home)) }
+        let place = "${recording.name} (${recording.mode}), command ${i + 1}: ${std.text.join(step.args, " ")}"
+        if recording.mode == "piped" {
+            let (status, output, errors) = provide { std.sys.Stdio.Capture, std.sys.Env.Test } {
+                set_home(home)
+                if step.input is .Some(text) { std.sys.Stdio.Capture.feed_text(text) }
+                let status = answer_with_home(words)
+                (status, std.sys.Stdio.Capture.stdout_text()?, std.sys.Stdio.Capture.stderr_text()?)
+            }
+            compare(mut differences, place, "status", "$status", "${step.status}")
+            // Exit status 2 comes with help in the words of each parser.
+            if step.status == 2 { continue }
+            compare(mut differences, place, "stdout", without_home(output, home)?, step.stdout ?? "")
+            compare(mut differences, place, "stderr", without_home(errors, home)?, step.stderr ?? "")
+            continue
+        }
+        let screen = Mutex.new("")
+        let typed: Vec<u8> = []
+        if step.answer is .Some(text) {
+            typed = std.bytes.of_str("$text\n")
+            typed.reverse()
+        }
+        let keys = Mutex.new(move typed)
+        let status = on_terminal(recording.mode == "ci", screen, keys, words, home)
+        let _ = Mutex.into_inner(move keys)
+        compare(mut differences, place, "status", "$status", "${step.status}")
+        compare(mut differences, place, "terminal", without_home(Mutex.into_inner(move screen), home)?, step.terminal ?? "")
+    }
+}
+
+priv fn on_terminal(
+    ci: bool,
+    screen: Mutex<str>,
+    typed: Mutex<Vec<u8>>,
+    words: [str],
+    home: str
+) -> u8 needs { Programs } {
+    provide { Stdio.OneScreen(screen, typed), std.sys.Env.Test } {
+        set_home(home)
+        if ci { std.sys.Env.TestControl.set("CI", "1") }
+        answer_with_home(words)
+    }
+}
+
+priv fn compare(mut differences: Vec<str>, place: str, what: str, actual: str, expected: str) {
+    if actual != expected { differences.push("$place\n$what is\n$actual\nbut Rust red has\n$expected") }
+}
+
+/// Plays the cases with this name from red/fixtures/FILE.json and compares everything they print.
+pub fn check(file: str, name: str, count: u64) needs {
+    Programs, std.os.Libc, std.r#test.Asserts
+} fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let recordings = std.json.decode<Vec<Recording>>(std.sys.Fs.read_text("red/fixtures/$file.json")?)?
+    let differences: Vec<str> = []
+    let commands: u64 = 0
+    for recording in recordings {
+        if recording.name != name { continue }
+        commands += recording.steps.len()
+        let root = std.r#test.TempDir.new_in(std.sys.Fs.resolve("red/cli")?, "commands")?
+        defer std.r#test.TempDir.close_quiet(move root)
+        replay(recording, if file == "plugins" { "plugin" } else { "language" }, root.path(), mut differences)?
+    }
+    assert commands == count
+    if !differences.is_empty() {
+        std.r#test.fail_msg("${differences.len()} differences\n${std.text.join(differences, "\n")}")
+    }
+}

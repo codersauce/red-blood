@@ -1,0 +1,284 @@
+// Rust red's tests of the question about unsaved changes, from src/editor.rs:33318 to 33911.
+namespace red.editor
+
+/// Closures can't use services, so the tests only name what happens.
+@derive(Copy)
+priv enum DecisionScene {
+    EachChoice, EndedCall, StoppedTurn, Reopened, EndedInQueue, AsksAgain(red.config.AgentUnsavedChoice), TypingPause
+    ChangedOnDisk, SavedMeanwhile, Approval
+}
+
+priv fn play_decision(scene: DecisionScene) needs { SaveTestHost, std.r#test.Asserts } fails {
+    Error, red.agent.AgentError, red.text.buffer.Error, std.sys.IoError
+} {
+    let folder = std.r#test.TempDir.with_prefix("red-decision")?
+    defer std.r#test.TempDir.close_quiet(move folder)
+    let root = std.sys.Fs.resolve(folder.path())?
+    let script = Mutex.new(AgentScript {})
+    defer { let _ = Mutex.into_inner(move script) }
+    let files = red.providers.AgentFileQueue.new()
+    defer files.close()
+    play_with_agent(scene, script, files, root)?
+}
+
+priv fn play_with_agent(
+    scene: DecisionScene, script: Mutex<AgentScript>, files: red.providers.AgentFileQueue, root: str
+) needs { SaveTestHost, std.r#test.Asserts } fails {
+    Error, red.agent.AgentError, red.text.buffer.Error, std.sys.IoError
+} {
+    provide { ScriptedAgent(script), red.providers.AgentFiles.Queue(files) } {
+        let desk = AgentDesk.open(script, root)?
+        match scene {
+            .EachChoice => each_choice(mut desk, script)?,
+            .EndedCall => an_ended_call(mut desk, script),
+            .StoppedTurn => a_stopped_turn(mut desk, script)?,
+            .Reopened => a_reopened_file(mut desk, script)?,
+            .EndedInQueue => a_call_that_ends_in_the_queue(mut desk, script)?,
+            .AsksAgain(choice) => a_fresh_question(mut desk, script, choice)?,
+            .TypingPause => a_typing_pause(mut desk, script),
+            .ChangedOnDisk => a_change_on_disk(mut desk, script)?,
+            .SavedMeanwhile => a_save_meanwhile(mut desk, script)?,
+            .Approval => an_approval(mut desk, script),
+        }
+        desk.provider.shutdown()
+    }
+}
+
+test "agent edits to unsaved buffers ask once per save and honour each choice" {
+    provide { SaveTestHost } { play_decision(.EachChoice)? }
+}
+
+test "an expired agent write cannot be approved before the next tick" {
+    provide { SaveTestHost } { play_decision(.EndedCall)? }
+}
+
+test "a stopped turn cannot write even if its call is still waiting" {
+    provide { SaveTestHost } { play_decision(.StoppedTurn)? }
+}
+
+test "a held agent decision cannot target a reopened buffer" {
+    provide { SaveTestHost } { play_decision(.Reopened)? }
+}
+
+test "an expired queued tool leaves the saved file alone" {
+    provide { SaveTestHost } { play_decision(.EndedInQueue)? }
+}
+
+test "reopening a file requires a fresh agent edit decision" {
+    provide { SaveTestHost } {
+        play_decision(.AsksAgain(.SaveAll))?
+        play_decision(.AsksAgain(.KeepUnsaved))?
+    }
+}
+
+test "an unsaved edit question waits for a typing pause and ends with its tool call" {
+    provide { SaveTestHost } { play_decision(.TypingPause)? }
+}
+
+test "an unsaved edit answer reports the write that actually happened" {
+    provide { SaveTestHost } { play_decision(.ChangedOnDisk)? }
+}
+
+test "a decline holds even if the buffer was saved while asking" {
+    provide { SaveTestHost } { play_decision(.SavedMeanwhile)? }
+}
+
+test "a question of the agent's own tools holds up every other call" {
+    provide { SaveTestHost } { play_decision(.Approval)? }
+}
+
+priv const TEN_MINUTES: u64 = 600_000_000_000
+
+/// The agent has waited so long that its call is over.
+pub fn AgentDesk.waits(mut desk: AgentDesk) needs { AgentDeskNeeds } {
+    desk.services.now.monotonic += TEN_MINUTES
+    while desk.provider.advance(desk.services.now.monotonic) {}
+}
+
+priv fn each_choice(mut desk: AgentDesk, script: Mutex<AgentScript>) needs { AgentDeskNeeds } fails { std.sys.IoError } {
+    let first = desk.edits(script, 1, 3, "TWO")
+    desk.turn()
+    assert agent_heard(script, first).is_none()
+    assert desk.question() == "Unsaved changes in document.rs"
+    desk.decides(.KeepUnsaved)
+    let kept = agent_heard(script, first)
+    assert heard_flag(kept, "ok") == .Some(true) && heard_flag(kept, "saved") == .Some(false)
+    let assert .Some(answer) = kept
+    let assert .Some(.Str(message)) = answer.get_view("message")
+    assert message.contains("left unsaved at the user's request")
+    assert desk.text() == "human one\nTWO\n" && desk.on_disk() == "one\ntwo\n"
+
+    // The answer still counts.
+    let second = desk.edits(script, 1, 3, "Two")
+    desk.turn()
+    assert desk.question() == "" && heard_flag(agent_heard(script, second), "saved") == .Some(false)
+
+    // After a save, the next unsaved change asks again.
+    desk.saves()?
+    desk.types("more ")
+    let third = desk.edits(script, 1, 3, "2")
+    desk.turn()
+    assert desk.question() != ""
+    desk.decides(.SaveAll)
+    assert heard_flag(agent_heard(script, third), "saved") == .Some(true)
+    assert desk.on_disk() == "more human one\n2\n"
+
+    desk.types("x")
+    let fourth = desk.edits(script, 1, 1, "two")
+    desk.turn()
+    desk.decides(.Decline)
+    let declined = agent_heard(script, fourth)
+    assert heard_flag(declined, "applied") == .Some(false) && heard_flag(declined, "declined") == .Some(true)
+    assert desk.text() == "xmore human one\n2\n"
+}
+
+priv fn an_ended_call(mut desk: AgentDesk, script: Mutex<AgentScript>) needs { AgentDeskNeeds } {
+    let _ = desk.edits(script, 1, 3, "TWO")
+    desk.turn()
+    assert is_waiting_for_user(desk.editor.agents.decisions)
+    desk.waits()
+    desk.decides(.SaveAll)
+    assert desk.on_disk() == "one\ntwo\n" && desk.text() == "human one\ntwo\n"
+
+    // The late answer must not count for the next try.
+    let _ = desk.edits(script, 1, 3, "TWO")
+    desk.turn()
+    assert is_waiting_for_user(desk.editor.agents.decisions)
+}
+
+priv fn a_stopped_turn(
+    mut desk: AgentDesk, script: Mutex<AgentScript>
+) needs { AgentDeskNeeds } fails { red.agent.AgentError } {
+    let _ = desk.edits(script, 1, 3, "stale")
+    desk.turn()
+    assert is_waiting_for_user(desk.editor.agents.decisions)
+    desk.provider.run(.Stop { session: agent_test_session(), turn: agent_test_turn() }, 0)?
+    desk.decides(.SaveAll)
+    assert desk.text() == "human one\ntwo\n" && desk.on_disk() == "one\ntwo\n"
+    assert !is_waiting_for_user(desk.editor.agents.decisions)
+}
+
+/// Closes the document without saving, opens it again and types something.
+pub fn AgentDesk.reopens(mut desk: AgentDesk) needs { AgentDeskNeeds } fails { Error } {
+    let id = current_buffer(desk.editor.documents).id()
+    let _ = desk.editor.execute(.Files(.DeleteBuffer(true)), desk.services)?
+    let _ = desk.editor.execute(.Files(.OpenFile(desk.path.clone())), desk.services)?
+    assert current_buffer(desk.editor.documents).id() != id
+    desk.types("private ")
+}
+
+priv fn a_reopened_file(mut desk: AgentDesk, script: Mutex<AgentScript>) needs { AgentDeskNeeds } fails { Error } {
+    let id = desk.edits(script, 1, 3, "TWO")
+    desk.turn()
+    assert is_waiting_for_user(desk.editor.agents.decisions)
+    desk.reopens()?
+    desk.decides(.SaveAll)
+    assert desk.on_disk() == "one\ntwo\n" && desk.text() == "private one\ntwo\n"
+    assert heard_error(script, id).contains("closed or renamed")
+}
+
+priv fn a_call_that_ends_in_the_queue(
+    mut desk: AgentDesk, script: Mutex<AgentScript>
+) needs { AgentDeskNeeds } fails { std.sys.IoError } {
+    desk.saves()?
+    let _ = desk.edits(script, 1, 3, "TWO")
+    desk.waits()
+    desk.turn()
+    assert desk.on_disk() == "human one\ntwo\n" && desk.text() == "human one\ntwo\n"
+}
+
+priv fn a_fresh_question(
+    mut desk: AgentDesk, script: Mutex<AgentScript>, choice: red.config.AgentUnsavedChoice
+) needs { AgentDeskNeeds } fails { Error } {
+    let saved = if choice == .SaveAll { "human one\nTWO\n" } else { "one\ntwo\n" }
+    let id = desk.edits(script, 1, 3, "TWO")
+    desk.turn()
+    desk.decides(choice)
+    assert heard_flag(agent_heard(script, id), "applied") == .Some(true)
+    assert desk.on_disk() == saved
+    desk.reopens()?
+    let _ = desk.edits(script, 1, 3, "new")
+    desk.turn()
+    assert desk.on_disk() == saved && desk.text() == "private $saved"
+    assert is_waiting_for_user(desk.editor.agents.decisions)
+}
+
+priv fn a_typing_pause(mut desk: AgentDesk, script: Mutex<AgentScript>) needs { AgentDeskNeeds } {
+    desk.editor.agents.decisions.last_input = .Some(desk.services.now.monotonic)
+    let first = desk.edits(script, 1, 3, "TWO")
+    desk.turn()
+    assert desk.question() == "" && is_waiting_for_user(desk.editor.agents.decisions)
+    desk.services.now.monotonic += TYPING_PAUSE - 1
+    desk.turn()
+    assert desk.question() == ""
+    desk.services.now.monotonic += 1
+    desk.turn()
+    assert desk.question() != ""
+
+    abandon_edit(mut desk.editor, mut desk.provider, .Some("other"), "nobody's turn ended")
+    assert desk.question() != ""
+    abandon_edit(mut desk.editor, mut desk.provider, .Some("t"), "the turn was cancelled")
+    while desk.provider.advance(desk.services.now.monotonic) {}
+    assert desk.question() == ""
+    assert heard_error(script, first).contains("the turn was cancelled")
+    assert desk.text() == "human one\ntwo\n"
+
+    // A call that timed out lets go of its question.
+    let _ = desk.edits(script, 1, 3, "TWO")
+    desk.turn()
+    assert desk.question() != ""
+    desk.waits()
+    desk.turn()
+    assert desk.question() == "" && !is_waiting_for_user(desk.editor.agents.decisions)
+    assert desk.text() == "human one\ntwo\n"
+}
+
+priv fn a_change_on_disk(
+    mut desk: AgentDesk, script: Mutex<AgentScript>
+) needs { AgentDeskNeeds } fails { std.sys.IoError } {
+    let id = desk.edits(script, 1, 3, "TWO")
+    desk.turn()
+    assert desk.question() != ""
+    std.sys.write_text(desk.path, "external\n")?
+    desk.decides(.SaveAll)
+    assert heard_flag(agent_heard(script, id), "applied") == .Some(false)
+    let message = desk.editor.notifications.last_error.clone() ?? ""
+    std.r#test.assert_msg(message.starts_with("Agent edit not applied: "), message)
+    assert desk.on_disk() == "external\n" && desk.text() == "human one\ntwo\n"
+}
+
+priv fn a_save_meanwhile(
+    mut desk: AgentDesk, script: Mutex<AgentScript>
+) needs { AgentDeskNeeds } fails { std.sys.IoError } {
+    let id = desk.edits(script, 1, 3, "TWO")
+    desk.turn()
+    assert desk.question() != ""
+    desk.saves()?
+    desk.decides(.Decline)
+    assert heard_flag(agent_heard(script, id), "declined") == .Some(true)
+    assert desk.on_disk() == "human one\ntwo\n" && desk.text() == "human one\ntwo\n"
+}
+
+priv fn an_approval(mut desk: AgentDesk, script: Mutex<AgentScript>) needs { AgentDeskNeeds } {
+    let edit = desk.edits(script, 1, 3, "TWO")
+    let assert .Some((ticket, request)) = desk.provider.next_tool()
+    let asked = red.agent.EditorToolRequest {
+        session: request.session.clone(), turn: request.turn, call: .ApproveNative { message: "Run ls?" }
+    }
+    let id: [u8; 16] = [7; 16]
+    hold_approval(mut desk.editor.agents.decisions, id, ticket, asked)
+    let waiting = desk.edits(script, 1, 3, "2")
+    desk.turn()
+    assert desk.question() == APPROVAL_TITLE && agent_heard(script, waiting).is_none()
+
+    // An old dialog has another ID.
+    answer_approval(mut desk.editor.agents.decisions, mut desk.provider, [0; 16], true)
+    assert is_waiting_for_user(desk.editor.agents.decisions)
+    desk.editor.dialogs.current_dialog = .None
+    answer_approval(mut desk.editor.agents.decisions, mut desk.provider, id, true)
+    while desk.provider.advance(desk.services.now.monotonic) {}
+    assert heard_flag(agent_heard(script, edit), "approved") == .Some(true)
+    // Now it's the next call's turn.
+    desk.turn()
+    assert desk.question() == "Unsaved changes in document.rs"
+}
