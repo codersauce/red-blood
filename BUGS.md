@@ -1015,3 +1015,11 @@ Found in 0.0.19. Issues #917, #717 and #1610 are still open in 0.0.22, and #917 
 - **Shortest test:** the rules `*.key` and `!{public/a.key,b.key}`, and the file `private/b.key`.
 - **Status:** confirmed for Copilot's `excluded_patterns`, found by Ada. Git itself knows no braces. No issue filed.
 - **The port** matches the patterns for Copilot with code of its own (`red/lsp/copilot/exclusions.blood`), which agrees with Rust red on 34,000 random lists. The agents' check of `.gitignore` files in `red/system/workspace_access.blood` still uses `walk`.
+
+### Looking at a big struct copies it several times
+
+- **Where:** the compiler, in release builds too
+- **What happens:** `for item in items` copies each element about 5 times, and `let .Some(item) = slot` about 13 times inside a loop, although both only read it. That isn't wrong, only slow: the 4,680 bytes of a plugin record were copied so often that it took 12% of the time while typing. `let item: view Item = items[i]` copies nothing.
+- **Shortest test:** none yet. Small structs with the same kinds of fields aren't copied. It shows with `red.plugin.PluginRecord` before the commit "Plugins: read records in place": count the calls to `memmove` in `red.plugin.find_command`.
+- **Status:** confirmed in 0.0.22, by reading the machine code. No issue filed.
+- **The port** works around it where it matters (`PORTING.md`).
