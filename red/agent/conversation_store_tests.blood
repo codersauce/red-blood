@@ -1,0 +1,158 @@
+// From the tests in src/editor/agent_continuity.rs. The walks of red/editor/agent/continuity_tests.blood cover the rest.
+namespace red.agent
+
+priv bundle StoreTests = {
+    std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, red.system.file_io.RenameNative, red.system.file_io.RenameSys.Live, std.tasks.PoolTasks
+}
+
+/// A folder for the records and two for the user's work.
+priv struct StoreDesk {
+    priv directory: std.path.OsPath
+    priv one: str
+    priv two: str
+}
+
+priv fn store_desk(folder: str) -> StoreDesk needs { std.sys.Fs } fails { std.sys.IoError } {
+    let root = std.sys.Fs.resolve(folder)?
+    let one = std.path.join(root, "one")
+    let two = std.path.join(root, "two")
+    std.sys.Fs.make_dir_all(one)?
+    std.sys.Fs.make_dir_all(two)?
+    let directory = std.path.OsPath.from_str(root).join_str("agent/conversations")
+    StoreDesk { directory: move directory, one: move one, two: move two }
+}
+
+priv fn talk(thread: str, workspace: str) -> AgentConversationSnapshot {
+    let conversation = AgentConversationSnapshot.new(thread, workspace)
+    conversation.append_user("t1", "Remember HERON")
+    conversation
+}
+
+test "a later editor loads what the owner saved, but only for the same folder" {
+    provide { StoreTests } {
+        let folder = std.r#test.TempDir.with_prefix("red-store")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let desk = store_desk(folder.path())?
+        let first = ConversationStore.new(desk.directory)
+        assert first.claim(desk.one)? == .Owned
+        let saved = talk("thread-1", desk.one)
+        assert first.save(desk.one, saved, 7)?
+        first.release_all()
+
+        let second = ConversationStore.new(desk.directory)
+        let assert .Some(loaded) = second.load(desk.one)
+        assert loaded.conversation == saved
+        assert loaded.saved_at_ms == 7
+        assert second.load(desk.two).is_none()
+    }
+}
+
+test "nobody else saves or removes a conversation while its owner runs, or takes over later" {
+    provide { StoreTests } {
+        let folder = std.r#test.TempDir.with_prefix("red-store")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let desk = store_desk(folder.path())?
+        let owner = ConversationStore.new(desk.directory)
+        assert owner.claim(desk.one)? == .Owned
+        assert owner.save(desk.one, talk("mine", desk.one), 0)?
+
+        let other = ConversationStore.new(desk.directory)
+        assert other.claim(desk.one)? == .HeldElsewhere
+        assert !other.save(desk.one, talk("theirs", desk.one), 0)?
+        assert !other.remove(desk.one)?
+        let assert .Some(kept) = other.load(desk.one)
+        assert kept.conversation.thread_id == "mine"
+
+        owner.release_all()
+        assert other.claim(desk.one)? == .HeldElsewhere
+        assert !other.save(desk.one, talk("theirs", desk.one), 0)?
+        let next = ConversationStore.new(desk.directory)
+        defer next.release_all()
+        assert next.claim(desk.one)? == .Owned
+    }
+}
+
+test "two editors that start at once never both own a folder" {
+    provide { StoreTests } {
+        let folder = std.r#test.TempDir.with_prefix("red-store")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let desk = store_desk(folder.path())?
+        for round in 0..50 {
+            let directory = desk.directory.join_str("$round")
+            let barrier = std.sync.Barrier.new(2)
+            scope {
+                let first = fork { claimed_together(directory, desk.one, barrier) }
+                let second = fork { claimed_together(directory, desk.one, barrier) }
+                let one = std.tasks.Task.join_ok(move first)
+                let two = std.tasks.Task.join_ok(move second)
+                // Neither gives its lock back before both have asked.
+                defer { one.0.release_all() }
+                defer { two.0.release_all() }
+                assert one.1 != two.1
+            }
+        }
+    }
+}
+
+priv fn claimed_together(
+    directory: std.path.OsPath, workspace: str, barrier: std.sync.Barrier
+) -> (ConversationStore, Option<Claim>) needs { StoreFiles } {
+    let store = ConversationStore.new(directory)
+    let _ = barrier.wait()
+    let claim = (try store.claim(workspace)).ok()
+    (move store, claim)
+}
+
+test "a removed conversation doesn't come back" {
+    provide { StoreTests } {
+        let folder = std.r#test.TempDir.with_prefix("red-store")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let desk = store_desk(folder.path())?
+        let store = ConversationStore.new(desk.directory)
+        defer store.release_all()
+        assert store.claim(desk.one)? == .Owned
+        assert store.save(desk.one, talk("old", desk.one), 0)?
+        assert store.remove(desk.one)?
+        assert !store.remove(desk.one)?
+        assert store.load(desk.one).is_none()
+    }
+}
+
+test "a conversation over 16 MiB isn't saved, and the one before it stays" {
+    provide { StoreTests } {
+        let folder = std.r#test.TempDir.with_prefix("red-store")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let desk = store_desk(folder.path())?
+        let store = ConversationStore.new(desk.directory)
+        defer store.release_all()
+        assert store.claim(desk.one)? == .Owned
+        assert store.save(desk.one, talk("small", desk.one), 0)?
+        let long = talk("long", desk.one)
+        long.items[0].text = "x".repeat(MAX_CONVERSATION_BYTES)
+        let refused = try store.save(desk.one, long, 0)
+        assert refused is .Err(error) && error.message == "agent conversation is too large to save"
+        let assert .Some(kept) = store.load(desk.one)
+        assert kept.conversation.thread_id == "small"
+    }
+}
+
+test "folders for temporary files have one name on macOS" {
+    assert macos_alias("/var/folders/ab/T/ws") == "/private/var/folders/ab/T/ws"
+    assert macos_alias("/private/var/folders/ab/T/ws") == "/private/var/folders/ab/T/ws"
+    assert macos_alias("/tmp/ws") == "/private/tmp/ws"
+    assert macos_alias("/private/tmp/ws") == "/private/tmp/ws"
+    assert macos_alias("/var") == "/private/var"
+    assert macos_alias("/tmp") == "/private/tmp"
+    assert macos_alias("/variable/tmp") == "/variable/tmp"
+}
+
+test "ages read naturally" {
+    let now: u64 = 100 * 86_400_000
+    assert describe_age(now, now) == "a moment ago"
+    assert describe_age(now + 5_000, now) == "a moment ago"
+    assert describe_age(now - 59_999, now) == "a moment ago"
+    assert describe_age(now - 60_000, now) == "1 minute ago"
+    assert describe_age(now - 3_599_999, now) == "59 minutes ago"
+    assert describe_age(now - 2 * 3_600_000, now) == "2 hours ago"
+    assert describe_age(now - 3 * 86_400_000, now) == "3 days ago"
+}
