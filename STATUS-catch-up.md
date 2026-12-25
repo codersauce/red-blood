@@ -22,7 +22,7 @@ On the branches `catch-up` and `audit-core-*` in `~/code/red-port.catch-up`. The
 
 **Playing recordings quickly:** `blood build red.editor.recordings.play --dev -o FILE` takes 15 seconds, and `FILE [--plugins] --file NAME --all` then plays a file in a few seconds. `blood run` compiles each time and needs up to 9 GB for that, so `tools/limited --gb 8` can stop it before a session starts.
 
-**Left over from B31:** a few motions still count the raw rows in Markdown: `%`, moving by one character across lines, `H`/`M`/`L`, sentences and paragraphs, and `selection.blood`. In a narrow window they may scroll differently than Rust red. I do them on a branch of their own.
+**What was left over from B31 is done** on `markdown-motions`: sentences, paragraphs, brackets, words, `f` and `t` as actions, and `H`, `M` and `L` prepare Markdown's rows at each step, like jumps to a line. They and all other ways to move to a place in the text now share `go_to_text_position`. Rust red recorded 44 new sessions (`markdown_motions.jsonl`). Before, 6 of them differed, mostly by a few rows after `}` in Visual mode and after jumps to a WORD's end.
 
 **Random keys against Rust red on 2026-12-24** (`tools/compare-keys`, seeds of `random_run`, the same on `main` and here):
 
