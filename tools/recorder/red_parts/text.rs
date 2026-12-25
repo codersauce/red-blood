@@ -71,7 +71,6 @@ fn unit_answers(line: &str) -> Value {
     let graphemes = 0..=units::grapheme_len(line) + 1;
     let utf16 = 0..=line.encode_utf16().count() + 1;
     let uneven = TabStops::new(4, &[3, 5]);
-    let rope = ropey::Rope::from_str(line);
     json!({
         "text": line,
         "display_width": units::display_width(line),
@@ -79,7 +78,7 @@ fn unit_answers(line: &str) -> Value {
         "from_column": every(0..9, |column| units::display_width_with_tabs_from_column(line, 4, column)),
         "printable_ascii": units::is_printable_ascii(line),
         "without_ending": units::trim_line_ending(line),
-        "chars_before_ending": units::chars_before_line_ending(rope.slice(..)),
+        "chars_before_ending": units::chars_before_line_ending(ropey::Rope::from_str(line).slice(..)),
         "newlines": units::normalize_newlines(line),
         "first_prompt_line": units::first_prompt_line(line),
         "previous_word_start": units::previous_word_start(line),
