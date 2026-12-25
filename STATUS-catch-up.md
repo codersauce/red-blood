@@ -2,7 +2,7 @@
 
 On the branches `catch-up` and `audit-core-*` in `~/code/red-port.catch-up`. The first session owns `STATUS.md`, `main` and all merges. Last updated 2026-12-25.
 
-**Ready to merge:** `audit-core-4`, with `audit-core-7` in it and `main` (410e94ae) merged. `catch-up` isn't ready: N1 needs the new pin at the same time, see "Before the merge".
+**Ready to merge:** `audit-core-8`, see below. `catch-up` isn't ready: N1 needs the new pin at the same time, see "Before the merge".
 
 **The audit's entries are all done** (`AUDIT.md` in `~/code/red-port.audit`). PR 13 with `audit-core-6` is on `main`. **Now: the rest of `CATCHUP.md`,** where N1 to N9 are done on `catch-up`.
 
@@ -36,13 +36,20 @@ On the branches `catch-up` and `audit-core-*` in `~/code/red-port.catch-up`. The
 - Not looked into, view or cursor in Markdown: 20559, 20923, 20947, 20962, 21062, 21071, 30522, 30769.
 - **For Port syntax,** not looked into, only colors: 9020 (YAML, after `.`), 9056 and 9116 (`main.rs`, in Visual mode after an edit), 20621 and 20822 (Markdown). All five are on `main` too.
 
-**On `audit-core-4`: W20 and W5.** `preferences.json` has the lock of Rust red, and only the saver's thread writes it. Each save carries a copy of the window's preferences and of what the file got last, so a failed one is part of the next. `red/StorageSet` and `red/StorageDelete` get their answer after the write. In a real terminal, a `kill -9` right after the answer lost nothing. As in the newer Rust red, values of other windows that a save finds in the file don't get into this window's copy.
+**On `main` (PR 16): W20 and W5.** `preferences.json` has the lock of Rust red, and only the saver's thread writes it. Each save carries a copy of the window's preferences and of what the file got last, so a failed one is part of the next. `red/StorageSet` and `red/StorageDelete` get their answer after the write. In a real terminal, a `kill -9` right after the answer lost nothing. As in the newer Rust red, values of other windows that a save finds in the file don't get into this window's copy.
 
-**On `audit-core-8`: W21,** a new client gets the detached editor right after the last one has left. `tools/check-sessions` passes. Ada's review found three cases that I'm repairing: two clients that wait and one of them leaves, a client that comes while the editor quits, and the limit of connections. Then W22, agreed with the first session.
+**On `audit-core-8`: W21 and W22,** with `phase-7-programs` merged.
 
-**Merged:** PR 4, PR 6, PR 7 and PR 13.
+- **W21:** a new client gets the detached editor right after the last one has left. With the owner stopped for a moment, the build before was still refusing the new client 10 times out of 10, and this one never does. An editor that has quit lets nobody in any more.
+- **W22:** a detached session says that `red --resume` opens what its last owner left unsaved. `tools/check-sessions` kills an owner to check that.
+- **The wheel in Markdown,** broken since PR 14 or 15, and nobody noticed, because no test played `markdown.jsonl`. `suite_tests.blood` plays it now, and also `pictures`, `found`, `prompt` and `dialogs`.
+- **Reviewed twice by Ada.** I left three of the last seven points: a client that's attached doesn't always hear it when another one stops the session, and unsure recovery data counts as unsaved. Both are as in Rust red. And a session that's itself called `NAME-UUID` can show the message of `NAME`.
 
-**Next:** the W rows, as their owners merge, and the new pin.
+**Next: W23,** on a branch of its own. The user has decided it, the first session told me on 2026-12-25: delete old recovery folders without a lock, exactly under the newer red's conditions, only in the port's own folder, and with a review by Ada.
+
+**Merged:** PR 4, PR 6, PR 7, PR 13 and PR 16.
+
+**Then:** the other W rows, as their owners merge, and the new pin.
 
 The pin in `PLAN.md` and the shared recordings stay as they are. They change in one step, together with the first session, and I tell the adviser before that.
 
@@ -52,7 +59,8 @@ Before each area I read the same list in the other four status files.
 
 - `CATCHUP.md` and `STATUS-catch-up.md` (new)
 - **For W20 and W5:** `red/preferences_writer.blood`, `red/editor/prompt/{history,picker_history}.blood`, `red/editor/prompt/saves.blood` (new), `red/editor/plugins/{settings,session_data,panel_sizes,programs}.blood`, a few lines in `red/editor/{run_loop,interactive_turns}.blood`, `red/editor/detached/turn.blood`, `red/editor/agent/trust.blood` and `red/program.blood`
-- **For W21 and W22:** `red/detach/{server,connection}.blood`, `red/detach/attachment.blood` (new), then `red/startup.blood`, `red/session/` and `red/editor/notifications/publish.blood`
+- **For W21 and W22:** `red/detach/{server,connection}.blood`, `red/detach/attachment.blood` (new), then `red/startup.blood`, `red/session/`, `red/editor/notifications/publish.blood`, `tools/check-sessions`, `markdown_wheel` in `red/editor/markdown/travel.blood` and `red/editor/recordings/suite_tests.blood`
+- **For W23:** `red/session/old_sessions.blood` and its tests
 - **On `audit-core-7`:** `red/editor/buffer/actions.blood`, `red/editor/plugins/snapshots.blood`, `red/editor/file_vim/{apply,commands}.blood`, `red/editor/events/finish.blood`, `tools/recorder/record-editor-plugins`
 - **For the audit:** `red/plugin/runtime/reload.blood`, `red/editor/completion/request.blood`, `red/editor/rendering/statusline/`, `red/editor/{languages/objects,motions/named_mark,actions/edits,search/substitute,multi_cursor/rendering,diagnostics/draw}.blood`
 - `red/onboarding/preferences/`, `red/system/save/`, `red/config/later.blood`
@@ -94,4 +102,3 @@ The numbers are the rows in `CATCHUP.md`. Nothing here is urgent. Each session c
 ## For the user
 
 - **`YankCurrentLine` copies like `yy` in the port,** so it also fills register `0`. Rust red only fills the unnamed one. That follows from improvement 9, and no default key uses the action. My recommendation: keep it.
-- **W23, old recovery folders without a lock.** The newer red deletes folders from before 0.17 once they're 30 days old and hold no unsaved work. The port never deletes them. That's about your files, so I leave it until you decide. My recommendation: do it as the newer red does, but only after the release has run for a while.

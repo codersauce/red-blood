@@ -1,6 +1,6 @@
 # Where the work stands
 
-For a session that starts fresh. Last updated 2026-12-25, at a quarter to two in the morning. Update it at every stop and before the context runs out. `PLAN.md` holds the plan, this file only what's in progress.
+For a session that starts fresh. Last updated 2026-12-25, at half past two in the morning. Update it at every stop and before the context runs out. `PLAN.md` holds the plan, this file only what's in progress.
 
 ## Files I'm changing
 
@@ -14,10 +14,10 @@ Current at every start of an area. The other sessions read this first, and I rea
 
 | Who | What |
 |---|---|
-| This session | Done: A2 with A7, B6 to B11, B29, and the lines in `PLAN.md` for B3, B10, B18, B20 and B21. B19 and `:update` are done too, with the commands for red's built-in files, and PRs 8 and 10 to 17 are merged. Next is what's left of phase 9 and the merge queue |
-| Port catch-up | Done: B4, A3, B12 to B17, the completions for PowerShell and Elvish, `:w ~bob/x`, B2 and A4. So are the audit's other entries, W20 and W5 (PRs 13 and 16). Next are W21 and W22 from `CATCHUP.md`, and then W23, which you decided on 2026-12-25: the port deletes old recovery folders under Rust red's conditions, only in its own folder |
+| This session | Done: A2 with A7, B6 to B11, B29, and the lines in `PLAN.md` for B3, B10, B18, B20 and B21. B19 and `:update` are done too, with the commands for red's built-in files, and PRs 8 and 10 to 18 are merged. Next is what's left of phase 9 and the merge queue |
+| Port catch-up | Done: B4, A3, B12 to B17, the completions for PowerShell and Elvish, `:w ~bob/x`, B2 and A4. So are the audit's other entries, W20 and W5 (PRs 13 and 16). W21 and W22 from `CATCHUP.md` are done too (PR 18): detached sessions change hands at once, and say how to open unsaved work after a crash. Next is W23, which you decided on 2026-12-25: the port deletes old recovery folders under Rust red's conditions, only in its own folder |
 | Port plugins | `phase-7-packages` and B28 are merged. So are PR 17 (red ends in order after a hangup or `kill`) and the review of what program plugins can ask for |
-| Port syntax | Done: B5, A5, A6 with A1. `red language` and `:explore` with its keys and clicks (phase 5) are done too, and so is Copilot in the editor |
+| Port syntax | Done: B5, A5, A6 with A1. `red language` and `:explore` with its keys and clicks (phase 5) are done too, and so are Copilot in the editor and five mistakes that random keys found (PR 18) |
 
 - A2 changes `red/assets/{resolve,own_folder}.blood`, `red/program.blood`, `red/startup.blood`, one field in `red/cli.blood`, and tests that name the folder
 
@@ -44,6 +44,7 @@ Current at every start of an area. The other sessions read this first, and I rea
 - **`tools/recorder/setup` works again,** also since `phase-11`. Before that it stopped at a change that two patches made.
 - **Playing recordings goes much faster with a built player:** `blood build red.editor.recordings.play --dev -o FILE` once, then `tools/limited --gb 8 --seconds 200 -- FILE [--plugins] --file NAME --all`. That takes seconds, while `blood run` compiles every time and can reach the memory limit with that alone.
 - **`blood test --dev` isn't faster everywhere.** Port catch-up measured 34 seconds instead of 4.5 minutes for 16 tests. For 109 tests of `red/editor/{session,agent,input}` it made no difference: 344 and 312 seconds of processor time with it, 314 without. Try both for the files you work on. The last run before a hand-over is always without it.
+- **The Mac crashed on 2026-12-25 at 02:19** because of an error in the firmware for the external display, not because of our work. Nothing in this repository was lost, and the usual rules for builds and tests hold.
 - **`tools/check-editor` needs 26 GB,** so start it with `tools/limited --gb 26 --seconds 580`. Without `failed_start`, 16 GB are enough. Its last check, `failed_start`, compiles a copy of the editor. On a full Mac that alone takes longer than the limit, so run it by itself: `tools/check-editor FILE failed_start`.
 - **The CI doesn't build `red` itself,** so run `blood build red.main --release --lto thin -o FILE` here before a hand-over.
 - **The first run,** without any cache (whether loading one is faster than compiling again hasn't been measured):
@@ -127,6 +128,8 @@ On 2026-12-24 the user let me decide some things alone until morning. Each one i
 
 - **A signal or a closed window ends the port in order** (Port plugins, from `phase-7-programs`). I asked for a limit of 5 seconds, after which red ends as before, and that unsaved text comes back with `--resume` in both cases. The text gets written before the settings, because a slow disk could hold those up. `check-editor` tests both, also with a save that never ends.
 - **The recordings' player only saves preferences that the editor asked to save.** It used to ask itself after every step. That hid that the editor never asked to save Copilot's hint, so after a crash the hint would have come again. No recording changed, the check is stricter. Commits c23d48c1 and 2fa8a593.
+
+- **The tests play all recordings now** (PR 18). Before, they left out all of `markdown` and `pictures`, parts of `dialogs`, and much of the older files. In `editing.jsonl`, the test for the file played 83 of 598 sessions, and other tests only some more by name. The rest passed when somebody played them by hand, but nobody did that for each merge. So a turn of the wheel in Markdown broke on `main` with PR 15, and a green run didn't show it. Port catch-up found it, and I added the older files. `markdown` and `pictures` were my own omission from phase 8. Everything passes except the sessions with Helix mode, which the port leaves out, and two that wait for other parts. A new test fails if no test plays a file. No recording changed.
 
 ## New bugs in your installed red
 
