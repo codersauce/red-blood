@@ -815,7 +815,6 @@ From phase 5:
 
 From phase 6:
 
-- Formatters outside of red, such as Prettier, don't run yet. Red finds the program and then says that they aren't ported. This comes with the language tools in this phase.
 - The problems of the last session show a moment after the first frame, because a worker reads them. If you type before that, they wait for the server. When red quits, the worker writes them while the servers say goodbye. Each version throws away what the other one kept, because they store a server's settings in another form.
 - **Files that other programs change:** one worker watches the projects of all servers, where Rust red has a thread for each. A renamed file is reported as deleted under its old name and created under its new one, where Rust red calls both changed. A file that's deleted and written again within a moment can be called created instead of changed. The same goes for a file on Linux that another program replaces by renaming a new one into its place, unless it's in the folder of an open file or red has reported it as created before. On Linux, starting the watch walks through all folders of a project. red waits for that if you quit in just that time, and Rust red doesn't.
 - A rename or a code action is refused if one of its files was closed, or closed and opened again, since red asked. Rust red puts the edit into whatever text is there now (BUGS.md).
@@ -827,6 +826,8 @@ From phase 6:
 - A server that broke is gone. Rust red may report a second error of the same server.
 - **`:languages reload`:** servers that go say goodbye in the background, while Rust red waits for each, up to a second. If a server can't be told of an open file, the new settings stay and the error shows. Rust red goes back to the old ones. A save that waits for a formatter gets written without it (improvement 16).
 - When a detached session ends, its language servers are told. Rust red just kills them.
+- The log names the server in each line about language servers, and says how each one ended. `:di` writes the problems as JSON, sorted by file, where Rust red prints its own data types in any order.
+- `ClearDiagnostics`, `BufferText`, `ShowProgress` and `DoPing` answer "not ported yet". Nothing in Rust red uses the first three. `DoPing` asks the servers for all symbols of the project, only to see whether they answer.
 
 ## Which Blood files each big Rust file becomes
 
