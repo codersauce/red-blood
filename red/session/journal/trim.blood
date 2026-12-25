@@ -10,18 +10,60 @@ pub struct Coverage {
     priv older: JournalPosition
 }
 
-/// Read both generations back, and validate what the writer hasn't seen. That can take a second
-/// for a big text, so it's done on the thread that writes them. None if a slot is missing, or if they belong to different streams.
+/// Read both generations back. Both have to be exactly what this writer knows, because damage can leave valid JSON with
+/// a wrong text. That can take a second for a big text, so it's done on the thread that writes them.
+/// None if a slot is missing, or if they belong to different streams.
 pub fn SnapshotWriter.coverage(
-    mut writer: SnapshotWriter
-) -> Option<Coverage> needs { std.sys.Fs, std.os.Libc } fails { Error } {
+    mut writer: SnapshotWriter,
+    observe: Step -> ()
+) -> Option<Coverage> needs { std.sys.Fs, std.os.Libc, red.system.file_io.RenameSys } fails { Error } {
+    // Without a snapshot of its own, the writer can't say what the journal may drop.
+    if writer.saved.is_none() { return .None }
     let directory = open_read_directory(writer.store)?
     defer close_directory(move directory)
     verify_writer(writer, directory)?
-    read_coverage(directory, mut writer.known)?
+    let known = std.mem.take(mut writer.known)
+    defer writer.known = move known
+    if !confirm_latest(mut writer, directory, mut known)? {
+        // Until the next snapshot, --resume would prefer the damaged one.
+        let repaired = try write_again(directory, writer.last, observe)
+        if repaired.is_err() || !confirm_latest(mut writer, directory, mut known)? {
+            // The next snapshot has to bring everything again.
+            writer.saved = .None
+            repaired?
+            fail .Invalid("$LATEST isn't what was written")
+        }
+    }
+    read_coverage(directory, mut known)?
 }
 
-/// Require two distinct good generations with monotonic positions from one stream.
+/// False if there's none yet, or if `coverage` couldn't get it onto the disk as it was written.
+pub fn SnapshotWriter.has_snapshot(writer: SnapshotWriter) -> bool {
+    writer.saved.is_some()
+}
+
+/// The last generation that this writer has put in place of latest.json, even if the writing failed after that.
+pub fn SnapshotWriter.last_generation(writer: SnapshotWriter) -> Option<u64> {
+    writer.published
+}
+
+/// Whether latest.json is exactly what this writer wrote last. Then it's one of the `known` ones.
+priv fn confirm_latest(
+    mut writer: SnapshotWriter,
+    directory: SnapshotWriteDirectory,
+    mut known: Vec<CheckedGeneration>
+) -> bool needs { std.sys.Fs, std.os.Libc } fails { Error } {
+    let file = open_file(directory, LATEST) catch {
+        Error.Invalid(_) => return false,
+        Error.Io(io) if io.kind == .NotFound => return false,
+        _ => ?
+    }
+    defer std.sys.Fs.close_quiet(move file)
+    writer.read_back = check_written(file, writer.last, mut known)?.is_some()
+    writer.read_back
+}
+
+/// Require two distinct `known` generations with monotonic positions from one stream.
 priv fn read_coverage(
     directory: SnapshotWriteDirectory,
     mut known: Vec<CheckedGeneration>
@@ -29,14 +71,14 @@ priv fn read_coverage(
     if entry_metadata(directory, LATEST)?.is_none() { return .None }
     if entry_metadata(directory, PREVIOUS)?.is_none() {
         // The journal gets opened on top of the first one, and that needs its facts.
-        known = [check_slot(directory, LATEST, mut known)?]
+        known = [read_known(directory, LATEST, .Stamp, mut known)?]
         return .None
     }
     let latest = sync_slot(directory, LATEST)?
     let previous = sync_slot(directory, PREVIOUS)?
-    // The older one first: its bytes are those of the latest before, which the writer usually knows.
-    let first = check_slot(directory, PREVIOUS, mut known)?
-    let last = check_slot(directory, LATEST, mut known)?
+    // The latest one was read a moment ago.
+    let last = read_known(directory, LATEST, .Stamp, mut known)?
+    let first = read_known(directory, PREVIOUS, .Bytes, mut known)?
     known = [first.clone(), last.clone()]
     let .Some(newer) = last.journal else { return .None }
     let .Some(older) = first.journal else { return .None }
@@ -49,16 +91,17 @@ priv fn read_coverage(
     .Some(Coverage { latest, previous, newer: newer.position, older: older.position })
 }
 
-// The journal loses what both generations cover, so their bytes count. After a rotation both files are new, and get
-// read anyway.
-priv fn check_slot(
+// The journal loses what both generations cover, so being valid isn't enough.
+priv fn read_known(
     directory: SnapshotWriteDirectory,
     name: str,
+    proof: Proof,
     mut known: Vec<CheckedGeneration>
 ) -> CheckedGeneration needs { std.sys.Fs, std.os.Libc } fails { Error } {
     let file = open_file(directory, name)?
     defer std.sys.Fs.close_quiet(move file)
-    check_generation(file, mut known, .Bytes)?
+    let .Some(checked) = known_generation(file, mut known, proof)? else { fail .Invalid("$name isn't what was written") }
+    move checked
 }
 
 /// Hold .snapshot.lock. Refuse an active marker or interrupted writer.

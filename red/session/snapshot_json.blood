@@ -1,0 +1,185 @@
+// The JSON of a snapshot, in the pieces that it's written from.
+// Joining it first would need all texts in memory a second time, which can be 100 MB.
+namespace red.session
+
+@derive(Copy)
+priv struct Span {
+    priv from: u64
+    priv to: u64
+    /// Exactly one of the buffer's texts, with its quotes.
+    priv is_text: bool = false
+}
+
+/// The JSON of one part. Equal texts of a buffer are in `bytes` only once, and `order` repeats them.
+priv struct PartJson {
+    priv bytes: Vec<u8>
+    priv order: Vec<Span>
+}
+
+priv fn whole_part(move bytes: Vec<u8>) -> PartJson {
+    PartJson { order: [Span { from: 0, to: bytes.len() }], bytes: move bytes }
+}
+
+priv fn part_length(json: PartJson) -> u64 {
+    let length: u64 = 0
+    for span in json.order { length += span.to - span.from }
+    length
+}
+
+@derive(Copy)
+priv enum Place {
+    Between(Span)
+    Text(SnapshotPart, Span)
+}
+
+/// What lies between the big texts, and the order of everything.
+priv struct Arrangement {
+    priv between: Vec<u8>
+    priv order: Vec<Place>
+}
+
+priv struct SnapshotJson {
+    priv parts: std.BTreeMap<SnapshotPart, PartJson>
+    priv arrangement: Arrangement
+}
+
+/// A snapshot whose JSON is in one place already.
+priv fn whole_snapshot(move bytes: Vec<u8>) -> SnapshotJson {
+    let order: Vec<Place> = [.Between(Span { from: 0, to: bytes.len() })]
+    SnapshotJson { parts: std.BTreeMap.new<SnapshotPart, PartJson>(), arrangement: Arrangement { between: move bytes, order: move order } }
+}
+
+priv fn use_whole(mut json: SnapshotJson, move bytes: Result<Vec<u8>, Error>) fails { Error } {
+    json = whole_snapshot((move bytes)?)
+}
+
+impl red.system.save.Pieces for SnapshotJson {
+    fn count(all: view SnapshotJson) -> u64 { all.arrangement.order.len() }
+    fn piece(all: view SnapshotJson, i: u64) -> [u8] {
+        match all.arrangement.order[i] {
+            .Between(span) => all.arrangement.between[span.from..span.to],
+            .Text(part, span) => {
+                let assert .Some(json) = all.parts.get_view(part)
+                json.bytes[span.from..span.to]
+            },
+        }
+    }
+}
+
+// Below this, copying a text is cheaper than writing it on its own.
+priv const OWN_PIECE_BYTES: u64 = 65_536
+
+priv struct Arranger {
+    priv between: std.bytes.Bytes
+    priv order: Vec<Place>
+    /// Where the part of `between` starts that `order` doesn't have yet.
+    priv open: u64
+    /// Of the whole snapshot so far.
+    priv length: u64
+}
+
+priv fn Arranger.new() -> Arranger {
+    Arranger { between: std.bytes.Bytes.new(), order: [], open: 0, length: 0 }
+}
+
+priv fn Arranger.push_str(mut arranger: Arranger, text: str) {
+    arranger.between.push_str(text)
+    arranger.length += text.len()
+}
+
+priv fn Arranger.push_bytes(mut arranger: Arranger, bytes: [u8]) fails { Error } {
+    if arranger.length + bytes.len() > MAX_SESSION_SNAPSHOT_BYTES { fail snapshot_too_large() }
+    arranger.between.push_bytes(bytes)
+    arranger.length += bytes.len()
+}
+
+priv fn Arranger.push_part(mut arranger: Arranger, part: SnapshotPart, json: PartJson) fails { Error } {
+    for span in json.order {
+        let length = span.to - span.from
+        if length < OWN_PIECE_BYTES {
+            arranger.push_bytes(json.bytes[span.from..span.to])?
+            continue
+        }
+        if arranger.length + length > MAX_SESSION_SNAPSHOT_BYTES { fail snapshot_too_large() }
+        arranger.close()
+        arranger.order.push(.Text(part, span))
+        arranger.length += length
+    }
+}
+
+priv fn Arranger.close(mut arranger: Arranger) {
+    let end = arranger.between.len()
+    if end > arranger.open { arranger.order.push(.Between(Span { from: arranger.open, to: end })) }
+    arranger.open = end
+}
+
+priv fn Arranger.finish(move arranger: Arranger) -> Arrangement fails { Error } {
+    arranger.close()
+    if arranger.length > MAX_SESSION_SNAPSHOT_BYTES { fail snapshot_too_large() }
+    let Arranger { between, order, .. } = move arranger
+    Arrangement { between: std.bytes.Bytes.into_vec(move between), order: move order }
+}
+
+/// Order cached and refreshed parts by the current buffers, with a fresh
+/// header. Require complete coverage and enforce the same schema and limit
+/// as encode_snapshot. Never publish a delta as latest.json.
+priv fn assemble_snapshot(
+    snapshot: SessionSnapshot,
+    encoded: std.BTreeMap<SnapshotPart, PartJson>
+) -> Arrangement fails { Error } {
+    let out = Arranger.new()
+    out.push_str("{\"version\":${snapshot.version},\"generation\":${snapshot.generation}")
+    append_fields(mut out, encoded, .Workspace)?
+    out.push_str(",\"saved_at_ms\":${snapshot.saved_at_ms},\"buffers\":[")
+    let used = std.BTreeSet.new<SnapshotPart>()
+    for i in 0..snapshot.buffers.len() {
+        let key = SnapshotPart.Buffer(buffer_identity(snapshot, snapshot.buffers[i].index))
+        if !used.insert(key) { fail .Invalid("duplicate $key") }
+        let .Some(json) = encoded.get_view(key) else { fail .Invalid("missing $key") }
+        if i > 0 { out.push_str(",") }
+        if json.bytes.is_empty() { fail .Invalid("empty $key") }
+        out.push_part(key, json)?
+    }
+    out.push_str("]")
+    for part in SNAPSHOT_TAIL {
+        append_fields(mut out, encoded, part)?
+        if part == .InlineHistory {
+            out.push_str(",\"agent_session_resumable\":${snapshot.agent_session_resumable}")
+        }
+    }
+    if snapshot.journal is .Some(entry) {
+        if snapshot.legacy_extensions.contains(JOURNAL_FIELD) { fail .Invalid("duplicate $JOURNAL_FIELD") }
+        out.push_str(",\"$JOURNAL_FIELD\":{\"version\":${entry.version},\"generation\":${entry.generation}")
+        append_fields(mut out, encoded, .Journal)?
+        out.push_str("}")
+    }
+    out.push_str("}")
+    Arranger.finish(move out)?
+}
+
+// Each cached group is an object. Omit the enclosing braces and empty groups.
+priv fn append_fields(
+    mut out: Arranger,
+    encoded: std.BTreeMap<SnapshotPart, PartJson>,
+    part: SnapshotPart
+) fails { Error } {
+    let .Some(json) = encoded.get_view(part) else { fail .Invalid("missing $part") }
+    if json.bytes.len() < 2 { fail .Invalid("incomplete $part") }
+    if json.bytes.len() > 2 {
+        out.push_str(",")
+        out.push_bytes(json.bytes[1..json.bytes.len() - 1])?
+    }
+}
+
+/// What the next red reads from this JSON, without the big texts. Each of them is checked on its own, and only once.
+priv fn read_outline(json: SnapshotJson) -> SessionSnapshot fails { Error } {
+    let outline = std.bytes.Bytes.new()
+    let checked = std.BTreeSet.new<(SnapshotPart, u64)>()
+    for i in 0..json.arrangement.order.len() {
+        if json.arrangement.order[i] is .Text(part, span) && span.is_text {
+            if checked.insert((part, span.from)) { check_json_text(json.piece(i))? }
+            outline.push_str("\"\"")
+        } else { outline.push_bytes(json.piece(i)) }
+    }
+    decode_snapshot_with(outline, .Skip)?
+}
