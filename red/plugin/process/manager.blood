@@ -31,6 +31,12 @@ pub enum PluginProgram {
     Recorded(u64)
 }
 
+/// What a program says that speaks JSON-RPC, with large messages already decoded.
+pub enum PluginFrame {
+    Decoded { answer: Result<Option<red.system.json_rpc.Message>, red.system.json_rpc.Error>, bytes: u64 }
+    Event(red.system.children.Event)
+}
+
 /// Nonblocking operations only. Managers never shut down the shared service.
 pub service PluginPrograms {
     /// A program that isn't there fails here. Other problems of the launch arrive with Finished.
@@ -38,6 +44,9 @@ pub service PluginPrograms {
     fn write(program: PluginProgram, bytes: [u8]) -> u64 fails { red.system.children.Error }
     fn close_input(program: PluginProgram)
     fn next(program: PluginProgram) -> Option<red.system.children.Event> fails { red.system.children.Error }
+    /// Like `next`, for the messages of a program plugin. None also while a large one is still being decoded,
+    /// so the order never changes.
+    fn next_frame(program: PluginProgram) -> Option<PluginFrame> fails { red.system.children.Error }
     fn stop(program: PluginProgram)
     fn release(program: PluginProgram)
 }
@@ -84,9 +93,13 @@ pub linear struct ProcessManager {
     priv last_polled: Option<str> = .None
 }
 
-pub layer PluginPrograms.Live(children: red.system.children.Service): PluginPrograms needs {
-    std.sys.Clock, std.sys.Fs
-} {
+/// Without a decoder, each message is decoded where it's used, on the editor's thread.
+pub layer PluginPrograms.Live(
+    children: red.system.children.Service, decoder: Option<view red.system.json_rpc.Decoder>
+): PluginPrograms needs { std.sys.Clock, std.sys.Fs } {
+    let decoding: Mutex<Map<red.system.children.Id, DecodingFrame>> = Mutex.new(Map.new())
+    defer cancel_decoding(decoder, move decoding)
+
     fn start(move spec: red.system.children.Spec) -> PluginProgram fails { red.system.children.Error } {
         if missing_program(spec) is .Some(code) { fail .Spawn(code) }
         .Live(children.start(move spec, .None)?)
@@ -106,12 +119,33 @@ pub layer PluginPrograms.Live(children: red.system.children.Service): PluginProg
         children.next(id)?
     }
 
+    fn next_frame(program: PluginProgram) -> Option<PluginFrame> fails { red.system.children.Error } {
+        let .Live(id) = program else { fail .Gone }
+        let .Some(worker) = decoder else { return children.next(id)?.map({ move event => .Event(move event) }) }
+        if decoding.with({ table => table.lookup(id) }) is .Some(frame) {
+            let ready = worker.take(frame.ticket) catch { NotFound {} => fail .Gone }
+            let .Some(answer) = move ready else { return .None }
+            decoding.with { table => table.remove(id) }
+            return .Some(.Decoded { answer: move answer, bytes: frame.bytes })
+        }
+        let .Some(event) = children.next(id)? else { return .None }
+        if !is_large_frame(event) { return .Some(.Event(move event)) }
+        let .Output { message, .. } = move event else { fail .Invalid }
+        let frame = submit_frame(worker, move message.bytes)?
+        decoding.with { table => table.insert(id, frame) }
+        .None
+    }
+
     fn stop(program: PluginProgram) {
         if program is .Live(id) { children.stop(id, .Some(.Kill)) }
     }
 
     fn release(program: PluginProgram) {
-        if program is .Live(id) { children.release(id) }
+        let .Live(id) = program else { return }
+        if decoder is .Some(worker) && decoding.with({ table => table.remove(id) }) is .Some(frame) {
+            worker.cancel(frame.ticket)
+        }
+        children.release(id)
     }
 }
 
