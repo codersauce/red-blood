@@ -1,0 +1,76 @@
+// Worker races and backpressure for src/embedded_terminal/session.rs.
+namespace red.terminal.programs
+
+// Park inside the editor notification after the stubborn program is ready.
+// release and end_programs must both commit before the next worker turn.
+priv fn quit_during_wake(service: Service, window: Terminal, id: Id) -> bool
+    needs { Worker, std.tasks.Tasks } fails { Error } {
+    let entered = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move entered)
+    let resume = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move resume)
+    let timed_out = Atomic.new(false)
+    let pid = scope {
+        let worker = fork {
+            try service.serve({ =>
+                let printing = service.state.with { state =>
+                    !state.runs.is_empty() && !state.runs[0].output.is_empty()
+                }
+                if printing && !entered.is_set() {
+                    entered.notify_all()
+                    if !resume.wait_timeout(PATIENCE) { timed_out.store(true, .Release) }
+                }
+            })
+        }
+        defer { if std.tasks.Task.join_ok(move worker) is .Err(error) { fail error.clone() } }
+        defer resume.notify_all()
+        defer service.end_programs()
+        if !entered.wait_timeout(PATIENCE) { fail Error { message: "missing output notification" } }
+        let .Some(job) = service.foreground(id) else { fail Error { message: "no foreground" } }
+        service.release(window)
+        job.group
+    }
+    !timed_out.load(.Acquire) && pid > 1 && !alive(pid) && !alive(-pid)
+}
+
+test "a window closes while the worker is busy and red quits in the same turn" {
+    provide { LiveTests } {
+        let gone = {
+            let service = test_service()?
+            defer Service.close(move service)?
+            let window = service.terminal()?
+            let id = start(service, window, STUBBORN)?
+            quit_during_wake(service, window, id)?
+        }
+        assert gone
+    }
+}
+
+priv fn queued(service: Service, id: Id) -> u64 {
+    service.state.with { state =>
+        let .Some(i) = state.runs.find_index({ slot => slot.id == id }) else { return 0u64 }
+        state.runs[i].output.len()
+    }
+}
+
+test "a full output queue pauses just that master and resumes on credit" {
+    provide { LiveTests } {
+        let (full, resumed, report) = with_driver { service, driver, window =>
+            let id = start(service, window, "while :; do echo line; done")?
+            let until = deadline()
+            while queued(service, id) < QUEUED_CHUNKS { tick(service, mut driver, until)? }
+            let other = start(service, service.terminal()?, "exit 7")?
+            let report = finish(service, mut driver, other)?
+            let full = queued(service, id)
+            let .Chunk(bytes) = service.try_recv(id) else { fail Error { message: "lost output" } }
+            while queued(service, id) < QUEUED_CHUNKS { tick(service, mut driver, until)? }
+            let resumed = queued(service, id) == QUEUED_CHUNKS && bytes.len() <= READ_CHUNK
+            service.stop(id)
+            let _ = wait_status(service, mut driver, id)?
+            (full, resumed, move report)
+        }?
+        assert full == QUEUED_CHUNKS
+        assert resumed
+        assert report.code == 7
+    }
+}

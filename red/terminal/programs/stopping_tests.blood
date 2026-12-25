@@ -1,0 +1,193 @@
+// Hangup, quit and agent leftovers from session_tests.rs and programs.jsonl.
+namespace red.terminal.programs
+
+priv const POLITE: str = r"echo pid $$; echo go; while :; do sleep 0.2; done"
+priv const STUBBORN: str = r"trap '' HUP; echo pid $$; echo go; while :; do sleep 0.2; done"
+/// A survivor exits when the test removes keep, even if the PID never reached red.
+priv const BACKGROUND: str = r#"trap '' HUP; sh -c 'echo $$ > child; while test -f keep; do sleep 0.2; done' & echo pid $!; while ! test -s child; do sleep 0.01; done; echo go"#
+
+@derive(Copy)
+priv struct Fate {
+    priv early: bool
+    priv ends: bool
+}
+
+priv fn alive(pid: i32) -> bool needs { std.sys.ProcSys } {
+    std.sys.ProcSys.kill(pid, 0) == 0
+}
+
+priv fn number_after(output: str, word: str) -> i32 fails { Error } {
+    for line in output.lines() {
+        let offset = line.rfind(word) ?? continue
+        let pid = std.num.parse_i32(line[offset + word.len()..].trim()) ?? continue
+        if pid > 1 { return pid }
+    }
+    fail Error { message: "no $word in $output" }
+}
+
+priv fn close_window(
+    service: Service,
+    mut driver: Driver,
+    window: Terminal,
+    pid: i32,
+    group: i32
+) -> Fate needs { Worker } fails { Error } {
+    service.release(window)
+    let until = deadline()
+    let early = false
+    while alive(pid) {
+        tick(service, mut driver, until)?
+        if driver.ending.find_index({ ending => ending.group == group }) is .Some(index) {
+            let halfway = driver.ending[index].since + 250_000_000
+            let _ = kill_the_rest(mut driver, halfway)?
+            early = alive(pid) && driver.ending.find_index({ ending =>
+                ending.group == group && !ending.killed
+            }).is_some()
+            break
+        }
+    }
+    while alive(pid) { tick(service, mut driver, until)? }
+    Fate { early, ends: !alive(pid) }
+}
+
+priv fn close_command(script: str) -> Fate needs { TestHost } fails { Error } {
+    with_driver { service, driver, window =>
+        let id = start(service, window, script)?
+        let output = wait_text(service, mut driver, id, "go\r\n")?
+        let pid = number_after(output, "pid")?
+        close_window(service, mut driver, window, pid, pid)?
+    }?
+}
+
+test "closing a terminal hangs up the program" {
+    provide { LiveTests } {
+        let fact = recorded("closing a terminal")?.get("a program that ends at the hangup")?
+        assert close_command(POLITE)?.ends == fact.get("ends")?.as_bool().get()?
+    }
+}
+
+test "closing a terminal gives a stubborn program its grace and then kills it" {
+    provide { LiveTests } {
+        let fact = recorded("closing a terminal")?.get("one that ignores it")?
+        let fate = close_command(STUBBORN)?
+        assert fate.early == fact.get("there after 250 ms")?.as_bool().get()?
+        assert fate.ends == fact.get("ends")?.as_bool().get()?
+    }
+}
+
+// The marker is private to one test. Never send a signal to a remembered PID
+// during test cleanup. A child that starts late will also find keep missing.
+@inline
+priv fn with_background<T>(
+    body: str -> T fails E
+) -> T needs { TestHost } fails { E, Error, std.sys.IoError, std.Malformed } {
+    let folder = red.system.file_io.test_directory("terminal")?
+    defer std.r#test.TempDir.close_quiet(move folder)
+    let keep = folder.join("keep")?
+    let child = folder.join("child")?
+    std.sys.write_text(keep, "running")?
+    defer {
+        std.sys.Fs.remove(keep)?
+        if std.sys.Fs.exists(child)? {
+            let number = std.sys.Fs.read_text(child)?
+            let pid = std.num.parse_i32(number.trim()) ?? 0
+            if pid <= 1 { fail Error { message: "invalid child PID in $child" } }
+            wait_gone(pid)?
+        }
+    }
+    body(folder.path())?
+}
+
+priv fn wait_gone(pid: i32) needs { std.sys.ProcSys, std.sys.Clock } fails { Error } {
+    let until = deadline()
+    while alive(pid) {
+        check_time(until)?
+        std.sys.Clock.sleep(std.time.Duration { ns: 1_000_000 })
+    }
+}
+
+priv fn background(
+    service: Service,
+    window: Terminal,
+    folder: str,
+    agent: bool,
+    code: u32
+) -> Id fails { Error } {
+    let spec = options(.Some("$BACKGROUND; exit $code"), agent)
+    spec.cwd = std.path.OsPath.from_str(folder)
+    service.run(window, spec, 20, 4)?
+}
+
+test "a silent background job does not hide the exit or disconnect the output" {
+    provide { LiveTests } {
+        let (code, output) = with_background { folder =>
+            with_driver { service, driver, window =>
+                let id = background(service, window, folder, false, 3)?
+                let _ = wait_text(service, mut driver, id, "go\r\n")?
+                let code = wait_status(service, mut driver, id)?
+                (code, service.try_recv(id))
+            }?
+        }?
+        assert code == 3
+        assert output is .Empty
+    }
+}
+
+test "what an agent's command leaves behind ends with its terminal" {
+    provide { LiveTests } {
+        let fact = recorded("what an agent's command leaves behind")?
+        let (code, stays, fate) = with_background { folder =>
+            with_driver { service, driver, window =>
+                let id = background(service, window, folder, true, 0)?
+                let output = wait_text(service, mut driver, id, "go\r\n")?
+                let pid = number_after(output, "pid")?
+                let group = Pty.group(pid)?
+                let code = wait_status(service, mut driver, id)?
+                service.begin(window)?
+                let next = start(service, window, "exit 7")?
+                let _ = finish(service, mut driver, next)?
+                let stays = alive(pid) && is_leftover(group)
+                (code, stays, close_window(service, mut driver, window, pid, group)?)
+            }?
+        }?
+        assert code.to_u64() == fact.get("exit")?.as_u64().get()?
+        assert stays == fact.get("there after the command")?.as_bool().get()?
+        let after = fact.get("after the terminal")?
+        assert fate.early == after.get("there after 250 ms")?.as_bool().get()?
+        assert fate.ends == after.get("ends")?.as_bool().get()?
+    }
+}
+
+test "the user's own background command may go on after begin and quit" {
+    provide { LiveTests } {
+        let stays = with_background { folder =>
+            let pid = with_driver { service, driver, window =>
+                let id = background(service, window, folder, false, 0)?
+                let output = wait_text(service, mut driver, id, "go\r\n")?
+                let _ = wait_status(service, mut driver, id)?
+                service.begin(window)?
+                service.release(window)
+                number_after(output, "pid")?
+            }?
+            alive(pid)
+        }?
+        assert stays
+    }
+}
+
+test "a reused group number with a new leader is never a leftover" {
+    provide { LiveTests } {
+        let rejected = with_driver { service, driver, window =>
+            let old = start(service, window, "exit 0")?
+            let _ = finish(service, mut driver, old)?
+            service.begin(window)?
+            let id = start(service, window, POLITE)?
+            let pid = number_after(wait_text(service, mut driver, id, "go\r\n")?, "pid")?
+            // Substitute a live stranger for the old number. No PID wrap and
+            // no signal to the stranger are needed to test the authorization gate.
+            !is_leftover(pid) && !may_signal(driver, pid, .Leftover) &&
+                !may_signal(driver, pid, .Pinned(old)) && !may_signal(driver, pid, .Foreground(old))
+        }?
+        assert rejected
+    }
+}
