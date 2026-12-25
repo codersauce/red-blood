@@ -2,17 +2,19 @@
 
 On the branch `catch-up` in `~/code/red-port.catch-up`. Port core owns `STATUS.md`, `main` and all merges. Last updated 2026-12-25. What each change of red means for the port is in `CATCHUP.md`, and what's done has its evidence there. Older notes are in this file's history.
 
-**Ready to merge into `next-pin`:** nothing new on `catch-up` but notes. `insert-keys` (W32) follows after its review.
+**Ready to merge into `next-pin`:** nothing new on `catch-up` but notes. `insert-keys` (W32, 97642c8a) and `overwrite-lock` (W30, f019ea95) are written and reviewed. W32 still waits for the comparison of the whole suite.
 
-**Needs a review by someone else:** W32 (`insert-keys`, runs with GPT-Ada). W28's last step (6287ebdc) and the line endings N26, N28 and N29 (c234e78f). N30, N33 and W31 are approved by Port core.
+**Needs a review by someone else:** W28's last step (6287ebdc) and the line endings N26, N28 and N29 (c234e78f). N30, N33 and W31 are approved by Port core.
 
 ## What runs on the second Mac
 
-1. `tools/next-recorder/compare red` on `trial-pin`: a plain debug build of red's newest `main`, for Port plugins (#574) too. It lands in `~/port/big/.rust/red-latest/target/debug/red`.
-2. `tools/next-recorder/compare sessions` on `trial-pin`: the full comparison with red 9ca8e4c1d. That branch and that folder are for trying things and get deleted afterwards.
-3. The editor's tests, those of `red/ui`, `red/config`, `red/onboarding`, `red/editing` and `vimlet`, and all recordings, on `insert-keys` and on `next-pin` 966b1563. The difference is what W32 changes.
+1. `tools/next-recorder/compare sessions` on `trial-pin`: the full comparison with red 9ca8e4c1d. That branch and that folder are for trying things and get deleted afterwards.
+2. The editor's tests, those of `red/ui`, `red/config`, `red/onboarding`, `red/editing` and `vimlet`, and all recordings, on `next-pin` 966b1563. They're done on `insert-keys`. The difference is what W32 changes.
 
 ## Next
+
+- **For the agents' recordings, asked for by Port agents:** prompts with 0 to 3 pictures (small PNG and JPEG, a name with a space and an accent, a missing file, a text file named `.png`, a folder), Claude's Read tool on pictures with a good, a failed and no result, Codex's `imageView` and `imageGeneration` in all their forms, restored conversations with pictures, and the functions of `src/agent_images.rs` as a recording of their own. Paths need a fixed name.
+- **To record again with the pin:** `red/lsp/fixtures/sessions.jsonl` (W38) and the walks of `red/editor/agent/lsp/replay_tests.blood`. What changes because Escape cancels a count (W41) gets a commit of its own.
 
 - **`next-recorder`** (e83b7f26) has the recorder for the new pin, changed directly in `tools/recorder`, without the option `terminal`. It compiles with red 119a2d73e (`tools/recorder/check-red`), but it hasn't recorded anything yet. When the user names the commit, it only has to follow the rest of the way. **To check:** after an arrow key, red may leave a snippet's places open. Our patch closes them, as before.
 - **W32** is on `insert-keys`, from `next-pin`. It also repairs a mistake that the port had before: after `$c`, some text and Enter in a block, the other rows got their text in the wrong place.
@@ -37,6 +39,7 @@ Before each area I read the same list in the other status files.
 
 - `CATCHUP.md`, `STATUS-catch-up.md`, and `tools/recorder/` on `next-recorder`
 - **Changed on `catch-up` since Port core's last merge (80278d15):** `red/editing/window/arrange.blood`, `red/editor/geometry/bounds.blood`, `red/editor/events/finish.blood`, `red/editor/scroll/wrapped_tests.blood`, `red/editor/actions/split_place_tests.blood` (new)
+- **For W30, on `overwrite-lock`:** `red/editor/file_watch/`, `red/editor/save/write.blood`, `red/text/buffer/disk.blood`, `red/ui/confirmation/dialog.blood`, `red/editor/input/key_actions.blood`, `red/editor/actions/{files,dispatch}.blood` and `red/editor/state/documents.blood`
 - **For W32, on `insert-keys`:** `red/editor/file_vim.blood` and `file_vim/`, `edit/`, `multi_cursor/`, `input/`, `actions/{edits,lines,dispatch}.blood`, `events/runtime.blood`, `mouse/operators.blood`, `snippet/session.blood`, `state/input.blood` and `insert_keys/` (new), all in `red/editor/`. Also `red/ui/completion/`, `red/onboarding/practice.blood`, `red/editing/keyboard.blood`, `default_config.toml` and `red/assets/files.c`.
 
 **Playing recordings quickly:** `blood build red.editor.recordings.play --dev -o FILE` takes 15 seconds, and `FILE [--plugins] --file NAME --all` then plays a file in a few seconds. `blood run` compiles each time and needs up to 9 GB for that, so `tools/limited --gb 8` can stop it before a session starts.
