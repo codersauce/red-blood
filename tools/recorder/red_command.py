@@ -4,7 +4,7 @@ Needs an unchanged release build in .rust/red-plain, as tools/time-red does. Eve
 runs its commands in order. `terminal` cases run in a pseudo terminal, where red shows colors and asks questions, and
 `ci` sets the variable that stops it from asking.
 """
-import json, os, pathlib, pty, select, shutil, subprocess, tempfile, time
+import contextlib, json, os, pathlib, pty, select, shutil, signal, subprocess, sys, tempfile, time
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 RED = ROOT / ".rust/red-plain/target/release/red"
@@ -36,8 +36,12 @@ def environment(home, ci, path):
 
 
 def piped(command, home, path, given):
-    result = subprocess.run(command, env=environment(home, True, path), cwd=home, input=(given or "").encode(),
-                            capture_output=True, timeout=30)
+    # Under limits, because a timeout of subprocess wouldn't end what red started. The home may choose which programs
+    # count, so Python is named here.
+    limited = [sys.executable, str(ROOT / "tools/limited"), "--gb", "4", "--seconds", "30", "--"]
+    result = subprocess.run([*limited, *command], env=environment(home, True, path), cwd=home,
+                            input=(given or "").encode(), capture_output=True)
+    assert b"limited: stopped" not in result.stderr, f"{command}: {result.stderr.decode()}"
     return {"stdout": result.stdout.decode(), "stderr": result.stderr.decode(), "status": result.returncode}
 
 
@@ -63,7 +67,11 @@ def on_terminal(command, home, path, answer, ci):
         elif process.poll() is not None:
             break
     os.close(parent)
-    return {"terminal": output.decode().replace("\r\n", "\n"), "status": process.wait(timeout=5)}
+    try:
+        return {"terminal": output.decode().replace("\r\n", "\n"), "status": process.wait(timeout=5)}
+    finally:
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.killpg(process.pid, signal.SIGKILL)  # what it left behind
 
 
 def record(verb, name, files, steps, mode, tools=None, red=RED):
