@@ -33,15 +33,18 @@ static void *allocate(void *context, void *ptr, size_t old, size_t n) {
     return p;
 }
 
-static void hook(lua_State *L, lua_Debug *event) {
-    (void)event;
+bool red_charge(lua_State *L, uint64_t instructions) {
     State *s = red_owner(L);
     uint64_t before = s->spent;
-    s->spent += RED_HOOK_INTERVAL;
-    if (before >= s->instructions) {
-        lua_pushlightuserdata(L, &red_budget_error);
-        lua_error(L);
-    }
+    s->spent += instructions;
+    return before < s->instructions;
+}
+
+static void hook(lua_State *L, lua_Debug *event) {
+    (void)event;
+    if (red_charge(L, RED_HOOK_INTERVAL)) return;
+    lua_pushlightuserdata(L, &red_budget_error);
+    lua_error(L);
 }
 
 static int setup(lua_State *L) {
@@ -52,6 +55,7 @@ static int setup(lua_State *L) {
         luaL_requiref(L, libraries[i].name, libraries[i].func, 1);
         lua_pop(L, 1);
     }
+    red_limit_patterns(L);
     lua_newtable(L);
     lua_rawsetp(L, LUA_REGISTRYINDEX, &red_roots_key);
     lua_newtable(L);

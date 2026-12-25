@@ -49,9 +49,9 @@
     X(42, "red/assets/bundled/plugins/fidget/tests/editor.lua", 1005, "d69ef2a751e212383eac47e8f63e1bce9f40c4a21c3fc66d157d1d1487426044") \
     X(43, "red/assets/bundled/plugins/git.lua", 1199, "a3ec834fae1c621dc14f0fe606dc074929e543fcd3ca9fc2549dc0899da075ed") \
     X(44, "red/assets/bundled/plugins/git/commands.lua", 4003, "43252a499f45c8f4d14e2bdf41164805e10f9abbc01a14563ade20e72657651e") \
-    X(45, "red/assets/bundled/plugins/git/commit.lua", 15992, "1998ea43b23782e20c5137774b95c84e1bd5df52d52cdac5d9771cbfcc7dc91c") \
+    X(45, "red/assets/bundled/plugins/git/commit.lua", 17088, "e1be3ae59bb1243068bc337b4df8518961ba02ce84042e8339a7727bfc000593") \
     X(46, "red/assets/bundled/plugins/git/commit_view.lua", 9306, "aaae6b2e7327bdf0dd379f9f1c71067180ad20d58d63931e9c6d2c93b54fe2b9") \
-    X(47, "red/assets/bundled/plugins/git/controller.lua", 4211, "389ab31adc4df65629bef09a728585f989c38e47db368377b0d0b36083045ace") \
+    X(47, "red/assets/bundled/plugins/git/controller.lua", 4242, "93fbfa84c37de7ff2fadaa8c97c87c9c698283b2e8a5472b12f2283a10174f68") \
     X(48, "red/assets/bundled/plugins/git/dashboard.lua", 21398, "db1c3ca8799672da88e57ade11a32fb5fc5922e37aa45f86926d71a8c712a398") \
     X(49, "red/assets/bundled/plugins/git/detail.lua", 13208, "050714fe00cc8fdf455d00d79e0136712bd871b28ef9822f51a7e11220da3889") \
     X(50, "red/assets/bundled/plugins/git/hunks.lua", 9600, "c78d752191dee5ddbc30660c24891c9bbe1a9e83b541231c5aa7796bf3640c6f") \

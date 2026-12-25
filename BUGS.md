@@ -46,6 +46,22 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **Status:** confirmed with the installed red in an empty home, and with 9ca8e4c1d. Port core had the suspicion.
 - **The port** doesn't look for changes in such a file. `text_from_the_shell` in `tools/check-editor` tries it.
 
+### red: `red /dev/stdin` in a terminal freezes when you save
+
+- **Where:** `read_disk_contents` in `src/buffer.rs`, and the reads for `:e!` and `:diffdisk`. They read the path again and wait for the end of the input. The terminal is in raw mode by then, so no key ends it.
+- **What happens:** after `:w`, `:w!`, `:e!` or `:diffdisk`, no key works any more, also with unsaved text.
+- **Shortest test:** `red /dev/stdin`, type `one`, Enter and Ctrl-D, then `:w`. To get out, `kill` red from another terminal.
+- **Status:** confirmed on macOS with 9ca8e4c1d in an empty home. In one try, `red --resume` found nothing to bring back after the kill. Not tried with the installed red.
+- **The port** refuses `:w`, `:e!` and `:diffdisk` there, and also `:e /dev/stdin` later on. `text_from_the_shell` in `tools/check-editor` tries it.
+
+### red on Linux: saving text from the shell freezes the editor
+
+- **Where:** `write_buffer_contents` in `src/buffer.rs` of 9ca8e4c1d. Linux opens the reading end of the shell's pipe for writing too. `ensure_backing_file_unchanged` then waits for the end of a pipe that red itself keeps open.
+- **What happens:** after `red <(git diff)` and `:w`, no key should work any more. `:w!` should write into a pipe that nobody else reads and call the text saved, and with more than the pipe holds (usually 64 KiB) it should freeze as well.
+- **On Linux, reading should freeze too** with `red >(command)`, where red waits for the end of a pipe that it could write to itself.
+- **Status:** suspected, read in the code and not tried. In the port, the CI run of PR 27 timed out in the test for it. macOS refuses to open the pipe.
+- **The port** uses the descriptor that it got instead of opening the path again.
+
 ### red 0.17.0: a named pipe freezes the editor
 
 - **Where:** `read_disk_contents` in `src/buffer.rs:741`, and the reads for `:e` and `:diffdisk`. Opening a named pipe waits until another program opens it too.
@@ -138,9 +154,10 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **Where:** `CloseScratchBuffer` in `src/editor.rs:10762`. It deletes the active buffer with `force` if its number fits, without checking that a plugin opened it. Numbers move up when an earlier buffer closes, and get used again.
 - **What happens:** the Git plugin remembers the number of the buffer with the commit message, and closes that number later. Open a commit message, close it with `:bd!` instead of `:q`, then open and change another file. If you now run "Cancel Git message" or "Submit Git message", red closes that file, and your changes are gone.
 - **Shortest test:** change a file that's the only buffer, then let a plugin call `red.buffers.close_scratch(0)`. An empty buffer is left.
-- **Status:** the call is confirmed with the recorder's copy of Rust red. The way through the Git plugin is read from its code (`plugins/git/commit.lua:288`), not tried.
-- **Fix:** only close a buffer that's in `scratch_buffers`.
-- **The port** does that. No recording shows the difference. Found by Ada.
+- **It can also commit your file's text:** with a file in place of the closed message, "Submit Git message" makes a commit with the text of that file as its message. Tried with the pinned red (`git_message` in `tools/check-editor`).
+- **Status:** the call is confirmed with the recorder's copy of Rust red.
+- **Fixed in red** with ee5bda74f, after 0.17.0: a plugin can only close a buffer that it opened itself, and the Git plugin knows its message by the buffer's ID.
+- **The port** does the same. Found by Ada.
 
 ### red 0.17.0: a plugin that undoes its edit while you type deletes the wrong text
 
@@ -204,8 +221,9 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **Where:** `limited_state` in `src/plugin/lua/mod.rs:109`. It stops a plugin after 2,000,000 Lua instructions, but a whole `string.find`, `match`, `gmatch` or `gsub` counts as one.
 - **What happens:** plugins run on the editor's thread. A pattern that has to try many combinations can keep it busy for minutes, and nothing stops it.
 - **Shortest test:** `('a'):rep(26):find(('a?'):rep(26) .. ('a'):rep(26))` takes 1.9 seconds, and every two letters more take four times as long. Run `tools/recorder/record-crates lua`, then `.rust/crates/release/crates lua-slow-pattern`.
-- **Status:** confirmed with mlua under red's limits, not in red itself. Rare in practice, because it takes an unusual pattern.
-- **The port** has the same limit so far. Lua's own code would have to count the steps in a pattern.
+- **Status:** confirmed in red too. `red plugin check` was still busy with `('a'):rep(3000):match(('.-'):rep(6) .. 'b')` after ten seconds. Rare in practice, because it takes an unusual pattern.
+- **Fixed in red** with 2805ba88b, after 0.17.0.
+- **The port** ends such a pattern after about 0.1 seconds and names the line.
 
 ### red 0.17.0 on Linux: a damaged file in the trash ends the editor
 
