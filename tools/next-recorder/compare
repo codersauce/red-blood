@@ -1,0 +1,203 @@
+#!/usr/bin/env python3
+"""Compares the port with a newer red than PLAN.md pins, on the second Mac. Only for branches that are for trying things.
+
+    tools/next-recorder/compare red          a plain debug build of red's newest main, .rust/red-latest/target/debug/red
+    tools/next-recorder/compare sessions     the red of tools/recorder/setup answers all shared sessions that it can play,
+                                             and the port plays them against its answers
+
+Everything lands in .rust and .jobs, which Git ignores. .jobs/compare/play has red's answers, .jobs/compare/logs the
+differences.
+"""
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+ROOT = Path(__file__).resolve().parents[2]
+SOURCES = ROOT / ".rust/sources"
+OUT = ROOT / ".jobs/compare"
+PLAYER = ROOT / ".jobs/play"
+FIXTURES = ROOT / "red/fixtures"
+LANES = 6
+SPINNER = "[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]"
+CANNOT_PLAY = ("programs", "waits", "twins", "files")
+
+
+def run(*command, folder=ROOT, **variables):
+    print("+", *command, flush=True)
+    subprocess.run([str(part) for part in command], cwd=folder, env={**os.environ, **variables}, check=True)
+
+
+def sources():
+    SOURCES.mkdir(parents=True, exist_ok=True)
+    for name in ("red", "vimlet"):
+        folder = SOURCES / f"{name}.git"
+        if not folder.exists():
+            run("git", "clone", "-q", "--bare", f"https://github.com/codersauce/{name}.git", folder)
+        run("git", "-C", folder, "fetch", "-q", "origin", "+refs/heads/main:refs/heads/main")
+
+
+def latest_red():
+    sources()
+    folder = ROOT / ".rust/red-latest"
+    if not folder.exists():
+        run("git", "clone", "-q", SOURCES / "red.git", folder)
+    run("git", "-C", folder, "fetch", "-q", "origin", "main")
+    run("git", "-C", folder, "checkout", "-q", "--detach", "FETCH_HEAD")
+    run("cargo", "build", "--locked", "--bin", "red", folder=folder)
+    run("git", "-C", folder, "log", "--oneline", "-1")
+    print(folder / "target/debug/red")
+
+
+def recorder():
+    loader = importlib.machinery.SourceFileLoader("record_red", str(ROOT / "tools/recorder/record-red"))
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader("record_red", loader))
+    loader.exec_module(module)
+    return module
+
+
+def prepare():
+    run(ROOT / "tools/recorder/setup")
+    run("cargo", "build", "-q", "--example", "replay", folder=ROOT / ".rust/red")
+    run("blood", "build", "red.editor.recordings.play", "--dev", "-o", PLAYER)
+
+
+def ask(file):
+    """Lets red play the sessions of a file again. Returns how many it answered."""
+    module = recorder()
+    key = file.replace("/", "_")
+    module.WORK = OUT / "asked" / key
+    shutil.rmtree(module.WORK, ignore_errors=True)
+    rows_in = module.WORK / "rows"
+    rows_in.mkdir(parents=True)
+    play = OUT / "play" / key
+    shutil.rmtree(play, ignore_errors=True)
+    shutil.copytree(FIXTURES, play / "red/fixtures", ignore=shutil.ignore_patterns("*.jsonl"))
+    (play / "red/assets/bundled").mkdir(parents=True)
+    shutil.copy(ROOT / "red/assets/bundled/initialize.json", play / "red/assets/bundled")
+
+    configs = (FIXTURES / file).parent / "configs.json"
+    shared = json.loads(configs.read_text()) if configs.exists() else {}
+    rows = [json.loads(line) for line in open(FIXTURES / f"{file}.jsonl", encoding="utf-8")]
+    starts = [json.loads(json.dumps(row["start"])) for row in rows]
+    for i, row in enumerate(rows):
+        for part in ("config", "theme"):
+            if isinstance(row["start"].get(part), str) and row["start"][part] in shared:
+                row["start"][part] = shared[row["start"][part]]
+        (rows_in / f"{i:03}.json").write_text(json.dumps(row))
+    program = ROOT / ".rust/red/target/debug/examples/replay"
+    # The label names the temporary folder, so it differs between files that are asked at the same time.
+    into = module.replay_all(str(program), sorted(rows_in.iterdir()), f"{file_number(file):02}asked", together=1)
+    answers = []
+    for i, row in enumerate(rows):
+        path = into / f"{i:03}.json"
+        if path.exists():
+            new = json.loads(path.read_text()) | {"start": starts[i], "name": row["name"]}
+            answers.append(json.dumps({key: new[key] for key in row if key in new}, ensure_ascii=False, separators=(",", ":")))
+    (play / f"red/fixtures/{file}.jsonl").write_text("".join(answer + "\n" for answer in answers), encoding="utf-8")
+    return len(answers), len(rows)
+
+
+def play(file):
+    """Plays the port against the answers. Spinners follow real time, so an answer takes the port's frame of one."""
+    folder = OUT / "play" / file.replace("/", "_")
+    path = folder / f"red/fixtures/{file}.jsonl"
+    command = [PLAYER, *(["--plugins"] if "/" in file else []), "--file", file.split("/")[-1], "--all"]
+    for _ in range(40):
+        done = subprocess.run(command, cwd=folder, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        lines = done.stdout.splitlines()
+        rows = [json.loads(line) for line in open(path, encoding="utf-8")]
+        if not sum(follow_spinner(rows, line) for line in lines):
+            return lines
+        path.write_text("".join(json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n" for row in rows), encoding="utf-8")
+    return lines
+
+
+def follow_spinner(rows, line):
+    found = re.match(r"\S+ line \d+ (.+?) step (\d+) .*screen row (\d+) text expected \"(.*)\", got \"(.*)\"$", line)
+    if not found:
+        return 0
+    name, step, y, expected, got = found.groups()
+    if not re.search(SPINNER, expected) or re.sub(SPINNER, "*", expected) != re.sub(SPINNER, "*", got):
+        return 0
+    frame, changed = re.search(SPINNER, got)[0], 0
+    row = next(row for row in rows if row["name"] == name)
+    for each in row["steps"][int(step) - 1:int(step) + 1]:
+        for part in each.get("screen") or []:
+            if part["y"] == int(y) and part["text"] == expected:
+                part["text"] = re.sub(SPINNER, frame, expected)
+                changed += 1
+    return changed
+
+
+def file_names():
+    found = [(path.stat().st_size, path.stem) for path in FIXTURES.glob("*.jsonl")]
+    found += [(path.stat().st_size, f"plugins/{path.stem}") for path in (FIXTURES / "plugins").glob("*.jsonl")
+              if not any(word in path.name for word in CANNOT_PLAY)]
+    return [name for size, name in sorted(found, reverse=True) if size]
+
+
+def file_number(file):
+    return file_names().index(file)
+
+
+def one(file):
+    """In a program of its own, because the recorder keeps its folder in a global."""
+    start = time.monotonic()
+    done = subprocess.run([sys.executable, __file__, "file", file], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    (OUT / "logs" / f"{file.replace('/', '_')}.log").write_text(done.stdout)
+    lines = done.stdout.splitlines() or [""]
+    result = [line.strip() for line in lines if "recordings," in line or "answered" in line]
+    return f"{time.monotonic() - start:5.0f} s  {file}: {', '.join(result) if done.returncode == 0 else 'FAILED ' + lines[-1][:300]}"
+
+
+def sessions():
+    prepare()
+    shutil.rmtree(OUT, ignore_errors=True)
+    (OUT / "logs").mkdir(parents=True)
+    with ThreadPoolExecutor(LANES) as pool:
+        for line in pool.map(one, file_names()):
+            print(line, flush=True)
+
+
+def kinds():
+    """What differs, without the numbers and texts, and one example of each kind."""
+    found = {}
+    for log in sorted((OUT / "logs").glob("*.log")):
+        for line in log.read_text().splitlines():
+            if " expected " in line and " step " in line:
+                what = re.sub(r"^.* step \d+ ", "", line.split(" expected ")[0])
+                what = re.sub(r"\d+", "N", re.sub(r'\{"(event|server|wait|server_fails).*\} (?=\S+$|screen|state)', "", what))[-90:]
+                found.setdefault(what, []).append(line)
+    for what, lines in sorted(found.items(), key=lambda each: -len(each[1])):
+        print(f"{len(lines):5} {what}")
+        for line in lines[:2]:
+            print(f"        {line[:120]} … {line[line.index(' expected ') - 60:][:400]}")
+
+
+def main():
+    match sys.argv[1:]:
+        case ["red"]:
+            latest_red()
+        case ["sessions"]:
+            sessions()
+            kinds()
+        case ["kinds"]:
+            kinds()
+        case ["file", file]:
+            print("answered %d of %d" % ask(file))
+            print(*play(file), sep="\n")
+        case _:
+            raise SystemExit(__doc__)
+
+
+if __name__ == "__main__":
+    main()
