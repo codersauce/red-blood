@@ -20,6 +20,7 @@ mod annotations;
 mod comments;
 mod continuity;
 mod plugin_calls;
+mod preview;
 mod servers;
 mod talks;
 pub use talks::hear;
@@ -48,6 +49,7 @@ pub fn run(folder: &Path) -> anyhow::Result<()> {
     std::fs::write(folder.join("agent_continuity.jsonl"), lines(continuity::walks()?))?;
     std::fs::write(folder.join("agent_plugin_calls.jsonl"), lines(runtime.block_on(plugin_calls::walks())?))?;
     std::fs::write(folder.join("agent_servers.jsonl"), lines(runtime.block_on(servers::walks())?))?;
+    std::fs::write(folder.join("agent_preview.jsonl"), lines(runtime.block_on(preview::walks())?))?;
     // The wire to the program needs a thread that may wait.
     let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build()?;
     std::fs::write(folder.join("agent_talks.jsonl"), lines(runtime.block_on(talks::talks())?))?;
