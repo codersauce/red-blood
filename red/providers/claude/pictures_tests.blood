@@ -1,0 +1,112 @@
+// Sending pictures to Claude. From the tests of src/claude/content.rs.
+namespace red.providers
+
+/// The message as red sends it, without a worker in between.
+priv fn message_with(text: str, files: [str]) -> std.json.Value needs { std.sys.Fs } {
+    let parts: Vec<std.json.Value> = [text_part(text)]
+    parts.append_move(image_parts(files, length_without_images("session", "id", text, files)))
+    user_message("session", "id", json_list(move parts))
+}
+
+priv fn parts_of(message: std.json.Value) -> Vec<std.json.Value> fails { NotFound } {
+    items_at(message, "message/content")?.to_vec()
+}
+
+priv fn small_png() -> Vec<u8> fails { image.Error } {
+    image.png_encode(image.Image { w: 1, h: 1, pixels: [1, 2, 3, 255] })?
+}
+
+/// A picture that compresses badly, like a photo.
+priv fn noisy_png(edge: u32) -> Vec<u8> fails { image.Error } {
+    let state: u32 = 7
+    let pixels: Vec<u8> = Vec.with_capacity(edge.to_u64() * edge.to_u64() * 4)
+    for i in 0..edge.to_u64() * edge.to_u64() * 4 {
+        state = state ^ (state << 13)
+        state = state ^ (state >> 17)
+        state = state ^ (state << 5)
+        pixels.push(if i % 4 == 3 { 255 } else { (state % 256).to_u8() })
+    }
+    image.png_encode(image.Image { w: edge, h: edge, pixels: move pixels })?
+}
+
+test "images follow the text and a missing one is named" {
+    provide { std.sys.MemFs } {
+        let png = small_png()?
+        std.sys.Fs.write("/shot.png", png)?
+        let files = ["/shot.png", "/missing.png"]
+        let message = message_with("look", files)
+        assert image_files(message.get("message")?.get("content")?) == ["/shot.png", "/missing.png"]
+        let parts = parts_of(message)?
+        assert parts.len() == 5
+        assert parts[0].encode() == r#"{"type":"text","text":"look"}"#
+        assert parts[1].encode() == r#"{"type":"text","text":"[Image source: /shot.png]"}"#
+        assert text_at(parts[2], "type") == .Some("image")
+        assert text_at(parts[2], "source/media_type") == .Some("image/png")
+        assert text_at(parts[2], "source/data") == .Some(std.enc.base64_str(png, .Standard))
+        assert text_at(parts[4], "text") == .Some("(The image /missing.png could not be attached: not found)")
+    }
+}
+
+test "several large images stay below the limit of one message" {
+    provide { std.sys.MemFs } {
+        // Each of them is below the limit for one image, but not all together.
+        let png = noisy_png(900)?
+        assert png.len() > 2_400_000 && png.len() < 3_500_000
+        let files = ["/0.png", "/1.png", "/2.png"]
+        for file in files { std.sys.Fs.write(file, png)? }
+        let message = message_with("\"quoted\"\n".repeat(50_000), files)
+        // The room is used, and no image is left out.
+        let length = message.encode().len()
+        assert length < CLAUDE_FRAME_LIMIT && length > CLAUDE_FRAME_LIMIT / 4
+        let parts = parts_of(message)?
+        for i in 1u64..=3 { assert text_at(parts[2 * i], "type") == .Some("image") }
+    }
+}
+
+test "images that find no room are named" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/shot.png", small_png()?)?
+        let files = ["/shot.png", "/shot.png", "/shot.png", "/shot.png"]
+        // Room for the texts, for the rest of the message, and for some of the pictures.
+        let texts = json_list([source_part(files[0]), image_note(files[0], LONGEST_REASON)]).encode().len() * 4
+        let message = message_with("x".repeat(CLAUDE_FRAME_LIMIT - texts - 400), files)
+        assert message.encode().len() < CLAUDE_FRAME_LIMIT
+        let parts = parts_of(message)?
+        assert text_at(parts[2], "type") == .Some("image")
+        assert (text_at(parts[8], "text") ?? "").ends_with("too many images in one message)")
+    }
+}
+
+/// A worker that is ready when the test says so.
+priv layer PicturesLater(ready: Mutex<bool>): AgentFiles {
+    fn start(move _job: AgentJob) -> AgentJobId { AgentJobId { number: 1 } }
+    fn take(_id: AgentJobId) -> Option<AgentAnswer> {
+        if (ready.with { done => done }) { .Some(.Pictures([text_part("picture")])) } else { .None }
+    }
+    fn cancel(_id: AgentJobId) {}
+}
+
+test "what the user does while pictures are prepared comes after the message" {
+    let ready = Mutex.new(false)
+    defer { let _ = Mutex.into_inner(move ready) }
+    send_and_stop(ready)?
+}
+
+priv fn send_and_stop(ready: Mutex<bool>) needs { std.r#test.Asserts } fails { ClaudeFault, NotFound } {
+    provide { PicturesLater(ready) } {
+        let info = red.agent.ModelInfo { model: "m", provider: .None, effort: .None }
+        let session = ClaudeSession.new("s", std.path.OsPath.from_str("/w"), false, info, 1, 0)
+        let turn = red.agent.TurnId { uuid: std.Uuid.nil() }
+        let prompt = red.agent.Prompt { text: "look", context: .None, recap: .None, images: ["/a.png"] }
+        session.run(.Prompt { session: session_id("s"), turn, prompt }, 0)
+        session.run(.Stop { session: session_id("s"), turn }, 0)
+        session.advance(0)?
+        assert session.next_frame().is_none()
+
+        ready.with { done => done = true }
+        session.advance(0)?
+        let sent = session.next_frame().get()?
+        assert sent.encode().contains(r#"[{"type":"text","text":"look"},{"type":"text","text":"picture"}]"#)
+        assert text_at(session.next_frame().get()?, "request/subtype") == .Some("interrupt")
+    }
+}

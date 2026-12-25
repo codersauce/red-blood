@@ -1,0 +1,129 @@
+// Prepares picture files for a model that takes image data. From src/images/upload.rs.
+namespace red.images
+
+/// Larger pictures are scaled down by the model anyway, and cost time to send.
+priv const MAX_UPLOAD_EDGE: u32 = 2000
+/// Base64 makes this a third larger, which stays below the usual 5 MB limit.
+priv const MAX_UPLOAD_BYTES: u64 = 3_500_000
+/// A picture in fewer bytes than this shows too little to be of use.
+priv const MIN_UPLOAD_BYTES: u64 = 60_000
+/// The smallest longer side that a picture is scaled down to.
+priv const MIN_UPLOAD_EDGE: u32 = 64
+/// The largest file that is read at all.
+priv const MAX_UPLOAD_FILE: u64 = 32 * 1024 * 1024
+priv const JPEG_QUALITY: u32 = 85
+
+@derive(Eq)
+pub struct Upload {
+    pub media_type: str
+    pub bytes: Vec<u8>
+}
+
+/// Reads the pictures of one message, which may take `room` bytes together. Small ones are sent as they are. The large
+/// ones share what is left and are scaled down to it, and the last ones stay out if that would leave too little to see.
+/// This can take a while, so it's for a worker.
+pub fn prepare_uploads(paths: [str], room: u64) -> Vec<Result<Upload, str>> needs { std.sys.Fs } {
+    let uploads: Vec<Result<Upload, str>> = [shrunk_file(path, MAX_UPLOAD_BYTES) for path in paths]
+    let share = fair_share(upload_sizes(uploads), room)
+    while share < MIN_UPLOAD_BYTES {
+        leave_out_last(mut uploads)
+        share = fair_share(upload_sizes(uploads), room)
+    }
+    for i in 0..paths.len() {
+        if uploads[i] is .Ok(upload) && upload.bytes.len() > share { uploads[i] = shrunk_file(paths[i], share) }
+    }
+    move uploads
+}
+
+priv fn upload_sizes(uploads: Vec<Result<Upload, str>>) -> Vec<u64> {
+    let sizes: Vec<u64> = []
+    for upload in uploads { if upload is .Ok(found) { sizes.push(found.bytes.len()) } }
+    sizes
+}
+
+priv fn leave_out_last(mut uploads: Vec<Result<Upload, str>>) {
+    let i = uploads.len()
+    while i > 0 {
+        i -= 1
+        if uploads[i].is_ok() {
+            uploads[i] = .Err("too many images in one message")
+            return
+        }
+    }
+}
+
+/// The most that one of these sizes may take, so that all fit into `room`.
+priv fn fair_share(move sizes: Vec<u64>, room: u64) -> u64 {
+    sizes.sort()
+    let left = room
+    for i in 0..sizes.len() {
+        let share = left / (sizes.len() - i)
+        if sizes[i] > share { return share }
+        left -= sizes[i]
+    }
+    std.u64.MAX
+}
+
+priv fn shrunk_file(path: str, max_bytes: u64) -> Result<Upload, str> needs { std.sys.Fs } {
+    match move (try shrink(path, max_bytes)) {
+        .Ok(upload) => .Ok(move upload),
+        .Err(error) => .Err(error.message.clone()),
+    }
+}
+
+/// Reads a picture, and scales it down if it is larger than the limits.
+priv fn shrink(path: str, max_bytes: u64) -> Upload needs { std.sys.Fs } fails { Error } {
+    let bytes = read_upload(path)?
+    let (width, height) = encoded_image_size(bytes)?
+    let longest = std.num.max(width, height)
+    if longest <= MAX_UPLOAD_EDGE && bytes.len() <= max_bytes {
+        return Upload { media_type: media_type(bytes)?, bytes: move bytes }
+    }
+    let picture = decode_image_bytes(bytes)?
+    let edge = std.num.min(MAX_UPLOAD_EDGE, longest)
+    while true {
+        let scaled = scaled_to(picture, edge)
+        // Text stays sharp as PNG, but photos barely compress that way.
+        let png = image.png_encode(scaled) catch { _ => fail Error { message: "could not be scaled" } }
+        if png.len() <= max_bytes { return Upload { media_type: "image/png", bytes: move png } }
+        if is_opaque(scaled) {
+            let jpeg = image.jpeg_encode(scaled, JPEG_QUALITY) catch {
+                _ => fail Error { message: "could not be scaled" },
+            }
+            if jpeg.len() <= max_bytes { return Upload { media_type: "image/jpeg", bytes: move jpeg } }
+        }
+        if edge * 3 / 4 < MIN_UPLOAD_EDGE { break }
+        edge = edge * 3 / 4
+    }
+    fail Error { message: "too large" }
+}
+
+priv fn read_upload(path: str) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+    let bytes = std.sys.Fs.read_regular_bounded(path, MAX_UPLOAD_FILE) catch {
+        std.sys.IoError { kind: .Invalid, .. } => fail Error { message: "too large" },
+        std.sys.IoError { kind: .NotFound, .. } => fail Error { message: "not found" },
+        _ => fail Error { message: "unreadable" },
+    }
+    bytes.into_vec()
+}
+
+priv fn media_type(bytes: [u8]) -> str fails { Error } {
+    let edge = MAX_IMAGE_EDGE.to_u64()
+    let .Some(header) = image.probe(bytes, image.Caps { max_pixels: edge * edge }) else {
+        fail Error { message: "unsupported image" }
+    }
+    if header.format is .Png { "image/png" } else if header.format is .Jpeg { "image/jpeg" } else { "image/gif" }
+}
+
+priv fn scaled_to(picture: DecodedImage, edge: u32) -> image.Image {
+    let longest = std.num.max(picture.width, picture.height).to_u64()
+    let w = std.num.max(picture.width.to_u64() * edge.to_u64() / longest, 1).to_u32()
+    let h = std.num.max(picture.height.to_u64() * edge.to_u64() / longest, 1).to_u32()
+    image.Image { w, h, pixels: resample_rgba(picture, w, h) }
+}
+
+/// JPEG can't store transparent parts.
+priv fn is_opaque(picture: image.Image) -> bool {
+    for i in 0..picture.pixels.len() / 4 { if picture.pixels[i * 4 + 3] != 255 { return false } }
+    true
+}
