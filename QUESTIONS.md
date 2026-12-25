@@ -4,12 +4,17 @@
 2. Where should the port's own releases come from, and who signs them? `:update` needs an address and a public key. It can wait until the port gets packaged.
 3. Should Escape cancel a count that you've started to type? In Rust red it doesn't: `2`, Escape, `dd` deletes two lines, in Neovim one. The port does as Rust red until you decide. I recommend that Escape cancels it, in both. See "Escape doesn't cancel a count" in `BUGS.md`.
 4. May the port get red's own `LICENSE` (MIT) in its root? The bundled queries say "see LICENSE", and that file is missing here. It has to be there before a release. I recommend yes.
-5. May the terminals inside of red use the library that Rust red uses, `libghostty-vt` 0.9.0? It would be a new dependency from someone else. For macOS there's a finished build, for Linux it has to be built with Zig 0.17, in the CI too. Writing our own emulator would mean several thousand more lines, with many small differences from Rust red. I recommend using it.
 
 ## Decided
 
 On 2026-12-25:
 
+- **The terminals use Ghostty's own C library, `libghostty-vt` 1.0.1,** the version that Rust red uses, without the Rust packages around it. The code comes after the pin and PR 31. Your conditions:
+  - **macOS:** the finished library from the official release, checked against its SHA-256. No Zig on your two Macs.
+  - **Linux:** built from the official source archive with Zig 0.17.1, in the CI too. The CI's action is pinned to the same commit as in red: `mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29` (v2.2.1).
+  - Addresses and SHA-256 sums are in one file, and a wrong sum stops the build with a clear message.
+  - Ghostty's MIT licence goes with the port's third-party notices.
+  - The yes covers this library and Zig in the CI. Any other dependency needs a new question.
 - **The finish line:** a beta without terminals and Flare, then both of them, then speed. The next pin is a commit on red's `main` that you name, not a release. See `PLAN.md`.
 - **The live test with the real Codex and Claude Code** may run.
 - **`:s foo` stays as it is,** in Rust red and in the port. It saves the text to a new file named `foo`.
