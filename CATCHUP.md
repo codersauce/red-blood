@@ -39,7 +39,7 @@ Found by reading both sides, nothing is played yet. "Missing" means that I saw t
 | N18 | 9521de7c8 (#589) | After a crash, a value that a plugin has deleted stays deleted. The snapshot says whether values were still unsaved (`plugin_extensions_unsaved`). **Missing** (`BUGS.md`). | `red/onboarding/preferences/storage.blood`, `red/editor/plugins/session_data.blood` | Port plugins |
 | N19 | 9521de7c8 (#589) | Without a terminal, the message is "Red needs a terminal". The port shows the system's error. | `red/program.blood` | Port core |
 | N20 | 3e11bc81d (#588) | A damaged plugin package doesn't stop red. It's reported (CFG304), `red plugin list` shows it as `damaged`, and it can be removed. **Missing** (`BUGS.md`). | `red/plugin/package/installed.blood`, `red/startup.blood`, `red/language/language.blood`, `red/cli/` | Port plugins |
-| N21 | 3e11bc81d (#588) | An accent or a skin tone that's typed by itself doesn't move the cursor too far. To check. | `red/editor/actions/edits.blood` | this session |
+| N21 | 3e11bc81d (#588) | An accent or a skin tone that's typed by itself doesn't move the cursor too far. **Missing**, done now, see "Done". | `red/editor/actions/edits.blood` | this session |
 | N22 | 3e11bc81d (#588) | A suggestion accepted while inserting in a block lands in every row. To check. | `red/editor/completion/apply.blood` | Port syntax |
 | N23 | 3e11bc81d (#588) | If the current folder is gone, the file picker and `:w NAME` say so. A language server that fails after the file was written is only worth a note. To check. The port already reports `:w ~bob/x`. | `red/editor/save/`, `red/ui/file_picker/` | Port core |
 | N24 | 3e11bc81d (#588) | Sockets are refused like pipes, `/dev/stdin` and `/dev/fd` still work inside the editor, and `:w!` writes into a pipe if a reader comes within a second. The port refuses named pipes (R26). The rest is to check. `refuse_pipe` also runs before `load_or_create` in `red/editor/plugins/restore.blood` and `red/editor/agent/tool_calls.blood`. | `red/text/buffer/disk.blood`, `red/system/save/` | this session |
@@ -53,11 +53,16 @@ Found by reading both sides, nothing is played yet. "Missing" means that I saw t
   - 28 agree with the port to the end.
   - 9 in `servers.jsonl` agree until new diagnostics clear a message, which is W4.
   - 7 in `copilot.jsonl` can't be compared yet, because my recorder can't play them. The port's first difference from the old answers is a Windows line ending in each (W13).
+- **N21** on 2026-12-25, on this branch. `red/fixtures/next/accents.jsonl` has 179 sessions of red 9ca8e4c1d, and all of them play the same in the port. Before, 68 failed. It has to land together with the pin: in the shared recordings, `real_main_rs` in `structure.jsonl` gets another answer, at the same step as in the newest red.
 - **By Port core** on 2026-12-25, on `next-core`, for its next PR:
   - **N11** (dfe527bf). Only the two walks for paths had the mistake, the search in files was right. One difference stays: the newer red logs the folder that it skips, the port doesn't.
   - **N12, first part** (26db3830): the pickers for symbols work with incomplete settings. The second part is W29.
   - **N16** (d52ec7c0), **N17** (5d0f188f), **N19** (c65fd247) and **N23** (29089126). Ada reviewed N17 and N23.
   - **N25** (4e73f930). My row was too harsh: the port kept complete keys. It lost a key, a letter or a paste that the wait cut in two. An answer after more than 60 ms landed in the text, a paste during the questions could run as commands, and `printf dd | red file` ran the piped text. `typed_at_start` in `tools/check-editor` checks all that.
+- **By Port plugins** on 2026-12-25, reviewed, in 4445ebcd on `phase-7-catch-up`, for Port core's next PR:
+  - **N10**: the terminal comes back even if red ends late. Two differences from Rust red are on purpose, with reasons in `BUGS.md` and `STATUS-plugins.md`: a second hangup doesn't shorten the wait, and red always gets one second to save.
+  - **N18**. What's left: if a save takes longer than a second, a value deleted in the next five seconds can come back after a crash.
+  - **N20**.
 - **N13** on 2026-12-25, on `markdown-motions`. The port was right already: only the four values change. The test now has the newer red's spellings, too.
 - **N2 to N9** on 2026-12-24, on this branch. `red/fixtures/next/changes.jsonl` has 52 sessions for N2, N3 and N9. N3 can't be reached with keys in the port, because every way to copy a line goes through vimlet. N4 was a real gap: with `ab` saved and `ba` unsaved, an agent could undo the change without asking.
 
