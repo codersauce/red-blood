@@ -2,7 +2,7 @@
 
 On branch `phase-7-programs` in `~/code/red-port.plugins`. The first session owns `STATUS.md`, `main` and all merges. Last updated 2026-12-25.
 
-**Ready to merge:** 4445ebcd on `phase-7-catch-up` (N20, N18, N10). The first session merges it into its next PR, without a PR of its own.
+**Ready to merge:** bf30c81e on `phase-7-catch-up`. It repairs the two failures of N20 in the first CI run of PR 23, which already has the rest (N20, N18, N10).
 
 **What I'm on:** three rows of `CATCHUP.md`, on the branch `phase-7-catch-up`: N20 (damaged packages), N18 (deleted values of plugins after a crash) and N10 (the end after a signal) are written. An independent review of N18 found two mistakes, both repaired, and the first session has read it without findings. A second review found four mistakes in N10, all repaired in 4445ebcd. The live checks that touch this pass with a release build of it, and all others passed with the build before.
 
