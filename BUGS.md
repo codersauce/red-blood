@@ -209,6 +209,15 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **Fixed in red** with 2805ba88b, after 0.17.0.
 - **The port** ends such a pattern after about 0.1 seconds and names the line.
 
+### red 0.17.0: a plugin's draft can keep a processor busy after red is gone
+
+- **Where:** `supervise` in `src/plugin/author/worker.rs:49`. `red plugin check`, `test` and `try` run the plugin in a second red, and only the first one watches the 15 seconds. `kill_on_drop` doesn't help when the first one gets killed.
+- **What happens:** the second red goes on for as long as the plugin does. One of our recordings left one that ran for more than two hours, with up to 91% of a processor.
+- **Test:** `tools/check-editor RED killed_red`. It kills `red plugin try` with SIGKILL while an endless command runs. The worker is still there 30 seconds later.
+- **Status:** confirmed with 9ca8e4c1d and by the leftover process.
+- **Fix:** give the second red a deadline of its own, such as `alarm(20)`.
+- **The port** does that. The living parent still reports the timeout after 15 seconds.
+
 ### red 0.17.0 on Linux: a damaged file in the trash ends the editor
 
 - **Where:** `list` in `src/freedesktop.rs:140` of the crate `trash` 5.2.6. It expects a `=` in every line of an info file but the first, and panics if there's none. red calls it on the editor's thread (`restore_paths` in `src/plugin/filesystem.rs:300`).
