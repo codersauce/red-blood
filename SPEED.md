@@ -84,17 +84,20 @@ How fast the Blood port is next to Rust red, step by step. **The goal is twice a
 
 ## Where the memory goes
 
-The highest amount in each scenario, in MB, from two runs each on 2026-12-25. "Before" is 42876950, "now" is e8d461fc on `speed-memory`:
+The highest amount in each scenario, in MB, medians of three runs each on 2026-12-25. "Before" is 7d558e5d on `speed`, "now" is 3a842ee6 on `speed-memory`. The other ten scenarios that were measured are within 3 MB of Rust red:
 
 | Scenario | Rust red | Before | Now |
 |---|---|---|---|
-| Start with 60 MB of text | 209 | 518 | 271 |
-| Jump around in 60 MB of text | 459 | 889 | 460 |
-| Save the session twice with 60 MB of text | 767 | 1,014 | 647 |
-| Half pages through 2 MB of Rust | 41 to 64 | 76 to 113 | 49 to 61 |
-| Search in 2 MB of Rust | 42 to 66 | 69 to 94 | 45 to 52 |
-| Delete, undo and redo in 2 MB of Rust | 26 to 41 | 44 to 46 | 32 to 35 |
+| Start with 60 MB of text | 210 | 518 | 272 |
+| Jump around in 60 MB of text | 459 | 889 | 459 |
+| Save the session twice with 60 MB of text | 768 | 1,013 | 707 |
+| Half pages through 2 MB of Rust | 30 | 73 | 46 |
+| Search in 2 MB of Rust | 42 | 70 | 42 |
+| Delete, undo and redo in 2 MB of Rust | 26 | 45 | 32 |
 
+- **Still more than Rust red:** the start with 60 MB, half pages and undo in 2 MB of Rust. In an earlier measurement with two runs, Rust red took 41 to 64 MB for half pages, so that one varies.
+- **What the last repairs cost:** saving the session twice took 647 MB before them (e8d461fc).
+- **Saving twice with 60 MB** takes fewer instructions than in Rust red now (3,700 against 3,876 million), but more processor time (898 against 611 ms). So it isn't done yet.
 - **What it was:** besides the text and its saved state, the port held both again for the snapshot, their finished JSON, that JSON once more while writing, and the whole file once more while checking it.
 - **Starting with 60 MB** still takes more than in Rust red, which writes its first snapshot only after five seconds. Then it's at 459.
 - **Freed memory still counts.** macOS keeps big blocks that a program has freed and goes on counting them. At rest, Rust red has 84 MB in use and 439 counted. So only a lower peak helps.
