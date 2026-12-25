@@ -54,7 +54,7 @@ struct Walk {
 
 pub async fn walks() -> anyhow::Result<Vec<Value>> {
     let mut rows = vec![];
-    for (start, steps) in fixed() {
+    for (start, steps) in fixed().into_iter().chain(selections_and_stops()) {
         let mut walk = Walk::new(&start, 1).await?;
         let mut row = vec![start];
         for step in steps { row.push(walk.step(step).await?) }
@@ -353,6 +353,32 @@ fn fixed() -> Vec<(Value, Vec<Value>)> {
     rows
 }
 
+/// A rename while the user selects text, and while the user stops the agent.
+fn selections_and_stops() -> Vec<(Value, Vec<Value>)> {
+    let select = |mode: &str| json!(["action", {"EnterMode": mode}]);
+    let right = |times: usize| vec![json!(["action", "MoveRight"]); times];
+    let down = || json!(["action", "MoveDown"]);
+    let mut rows = vec![];
+    for (mode, moves) in [("Visual", right(6)), ("Visual", vec![down(), down()]), ("VisualLine", vec![down()]), ("VisualBlock", [vec![down()], right(4)].concat())] {
+        let steps = [vec![select(mode)], moves, vec![preview("main.rs", 0, 3), answer(both()), apply(1), json!(["action", "Undo"])]].concat();
+        rows.push((started(&["main.rs"], &[everything()]), steps));
+    }
+    // The selection is in a file that keeps its text.
+    let steps = [vec![select("Visual")], right(3), vec![preview("other.rs", 0, 0), answer(edits(&[("other.rs", vec![change(0, 0, 3, "renamed")])])), apply(1)]].concat();
+    rows.push((started(&["main.rs", "other.rs"], &[everything()]), steps));
+    // Afterwards the file has fewer lines than the selection had.
+    for mode in ["Visual", "VisualLine", "VisualBlock"] {
+        let mut start = started(&["main.rs"], &[everything()]);
+        start["files"]["main.rs"] = json!("a\nb\nold");
+        let edit = json!({"range": {"start": {"line": 0, "character": 0}, "end": {"line": 2, "character": 3}}, "newText": "new"});
+        rows.push((start, vec![select(mode), down(), down(), preview("main.rs", 2, 0), answer(edits(&[("main.rs", vec![edit])])), apply(1)]));
+    }
+    let one = || started(&["main.rs"], &[everything()]);
+    rows.push((one(), vec![preview("main.rs", 0, 3), answer(main_edit()), json!(["stopping"]), json!(["stop refused"]), apply(1)]));
+    rows.push((one(), vec![preview("main.rs", 0, 3), json!(["stopping"]), json!(["stop refused"]), answer(main_edit())]));
+    rows
+}
+
 fn random_start(random: &mut Random) -> Value {
     let mut open = vec!["main.rs"];
     for name in ["other.rs", "windows.rs", "sub/deep.rs", "no_end.rs", "notes.md"] {
@@ -542,6 +568,7 @@ impl Walk {
     /// `["type", file, line, text]` changes an open file behind the servers' back, as an edit does before red's next turn.
     /// `["action", …]` is one of red's own, `["disk", …]` and `["delete", …]` another program, and `["look"]` lets red notice
     /// that its open files have changed on disk. `["gone", number]` is a call that nobody waits for any longer.
+    /// After `["stopping"]` the user has stopped the agent, which refuses that with `["stop refused"]` and goes on.
     async fn take(&mut self, step: &Value) -> anyhow::Result<()> {
         let root = self.root.to_string_lossy().into_owned();
         let told = filled(step, &root);
@@ -597,6 +624,8 @@ impl Walk {
                 return Ok(());
             }
             "turn" => self.editor.agent_manager.set_turn_id("t", text(1)),
+            "stopping" => self.editor.agent_manager.begin_stopping("t"),
+            "stop refused" => self.editor.agent_manager.interrupt_rejected("t"),
             "root" => self.editor.agent_manager.set_root(Some(self.root.join(text(1)))),
             "allow secrets" => self.editor.config.agent.allow_sensitive_paths = told[1].as_bool().unwrap(),
             "round" => {}
@@ -627,7 +656,8 @@ impl Walk {
     }
 
     /// `[active file, [vtop, cx, cy], mode, last error, open files, files on disk]`, where null stands for the same as before.
-    /// An open file is `[file, text, unsaved, revision, the last undo step]`.
+    /// An open file is `[file, text, unsaved, revision, the last undo step]`. If the user selects text, `[[x0, y0, x1, y1], text]`
+    /// comes at the end.
     fn state(&mut self) -> Value {
         let editor = &self.editor;
         let window = editor.window_manager.active_window().unwrap();
@@ -646,6 +676,10 @@ impl Walk {
             if self.known[part] == state[part] { state[part] = Value::Null }
         }
         self.known = now;
+        if let Some(selection) = self.editor.selection {
+            let (x0, y0, x1, y1): (usize, usize, usize, usize) = selection.into();
+            state.as_array_mut().unwrap().push(json!([[x0, y0, x1, y1], self.editor.selected_text()]));
+        }
         state
     }
 
