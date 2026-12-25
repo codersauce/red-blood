@@ -1,0 +1,85 @@
+// What the agent reads for an inline request. The editor gives its open buffers, and a worker reads the rest.
+// From src/editor/inline_context.rs.
+namespace red.editor
+
+/// A read that the worker is at.
+priv struct ContextRead {
+    priv ticket: red.providers.ToolTicket
+    priv request: red.agent.EditorToolRequest
+    priv job: red.providers.AgentJobId
+}
+
+/// A read that isn't allowed gets its answer here.
+priv fn start_context_read(
+    mut editor: Editor, mut provider: red.providers.AgentProvider, call: AgentCall
+) needs { std.sys.Fs, red.providers.AgentFiles } {
+    let .InlineContext { request, call: wanted } = call.request.call else { return }
+    let prepared = try context_job(editor, call.request.session.raw, request, wanted)
+    match move prepared {
+        .Ok(wanted_read) => {
+            let job = red.providers.AgentFiles.start(.InlineContext(move wanted_read))
+            editor.inline.reads.push(ContextRead { ticket: call.ticket, request: call.request.clone(), job })
+        },
+        .Err(Error { message }) => provider.answer_tool(call.ticket, .Err(message.clone())),
+    }
+}
+
+/// Answers what the worker has finished, and stops what no agent waits for anymore.
+priv fn finish_context_reads(
+    mut inline: Inline, mut provider: red.providers.AgentProvider
+) needs { red.providers.AgentFiles } {
+    let waiting: Vec<ContextRead> = []
+    for read in move std.mem.take(mut inline.reads) {
+        if !provider.is_tool_live(read.ticket, read.request) {
+            red.providers.AgentFiles.cancel(read.job)
+            provider.answer_tool(read.ticket, .Err(TOOL_CALL_ENDED))
+            continue
+        }
+        if red.providers.AgentFiles.take(read.job) is .Some(.Tool(answer)) {
+            provider.answer_tool(read.ticket, answer.clone())
+        } else { waiting.push(move read) }
+    }
+    inline.reads = move waiting
+}
+
+/// Text in the editor counts more than the file on disk. Only for a request that still runs.
+priv fn context_job(
+    editor: Editor, session: str, request: str, call: red.agent.InlineContextCall
+) -> red.providers.InlineContextJob needs { std.sys.Fs } fails { Error } {
+    let .Some(conversation) = conversation_with(editor.inline, request) else {
+        fail Error { message: "inline context references an inactive provider" }
+    }
+    let assert .Some(turn) = editor.inline.history.turn(request)
+    // The first read may come before the editor has heard of the session.
+    let is_own = if turn.session_id is .Some(known) { known == session } else { true }
+    if turn.state != .Pending || !is_own { fail Error { message: "inline context references an inactive request" } }
+    let folder = std.sys.Fs.resolve(conversation.cwd) catch {
+        std.sys.IoError { kind, .. } => fail Error { message: red.system.utils.io_message(kind) }
+    }
+    let root = std.path.OsPath.from_str(folder)
+    let sensitive = editor.settings.config.agent.allow_sensitive_paths
+    let wanted: Option<str> = .None
+    if call.path() is .Some(path) {
+        let (_, relative) = red.agent.resolve_context_path(root, path, sensitive) catch {
+            red.agent.ToolError { message } => fail Error { message }
+        }
+        wanted = .Some(relative)
+    }
+    let visible = std.BTreeMap.new<str, Option<red.agent.VisibleText>>()
+    let room = red.agent.MAX_CONTEXT_SNAPSHOT_BYTES
+    for buffer in editor.documents.buffers {
+        let .Some(file) = buffer.file else { continue }
+        let .Ok((_, relative)) = try red.agent.resolve_context_path(root, file, sensitive) else { continue }
+        if wanted is .Some(path) && path != relative { continue }
+        let size = buffer.byte_len()
+        let text: Option<red.agent.VisibleText> = .None
+        if !(call is .ListFiles) && size <= red.agent.MAX_CONTEXT_FILE_BYTES && size <= room {
+            room -= size
+            text = .Some(red.agent.VisibleText {
+                content: buffer.contents(), revision: buffer.revision(), dirty: buffer.is_dirty()
+            })
+        }
+        visible.insert(relative, move text)
+    }
+    red.providers.InlineContextJob { root, allow_sensitive_paths: sensitive, visible: move visible, call: call.clone() }
+}

@@ -278,6 +278,21 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **Status:** seen in the recordings of Rust red (`red/editor/fixtures/agent_preview.jsonl`, walk 4).
 - **The port** does the same.
 
+### red 0.17.0: an inline request about the last line leaves out its end if the line has emoji families or accents
+
+- **Where:** `current_line_range` in `src/editor.rs:26958`. For a last line without a line break it takes `length_for_line`, which counts what the user sees as one character, as the number of code points.
+- **What happens:** the cursor is on the last line, `日本語 wide 👩‍👩‍👧 line é`, and you press `Space i`. The agent gets the line without its last four characters. If it proposes an edit, the new text replaces only that part, and `ne é` stays behind it. Undo brings the old line back.
+- **Shortest test:** a file with only that line and no line break at its end. A line break, or a selection with `V`, avoids it.
+- **Status:** seen in the recordings of Rust red (`red/editor/fixtures/inline_requests.jsonl`, walk 34).
+- **The port** does the same.
+
+### red 0.17.0: "Inline answer" opens on top of the comment that it belongs to
+
+- **Where:** `anchored_view` in `src/editor/surfaces.rs`. While another popup is open, there's no cursor on the screen, so red takes the cursor's place inside its window. That misses the window's own place and the rows of comments above the line.
+- **What happens:** ask something with `Space i`, wait for the answer, and press `v` in its popup. The answer covers the rows of the comment instead of opening below the line.
+- **Status:** seen in the recordings of Rust red (`red/editor/fixtures/inline_requests.jsonl`).
+- **The port** does the same.
+
 ### red 0.17.0: on a Mac, an agent that checks a plugin gets cut-off paths of a folder that's already gone
 
 - **Where:** `plugin_check` in `src/editor/agent_plugins.rs` checks a copy of the plugin in a temporary folder, and then replaces the copy's path in the answer with the plugin's own.

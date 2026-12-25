@@ -31,11 +31,11 @@ priv fn execute_inline_comment_action(
         .AddSampleInlineComment => {
             if editor.input.mode is .Normal | .Visual | .VisualLine { execute_add_sample(mut editor, services)? }
         },
-        .ClearInlineComments => clear_inline_comments(mut editor.documents),
+        .ClearInlineComments => clear_inline_comments(mut editor),
         .ShowInlineComment => {
             if current_comment_index(editor.documents, editor.screen) is .Some(index) {
                 let id = editor.documents.comments.items[index].id
-                open_inline_comment(mut editor, id, now)
+                open_inline_comment(mut editor, id, services, mut step)?
             } else { show_inline_comment(mut editor, false, now) }
         },
         .DismissInlineComment => dismiss_inline_comment(mut editor, now),
@@ -47,12 +47,12 @@ priv fn execute_inline_comment_action(
                 let _ = cycle_overlapping_comment(mut editor, id, action is .PreviousOverlappingInlineComment, now)
             } else { set_navigation_boundary_warning(mut editor.notifications, "inline items", now) }
         },
-        .OpenInlineComment(id) => open_inline_comment(mut editor, id, now),
-        .FocusInlineComment(id) => focus_inline_comment(mut editor, id, now),
+        .OpenInlineComment(id) => open_inline_comment(mut editor, id, services, mut step)?,
+        .FocusInlineComment(id) => focus_inline_comment(mut editor, id, services, mut step)?,
         .ChooseInlineComment(id) => choose_inline_comment(mut editor, id, services),
         .NavigateInlineCommentCard { id, backwards } => {
             if cycle_overlapping_comment(mut editor, id, backwards, now) is .Some(next) {
-                focus_inline_comment(mut editor, next, now)
+                focus_inline_comment(mut editor, next, services, mut step)?
             }
         },
         .DismissInlineCommentById(id) => {
@@ -63,15 +63,12 @@ priv fn execute_inline_comment_action(
         },
         .NavigateOverlappingInlineComment { id, backwards, open } => {
             if cycle_overlapping_comment(mut editor, id, backwards, now) is .Some(next) && open {
-                open_inline_comment(mut editor, next, now)
+                open_inline_comment(mut editor, next, services, mut step)?
             }
         },
-        .AskInlineComment { id, .. } => {
-            let reason = missing_discussion(editor.documents.comments, id)
-            set_legacy_message(mut editor.notifications, .Some(reason), now)
-        },
-        // Both do nothing for a comment without a discussion, and nothing keeps discussions yet.
-        .RefineInlineComment(_) | .ResolveInlineComment(_) => {},
+        .AskInlineComment { id, in_agent } => ask_about_comment(mut editor, id, in_agent, services, mut step)?,
+        .RefineInlineComment(id) => refine_inline_comment(mut editor, id, services, mut step)?,
+        .ResolveInlineComment(id) => resolve_inline_comment(mut editor, id, now),
         _ => assert false,
     }
     step.damage = .Everything
@@ -86,7 +83,7 @@ priv fn execute_add_sample(mut editor: Editor, services: Services) needs { Actio
         && editor.documents.comments.items[index].message == SAMPLE_COMMENTS[sample] {
         sample = (sample + 1) % SAMPLE_COMMENTS.len()
     }
-    set_sample_comment(mut editor, SAMPLE_COMMENTS[sample], services.now.monotonic)?
+    set_sample_comment(mut editor, SAMPLE_COMMENTS[sample], services.now.monotonic)
     if was_visual {
         let _ = editor.execute(.App(.EnterMode(.Normal)), services)?
         go_to_comment_line(mut editor, start)
@@ -119,7 +116,7 @@ priv fn set_sample_comment(
     mut editor: Editor,
     message: str,
     now: u64
-) needs { std.sys.Random } fails { Error } {
+) {
     let (start, end) = comment_target_lines(editor)
     let index = active_index(editor.documents)
     let buffer = editor.documents.buffers[index]
@@ -132,20 +129,40 @@ priv fn set_sample_comment(
         set_legacy_message(mut editor.notifications, .Some(COMMENT_LIMIT_REACHED), now)
         return
     }
-    let fresh = fresh_id() catch { error => fail Error { message: "Could not add a comment: $error" } }
+    let fresh = editor.documents.comments.new_id()
     let comment = make_inline_comment(buffer, fresh, start, end, message.clone(), .Sample)
     set_active_inline_comment(mut editor.documents, editor.screen, .Some(fresh))
     editor.documents.comments.push(move comment)
 }
 
 /// Requests that still run stay.
-priv fn clear_inline_comments(mut documents: Documents) {
-    let id = current_buffer(documents).id()
-    documents.comments.items.retain { comment =>
+priv fn clear_inline_comments(mut editor: Editor) {
+    let id = current_buffer(editor.documents).id()
+    for comment in editor.documents.comments.items {
+        if comment.anchor.buffer_id == id { hide_reported_work(mut editor.inline, comment.origin) }
+    }
+    editor.documents.comments.items.retain { comment =>
         comment.anchor.buffer_id != id || comment.origin is .Activity { .. }
     }
-    documents.comments.selections.retain { place, _ => place.1 != id }
-    documents.comments.epoch += 1
+    editor.documents.comments.selections.retain { place, _ => place.1 != id }
+    editor.documents.comments.epoch += 1
+}
+
+/// The history puts a mark back unless it knows that the user doesn't want it.
+priv fn hide_reported_work(mut inline: Inline, origin: InlineCommentOrigin) {
+    match origin {
+        .AgentOutcome { request_id, file } => hide_agent_file(mut inline, request_id, file),
+        .ChangeSummary { request_id } => inline.history.change_turn(request_id) { turn =>
+            if turn.change_summary.take() is .Some(summary) {
+                summary.hidden = true
+                turn.change_summary = .Some(move summary)
+            }
+        },
+        .Assist { request_id, comment_index, .. } => inline.history.change_turn(request_id) { turn =>
+            if !turn.hidden_comments.contains(comment_index) { turn.hidden_comments.push(comment_index) }
+        },
+        _ => {},
+    }
 }
 
 priv fn go_to_comment_line(mut editor: Editor, line: u64) needs { red.filetype.Callback } {
@@ -220,21 +237,35 @@ priv fn select_comment_by_id(mut editor: Editor, id: [u8; 16], now: u64) -> bool
 /// Goes to the comment of a request: the selected one, its first annotation, or what else it has here.
 priv fn select_comment_for_group(mut editor: Editor, group: str) needs { red.filetype.Callback } {
     let selected = active_inline_comment(editor.documents, editor.screen)
-    let .Some((id, line)) = comment_of_group(editor.documents, selected, group) else { return }
+    let .Some((id, line)) = comment_of_group(editor.documents, editor.inline, selected, group) else { return }
     set_active_inline_comment(mut editor.documents, editor.screen, .Some(id))
     go_to_comment_line(mut editor, line)
 }
 
-/// With requests come two more rules: the latest answer goes first, and summaries belong to their conversation.
-priv fn comment_of_group(documents: Documents, selected: Option<[u8; 16]>, group: str) -> Option<([u8; 16], u64)> {
+/// The latest answer of the open request goes first. If that has changed code, its summary does.
+priv fn comment_of_group(
+    documents: Documents, inline: Inline, selected: Option<[u8; 16]>, group: str
+) -> Option<([u8; 16], u64)> {
+    let latest: Option<str> = .None
+    if inline.open is .Some(open) && open.group == group {
+        latest = if open.result_request.is_some() { open.result_request.clone() } else { open.request.clone() }
+    }
+    let wants_summary = latest is .Some(request) && inline.history.turn(request) is .Some(turn) && turn.has_code_change()
+
     let buffer = current_buffer(documents)
     let found: Option<([u8; 16], u64)> = .None
     let best: u64 = 0
     for comment in documents.comments.items {
         if !documents.comments.is_shown_in(comment, buffer.id()) { continue }
-        let annotates = comment.belongs_to(group)
-        if !annotates && !(comment.origin is .Activity { group_id } && group_id == group) { continue }
-        let rank: u64 = if selected == .Some(comment.id) { 3 } else if annotates { 2 } else { 1 }
+        let (of, is_answer): (Option<str>, bool) = match comment.origin {
+            .Assist { group_id, request_id, .. } if group_id == group => (.Some(request_id.clone()), true),
+            .Activity { group_id } if group_id == group => (.None, false),
+            .ChangeSummary { request_id } if is_in_conversation(inline, group, request_id) =>
+                (.Some(request_id.clone()), false),
+            _ => continue,
+        }
+        let is_latest = of.is_some() && of == latest && is_answer != wants_summary
+        let rank: u64 = if is_latest { 4 } else if selected == .Some(comment.id) { 3 } else if is_answer { 2 } else { 1 }
         if rank > best {
             best = rank
             found = .Some((comment.id, comment.lines(buffer).0))
@@ -243,31 +274,43 @@ priv fn comment_of_group(documents: Documents, selected: Option<[u8; 16]>, group
     found
 }
 
+priv fn is_in_conversation(inline: Inline, group: str, request: str) -> bool {
+    conversation_with(inline, request) is .Some(conversation) && conversation.id == group
+}
+
 /// Opens the full comment. Those about work open that work instead.
-priv fn open_inline_comment(mut editor: Editor, id: [u8; 16], now: u64) needs { red.filetype.Callback } {
+priv fn open_inline_comment(
+    mut editor: Editor, id: [u8; 16], services: Services, mut step: ActionStep
+) needs { ActionServices } fails { Error } {
+    let now = services.now.monotonic
+    park_open_request(mut editor, now)
     if !select_comment_by_id(mut editor, id, now) { return }
-    if comment_reports_work(editor.documents.comments, id) {
-        todo.port<()>("src/editor/inline_comments.rs:1096 open_inline_comment_by_id for work")
+    let assert .Some(index) = editor.documents.comments.index_of(id)
+    let origin: InlineCommentOrigin = editor.documents.comments.items[index].origin.clone()
+    match origin {
+        .Activity { group_id } => open_inline_request(mut editor, group_id, services, mut step)?,
+        .ChangeSummary { request_id } => view_inline_changes(mut editor, request_id, 0, services, mut step)?,
+        .AgentOutcome { request_id, file } => {
+            let .Some((outcome, change)) = agent_file_place(editor.inline, request_id, file) else {
+                show_inline_comment(mut editor, false, now)
+                return
+            }
+            view_agent_changes(mut editor, request_id, outcome, change, services, mut step)?
+        },
+        _ => show_inline_comment(mut editor, false, now),
     }
-    show_inline_comment(mut editor, false, now)
 }
 
 /// Opens the short card.
-priv fn focus_inline_comment(mut editor: Editor, id: [u8; 16], now: u64) needs { red.filetype.Callback } {
+priv fn focus_inline_comment(
+    mut editor: Editor, id: [u8; 16], services: Services, mut step: ActionStep
+) needs { ActionServices } fails { Error } {
+    let now = services.now.monotonic
     if comment_reports_work(editor.documents.comments, id) {
-        open_inline_comment(mut editor, id, now)
+        open_inline_comment(mut editor, id, services, mut step)?
         return
     }
     if select_comment_by_id(mut editor, id, now) { show_inline_comment(mut editor, true, now) }
-}
-
-/// Why a comment can't be asked about, from src/editor/inline_comment_followup.rs.
-priv fn missing_discussion(comments: InlineComments, id: [u8; 16]) -> str {
-    let .Some(index) = comments.index_of(id) else { return "inline comment is no longer available" }
-    if comments.items[index].origin is .Assist { .. } | .HistoryPreview { .. } {
-        return "inline discussion is no longer available"
-    }
-    "this item is not a retained inline comment"
 }
 
 priv fn comment_reports_work(comments: InlineComments, id: [u8; 16]) -> bool {
@@ -287,10 +330,17 @@ priv fn dismiss_inline_comment(mut editor: Editor, now: u64) needs { red.filetyp
             set_legacy_message(mut editor.notifications, .Some(message), now)
             return
         },
-        .ChangeSummary { .. } | .AgentOutcome { .. } =>
-            todo.port<()>("src/editor/inline_comments.rs:1183 dismiss_inline_comment in the history"),
+        .AgentOutcome { .. } => {
+            let message = "Agent change summary hidden · Space H to restore"
+            set_legacy_message(mut editor.notifications, .Some(message), now)
+        },
+        .ChangeSummary { .. } => {
+            let message = "change summary hidden · Space H to restore"
+            set_legacy_message(mut editor.notifications, .Some(message), now)
+        },
         _ => {},
     }
+    hide_reported_work(mut editor.inline, editor.documents.comments.items[index].origin.clone())
     let next: Option<[u8; 16]> = .None
     if comment_group_with(editor.documents, editor.screen, removed) is .Some(view) && view.members.len() > 1 {
         let assert .Some(position) = view.members.find_index({ member => member == index })
