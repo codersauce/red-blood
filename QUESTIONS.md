@@ -4,11 +4,14 @@
 2. Where should the port's own releases come from, and who signs them? `:update` needs an address and a public key. It can wait until the port gets packaged.
 3. Should Escape cancel a count that you've started to type? In Rust red it doesn't: `2`, Escape, `dd` deletes two lines, in Neovim one. The port does as Rust red until you decide. I recommend that Escape cancels it, in both. See "Escape doesn't cancel a count" in `BUGS.md`.
 4. May the port get red's own `LICENSE` (MIT) in its root? The bundled queries say "see LICENSE", and that file is missing here. It has to be there before a release. I recommend yes.
+5. May the terminals inside of red use the library that Rust red uses, `libghostty-vt` 0.9.0? It would be a new dependency from someone else. For macOS there's a finished build, for Linux it has to be built with Zig 0.17, in the CI too. Writing our own emulator would mean several thousand more lines, with many small differences from Rust red. I recommend using it.
 
 ## Decided
 
 On 2026-12-25:
 
+- **The finish line:** a beta without terminals and Flare, then both of them, then speed. The next pin is a commit on red's `main` that you name, not a release. See `PLAN.md`.
+- **The live test with the real Codex and Claude Code** may run.
 - **`:s foo` stays as it is,** in Rust red and in the port. It saves the text to a new file named `foo`.
 - **Old recovery folders without a lock:** the port deletes them as Rust red does, with exactly its conditions: from before 0.17, more than 30 days old, and no unsaved work. In doubt, a folder stays. Only in the port's own folder, never in the one that Rust red uses. Port catch-up does it (W23 of `CATCHUP.md`).
 

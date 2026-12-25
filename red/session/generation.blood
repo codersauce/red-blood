@@ -9,7 +9,12 @@ priv const WORKSPACE_PREFIX_BYTES: u64 = 64 * 1024
 @derive(Copy, Eq)
 priv enum Access { Recover, Rotate }
 
-priv struct Generation { priv snapshot: SessionSnapshot, priv is_latest: bool }
+priv struct Generation {
+    priv snapshot: SessionSnapshot
+    priv is_latest: bool
+    /// There's a newer one with a damaged journal block, and nobody knows whether it has unsaved work.
+    priv passes_over: bool = false
+}
 
 // The small fields without Serde defaults. `read_snapshot` reads all others.
 @derive(std.Json)
@@ -29,7 +34,34 @@ priv fn select(
     access: Access,
     directory: SnapshotWriteDirectory
 ) -> Option<Generation> needs { std.sys.Fs, std.os.Libc } fails { Error } {
-    select_generation(access) { name => try read_generation(directory, name, access) }?
+    let found = select_generation(access) { name => try read_generation(directory, name, access) }?
+    if access == .Recover && found is .Some(latest) && latest.is_latest && has_damaged_checkpoint(latest.snapshot) {
+        if (try earlier_base(directory, latest.snapshot)) is .Ok(.Some(earlier)) {
+            return .Some(Generation { snapshot: earlier.clone(), is_latest: false, passes_over: true })
+        }
+    }
+    found
+}
+
+priv fn has_damaged_checkpoint(snapshot: SessionSnapshot) -> bool {
+    (try checked_checkpoint(snapshot)) is .Err(.Journal(_))
+}
+
+/// The snapshot before a `damaged` one that no longer says where its journal goes on. Only if the journal has everything
+/// since then. With a wrong checksum, its last action may be the wrong number, so it can't tell. In rare cases the
+/// damaged one still has newer text, so `keep_damaged_snapshot` copies it first.
+priv fn earlier_base(
+    directory: SnapshotWriteDirectory,
+    damaged: SessionSnapshot
+) -> Option<SessionSnapshot> needs { std.sys.Fs, std.os.Libc } fails { Error } {
+    let earlier = read_generation(directory, PREVIOUS, .Rotate)?
+    let .Some(saved) = checked_checkpoint(earlier)? else { return .None }
+    let file = private_file(directory, JOURNAL_NAME)?
+    defer std.sys.Fs.close_quiet(move file)
+    let (end, _) = scan_journal(file, saved)?
+    if damaged.journal is .Some(block) && !damaged.journal_is_damaged &&
+        block.position.sequence > end.position.sequence { return .None }
+    .Some(move earlier)
 }
 
 priv fn read_generation(
@@ -48,7 +80,8 @@ priv fn select_generation(
 ) -> Option<Generation> fails { Error } {
     let first = match move read(LATEST) {
         .Ok(snapshot) => {
-            if access == .Rotate && read(PREVIOUS) is .Err(error) && !recoverable(error) {
+            // A damaged journal block of an older snapshot protects nothing. One from a newer red is .Unsupported.
+            if access == .Rotate && read(PREVIOUS) is .Err(error) && !recoverable(error) && !(error is .Journal(_)) {
                 fail error.clone()
             }
             return .Some(Generation { snapshot: move snapshot, is_latest: true })
@@ -313,7 +346,8 @@ priv fn known_journal_fields(bytes: [u8]) -> bool fails { std.json.Bad } {
     let position = value.get_view("position") ?? return false
     let stream = position.get_view("stream") ?? return false
     let buffers = value.get_view("buffers") ?? return false
-    if value.len() != 5 || position.len() != 2 || stream.len() != 3 { return false }
+    let known: u64 = if value.get_view("crc").is_some() { 6 } else { 5 }
+    if value.len() != known || position.len() != 2 || stream.len() != 3 { return false }
     for i in 0..buffers.len() {
         let buffer = buffers.at_view(i) ?? return false
         if buffer.len() != 4 || buffer.get_view("active_history").is_none()
