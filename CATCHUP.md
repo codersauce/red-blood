@@ -1,8 +1,8 @@
 # Catching up with red
 
-What changed in Rust red from the pin, `a9af0d1f`, and what each change means for the port. The first 41 commits, up to `77c52609b`, are from 2026-12-24, with the port's `main` at 9a1c43e2. The next 11, up to `9ca8e4c1d` (#583 to #590, #593, #595, #596), are from 2026-12-25, with `main` at 7f274bb0. The next 21, up to `4c391cf55` (#574, #591, #592, #597 to #611, #613 to #615), were merged the same day, with `main` at d5decc15. I read their code, but haven't recorded anything from them yet. The next one, `119a2d73e` (#616), is N33.
+What changed in Rust red from the pin, `a9af0d1f`, and what each change means for the port. The first 41 commits, up to `77c52609b`, are from 2026-12-24, with the port's `main` at 9a1c43e2. The next 11, up to `9ca8e4c1d` (#583 to #590, #593, #595, #596), are from 2026-12-25, with `main` at 7f274bb0. The next 21, up to `4c391cf55` (#574, #591, #592, #597 to #611, #613 to #615), were merged the same day, with `main` at d5decc15. I read their code, but haven't recorded anything from them yet. The next one, `119a2d73e` (#616), is N33. The next seven, up to `1fee481a7` (#612, #617 to #622), were merged that evening. #620 only changes Revide, red's drawing program, and one value that `src/editor/native.rs` hands to it. The port has neither, so there's no row.
 
-**The next pin is the commit of red's next release.** Until then nothing gets prepared for another one, and what changes the answers of shared recordings waits for it.
+**The next pin is the commit on red's `main` that the user names,** probably the one after #623 (W44). What changes the answers of shared recordings waits for it.
 
 Some commits hold several changes, so there's one row per change. "Checked" names where I looked in the port. I read the code for this list before I ran anything. Since then N1 to N9 are done, with recordings from the newer red, see "Done". Where a row says "right", the recordings of the newer red still have to confirm it.
 
@@ -138,8 +138,11 @@ Port syntax starts with W2, W1, W3 and W4, in this order. What changes a shared 
 | W37 | f8220eea5 (#598) | `red self-check` also says whether terminals work. The licenses of the terminal library come along. | `red/utilities.blood`, with W26 | agents |
 | W38 | 8afb7a307 (#612) | A language server that stops reading keeps less memory busy. 64 MiB may wait instead of 16, and messages in the writer's queue count too. A new full text replaces the one that waits, if nothing was sent after that except notes about other files. A server gets a session of its own, and what it started ends with it when red kills it. If the server ends by itself, its helpers go on. **From the code:** the port has a group of its own for each server and counts what waits, but it doesn't replace waiting texts. The rest isn't checked. | `red/lsp/client/{state,launch,requests,shutdown}.blood` | the pin, because the limit is in a message. Done by Port core on `stuck-server`, which goes into `next-pin` |
 | W39 | e139aa0c2 (#618) | Flare asks the current Sonnet or Sol, or the model in `flare_model` under `[agent]`. If red can't use the first answer, it asks once more. | with W34 | the setting is on `stuck-server` (f603901b). The rest is a part of W34 |
-| W40 | #617, not merged yet | Files on another computer (`src/local_paths.rs`). | not known yet | Port core, once it's merged |
-| W41 | red 0.18, not merged yet | Escape cancels a count (the user's decision of 2026-12-25). | `red/editor/file_vim/`, to check | the pin. Port core. The recordings that this changes get a commit of their own |
+| W40 | 61a8e0b51 (#617) | Red picks files and repositories only on this computer, or on the network share that the project is on: pictures, links, Git's status, file lists and the agents' tools (`src/local_paths.rs`, with a file walk of its own in `src/local_walk.rs`). | `red/system/`, `red/editor/markdown/`, `red/ui/file_picker` and others | Port core, on `local-paths` |
+| W41 | 0021e85f3 (#621) | Escape cancels a count, whatever else it does. In Normal and Visual mode, Ctrl-[ and Ctrl-C count as Escape if they have no mapping. In Visual mode, Escape after a register also ends the selection. | `red/editor/file_vim/`, `red/editor/input/` | the pin and W32. Port core, on `escape-count`. The recordings that this changes get a commit of their own |
+| W42 | 98d2961a6 (#619) | `:blood` paints a moving fluid over the page and switches to a new theme, Blood, until it's used again. A new action (`ToggleBloodMode`), an entry in the palette and `themes/blood.json`. About 900 lines without tests. While it moves, red waits 3 ms for a key instead of 10. | new, `red/commands/command_palette/`, `red/assets/bundled/`, drawing of a frame | Port plugins. If it isn't ported when the pin moves, the lists with the action, the entry and the theme are a known difference |
+| W43 | 1fee481a7 (#622) | Claude Code works in the worktrees of a repository that the user trusts (`src/claude/trust.rs`). | `red/providers/claude/` | Port agents |
+| W44 | #623, not merged yet | Suggestions after `.`, and red asks a server again after "content modified". | `red/editor/completion/`, `red/lsp/` | Port core, once it's merged. **The pin comes after it** |
 
 ## Already right in the port
 
@@ -217,6 +220,8 @@ Expected from the code, not measured. The real list comes from recording with th
 | Syntax recordings | Only new ones, for tmux (W3) |
 | `red/ui/fixtures/completions.jsonl` | W32. Only typed characters take a suggestion now, no longer Ctrl or Alt with a letter. Seen in line 3, step 2. |
 | `red/config/fixtures/default.json`, and the lists of keys in `red/commands` | W32, four new keys in Insert mode |
+| The lists of actions, commands, palette entries and themes, in `red/config`, `red/commands` and `red/theme` | W42, `:blood` |
+| Sessions with a count and then Escape, in all of `red/fixtures/` | W41, in a commit of their own |
 
 **For Port core, `red/editor/markdown/fixtures/questions.jsonl`** (W24 and W35). Red asks through the library detty now, and the recorder on `next-recorder` with it:
 
