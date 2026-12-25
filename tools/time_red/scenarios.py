@@ -1,5 +1,6 @@
 """What gets timed. Each scenario plays the same keys in both editors, and `measure` says from where on it counts."""
 import dataclasses
+import time
 import typing
 
 from .files import BIG_RUST, BIG_TEXT, LUA, MARKDOWN, RUST, TEXT
@@ -56,6 +57,27 @@ def idle(editor):
     editor.rest(4)
 
 
+def jump(editor):
+    """Both editors save a snapshot of the session every 5 seconds. The jumps fit in the time after one."""
+    editor.open(BIG_TEXT)
+    editor.press("G", quiet=0.2)
+    editor.rest(5.5)
+    editor.settle()
+    editor.measure()
+    for each in ["gg", "50%", "gg", "300000G", "G", "1G", "G"] * 2:
+        editor.press(each)
+
+
+def snapshots(editor):
+    """12.5 seconds with a change in each, enough for two snapshots but not for a third."""
+    editor.open(BIG_TEXT)
+    editor.measure()
+    for _ in range(12):
+        editor.press("x")
+        editor.rest(1 - (time.perf_counter() - editor.began))
+    editor.rest(0.5)
+
+
 def quit_editor(editor):
     editor.open(RUST)
     editor.press(":qa!", quiet=0.2)
@@ -106,7 +128,8 @@ SCENARIOS = {
     "scroll-rust": Scenario("Scroll a Rust file with j", keys(RUST, ["60G"], ["j"] * 150)),
     "scroll-markdown": Scenario("Scroll Markdown with the wheel", keys(MARKDOWN, ["100G"], [WHEEL_DOWN] * 100)),
     "pages": Scenario("Half pages through 2 MB of Rust", keys(BIG_RUST, ["gg"], ["\x04"] * 60 + ["\x15"] * 20)),
-    "jump-big": Scenario("Jump around in 60 MB of text", keys(BIG_TEXT, [], ["G", "gg", "50%", "gg", "300000G", "G", "1G"] * 3)),
+    "jump-big": Scenario("Jump around in 60 MB of text", jump),
+    "snapshots": Scenario("Save the session twice with 60 MB of text", snapshots),
     "undo": Scenario("Delete, undo and redo in 2 MB of Rust", keys(BIG_RUST, ["2000G"], ["dd"] * 25 + ["u"] * 25 + ["U"] * 25)),
     "paste": Scenario("Paste 1 MB, undo and redo it", paste),
     "git-screen": Scenario("Open the Git screen and move in it", git_screen),
