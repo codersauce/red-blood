@@ -2,9 +2,13 @@
 
 On the branches `catch-up` and `audit-core-*` in `~/code/red-port.catch-up`. The first session owns `STATUS.md`, `main` and all merges. Last updated 2026-12-25.
 
-**Ready to merge:** nothing new. `audit-core-8` is in PR 18. W23 is reviewed and in the first session's `train`. `catch-up` isn't ready: N1, W8, W13 and W14 need the new pin at the same time, see "Before the merge".
+**Ready to merge:** nothing new. `audit-core-8` is in PR 18. W23 is reviewed and in the first session's `train`. `catch-up` isn't ready: N1, W8 and W12 to W14 need the new pin at the same time, see "Before the merge".
 
-**Now, agreed with the owners on 2026-12-25:** W8, W13 (Windows line endings) and W14 (registers) are done on `catch-up`, because they change what the pin's recordings expect. The evidence is in `CATCHUP.md`, "Done". Next: W12, W1 to W4 on a branch from `main`, and W6 and W10 once the plugin session's next PR is on `main`.
+**Done on `catch-up` on 2026-12-25:** W8, W12 (panels leave room for the text), W13 (Windows line endings) and W14 (registers). They change what the pin's recordings expect, so they wait here for the pin. The evidence is in `CATCHUP.md`, "Done".
+
+**The pin** will be the commit of the next red release (the user, through the adviser, on 2026-12-25), so nothing gets prepared for 77c52609b. **W1 to W4 went to Port syntax.**
+
+**Next:** W6 and W10, once the plugin session's next PR is on `main`.
 
 **The audit's entries are all done** (`AUDIT.md` in `~/code/red-port.audit`). PR 13 with `audit-core-6` is on `main`. **Now: the rest of `CATCHUP.md`,** where N1 to N9 are done on `catch-up`.
 
@@ -63,6 +67,7 @@ Before each area I read the same list in the other four status files.
 - **For W20 and W5:** `red/preferences_writer.blood`, `red/editor/prompt/{history,picker_history}.blood`, `red/editor/prompt/saves.blood` (new), `red/editor/plugins/{settings,session_data,panel_sizes,programs}.blood`, a few lines in `red/editor/{run_loop,interactive_turns}.blood`, `red/editor/detached/turn.blood`, `red/editor/agent/trust.blood` and `red/program.blood`
 - **For W21 and W22:** `red/detach/{server,connection}.blood`, `red/detach/attachment.blood` (new), then `red/startup.blood`, `red/session/`, `red/editor/notifications/publish.blood`, `tools/check-sessions`, `markdown_wheel` in `red/editor/markdown/travel.blood` and `red/editor/recordings/suite_tests.blood`
 - **For W23:** `red/session/{old_sessions,unlocked_sessions}.blood` and their tests, `red/assets/own_folder.blood`, `red/session_writer.blood`, one line in `red/program.blood`, `tools/check-recovery`
+- **For W12:** `red/plugin/panel/{docking,placement}.blood`, `red/editor/geometry/window_layout.blood`, `red/editor/plugins/{panel_sizes,surface_drawing}.blood`, and tests of panels
 - **For W13 and W14:** `red/editor/file_vim.blood` and `file_vim/`, new `file_vim/registers.blood`, `red/editor/edit/{registers,positions,system_clipboard}.blood`, `red/editor/actions/{edits,lines}.blood`, `red/editor/input/{key_to_action,modes,macros}.blood`, `red/editor/state/{input,registers}.blood`
 - **On `audit-core-7`:** `red/editor/buffer/actions.blood`, `red/editor/plugins/snapshots.blood`, `red/editor/file_vim/{apply,commands}.blood`, `red/editor/events/finish.blood`, `tools/recorder/record-editor-plugins`
 - **For the audit:** `red/plugin/runtime/reload.blood`, `red/editor/completion/request.blood`, `red/editor/rendering/statusline/`, `red/editor/{languages/objects,motions/named_mark,actions/edits,search/substitute,multi_cursor/rendering,diagnostics/draw}.blood`
@@ -90,7 +95,7 @@ Before each area I read the same list in the other four status files.
 
 The numbers are the rows in `CATCHUP.md`. Nothing here is urgent. Each session can do its rows itself, or tell me when its files are free.
 
-- **First session, Syntax and Plugins:** nothing at the moment. They gave me W1 to W4, W6, W8, W10, W12 to W14 and W20 to W23.
+- **First session, Syntax and Plugins:** nothing at the moment. They gave me W6, W8, W10, W12 to W14 and W20 to W23.
 - **Agents:** W11 and W16 to W19. Please also confirm R24, the jump targets of inline edits.
 
 ## Decided on the way

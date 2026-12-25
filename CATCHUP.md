@@ -23,6 +23,7 @@ Some commits hold several changes, so there's one row per change. "Checked" name
 ### Done
 
 - **N1** in 23121bff. It has to land together with the pin and W8.
+- **W12** on 2026-12-25, on this branch. The editor and the docked panels use one allocation, so a panel gives way instead of covering the text. `red/plugin/fixtures/next/panels.jsonl` has the 96 walks from the newer red, and all of them agree at every step. They come from ee5bda74f, just before W16 to W18, because those change the same screens. When W16 to W18 are done, the file gets recorded again.
 - **W13, W14 and W8** on 2026-12-25, on this branch, with 233 new sessions of the newer red in `red/fixtures/next/changes.jsonl`. All of them play the same in the port. Three deliberate mistakes in W13 and W14 were noticed, and so was W8 while it was missing. In the shared recordings, 44 sessions get another answer now, together with N1. I let the newer red play the same 44:
   - 28 agree with the port to the end.
   - 9 in `servers.jsonl` agree until new diagnostics clear a message, which is W4.
@@ -117,7 +118,7 @@ Expected from the code, not measured. The real list comes from recording with th
 | Plugin recordings: calls, panels, the Git and symbols plugins | W6, W9, W10, W12, W15 to W17 |
 | Syntax recordings | Only new ones, for tmux (W3) |
 
-**Smaller patches for the recorder:** `tools/recorder/next.patch` holds them. `vimlet-lines.patch` isn't needed any more. `red-lines.patch` is a lot shorter: the newer red ends a line only at a line feed too, but it still drops a lone `\r` at the end of a file, which the port keeps (improvement 32). `red-panels.patch` waits for the panel rows.
+**Smaller patches for the recorder:** `tools/recorder/next.patch` holds them. `vimlet-lines.patch` isn't needed any more. `red-lines.patch` is a lot shorter: the newer red ends a line only at a line feed too, but it still drops a lone `\r` at the end of a file, which the port keeps (improvement 32). `red-panels-next.patch` is `red-panels.patch` (improvement 24) for ee5bda74f. The newer red measures clicks above the row of shortcuts and the focus width itself, so those parts are shorter or gone. W17 moves two more places.
 
 ## Order
 
