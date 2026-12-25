@@ -45,7 +45,7 @@ Tried out for the point about linked folders: the settings folder moved while re
 
 **`speed-quit`: one last snapshot instead of two.** Port plugins and Port core have read it. `save_last_values` in `red/editor/prompt/saves.blood` saves what plugins store in `before_exit` and waits for that, for 100 ms at most. If that isn't enough, the second snapshot corrects the first, as before. If a signal or a closed terminal ends red, it doesn't wait. A signal that arrives while red is already quitting doesn't shorten the wait.
 
-**Where to go on** (2026-12-25: red's release has priority on this Mac, so no big builds or full runs until the user's other session says so):
+**Where to go on** (2026-12-25: big runs only on the second Mac, `ssh m3pro port/run BRANCH COMMAND`, and measurements there with `--alone`. No big runs on this Mac until red 0.18 is out):
 
 1. `speed-28` at 49330ea9 is handed over for PR 29. Without a result on it: the tests in `red/editor/agent`, `red/editor/plugins` and `red/editor/state`, one folder at a time with `--dev` and 48 GB.
 2. `speed-typing` has `speed-registry`, the step for closing words (84eef87f) and the one for the margin check (ec630a89), all three measured and read by a separate Claude, and `main` d5decc15. The step for closing words now catches up on skipped texts in broken code, after the review. Missing before the hand-over: `type-rust` and `type-block` measured again with that (`type-block` without it: Rust red 3,495, before both steps 3,192, with them 2,035 million), a release build of the merged code, `check-editor`, `check-sessions`, the test folders and the recordings. `typing_checks.sh` in my scratch folder does all of it.
