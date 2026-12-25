@@ -54,6 +54,8 @@ How fast the Blood port is next to Rust red, step by step. **The goal is twice a
 
 <!-- End of the table -->
 
+**After the merge of `main` (7d558e5d) it's 1.30,** counted once more for all scenarios on 2026-12-25. Quitting fell to 0.72 (0.67 to 0.78), and saving the session to 0.95. The rest moved within its spread. The reason for quitting: some plugins, such as the file tree, store a value just before red ends. The last snapshot then calls it unsaved, and since N18 red writes that snapshot a second time once the value is in the file. That's correct, but it happens at every quit with these plugins. It's the next thing to repair.
+
 ## What was tried
 
 | Step | Expected | Measured | Kept |
