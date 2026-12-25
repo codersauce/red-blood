@@ -1,0 +1,178 @@
+// Separates the terminal's answers from what the user typed or pasted meanwhile. Only exact shapes count as an answer.
+// From the detty library, which src/images/terminal/asked.rs uses.
+namespace red.editor
+
+/// Longer sequences aren't answers.
+priv const MAX_ANSWER_NUMBERS: u64 = 128
+priv const MAX_ANSWER_TEXT: u64 = 256
+
+@derive(Eq, Show)
+priv enum TerminalAnswer {
+    /// The name and version in the terminal's own words (XTVERSION).
+    Name(str)
+    KittyGraphics(bool)
+    CellSize { width: u16, height: u16 }
+    WindowSize
+    /// Whether the terminal has a capability for 24-bit color (XTGETTCAP).
+    TrueColor(bool)
+    /// The features in the primary device attributes (DA1).
+    Attributes(Vec<u16>)
+    /// About something that red doesn't need.
+    Other
+}
+
+priv enum AnswerShape {
+    Answer(TerminalAnswer, u64)
+    /// Could still become an answer.
+    Incomplete
+    /// Not an answer. This many bytes belong together.
+    Typed(u64)
+}
+
+@derive(Default)
+priv struct Answered {
+    priv answers: Vec<TerminalAnswer>
+    priv typed: Vec<u8>
+    /// Where a read ended in what was typed. Esc and then `:` are two reads, and Alt with `:` is one.
+    priv typed_ends: Vec<u64>
+}
+
+/// `ends` says where each read ended in `bytes`.
+priv fn read_answers(bytes: [u8], ends: [u64]) -> Answered {
+    let found = Answered.default()
+    let in_paste = false
+    let at: u64 = 0
+    while at < bytes.len() {
+        let ahead = bytes[at..]
+        let length = ahead.len()
+        let is_typed = true
+        match answer_shape(ahead, in_paste) {
+            .Answer(answer, size) => {
+                found.answers.push(answer.clone())
+                length = size
+                is_typed = false
+            },
+            .Typed(size) => {
+                length = size
+                if ahead[..size].eq(b"\x1b[200~") { in_paste = true }
+                if ahead[..size].eq(b"\x1b[201~") { in_paste = false }
+            },
+            .Incomplete => (),
+        }
+        for end in ends {
+            if end <= at || end > at + length { continue }
+            let kept = found.typed.len() + if is_typed { end - at } else { 0 }
+            if kept > 0 && !found.typed_ends.contains(kept) { found.typed_ends.push(kept) }
+        }
+        if is_typed { found.typed.push_bytes(ahead[..length]) }
+        at += length
+    }
+    found.typed_ends.retain { end => end < found.typed.len() }
+    found
+}
+
+priv fn answer_shape(bytes: [u8], in_paste: bool) -> AnswerShape {
+    if bytes[0] != 0x1b { return .Typed(std.bytes.find_byte(bytes, 0, bytes.len(), 0x1b)) }
+    // Pasted text can look like an answer, so only its end is searched.
+    let marker: [u8] = if in_paste { b"\x1b[201~" } else { b"\x1b[200~" }
+    if bytes.starts_with(marker) { return .Typed(marker.len()) }
+    if marker.starts_with(bytes) { return .Incomplete }
+    if in_paste { return .Typed(1) }
+    match bytes[1] {
+        '[' => numbers_shape(bytes),
+        '_' => text_shape(bytes, b"G", { text => images_answer(text) }),
+        'P' => {
+            if bytes.len() > 2 && bytes[2] == '1' {
+                text_shape(bytes, b"1+r", { names => colors_answer(names, true) })
+            } else if bytes.len() > 2 && bytes[2] == '0' {
+                text_shape(bytes, b"0+r", { names => colors_answer(names, false) })
+            } else { text_shape(bytes, b">|", { name => .Some(.Name(name.clone())) }) }
+        },
+        _ => .Typed(1),
+    }
+}
+
+/// `ESC [`, numbers, and a final letter.
+priv fn numbers_shape(bytes: [u8]) -> AnswerShape {
+    let end: u64 = 2
+    while end < bytes.len() && (std.text.is_ascii_digit(bytes[end]) || bytes[end] is ';' | '?' | '$') { end += 1 }
+    if end - 2 > MAX_ANSWER_NUMBERS { return .Typed(1) }
+    if end == bytes.len() { return .Incomplete }
+    if numbers_answer(std.text.from_utf8_lossy(bytes[2..end]), bytes[end]) is .Some(answer) {
+        .Answer(answer, end + 1)
+    } else { .Typed(1) }
+}
+
+priv fn numbers_answer(parameters: str, last: u8) -> Option<TerminalAnswer> {
+    if last == 't' {
+        let numbers = answer_numbers(parameters)?
+        if numbers.len() != 3 { return .None }
+        return if numbers[0] == 6 { .Some(.CellSize { height: numbers[1], width: numbers[2] }) }
+            else if numbers[0] == 4 { .Some(.WindowSize) } else { .None }
+    }
+    if !parameters.starts_with("?") { return .None }
+    let rest = parameters[1..].clone()
+    match last {
+        // kitty sends an empty number at the end: `?62;`.
+        'c' => {
+            let features: Vec<u16> = []
+            for part in rest.split(";") {
+                if !part.is_empty() { features.append_copy(answer_numbers(part)?) }
+            }
+            .Some(.Attributes(move features))
+        },
+        'u' => if answer_numbers(rest).is_some() { .Some(.Other) } else { .None },
+        'y' => {
+            if !rest.ends_with("$") { return .None }
+            let numbers = answer_numbers(rest[..rest.len() - 1])?
+            if numbers.len() == 2 && numbers[0] == 2026 { .Some(.Other) } else { .None }
+        },
+        _ => .None,
+    }
+}
+
+priv fn answer_numbers(text: str) -> Option<Vec<u16>> {
+    let numbers: Vec<u16> = []
+    for part in text.split(";") {
+        let number = (try std.num.parse_u64(part)).ok()?
+        if number > std.u16.MAX.to_u64() { return .None }
+        numbers.push(number.to_u16())
+    }
+    .Some(move numbers)
+}
+
+/// Text between a start such as `ESC P` and the end `ESC \`.
+priv fn text_shape(bytes: [u8], prefix: [u8], read: str -> Option<TerminalAnswer>) -> AnswerShape {
+    let body = bytes[2..]
+    if body.len() < prefix.len() && prefix.starts_with(body) { return .Incomplete }
+    if !body.starts_with(prefix) { return .Typed(1) }
+    let end = prefix.len()
+    while end < body.len() && body[end] >= ' ' && body[end] <= '~' { end += 1 }
+    if end - prefix.len() > MAX_ANSWER_TEXT { return .Typed(1) }
+    let rest = body[end..]
+    if rest.is_empty() || rest.eq(b"\x1b") { return .Incomplete }
+    if !rest.starts_with(b"\x1b\\") { return .Typed(1) }
+    if read(std.text.from_utf8_lossy(body[prefix.len()..end])) is .Some(answer) {
+        .Answer(answer, 2 + end + 2)
+    } else { .Typed(1) }
+}
+
+/// Names in hexadecimal, some with `=` and a value. A refusal can be empty.
+priv fn colors_answer(names: str, known: bool) -> Option<TerminalAnswer> {
+    for byte in std.bytes.of_str(names) {
+        if !std.text.is_ascii_hexdigit(byte) && byte != ';' && byte != '=' { return .None }
+    }
+    let ours = names.contains(RGB_NAME) || names.contains(TC_NAME)
+    if ours || !known { .Some(.TrueColor(known)) } else { .None }
+}
+
+/// `i=ID;OK`, or an error in place of `OK`.
+priv fn images_answer(content: str) -> Option<TerminalAnswer> {
+    let split = (try content.find(";")).ok()?
+    let keys = content[..split].clone()
+    for key in keys.split(",") {
+        if key == "i=$IMAGE_QUESTION_ID" { return .Some(.KittyGraphics(content[split + 1..] == "OK")) }
+        if key == "i=$PLACEHOLDER_QUESTION_ID" { return .Some(.Other) }
+    }
+    .None
+}

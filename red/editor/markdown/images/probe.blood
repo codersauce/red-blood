@@ -1,24 +1,18 @@
-// Protocol selection and terminal queries from src/editor/markdown_images.rs.
+// Questions to the terminal, from src/images/terminal.rs and the detty library, which src/images/terminal/asked.rs uses.
 // The live layer owns the raw file descriptor calls so tests can script startup.
 namespace red.editor
 
 // Match the final read in Rust, including the chunk that crosses the limit.
 priv const PROBE_REPLY_LIMIT: u64 = 8192
 
+/// The numbers of our questions, so that answers to other programs don't count.
+priv const IMAGE_QUESTION_ID: str = "4207"
+priv const PLACEHOLDER_QUESTION_ID: str = "4208"
+priv const RGB_NAME: str = "524742"
+priv const TC_NAME: str = "5463"
+
 // TCGETS on Linux and TIOCGETA on Darwin, as in pkg/tty/mode.blood.
 priv const PROBE_GET_MODE: u64 = if std.os.linux() { 0x5401 } else { 0x40487413 }
-
-priv service ProbeDevice {
-    fn stdin_is_terminal() -> bool
-    fn response(timeout: u64) -> Vec<u8>
-    fn cell_pixels() -> Option<(u16, u16)>
-}
-
-priv layer ProbeDevice.Live: ProbeDevice needs { tty.InputServices } {
-    fn stdin_is_terminal() -> bool { is_terminal_input() }
-    fn response(timeout: u64) -> Vec<u8> { read_probe_response(timeout, { _ => false }) }
-    fn cell_pixels() -> Option<(u16, u16)> { ioctl_cell_pixels() }
-}
 
 priv service ProbeInput {
     fn read(millis: i32, mut bytes: [u8]) -> u64
@@ -32,166 +26,37 @@ priv layer ProbeInput.Live: ProbeInput needs { std.os.Libc } {
     }
 }
 
-// The startup query owns stdin until the interactive reader starts.
-priv bundle GraphicsProbe = { tty.InputServices, tty.SizeServices, std.sys.Env, Terminal }
-
 priv fn is_terminal_input() -> bool needs { std.os.Libc } {
     let mode = std.os.SockValue { bytes: [0; 128] }
     (try std.os.Libc.ioctl(0, PROBE_GET_MODE, mut mode)).is_ok()
 }
 
-priv fn choose_presentation(
-    mode: red.config.MarkdownImagesMode,
-    hints: TerminalHints,
-    probe: Probe
-) -> ImagePresentation {
-    match mode {
-        .Off => .Placeholder,
-        .Halfblocks => .Halfblocks,
-        .Kitty => .Graphics(.Kitty),
-        .Iterm2 => .Graphics(.Iterm2),
-        .Sixel => .Graphics(.Sixel),
-        .Auto => {
-            if detected_graphics(hints, probe) is .Some(protocol) { return .Graphics(protocol) }
-            if hints.truecolor { .Halfblocks } else { .Placeholder }
-        },
-    }
+/// All of them are asked at once. DA1 comes last, because every terminal answers it. The names of the capability for 24-bit
+/// color, `RGB` and `Tc`, are hexadecimal, and come in two questions, because some terminals refuse both if one is unknown.
+priv fn terminal_questions() -> str {
+    let name = "\x1b[>0q"
+    // One pixel that is checked and not kept.
+    let images = "\x1b_Gi=$IMAGE_QUESTION_ID,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\"
+    let placeholders = "\x1b_Ga=q,i=$PLACEHOLDER_QUESTION_ID,e=T,U=1\x1b\\"
+    let keyboard = "\x1b[?u"
+    let cell_size = "\x1b[16t"
+    let synchronized_output = "\x1b[?2026$$p"
+    let colors = "\x1bP+q$RGB_NAME\x1b\\\x1bP+q$TC_NAME\x1b\\"
+    let window_size = "\x1b[14t"
+    let features = "\x1b[c"
+    "$name$images$placeholders$keyboard$cell_size$synchronized_output$colors$window_size$features"
 }
 
-/// Kitty, then iTerm2, then Sixel.
-///
-/// A successful Kitty or Sixel query wins inside every multiplexer, including
-/// Herdr, tmux, and Zellij. Those three parse or relay the protocol, but their
-/// environment variables describe the wrong terminal, so hints are used only
-/// after the query fails and only outside a multiplexer. GNU screen does not
-/// relay graphics; a failed query there stays on half-blocks.
-priv fn detected_graphics(hints: TerminalHints, probe: Probe) -> Option<GraphicsProtocol> {
-    if probe.kitty { return .Some(.Kitty) }
-    if TerminalHints.query_required(hints) {
-        return if probe.sixel { .Some(.Sixel) } else { .None }
-    }
-    if TerminalHints.prefer_kitty(hints) { return .Some(.Kitty) }
-    if TerminalHints.prefer_iterm(hints) { return .Some(.Iterm2) }
-    if probe.sixel || TerminalHints.prefer_sixel(hints) { return .Some(.Sixel) }
-    .None
-}
-
-priv fn parse_probe_response(bytes: [u8]) -> Probe {
-    let (cell_height, cell_width) = parse_cell_pixels(bytes) ?? (0, 0)
-    // The ASCII marker also matches the longer "_Gi=31;OK" in a lossy UTF-8 reply.
-    Probe {
-        kitty: bytes.find(0, bytes.len(), b"i=31;OK") < bytes.len(),
-        sixel: da1_has_sixel(bytes),
-        cell_width,
-        cell_height
-    }
-}
-
-/// `CSI 6 ; height ; width t` from `CSI 16 t`.
-priv fn parse_cell_pixels(bytes: [u8]) -> Option<(u16, u16)> {
-    let cursor: u64 = 0
-    while cursor < bytes.len() {
-        let start = bytes.find(cursor, bytes.len(), b"\x1b[")
-        if start == bytes.len() { break }
-        cursor = start + 2
-
-        // Only the first three fields matter, but validate the whole reply.
-        let fields: [u16; 3] = [0; 3]
-        let count: u64 = 0
-        while cursor < bytes.len() && std.text.is_ascii_digit(bytes[cursor]) {
-            let number = probe_number(bytes, mut cursor)
-            if count < fields.len() { fields[count] = number }
-            count += 1
-            if cursor == bytes.len() { break }
-            if bytes[cursor] == 't' {
-                // The first complete t reply ends the search, even for another query.
-                if fields[0] != 6 || fields[1] == 0 || fields[2] == 0 { return .None }
-                return .Some((fields[1], fields[2]))
-            }
-            if bytes[cursor] != ';' { break }
-            cursor += 1
-        }
-    }
-    .None
-}
-
-priv fn da1_has_sixel(bytes: [u8]) -> bool {
-    let cursor: u64 = 0
-    while cursor < bytes.len() {
-        let start = bytes.find(cursor, bytes.len(), b"\x1b[?")
-        if start == bytes.len() { break }
-        cursor = start + 3
-        let saw_four = false
-
-        // Resume here after each DA1 instead of recursing on the remaining bytes.
-        while cursor < bytes.len() {
-            let number = probe_number(bytes, mut cursor)
-            if cursor == bytes.len() { break }
-            saw_four = saw_four || number == 4
-            match bytes[cursor] {
-                ';' => cursor += 1,
-                'c' => {
-                    if saw_four { return true }
-                    cursor += 1
-                    break
-                },
-                _ => break,
-            }
+/// Whether the last answer is there, so that no other can follow. The Windows console in between answers DA1 itself, and
+/// then the size of the window comes last.
+priv fn has_last_answer(reply: [u8]) -> bool {
+    let answers = read_answers(reply, []).answers
+    for answer in answers {
+        if answer is .Attributes(features) {
+            return !is_console_in_between(features) || answers.any({ other => other is .WindowSize })
         }
     }
     false
-}
-
-// Empty DA1 parameters are allowed and never select Sixel.
-priv fn probe_number(bytes: [u8], mut cursor: u64) -> u16 {
-    let number: u16 = 0
-    while cursor < bytes.len() && std.text.is_ascii_digit(bytes[cursor]) {
-        number = number.saturating_mul(10).saturating_add((bytes[cursor] - '0').to_u16())
-        cursor += 1
-    }
-    number
-}
-
-priv fn tmux_passthrough(sequence: str) -> str {
-    let out = "\x1bPtmux;\x1b"
-    out.push(sequence.replace("\x1b", "\x1b\x1b"))
-    out.push("\x1b\\")
-    out
-}
-
-priv fn probe_query(tmux: bool) -> str {
-    let query = ""
-    for part in [KITTY_GRAPHICS_QUERY, DA1_QUERY, CELL_SIZE_QUERY] {
-        query.push(wrap_protocol(tmux, part))
-    }
-    query
-}
-
-priv fn probe_terminal() -> Probe needs { GraphicsProbe } {
-    provide { ProbeDevice.Live } { probe_graphics() }
-}
-
-priv fn probe_graphics() -> Probe needs { ProbeDevice, Terminal, std.sys.Env } {
-    // ConPTY can deliver an unanswered device-attributes reply as keystrokes.
-    if !(std.os.target() is .Linux | .MacOs) || !ProbeDevice.stdin_is_terminal() {
-        return Probe.default()
-    }
-    let query = probe_query(std.sys.Env.var_bytes("TMUX").is_some())
-    // Terminal.write flushes the complete buffer to stdout.
-    if (try Terminal.write(query)).is_err() { return Probe.default() }
-
-    let probe = parse_probe_response(ProbeDevice.response(PROBE_TIMEOUT_MS))
-    if probe.cell_width == 0 || probe.cell_height == 0 {
-        if ProbeDevice.cell_pixels() is .Some(size) {
-            probe.cell_width = size.0
-            probe.cell_height = size.1
-        }
-    }
-    probe
-}
-
-priv fn wrap_protocol(tmux: bool, sequence: str) -> str {
-    if tmux { tmux_passthrough(sequence) } else { sequence.clone() }
 }
 
 priv fn ioctl_cell_pixels() -> Option<(u16, u16)> needs { std.os.Libc } {
@@ -219,19 +84,22 @@ priv fn probe_cell_pixels(size: std.sys.Winsize) -> Option<(u16, u16)> {
     .Some((width, height))
 }
 
-priv fn read_probe_response(
-    timeout: u64,
-    is_complete: [u8] -> bool
-) -> Vec<u8> needs { tty.InputServices } {
-    if !(std.os.target() is .Linux | .MacOs) { return [] }
-    provide { ProbeInput.Live } { collect_probe_response(timeout, is_complete) }
+/// What was read from the terminal, and where each read ended.
+@derive(Default)
+pub struct TerminalReply {
+    priv bytes: Vec<u8>
+    priv ends: Vec<u64>
 }
 
-priv fn collect_probe_response(
+priv fn read_reply(timeout: u64) -> TerminalReply needs { std.os.Libc, std.sys.Clock } {
+    provide { ProbeInput.Live } { collect_reply(timeout, has_last_answer) }
+}
+
+priv fn collect_reply(
     timeout: u64,
     is_complete: [u8] -> bool
-) -> Vec<u8> needs { ProbeInput, std.sys.Clock } {
-    let reply = std.bytes.Bytes.new()
+) -> TerminalReply needs { ProbeInput, std.sys.Clock } {
+    let reply = TerminalReply.default()
     // Each poll consumes at most one 2048-byte read.
     let chunk: [u8; 2048] = [0; 2048]
     let deadline = std.sys.Clock.now().saturating_add(timeout.saturating_mul(1_000_000))
@@ -240,8 +108,9 @@ priv fn collect_probe_response(
         let millis = std.num.clamp(remaining, 1, std.i32.MAX.to_u64())
         let count = ProbeInput.read(millis.to_i32(), mut chunk)
         if count == 0 { break }
-        reply.push_bytes(chunk[..count])
-        if reply.len() > PROBE_REPLY_LIMIT || is_complete(reply) { break }
+        reply.bytes.push_bytes(chunk[..count])
+        reply.ends.push(reply.bytes.len())
+        if reply.bytes.len() > PROBE_REPLY_LIMIT || is_complete(reply.bytes) { break }
     }
-    std.bytes.Bytes.into_vec(move reply)
+    reply
 }

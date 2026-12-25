@@ -1,0 +1,194 @@
+// What the terminal can draw, from src/images/terminal.rs and src/images/terminal/asked.rs.
+namespace red.editor
+
+/// What red knows about the terminal, from its environment, its answers and tmux.
+priv struct Detection {
+    priv around: Surroundings
+    /// A detached session. Only text cells reach the terminal of whoever is attached.
+    priv detached: bool
+    /// None if it didn't answer in time or wasn't asked.
+    priv kitty: Option<bool>
+    priv iterm2: bool
+    priv sixel: bool
+    priv truecolor: bool
+    /// The Windows console stands between red and the terminal, as in WSL. It passes an iTerm2 image on, but doesn't know
+    /// that the image takes any room.
+    priv behind_console: bool
+    priv tmux: TmuxScreens
+    /// Set if tmux can be asked who is looking, and how.
+    priv pane: Option<TmuxPane>
+    /// Somebody else may have attached since tmux was asked.
+    priv wants_viewers: bool
+    priv is_asking: bool
+}
+
+/// What red knows before it asks anybody. `ancestors` are the programs that red was started from, and red itself.
+pub fn Detection.new(ancestors: [red.system.children.Ancestor], variable: str -> Option<str>) -> Detection {
+    let term = variable("TERM") ?? ""
+    let colors = variable("COLORTERM") ?? ""
+    let around = look_around(ancestors, variable)
+    let nearest = Surroundings.nearest_terminal(around)
+    Detection {
+        around, detached: false, kitty: .None, iterm2: draws_iterm2(nearest), sixel: false,
+        truecolor: term != "dumb" && (colors == "truecolor" || colors == "24bit" || term.ends_with("-direct"))
+            || nearest is .Some(.WindowsTerminal),
+        behind_console: false, tmux: TmuxScreens.default(),
+        pane: if Surroundings.in_tmux(around) && Surroundings.is_inside(around) { TmuxPane.find(ancestors, variable) } else { .None },
+        wants_viewers: false, is_asking: false
+    }
+}
+
+/// Some terminals would show the questions as text.
+pub fn Detection.can_be_asked(detection: Detection, term: str) -> bool {
+    if term.is_empty() || term == "dumb" { return false }
+    let shows_questions = detection.around.terminal is .Some(.AppleTerminal) | .Some(.LinuxConsole)
+    !shows_questions || Surroundings.is_inside(detection.around)
+}
+
+/// Takes in what the terminal answered to all of `terminal_questions`, or to none of them if it wasn't `asked`. Returns
+/// the size of a cell, where `observed` is the one that the system reports.
+pub fn Detection.take_answers(
+    mut detection: Detection,
+    answers: [TerminalAnswer],
+    asked: bool,
+    observed: Option<(u16, u16)>
+) -> Option<(u16, u16)> {
+    let features: Option<Vec<u16>> = .None
+    let cell: Option<(u16, u16)> = .None
+    let kitty: Option<bool> = .None
+    let name: Option<ScreenName> = .None
+    let truecolor = false
+    let has_window = false
+    for answer in answers {
+        match answer {
+            .Attributes(list) => if features.is_none() { features = .Some(list.clone()) },
+            .CellSize { width, height } => if cell.is_none() && width > 0 && height > 0 { cell = .Some((width, height)) },
+            .KittyGraphics(accepted) => if kitty.is_none() { kitty = .Some(accepted) },
+            .Name(text) => if name.is_none() && read_screen_name(text) is .Some((found, _)) { name = .Some(found) },
+            .TrueColor(known) => truecolor = truecolor || known,
+            .WindowSize => has_window = true,
+            .Other => (),
+        }
+    }
+
+    let list = features ?? []
+    if name is .Some(found) { Surroundings.note_name(mut detection.around, found) }
+        else if is_console_window(list) && !Surroundings.is_inside(detection.around) && detection.around.terminal.is_none() {
+            detection.around.terminal = .Some(.WindowsConsole)
+        }
+    let nearest = Surroundings.nearest_terminal(detection.around)
+    detection.iterm2 = detection.iterm2 || draws_iterm2(nearest)
+    if nearest is .Some(.WindowsConsole) | .Some(.WindowsTerminal) { detection.truecolor = true }
+    if asked {
+        let intercepted = is_console_in_between(list)
+        let is_complete = !list.is_empty() && (!intercepted || has_window)
+        // Silence means no, but only from a terminal that has answered to the end.
+        if kitty.is_none() && (is_complete || intercepted) { kitty = .Some(false) }
+        detection.behind_console = intercepted && !answers.any({ answer => answer is .KittyGraphics(_) })
+        detection.kitty = kitty
+        detection.sixel = !intercepted && list.contains(4)
+        detection.truecolor = detection.truecolor || truecolor
+    }
+    // tmux says 16x32 when no terminal has told it a size, and iTerm2 can mean points, which are larger than pixels.
+    let is_made_up = Surroundings.in_tmux(detection.around) && cell == .Some((16, 32))
+    if is_made_up || (nearest is .Some(.ITerm2) && observed.is_some()) { return observed }
+    if cell.is_some() { cell } else { observed }
+}
+
+/// Call it when somebody may have attached to tmux.
+pub fn Detection.ask_viewers(mut detection: Detection) {
+    detection.wants_viewers = detection.pane.is_some()
+}
+
+/// Takes in what tmux said. Returns whether that is news.
+pub fn Detection.take_viewers(mut detection: Detection, news: TmuxNews) -> bool {
+    detection.is_asking = false
+    let screens = TmuxScreens { show_kitty: news.show_kitty ?? detection.tmux.show_kitty, exact_colors: news.exact_colors }
+    let is_new = screens != detection.tmux
+    detection.tmux = screens
+    is_new
+}
+
+pub fn Detection.presentation(detection: Detection, mode: red.config.MarkdownImagesMode) -> ImagePresentation {
+    let presentation = choose_presentation(mode, detection)
+    // Nobody here takes graphics. Without this the picture would leave blank rows.
+    if detection.detached && presentation is .Graphics(_) { return .Placeholder }
+    presentation
+}
+
+/// Whether Kitty pictures are shown by text cells. tmux moves, clips and covers those like any text, while a sequence that
+/// it passes through draws wherever its cursor happens to be.
+pub fn Detection.images_in_text(detection: Detection) -> bool {
+    !detection.detached && Surroundings.in_tmux(detection.around)
+}
+
+/// Wraps a graphics sequence so that it reaches the terminal around tmux.
+pub fn Detection.wrap(detection: Detection, sequence: str) -> str {
+    if Surroundings.in_tmux(detection.around) { tmux_passthrough(sequence) } else { sequence.clone() }
+}
+
+/// The number before that of the first Kitty picture. Programs that share a terminal also share its numbers, so there each
+/// starts elsewhere. Terminals can address numbers up to 24 bits by a color.
+pub fn Detection.image_ids_after(detection: Detection) -> u32 {
+    if detection.around.multiplexer.is_none() { return 0 }
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_u32_le(std.os.current_pid())
+    (std.crypto.siphash13(0, 0, bytes) & 0x00ff_ffff).to_u32()
+}
+
+priv fn choose_presentation(mode: red.config.MarkdownImagesMode, detection: Detection) -> ImagePresentation {
+    match mode {
+        .Off => .Placeholder,
+        .Halfblocks => .Halfblocks,
+        .Kitty => .Graphics(.Kitty),
+        .Iterm2 => .Graphics(.Iterm2),
+        .Sixel => .Graphics(.Sixel),
+        .Auto => {
+            if detected_graphics(detection) is .Some(protocol) { return .Graphics(protocol) }
+            // tmux takes exact colors from every program, and rounds them itself if it has to.
+            if detection.truecolor || detection.behind_console || Surroundings.in_tmux(detection.around) { .Halfblocks } else { .Placeholder }
+        },
+    }
+}
+
+/// Kitty, then iTerm2, then Sixel. In tmux only Kitty, and only if every screen can show it and gets the colors that name
+/// the pictures.
+priv fn detected_graphics(detection: Detection) -> Option<GraphicsProtocol> {
+    if Surroundings.in_tmux(detection.around) {
+        return if detection.tmux.show_kitty && detection.tmux.exact_colors { .Some(.Kitty) } else { .None }
+    }
+    // A slow connection can cost the answer. The kind of terminal still tells.
+    let known = Surroundings.nearest_terminal(detection.around) is
+        .Some(.Kitty) | .Some(.Ghostty) | .Some(.WezTerm) | .Some(.Konsole)
+    if detection.kitty ?? known { return .Some(.Kitty) }
+    if detection.iterm2 && !detection.behind_console { return .Some(.Iterm2) }
+    if detection.sixel { .Some(.Sixel) } else { .None }
+}
+
+priv fn draws_iterm2(nearest: Option<TerminalKind>) -> bool {
+    nearest is .Some(.ITerm2) | .Some(.Mintty) | .Some(.WezTerm)
+}
+
+/// Whether this list of features (DA1) is that of the Windows console between programs and terminals. It answers for the
+/// terminal, and before it. Windows 10 says `1;0`.
+priv fn is_console_in_between(features: [u16]) -> bool {
+    features_start_with(features, [61, 6, 7]) || (features.len() == 2 && features_start_with(features, [1, 0]))
+}
+
+/// Whether this list of features is that of the Windows console as a window of its own.
+priv fn is_console_window(features: [u16]) -> bool { features_start_with(features, [61, 1, 6]) }
+
+priv fn features_start_with(features: [u16], start: [u16]) -> bool {
+    if features.len() < start.len() { return false }
+    for i in 0..start.len() {
+        if features[i] != start[i] { return false }
+    }
+    true
+}
+
+priv fn tmux_passthrough(sequence: str) -> str {
+    let out = "\x1bPtmux;\x1b"
+    out.push(sequence.replace("\x1b", "\x1b\x1b"))
+    out.push("\x1b\\")
+    out
+}

@@ -1,0 +1,219 @@
+// Who looks through tmux, and what they can show. From the detty library, which src/images/terminal/asked.rs uses, and
+// from src/images/terminal/tmux_colors.rs.
+namespace red.editor
+
+/// `|` and not a tab, because tmux replaces control characters in its output.
+priv const TMUX_PANES: str = "pane|#{pid}|#{pane_id}|#{pane_pid}|#{session_id}|#{allow-passthrough}"
+/// The last field comes from the terminal and can contain anything.
+priv const TMUX_CLIENTS: str = "client|#{client_pid}|#{session_id}|#{client_tty}|#{client_termname}|#{client_termtype}"
+priv const TMUX_TIMEOUT_NS: u64 = 1_000_000_000
+priv const TMUX_OUTPUT_LIMIT: u64 = 4 * 1024 * 1024
+
+/// What reaches the screens of everybody who looks at the pane. Both are needed for Kitty pictures.
+@derive(Copy, Eq, Show, Default)
+priv struct TmuxScreens {
+    /// tmux passes the pictures on, and every terminal can place them by text cells.
+    priv show_kitty: bool
+    /// The color of a cell names its picture, so tmux must not round it.
+    priv exact_colors: bool
+}
+
+@derive(Copy, Eq, Show)
+priv struct TmuxNews {
+    /// None if tmux didn't answer in time.
+    priv show_kitty: Option<bool>
+    priv exact_colors: bool
+}
+
+/// Where red runs, and how to reach the tmux around it.
+@derive(Eq, Show)
+priv struct TmuxPane {
+    priv socket: str
+    priv server: u32
+    /// Red and its parents. One of them is the first process of the pane.
+    priv lineage: Vec<u32>
+    /// `TMUX_PANE`, for when the parents can't be seen.
+    priv id: Option<str>
+}
+
+@derive(Copy, Eq, Show)
+priv struct TmuxClient {
+    priv terminal: Option<TerminalKind>
+    priv is_old: bool
+}
+
+/// Reads `TMUX`: the socket, the ID of the server process, and a session that may have changed since.
+pub fn TmuxPane.find(ancestors: [red.system.children.Ancestor], variable: str -> Option<str>) -> Option<TmuxPane> {
+    let value = variable("TMUX")?
+    let parts = value.split(",")
+    if parts.len() < 3 { return .None }
+    let server = (try std.num.parse_u64(parts[parts.len() - 2])).ok()?.to_u32()
+    // A path can have commas too.
+    let socket = std.text.join([part.clone() for part in parts[..parts.len() - 2]], ",")
+    if !socket.starts_with("/") { return .None }
+
+    let lineage: Vec<u32> = []
+    for i in 0..ancestors.len() {
+        if i > 0 && is_tmux(ancestors[i]) {
+            // The variable can belong to another server.
+            if ancestors[i].id != server { return .None }
+            break
+        }
+        lineage.push(ancestors[i].id)
+    }
+    .Some(TmuxPane { socket: move socket, server, lineage: move lineage, id: variable("TMUX_PANE") })
+}
+
+priv fn is_tmux(program: red.system.children.Ancestor) -> bool {
+    program_role(program) is .Some(.Shows(claim)) && claim.name == .Multiplexer(.Tmux)
+}
+
+/// Asks tmux, so call it in a worker.
+priv fn ask_tmux(pane: TmuxPane) -> TmuxNews needs { red.system.children.Programs, red.system.children.Native, std.sys.Fs } {
+    // Another version may not understand the server, so its own program comes first.
+    let program = "tmux"
+    if red.system.children.ancestor(pane.server) is .Some(server) && server.executable is .Some(path)
+        && path.starts_with("/") && path.ends_with("/tmux") { program = path.clone() }
+    let lists = try tmux_answer([
+        program.clone(), "-S", pane.socket.clone(), "list-panes", "-a", "-F", TMUX_PANES.clone(), ";",
+        "list-clients", "-F", TMUX_CLIENTS.clone()
+    ])
+    let show_kitty: Option<bool> = match move lists {
+        .Ok(answer) => .Some(every_viewer_shows_kitty(answer, pane, { id => red.system.children.lineage(id) })),
+        .Err(.TimedOut) => .None,
+        .Err(_) => .Some(false),
+    }
+    let exact_colors = false
+    // The list of features can miss RGB, so look at the commands for colors.
+    if pane.id is .Some(id) && show_kitty != .Some(false) {
+        let colors = try tmux_answer([
+            move program, "-S", pane.socket.clone(), "list-panes", "-a", "-F", "pane #{pane_id} #{session_id}", ";",
+            "list-clients", "-F", "client #{session_id} #{client_tty}", ";", "show-messages", "-T"
+        ])
+        exact_colors = colors is .Ok(answer) && every_viewer_gets_exact_colors(answer, id)
+    }
+    TmuxNews { show_kitty, exact_colors }
+}
+
+priv fn tmux_answer(move words: Vec<str>) -> str needs { red.system.children.Programs } fails { red.system.children.Error } {
+    let spec = red.system.children.Spec {
+        argv: [program_argument(word) for word in words], group: .Shared, stderr: .Null, timeout_ns: .Some(TMUX_TIMEOUT_NS)
+    }
+    let output = red.system.children.run_captured(move spec, b"", TMUX_OUTPUT_LIMIT)?
+    if output.completion.error is .Some(error) { fail error }
+    if output.too_long || output.completion.status != .Some(.Code(0)) { fail .Invalid }
+    std.text.from_utf8_lossy(output.stdout)
+}
+
+/// Whether Kitty pictures that are wrapped for tmux and placed by text cells reach everybody who looks at this pane.
+/// `parents` gives a program and what it was started from.
+priv fn every_viewer_shows_kitty(
+    answer: str,
+    pane: TmuxPane,
+    parents: u32 -> Vec<red.system.children.Ancestor>
+) -> bool {
+    // A window can be linked into several sessions.
+    let by_process: Vec<(str, bool)> = []
+    let by_id: Vec<(str, bool)> = []
+    for line in answer.lines() {
+        let fields = line.split("|")
+        if fields.len() != 6 || fields[0] != "pane" { continue }
+        if process_number(fields[1]) != .Some(pane.server) { return false }
+        // Before tmux 3.3 there is no such option, and everything passes.
+        let passes = fields[5] is "on" | "all" | ""
+        if process_number(fields[3]) is .Some(first) && pane.lineage.contains(first) {
+            by_process.push((fields[4].clone(), passes))
+        }
+        if pane.id is .Some(id) && fields[2] == id { by_id.push((fields[4].clone(), passes)) }
+    }
+    let shown = if by_process.is_empty() { move by_id } else { move by_process }
+    if shown.is_empty() || !shown[0].1 { return false }
+
+    let viewers: u64 = 0
+    for line in answer.lines() {
+        let fields = line.splitn("|", 6)
+        // Without a terminal, a client is a script that controls tmux.
+        if fields.len() != 6 || fields[0] != "client" || fields[3].is_empty() { continue }
+        if !shown.any({ session => session.0 == fields[2] }) { continue }
+        let .Some(process) = process_number(fields[1]) else { continue }
+        viewers += 1
+        if !places_by_text(tmux_client(parents(process), fields[4], fields[5])) { return false }
+    }
+    viewers > 0
+}
+
+priv fn process_number(text: str) -> Option<u32> {
+    let number = (try std.num.parse_u64(text)).ok()?
+    if number > std.u32.MAX.to_u64() { .None } else { .Some(number.to_u32()) }
+}
+
+/// The terminal of a client, if nothing but a connection is in between. `ancestors` starts with the client itself, `term`
+/// is its `TERM`, and `told` is what the terminal called itself when tmux asked.
+priv fn tmux_client(ancestors: [red.system.children.Ancestor], term: str, told: str) -> TmuxClient {
+    let unknown = TmuxClient { terminal: .None, is_old: false }
+    let claims: Vec<NameClaim> = []
+    let version = ""
+    let connected = false
+    // In a container, the same ID can belong to something else.
+    if ancestors.len() > 0 && is_tmux(ancestors[0]) {
+        match nearest_role(ancestors) {
+            .Some(.Shows(claim)) => {
+                if claim.name is .Multiplexer(_) { return unknown }
+                claims.push(claim)
+            },
+            .Some(.Connects) => connected = true,
+            .None => (),
+        }
+    }
+    if connected && !multiplexers_of_term(term).is_empty() { return unknown }
+    let named = read_screen_name(told)
+    if named is .Some((name, _)) {
+        if name is .Multiplexer(_) { return unknown }
+        claims.push(NameClaim { name, certainty: .Certain })
+    }
+    if terminal_of_term(term) is .Some(kind) { claims.push(NameClaim { name: .Terminal(kind), certainty: .Likely }) }
+    let terminal = terminal_kind(claims)
+    if named is .Some((.Terminal(kind), told_version)) && terminal == .Some(kind) { version = told_version.clone() }
+    TmuxClient { terminal, is_old: terminal == .Some(.Kitty) && is_before_0_28(version) }
+}
+
+/// Known for each kind of terminal, because few of them answer when they are asked.
+priv fn places_by_text(client: TmuxClient) -> bool {
+    client.terminal is .Some(.Kitty) | .Some(.Ghostty) && !client.is_old
+}
+
+/// The first version of kitty with Unicode placeholders is 0.28. One that can't be read counts as new.
+priv fn is_before_0_28(version: str) -> bool {
+    let parts = version.split(".")
+    if parts.len() < 2 { return false }
+    if parts[0] != "0" { return false }
+    let minor: Option<u64> = try std.num.parse_u64(parts[1])
+    if minor is .Some(number) { number < 28 } else { false }
+}
+
+/// tmux rounds colors for a terminal if it lacks one of the commands for exact ones.
+priv fn every_viewer_gets_exact_colors(answer: str, pane: str) -> bool {
+    let sessions: Vec<str> = []
+    let viewers: Vec<str> = []
+    for line in answer.lines() {
+        let words = line.splitn(" ", 3)
+        if words.len() == 3 && words[0] == "pane" && words[1] == pane { sessions.push(words[2].clone()) }
+    }
+    for line in answer.lines() {
+        let words = line.splitn(" ", 3)
+        if words.len() == 3 && words[0] == "client" && sessions.contains(words[1]) && !words[2].is_empty() {
+            viewers.push(words[2].clone())
+        }
+    }
+    let terminals = answer.split("\nTerminal ")
+    !viewers.is_empty() && viewers.all({ viewer => gets_exact_colors(terminals, viewer) })
+}
+
+priv fn gets_exact_colors(terminals: [str], viewer: str) -> bool {
+    for i in 1..terminals.len() {
+        let first = terminals[i].split("\n")[0]
+        if first.contains(" for $viewer,") && terminals[i].contains(": setrgbf: (string)")
+            && terminals[i].contains(": setrgbb: (string)") { return true }
+    }
+    false
+}
