@@ -267,7 +267,11 @@ fn installed(executable: &str, text: &str, more: &str) -> String {
     format!("/bin/mkdir -p bin lib\nprintf '%s' '{text}' > {executable}\n/bin/chmod 755 {executable}\nprintf '%s' '{{\"executable\":\"{executable}\",\"plugins\":{{}},\"sha256\":\"{}\"{more}}}'\n", sha(text))
 }
 
-pub fn all() -> Vec<Value> {
+/// The pinned red answers these with an error. A newer one leaves the pack out: see record-damaged-language-packs.
+const NEWER: [&str; 2] = ["a pack for a newer red", "a damaged pack"];
+
+/// Those for the pinned red, or those for the newer one.
+pub fn all(newer: bool) -> Vec<Value> {
     [("reports", reports()), ("changes", changes()), ("updates", updates()), ("rust", rust()), ("profiles", profiles()), ("invalid", invalid_profiles()), ("random", (0..60).map(random_profiles).collect())]
         .into_iter().flat_map(|(group, cases)| cases.into_iter().map(move |mut case| {
             case["group"] = json!(group);
@@ -276,7 +280,7 @@ pub fn all() -> Vec<Value> {
                 step["leave_out"] = json!(if group == "rust" { "" } else { "builtin-rust" });
             }
             case
-        })).collect()
+        })).filter(|case| newer == NEWER.iter().any(|name| case["name"] == *name)).collect()
 }
 
 /// What red finds, without any change.
