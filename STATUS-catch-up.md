@@ -23,7 +23,9 @@ On the branches `catch-up` and `audit-core-*` in `~/code/red-port.catch-up`. The
 
 **The theme browser and plugins that listen to pickers:** the guard that I removed from `dispatch.blood` had hidden this path. Six sessions of red 9ca8e4c1d, opened by a plugin and by the action, with keys, a filter, Enter and Escape, give the same in the port. The plugin listened to all `picker:` events with the numbers 1 to 60 and got none in either, only `theme:changed`.
 
-**Before `syntax-after-pin` gets merged:** W4 has to be finished there (Port syntax writes), and its change of `publish_resize` (d85ec17b) reverted, because that line is on `catch-up` with W10. N15 is Port syntax's, too.
+**`syntax-after-pin` (163696a7) fits together with `catch-up`:** a trial merge had one conflict, the lists of checks in `tools/check-editor`, and `blood check red.main` passes. What to do when the pin moves is in `CATCHUP.md`.
+
+**Being reviewed by Port plugins,** who didn't write them: W8, W13 and W14 (f584a266), W12 (10c912cb), N21 (2c66d0b9) and N1 (23121bff).
 
 **The pin** will be the commit of the next red release (the user, through the adviser, on 2026-12-25), so nothing gets prepared for 77c52609b. **W1 to W4 went to Port syntax.**
 
@@ -67,7 +69,7 @@ Rust red recorded 62 new sessions with 1,743 steps (`markdown_motions.jsonl`). B
 | editing, from 80000 | 100 | 2, both known | 2 |
 
 - **Known, and listed in `PLAN.md`:** `gv` after changing a word (80569, 30522, 50367), and the indentation that goes away after `o` and Down (81003, 61280).
-- **For Port syntax,** only colors: 20621, 20822, 40061, 50278, 51076, 70776, 80284 and 80559 in Markdown, 9020 (YAML, after `.`), 9056 and 9116 (`main.rs`, in Visual mode after an edit). In 40061 and 70776 it's one cell after `Ctrl-W v`, and the keys before that in 70776 are `40% 12k`. The seeds are those of `random_run(seed, 40, base, edits, True)` in `tools/compare-keys`, with the settings above.
+- **Colors in Markdown,** answered by Port syntax: 20621, 20822 and 70776 are repaired (c6fc83cb on `phase-10-markdown-colors`). 50278, 51076, 80284 and 80559 stay, because Rust red's colors there depend on earlier edits or draws. 40061 stays too, one blank cell in a window that's too narrow (`PLAN.md`). **Still open for it:** 9020 (YAML, after `.`), 9056 and 9116 (`main.rs`, in Visual mode after an edit). The seeds are those of `random_run(seed, 40, base, edits, True)` in `tools/compare-keys`, with the settings above.
 
 **On `main` (PR 16): W20 and W5.** `preferences.json` has the lock of Rust red, and only the saver's thread writes it. Each save carries a copy of the window's preferences and of what the file got last, so a failed one is part of the next. `red/StorageSet` and `red/StorageDelete` get their answer after the write. In a real terminal, a `kill -9` right after the answer lost nothing. As in the newer Rust red, values of other windows that a save finds in the file don't get into this window's copy.
 
