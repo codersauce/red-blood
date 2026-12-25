@@ -8,8 +8,8 @@ On the branch `catch-up` in `~/code/red-port.catch-up`. Port core owns `STATUS.m
 
 ## What runs on the second Mac
 
-1. `tools/next-recorder/compare sessions` on `trial-pin-2`: the port with everything for the new pin, against red 119a2d73e. That branch and the folder `tools/next-recorder` are for trying things and get deleted afterwards. A first run on `trial-pin` (deleted) was useless: the second Mac has no branch checked out, so red's status line showed a commit. `tools/recorder/on-main` repairs that.
-2. A rehearsal of all recorders for the pin, with red 1fee481a7. Up to now: `record-red lib` doesn't compile, `editing` would lose `command_history_recalls_previous_commands_with_up_and_down`, and pictures are Port syntax's (`pictures-recorder`). Still to run: the rest of `record-red`, `record-colors`, `record-plugins`, `record-author`, `record-languages`, `record-sessions` and everything under `together`. No recorder in the side lane while Port core's tests run.
+1. Nothing at the moment. The comparison with red 119a2d73e is done, see `CATCHUP.md`, "When the pin moves". `trial-pin-2` and the folder `tools/next-recorder` get deleted when the open points there are explained.
+2. **Waits for Port core:** all recordings with the pin 881ac1915, `apart` in the side lane first, then `together` in the big one. The rehearsal with 1fee481a7 found that `record-red lib` didn't compile (repaired) and that `editing` would lose `command_history_recalls_previous_commands_with_up_and_down` (not explained yet).
 
 ## Next
 

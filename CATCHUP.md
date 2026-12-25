@@ -2,7 +2,7 @@
 
 What changed in Rust red from the pin, `a9af0d1f`, and what each change means for the port. The first 41 commits, up to `77c52609b`, are from 2026-12-24, with the port's `main` at 9a1c43e2. The next 11, up to `9ca8e4c1d` (#583 to #590, #593, #595, #596), are from 2026-12-25, with `main` at 7f274bb0. The next 21, up to `4c391cf55` (#574, #591, #592, #597 to #611, #613 to #615), were merged the same day, with `main` at d5decc15. I read their code, but haven't recorded anything from them yet. The next one, `119a2d73e` (#616), is N33. The next seven, up to `1fee481a7` (#612, #617 to #622), were merged that evening. #620 only changes Revide, red's drawing program, and one value that `src/editor/native.rs` hands to it. The port has neither, so there's no row.
 
-**The next pin is the commit on red's `main` that the user names,** probably the one after #623 (W44). What changes the answers of shared recordings waits for it.
+**The next pin is red 881ac1915** (with #623, without #626) and vimlet 0.2.2, 4a021dc7. Port core passed it on in the evening of 2026-12-25. What changes the answers of shared recordings changes with it.
 
 Some commits hold several changes, so there's one row per change. "Checked" names where I looked in the port. I read the code for this list before I ran anything. Since then N1 to N9 are done, with recordings from the newer red, see "Done". Where a row says "right", the recordings of the newer red still have to confirm it.
 
@@ -142,7 +142,7 @@ Port syntax starts with W2, W1, W3 and W4, in this order. What changes a shared 
 | W41 | 0021e85f3 (#621) | Escape cancels a count, whatever else it does. In Normal and Visual mode, Ctrl-[ and Ctrl-C count as Escape if they have no mapping. In Visual mode, Escape after a register also ends the selection. | `red/editor/file_vim/`, `red/editor/input/` | the pin and W32. Port core, on `escape-count`. The recordings that this changes get a commit of their own |
 | W42 | 98d2961a6 (#619) | `:blood` paints a moving fluid over the page and switches to a new theme, Blood, until it's used again. A new action (`ToggleBloodMode`), an entry in the palette and `themes/blood.json`. About 900 lines without tests. While it moves, red waits 3 ms for a key instead of 10. | new, `red/commands/command_palette/`, `red/assets/bundled/`, drawing of a frame | Port plugins. If it isn't ported when the pin moves, the lists with the action, the entry and the theme are a known difference |
 | W43 | 1fee481a7 (#622) | Claude Code works in the worktrees of a repository that the user trusts (`src/claude/trust.rs`). | `red/providers/claude/` | done by Port agents, in `next-pin` (de9aa1df) |
-| W44 | #623, not merged yet | Suggestions after `.`, and red asks a server again after "content modified". | `red/editor/completion/`, `red/lsp/` | Port core, once it's merged. **The pin comes after it** |
+| W44 | #623, in the pin 881ac1915 | Suggestions after `.`, and red asks a server again after "content modified". | `red/editor/completion/`, `red/lsp/` | Port core, once it's merged. **The pin comes after it** |
 
 ## Already right in the port
 
@@ -234,6 +234,23 @@ Expected from the code, not measured. The real list comes from recording with th
 **Smaller patches for the recorder:** `tools/recorder/next.patch` holds them. `vimlet-lines.patch` isn't needed any more. `red-lines.patch` is a lot shorter: the newer red ends a line only at a line feed too, but it still drops a lone `\r` at the end of a file, which the port keeps (improvement 32). `red-panels-next.patch` is `red-panels.patch` (improvement 24) for ee5bda74f. The newer red measures clicks above the row of shortcuts and the focus width itself, so those parts are shorter or gone. W17 moves two more places.
 
 ## When the pin moves
+
+- **The port against red 119a2d73e, all shared sessions that the recorder can play,** on 2026-12-25 (`trial-pin-2`, c294da05). What differs, by reason:
+
+| Where | Reason |
+|---|---|
+| `editing`, `unicode`, `test_emoji_handling`, a few in `lib` | Improvement 9: an action does what its key does. |
+| `dialogs`, two in `editing` and `lib` | The palette and the lists of keys: 121 commands instead of 112, 27 keys instead of 23. Not counted yet which ones are missing. |
+| `lib` | Sessions with Helix, which the port leaves out, and one with Mermaid. |
+| `found`, 9 | A block that a mapping changes with `TransformSelection` or `ReplaceSelection`. Red goes by the columns on the screen now (3d23e0d85, #572). **Done** on `block-columns`, 8 of the 9. The last one differs only in where the last selection began, after a dot that changes nothing. The tests in `red/editor/file_vim` haven't run with it. |
+| `explores`, `noticed`, `requests`, `typed`: 8 or so | Buffer numbers are one higher, because Flare's question box takes one when red starts (W34). **For the pin:** the port has to skip one number at the start. |
+| `copilot`, 3 | `guide_greeted` in `preferences.json`, from Flare (W34). The port has to write it too, or these stay as they are until W34. |
+| `packages`, `install_fails` | Host API 0.25.0 (W33, on `agents-after-pin`). The other 31 in `packages` end without the question whether to install. **Not explained yet,** it may be the same reason. |
+| `surfaces`, `rare` | W16 to W18, on `panel-copies`. |
+| `pictures` | W24, W27, and the recorder at that time didn't wait for pictures. |
+| `completions`, `servers`, `reloads`: one each | Waiting texts (W38). The port has the rule, red 119a2d73e doesn't yet. |
+| `reloads`, `a_question_on_the_way` | Another message after a reload. **Not explained yet,** probably W38. |
+| `markdown`, `random_10`, and `bundled`, `barbecue_javascript_js` and `indent_guides_dashboard_lua` | **Not explained yet:** the color of a typed `*`, and a view that's one line higher than red's. |
 
 - **Recording:** `tools/recorder/on-main tools/recorder/record-all apart` in the side lane of the second Mac, and the same with `together` in its big lane, both on `next-recorder`. They run all recorders, say what each one changes, and keep the changed files in `.rust/on-main/.rust/recorded`.
     - `on-main` is needed because the second Mac has no branch checked out, and red shows the branch in its status line.
