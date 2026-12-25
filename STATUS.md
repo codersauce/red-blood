@@ -6,7 +6,7 @@ For a session that starts fresh. Last updated 2026-12-25, at half past two in th
 
 Current at every start of an area. The other sessions read this first, and I read theirs before I start one.
 
-**Phase 8, "Markdown and images".** Finished and merged, with links and pictures. All 146 picture recordings pass. Only the comparison of its speed is missing, for a quiet Mac.
+**Phase 8, "Markdown and images".** Finished and merged, with links and pictures. All 146 picture recordings pass. Only the comparison of its speed is missing, which Port speed has now.
 
 - `tools/recorder/`: `record-markdown`, `graphics.rs`, `red_parts/{ipc,detach}.rs` (new), and their lines in `red_parts/mod.rs`, `setup` and `record-parts`. `red/fixtures/{markdown,pictures}.jsonl` and `linked/`
 
@@ -14,10 +14,12 @@ Current at every start of an area. The other sessions read this first, and I rea
 
 | Who | What |
 |---|---|
-| This session | Done: A2 with A7, B6 to B11, B29, and the lines in `PLAN.md` for B3, B10, B18, B20 and B21. B19 and `:update` are done too, with the commands for red's built-in files, and PRs 8 and 10 to 18 are merged. Next is what's left of phase 9 and the merge queue |
-| Port catch-up | Done: B4, A3, B12 to B17, the completions for PowerShell and Elvish, `:w ~bob/x`, B2 and A4. So are the audit's other entries, W20 and W5 (PRs 13 and 16). W21 and W22 from `CATCHUP.md` are done too (PR 18): detached sessions change hands at once, and say how to open unsaved work after a crash. Next is W23, which you decided on 2026-12-25: the port deletes old recovery folders under Rust red's conditions, only in its own folder |
+| This session | Done: A2 with A7, B6 to B11, B29, and the lines in `PLAN.md` for B3, B10, B18, B20 and B21. B19 and `:update` are done too, with the commands for red's built-in files, and PRs 8 and 10 to 18 are merged. Next is the merge queue |
+| Port catch-up | Done: B4, A3, B12 to B17, the completions for PowerShell and Elvish, `:w ~bob/x`, B2 and A4. So are the audit's other entries, W20 and W5 (PRs 13 and 16). W21 and W22 from `CATCHUP.md` are done too (PR 18): detached sessions change hands at once, and say how to open unsaved work after a crash. W23, which you decided on 2026-12-25, is on `train` and comes to `main` with the next PR: the port deletes old recovery folders under Rust red's conditions. Next are W13, W14 and W8 |
 | Port plugins | `phase-7-packages` and B28 are merged. So are PR 17 (red ends in order after a hangup or `kill`) and the review of what program plugins can ask for |
-| Port syntax | Done: B5, A5, A6 with A1. `red language` and `:explore` with its keys and clicks (phase 5) are done too, and so are Copilot in the editor and five mistakes that random keys found (PR 18) |
+| Port syntax | Done: B5, A5, A6 with A1. `red language` and `:explore` with its keys and clicks (phase 5) are done too, and so are Copilot in the editor and five mistakes that random keys found (PR 18). The first screen of a Rust file is faster (PR 21). **Next: language servers for agents** (`src/editor/agent_lsp.rs`) in new files `red/editor/agent/lsp*.blood`, then W1 to W4 of `CATCHUP.md` |
+| Port agents | Phase 10. Parts 13 and 14 are done (PR 20): notes of agents, and going on with a conversation. Next: what agents do with plugins, then the preview of what an agent looks at, and the rest of `red/editor/inline` |
+| Port speed (the audit session until 2026-12-25) | Measures the port against Rust red, scenario by scenario, and makes it faster step by step. The goal is twice as fast as Rust red with the same behavior. Branch `speed` in `~/code/red-port.audit/.jobs/speed/tree`, notes in `STATUS-speed.md`. It also has the comparisons that phases 4, 8 and 9 still miss, and the one of the release builds (full, `--lto thin`, `--dev`). Slow quitting too, because it goes through `red/session` |
 
 - A2 changes `red/assets/{resolve,own_folder}.blood`, `red/program.blood`, `red/startup.blood`, one field in `red/cli.blood`, and tests that name the folder
 
@@ -37,6 +39,8 @@ Current at every start of an area. The other sessions read this first, and I rea
 - **Merge `main` at your next good point.** Your first build takes longer, because Blood's caches start over.
 - **Install it next to 0.0.20:** `blood toolchain install 0.0.22`, on this Mac that's done. Blood picks the version from `workspace.blood` by itself. **Leave the default at 0.0.20,** because the user's editors have a language server running that a switch would break.
 - **What changes in code:** `Mutex.with_try` is now `with`, and `priv` fields can't be read from another package. `PORTING.md` says what to do instead. `blood check` finds every place, but only the first one of an expression at a time.
+
+**The next pin of Rust red** will best be the commit of its next release, which you plan soon, not one in between. Until then, the rows in `CATCHUP.md` that need a new pin wait, and nobody starts #587 (agent terminals) or #592 (pictures in the conversation).
 
 **For everybody: the CI is on `main`, and complete test runs happen there from now on, not on this Mac.** Push your branch with `tools/push BRANCH`, then open a PR to `main`. `PLAN.md` has the rules under "The complete test runs happen in the CI", such as three runs a day for each session.
 
@@ -130,6 +134,8 @@ On 2026-12-24 the user let me decide some things alone until morning. Each one i
 - **The recordings' player only saves preferences that the editor asked to save.** It used to ask itself after every step. That hid that the editor never asked to save Copilot's hint, so after a crash the hint would have come again. No recording changed, the check is stricter. Commits c23d48c1 and 2fa8a593.
 
 - **The tests play all recordings now** (PR 18). Before, they left out all of `markdown` and `pictures`, parts of `dialogs`, and much of the older files. In `editing.jsonl`, the test for the file played 83 of 598 sessions, and other tests only some more by name. The rest passed when somebody played them by hand, but nobody did that for each merge. So a turn of the wheel in Markdown broke on `main` with PR 15, and a green run didn't show it. Port catch-up found it, and I added the older files. `markdown` and `pictures` were my own omission from phase 8. Everything passes except the sessions with Helix mode, which the port leaves out, and two that wait for other parts. A new test fails if no test plays a file. No recording changed.
+
+- **Old recovery folders without a lock (W23): where the port is stricter than Rust red.** You wanted Rust red's conditions, and to keep a folder when in doubt. So the port also keeps one if its older snapshot is damaged or newer than the latest one, if a link is inside, or if anything changes while it gets deleted. Then it moves the folder back. One start deletes at most 20 folders, because quitting waits for it. That limit also holds for finished sessions with a lock, and the next start goes on. Nothing goes from a folder that Rust red uses, also through a link. A separate Claude finished Ada's review, and I read all of it too. **It deletes nothing until the release,** because the port's own folder never had such sessions. When the port takes over Rust red's folder, `rust_folders` in `red/assets/own_folder.blood` has to change.
 
 ## New bugs in your installed red
 
@@ -243,6 +249,7 @@ The seeds are those of `tools/compare-keys --edit`, with the shortest known keys
 | What | Seeds | Keys | Rust red | Port | Cause |
 |---|---|---|---|---|---|
 | Cursor or sideways scrolling after `gv` | 70146, 70167, 70272, 70341, 70459, 70469, 70482, 70531, 70544 | `v U g v` on the last word of a line | also selects the line break | selects the word | On purpose, as in Neovim (`BUGS.md`) |
+| The `>` mark in `tools/compare-sessions` | 9, 17 | `U`, `~` or `r` over a selection | is one character further | stays on the last character | On purpose, the same difference as in the row above. Without that one condition in `red/editor/edit/anchors.blood`, seeds 9 to 17 are all equal |
 | `skipcol` after `O` or Enter | 70216, 70253 | `o Escape 312a) Escape O`, window 30 by 9, `scrolloff` 99 | the first line starts in its middle | it starts at its beginning | On purpose (`BUGS.md`) |
 | `skipcol` after `0`, `^` or `$` | 70274, 70342, 70381, 70586 | `0` in a partly scrolled line | keeps the offset | goes back to the start | Known since 3b, see `PLAN.md` |
 

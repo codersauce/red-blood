@@ -77,7 +77,7 @@ defer manager.adjust_views(mut buffer, move views)
 
 **A test double for a trait object** is a service with two layers, one for the program and one for tests.
 
-**A closure that calls its own function again** fails with `bad_callback` in Blood 0.0.20, for example while reading a tree. Walk the outer level with a loop, as `decode_split` does with a cursor in `red/plugin/calls/request.blood`.
+**A closure that calls its own function again** fails with `bad_callback` in Blood 0.0.20, for example while reading a tree. Walk the outer level with a loop, as `decode_split` does with a cursor in `red/plugin/calls/request.blood`. The same goes for a `fork` in a function that forks itself, and only `blood build red.main` says so. For one worker per item, use `std.tasks.parallel_for`, as in `red/editor/languages/startup_colors.blood`.
 
 ### Look-alikes
 
