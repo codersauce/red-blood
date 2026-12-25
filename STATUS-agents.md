@@ -1,6 +1,6 @@
 # The fourth port session: phase 10, "Agents"
 
-On branch `phase-10-inline-sessions` in `~/code/red-port.agents`, on top of `phase-10-inline` (PR 28) and `speed-28` (PR 29). The first session owns `STATUS.md`, `main` and all merges. Last updated 2026-12-25, 13:10.
+On branch `phase-10-inline-sessions` in `~/code/red-port.agents`, on top of `phase-10-inline` (PR 28) and `speed-28` (PR 29). The first session owns `STATUS.md`, `main` and all merges. Last updated 2026-12-25, 13:45.
 
 **Ready to merge:** nothing right now. Parts 1 to 18 are on `main` (PR 28 came with PR 27, 3ab63958). Part 19 follows after PR 29: this branch gets `main` merged in then, and the commit goes to Port core.
 
@@ -17,7 +17,7 @@ On branch `phase-10-inline-sessions` in `~/code/red-port.agents`, on top of `pha
 - What a request changes in the text is in the journal. A test replays it after a crash.
 - After a jump out of the history browser, the jump list leads to where the browser was opened. A notice about a finished request counts as a message when red decides whether the badge fits.
 
-- On this Mac, with the finished program: all 34 checks of `check-editor` pass. `check-sessions` passes too.
+- On this Mac, with the finished program: all 34 checks of `check-editor` pass, and `check-sessions` too. That was before the last merge.
 
 **How long a keystroke takes beside inline requests** (2 MB file, 41,000 lines, one deleted character, median of 21, optimized, on a busy Mac):
 
@@ -62,6 +62,15 @@ Before each area I read the same list in `STATUS.md`, `STATUS-syntax.md` and `ST
 - `red/search/exclusions.blood` with its tests, moved from `red/lsp/copilot/`, and the lines that use it in `red/lsp/copilot/bridge.blood`
 - **Comments between the lines:** `red/editor/inline/` (new) and its recordings `red/editor/fixtures/inline_comment*.jsonl`. A few lines each in `red/editor/{state,display_layout,scroll,geometry,markdown,rendering,panes}`, `events/finish`, `input/key_actions`, `edit/anchors`, `edit_history`, `documents/{changes,buffers}`, `multi_cursor/actions`, `motions/move_to`, `mouse/gestures` and `actions/dispatch`. `tools/recorder/red-comments.patch` (new) and its line in `setup`
 - **For inline requests:** `red/providers/shared/agent_files.blood`, `red/program_sessions.blood`, `red/ui/markdown/`, `red/system/utils.blood` (one function). A few lines each in `red/editor/{actions/{files,messages},buffer/actions,documents/{open,buffers},language_servers/documents,save/format,state/children}.blood`. `tools/recorder/editor_agents/requests.rs` (new) and a few lines in `edit-red` and `red_parts/mod.rs`
+
+## Where to continue
+
+Since 13:40, red's release has priority on this Mac. No big builds or full runs here until the adviser writes that Flare is ready. Then, on `phase-10-inline-sessions`:
+
+1. Merge `main`, once PR 29 is in it.
+2. Build the finished program and run `check-editor` and `check-sessions` with it. Both ran before `speed-28` at 49330ea9 was merged, not since.
+3. Run the optimized tests of `red/session`, `red/editor/session`, `red/editor/inline`, `red/editor/agent` and `red/session_writer_tests.blood`. Since the last change, only the 30 tests closest to it have run.
+4. Send Port core and Port speed the commit. Port speed wants to run its scenarios for sessions on it.
 
 ## Waits for the user: the live test
 
@@ -152,7 +161,7 @@ Parts 6 and 7 run on the program service, against scripted stand-ins with a home
 | A tool call that ended still gets an answer | Codex makes one call after the other, so it would wait forever. | 88377bdf |
 | Code in popups and in the history gets its colors from the editor's own parser | One parser instead of one per window. | 88377bdf |
 | A session has the history with the type of `red.agent`, frozen only when it or its setting has changed | One set of checks. Rust red writes it each time. | this PR |
-| A history that breaks a rule stays out of the snapshot, and the text is saved without it. The log says so once | The check runs on the writer's thread when the history has changed: 0.16 ms for 20 conversations, 57 ms for 28 MB, close to the limit. The writer checks what it has written, so it would refuse the whole snapshot. Nothing is known that breaks a rule. Found by the review. | this PR |
+| If the history breaks a rule, the snapshot keeps the last good one, or an empty one if there's none. The log says so once | The check runs on the writer's thread when the history has changed: 0.16 ms for 20 conversations, 57 ms for 28 MB, close to the limit. The writer checks what it has written, so it would refuse the whole snapshot. Nothing is known that breaks a rule. Found by the review; keeping the last good one is Port speed's idea. | this PR |
 | A place that follows an edit remembers its request | Port core's review: with a changed list, an index could have moved the wrong one. | this PR |
 
 ## Rules for the editor's part
