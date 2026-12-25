@@ -355,6 +355,15 @@ Read in the code by Ada, not tried in red.
 - **Status:** confirmed with red's own code in the recorder, not in a terminal.
 - **The port** starts the line at its beginning. Found by `tools/compare-keys --edit`, seeds 70216 and 70283.
 
+### red 0.17.0: a comment above a long last line hides the cursor
+
+- **Where:** `reveal_last_wrapped_line` in `src/editor.rs:28465`. It scrolls down row by row until the end of the file's last line is in view. A comment above that line goes together with the line's first row, and the cursor can be in that row.
+- **What happens:** the last line wraps, has a comment above it, and both don't fit into the window. With the cursor at the start of the line, red scrolls it out of view, scrolls back at the next step, and so on. The cursor is drawn on a wrong row.
+- **Test:** a window of 30 by 9 with `wrap`, and a file that ends with a line of 109 characters and an empty line. Put a comment of two lines on the empty line and delete it with `d G`, so the comment moves to the long line.
+- **Status:** confirmed with red's own code in the recorder (walk 93 of `red/editor/fixtures/inline_comments.jsonl`), not in a terminal.
+- **Fix:** `tools/recorder/red-comments.patch`: the line's first row stays when the cursor is in it. Only that one walk of 120 changed.
+- **The port** does the same as the patched red.
+
 ### red 0.17.0: `dd` can delete two lines at a form feed
 
 - **Where:** red's text buffer uses `ropey` with its default features (`Cargo.toml:122`), which also end a line at VT, FF, NEL, U+2028, U+2029 and a lone `\r`. vimlet's `line_end` (`src/text.rs:101`) only ends one at `\n`.
@@ -998,3 +1007,11 @@ Found in 0.0.19. Issues #917, #717 and #1610 are still open in 0.0.22, and #917 
 - **Shortest test:** an enum with a text in it, a `Vec` of three such values, and `let assert` on another case of the enum in that loop.
 - **Status:** confirmed in 0.0.22 with a small test. No issue filed.
 - **The port** needs nothing, since the program ends in both cases.
+
+### An ignore rule with a slash in only one of its braces counts for each alternative by itself
+
+- **Where:** the package `walk`, `Ignore.add_line_range`
+- **What happens:** `!{public/a.key,b.key}` allows a `b.key` in any folder. In the crate that Rust red uses, a slash anywhere ties the whole pattern to the top folder, so only the topmost `b.key` is allowed. `private\/` excludes nothing, where Rust's crate reads it as `private/`.
+- **Shortest test:** the rules `*.key` and `!{public/a.key,b.key}`, and the file `private/b.key`.
+- **Status:** confirmed for Copilot's `excluded_patterns`, found by Ada. Git itself knows no braces. No issue filed.
+- **The port** matches the patterns for Copilot with code of its own (`red/lsp/copilot/exclusions.blood`), which agrees with Rust red on 34,000 random lists. The agents' check of `.gitignore` files in `red/system/workspace_access.blood` still uses `walk`.
