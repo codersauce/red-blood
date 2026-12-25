@@ -1,0 +1,217 @@
+// `:LspRestart`, and the notice when a server keeps reporting the same problem. From src/editor/lsp_restart.rs in the
+// newer Rust red (17a2279de). Rust stops the editor until the old processes have ended and the new ones run. Here the
+// message about it comes when that's done, and the user can go on in the meantime.
+namespace red.editor
+
+/// The user has asked for it, but some of the servers haven't started yet.
+priv struct ServerRestart {
+    /// Files whose servers restart. The current one, or all that use the server with this name.
+    priv files: Vec<str>
+    priv name: Option<str>
+    /// Servers that couldn't start since, by key, and why.
+    priv failures: Vec<(str, str)> = []
+    /// Why the worker couldn't find the servers of a file.
+    priv trouble: Option<str> = .None
+}
+
+/// Names of the servers that open files use.
+priv fn open_server_names(documents: Documents, servers: LanguageServers) -> Vec<str> {
+    let names: Vec<str> = []
+    for buffer in documents.buffers {
+        if document_file(servers, buffer) is .Some(file) {
+            names.append_move(servers.manager.server_names_for_file(file))
+        }
+    }
+    names.sort()
+    names.dedup()
+    names
+}
+
+/// A file that red hasn't looked at yet has no full path. Its own name says enough about its servers.
+priv fn document_file(servers: LanguageServers, buffer: red.text.buffer.Buffer) -> Option<str> {
+    if known_uri(servers, buffer) is .Some(uri) { return .Some(server_file(uri.to_owned())) }
+    buffer.file.clone()
+}
+
+/// Why nothing restarts, or the files with the servers.
+priv fn files_to_restart(editor: Editor, name: Option<str>) -> Result<Vec<str>, str> {
+    if !editor.settings.config.lsp.enabled { return .Err("Language servers are disabled in the configuration") }
+    let .Some(wanted) = name else {
+        let file = document_file(editor.servers, current_buffer(editor.documents))
+        if file is .Some(path) && !editor.servers.manager.server_names_for_file(path).is_empty() { return .Ok([path]) }
+        return .Err("No language server is configured for this file")
+    }
+    let files: Vec<str> = []
+    for buffer in editor.documents.buffers {
+        let .Some(file) = document_file(editor.servers, buffer) else { continue }
+        if editor.servers.manager.server_names_for_file(file).contains(wanted) { files.push(move file) }
+    }
+    if !files.is_empty() { return .Ok(move files) }
+    let names = open_server_names(editor.documents, editor.servers)
+    let used = if names.is_empty() { "" } else { ". In use: ${std.text.join(names, ", ")}" }
+    .Err("No open file uses a language server called ${ex_debug_string(wanted)}$used")
+}
+
+priv fn restart_language_server(
+    mut editor: Editor, name: Option<str>, services: Services
+) needs { ServerDocuments } {
+    // Files that were never shown can have a relative name until now.
+    for buffer in editor.documents.buffers { let _ = (try learn_uri(mut editor.servers, buffer)).ok() }
+    let files = match files_to_restart(editor, name) {
+        .Ok(found) => found,
+        .Err(reason) => {
+            set_notification_message(mut editor.notifications, .Error, .Some(reason), services.now.monotonic)
+            return
+        },
+    }
+    let restart = ServerRestart { files: files.clone(), name: name.clone() }
+    let keys = [route.key.clone() for route in restarting_servers(editor.servers, restart)]
+    for key in keys {
+        forget_server_reports(mut editor.servers, key)
+        editor.servers.hints.remove(key)
+        resolve_issues_below(mut editor.notifications, "lsp:$key")
+    }
+    editor.servers.answers.retain { held => !(held_server(held) is .Some(source) && keys.contains(source.key)) }
+    editor.servers.lookups.append_move(editor.servers.manager.restart(keys))
+    editor.servers.restart = .Some(move restart)
+
+    // Files that were never shown have no server yet. They stay as they are, unless the user names a server that they use.
+    for index in 0..editor.documents.buffers.len() {
+        let buffer: view red.text.buffer.Buffer = editor.documents.buffers[index]
+        let .Some(uri) = known_uri(editor.servers, buffer) else { continue }
+        let uri = uri.to_owned()
+        if !files.contains(server_file(uri)) { continue }
+        open_server_document(mut editor.servers, buffer, uri) catch {
+            error => { let _ = note_restart_trouble(mut editor.servers, server_file(uri), error) }
+        }
+    }
+    let names = restarting_names(editor.servers)
+    set_notification_message(
+        mut editor.notifications, .Info, .Some("Restarting ${describe_servers(names)}"), services.now.monotonic
+    )
+    note_change(mut editor.changes, .Everything)
+}
+
+priv fn held_server(held: HeldAnswer) -> Option<view red.lsp.LspRequestSource> from { held } {
+    match held.reply {
+        .Applied(request) => if request.source is .Some(source) { .Some(source) } else { .None },
+        .Command { source, .. } => if source is .Some(producer) { .Some(producer) } else { .None },
+    }
+}
+
+/// The servers whose restart the user has asked for, sorted by name. The ones of a file that a worker still looks for
+/// are missing.
+priv fn restarting_servers(servers: LanguageServers, restart: ServerRestart) -> Vec<red.lsp.ServerRoute> {
+    let routes: Vec<red.lsp.ServerRoute> = []
+    for file in restart.files { routes.append_move(servers.manager.servers_for_file(file)) }
+    if restart.name is .Some(name) { routes.retain { route => route.name == name } }
+    routes.sort_by_key { route => (route.name.clone(), route.key.clone()) }
+    routes.dedup()
+    routes
+}
+
+priv fn restarting_names(servers: LanguageServers) -> Vec<str> {
+    let .Some(restart) = servers.restart else { return [] }
+    if restart.name is .Some(name) { return [name.clone()] }
+    let names = servers.manager.server_names_for_file(restart.files[0])
+    names.sort()
+    names
+}
+
+/// A server of the restart couldn't start. Its own notice has the details.
+priv fn note_restart_failure(mut servers: LanguageServers, key: str, message: str) {
+    if servers.restart.take() is .Some(restart) {
+        let restart = move restart
+        restart.failures.push((key.clone(), message.clone()))
+        servers.restart = .Some(move restart)
+    }
+}
+
+/// True if the message about the restart will tell the user.
+priv fn note_restart_trouble(mut servers: LanguageServers, file: str, error: red.lsp.LspError) -> bool {
+    let .Some(restart) = servers.restart.take() else { return false }
+    let restart = move restart
+    let concerned = restart.files.contains(file)
+    if concerned { restart.trouble = .Some("could not open $file: ${error.message()}") }
+    servers.restart = .Some(move restart)
+    concerned
+}
+
+/// Tells how the restart went, once each of its servers has started or failed.
+priv fn finish_server_restart(mut editor: Editor, now: u64) {
+    let .Some(restart) = editor.servers.restart else { return }
+    if restart.files.any({ file => editor.servers.manager.is_discovering(file) }) { return }
+    let routes = restarting_servers(editor.servers, restart)
+    let started: Vec<str> = []
+    let failed: Option<(str, str)> = .None
+    for route in routes {
+        let reason: Option<str> = .None
+        for (key, message) in restart.failures {
+            if key == route.key { reason = .Some(message.clone()) }
+        }
+        match editor.servers.manager.launch_of(route.key) {
+            .Waiting => return,
+            // Its reason is still on the way.
+            .Failed if reason.is_none() => return,
+            .Failed => {},
+            .Started => {
+                started.push(route.name.clone())
+                continue
+            },
+            .Missing => reason = restart.trouble.clone(),
+        }
+        if failed.is_none() { failed = .Some((route.name.clone(), reason ?? "its settings are gone")) }
+    }
+    started.dedup()
+    if failed.is_none() && restart.trouble is .Some(trouble) {
+        failed = .Some((restarting_names(editor.servers)[0].clone(), trouble.clone()))
+    }
+    editor.servers.restart = .None
+
+    if failed is .Some((name, reason)) {
+        let done = if started.is_empty() { "" } else { "Restarted ${describe_servers(started)}. " }
+        let short: view str = if reason.starts_with("$name ") { reason[name.len() + 1..] } else { reason }
+        let message = "${done}Could not restart $name lsp: $short"
+        set_notification_message(mut editor.notifications, .Error, .Some(move message), now)
+    } else if !started.is_empty() {
+        let message = "Restarted ${describe_servers(started)}"
+        set_notification_message(mut editor.notifications, .Success, .Some(move message), now)
+    }
+    note_change(mut editor.changes, .Cursor)
+    // Inlay hints and the like come from the old process until they are requested again.
+    let place = event_snapshot(editor.documents, editor.screen, editor.input.mode)
+    note_viewport_changed(mut editor.plugins, place, "RestartLanguageServer")
+}
+
+/// `rust lsp`, or `eslint lsp and typescript lsp`.
+priv fn describe_servers(names: [str]) -> str {
+    let text = ""
+    for i in 0..names.len() {
+        if i > 0 { text.push(if i + 1 == names.len() { " and " } else { ", " }) }
+        text.push("${names[i]} lsp")
+    }
+    text
+}
+
+/// The notification key of everything that a server keeps writing to stderr.
+priv fn server_problem_key(key: str) -> str { "lsp:$key:stderr" }
+
+/// Shows what a server keeps writing, or withdraws it once the server recovered.
+priv fn report_server_problem(
+    mut editor: Editor, client_key: str, problem: red.lsp.StderrProblem, now: red.config.NotificationTime
+) {
+    let key = "${server_problem_key(client_key)}:${problem.id}"
+    let .Some(line) = problem.line else { return resolve_issue(mut editor.notifications, .Editor, key) }
+    let name = editor.servers.manager.server_name(client_key)
+    // Many servers start their lines with their own name.
+    let short: view str = line
+    for prefix in ["$name lsp:", "$name:"] {
+        if line.starts_with(prefix) {
+            short = std.text.trim_start(line[prefix.len()..])
+            break
+        }
+    }
+    let summary = ":LspRestart $name · $name lsp keeps reporting: $short"
+    let details = "The $name language server has written this after every recent edit, so its answers may be out of date:\n\n$line\n\n`:LspRestart $name` starts it again. The messages of all servers are in the log."
+    report_issue_details(mut editor.notifications, move key, summary, details, now)
+}
