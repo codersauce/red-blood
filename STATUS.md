@@ -1,6 +1,6 @@
 # Where the work stands
 
-For a session that starts fresh. Last updated 2026-12-25, at half past two in the morning. Update it at every stop and before the context runs out. `PLAN.md` holds the plan, this file only what's in progress.
+For a session that starts fresh. Last updated 2026-12-25, at five in the morning. Update it at every stop and before the context runs out. `PLAN.md` holds the plan, this file only what's in progress.
 
 ## Files I'm changing
 
@@ -14,9 +14,9 @@ Current at every start of an area. The other sessions read this first, and I rea
 
 | Who | What |
 |---|---|
-| This session | Done: A2 with A7, B6 to B11, B29, and the lines in `PLAN.md` for B3, B10, B18, B20 and B21. B19 and `:update` are done too, with the commands for red's built-in files, and PRs 8 and 10 to 18 are merged. Next is the merge queue |
-| Port catch-up | Done: B4, A3, B12 to B17, the completions for PowerShell and Elvish, `:w ~bob/x`, B2 and A4. So are the audit's other entries, W20 and W5 (PRs 13 and 16). W21 and W22 from `CATCHUP.md` are done too (PR 18): detached sessions change hands at once, and say how to open unsaved work after a crash. W23, which you decided on 2026-12-25, is on `train` and comes to `main` with the next PR: the port deletes old recovery folders under Rust red's conditions. Next are W13, W14 and W8 |
-| Port plugins | `phase-7-packages` and B28 are merged. So are PR 17 (red ends in order after a hangup or `kill`) and the review of what program plugins can ask for |
+| This session | Done: A2 with A7, B6 to B11, B29, and the lines in `PLAN.md` for B3, B10, B18, B20 and B21. B19 and `:update` are done too, with the commands for red's built-in files, and PRs 8 and 10 to 22 are merged. Next is the merge queue, and from `CATCHUP.md` N12, N17, N19, N16 and N23. N25 and N11 are done on `next-core` and come with the next PR: what's typed while red starts, and the file picker with a folder that can't be read. They change `pkg/tty/{reader,mode}.blood`, `red/editor/markdown/images/{startup,probe,hints}.blood`, `red/program.blood`, `red/search/walk.blood` and `red/system/workspace_paths/{discover,stream}.blood` |
+| Port catch-up | Done: B4, A3, B12 to B17, the completions for PowerShell and Elvish, `:w ~bob/x`, B2 and A4. So are the audit's other entries, W20 and W5 (PRs 13 and 16). W21 and W22 from `CATCHUP.md` are done too (PR 18): detached sessions change hands at once, and say how to open unsaved work after a crash. W23, which you decided on 2026-12-25, is done too (PR 22): the port deletes old recovery folders under Rust red's conditions. W13, W14 and W8 are ported on `catch-up` and wait for the next pin. Next: the leftover motions in Markdown, then N13, N21 and N24 |
+| Port plugins | `phase-7-packages` and B28 are merged. So are PR 17 (red ends in order after a hangup or `kill`) and the review of what program plugins can ask for. The last recordings of plugins and `tools/time-plugins` are merged too (PR 19). Next: N20, N18 and N10 from `CATCHUP.md`, on `phase-7-catch-up` |
 | Port syntax | Done: B5, A5, A6 with A1. `red language` and `:explore` with its keys and clicks (phase 5) are done too, and so are Copilot in the editor and five mistakes that random keys found (PR 18). The first screen of a Rust file is faster (PR 21). **Next: language servers for agents** (`src/editor/agent_lsp.rs`) in new files `red/editor/agent/lsp*.blood`, then W1 to W4 of `CATCHUP.md` |
 | Port agents | Phase 10. Parts 13 and 14 are done (PR 20): notes of agents, and going on with a conversation. Next: what agents do with plugins, then the preview of what an agent looks at, and the rest of `red/editor/inline` |
 | Port speed (the audit session until 2026-12-25) | Measures the port against Rust red, scenario by scenario, and makes it faster step by step. The goal is twice as fast as Rust red with the same behavior. Branch `speed` in `~/code/red-port.audit/.jobs/speed/tree`, notes in `STATUS-speed.md`. It also has the comparisons that phases 4, 8 and 9 still miss, and the one of the release builds (full, `--lto thin`, `--dev`). Slow quitting too, because it goes through `red/session` |
