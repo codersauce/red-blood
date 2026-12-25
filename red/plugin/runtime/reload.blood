@@ -69,14 +69,14 @@ pub fn Runtime.activate_prepared_lua(
     mut runtime: Runtime,
     move candidate: PluginRecord
 ) needs { PluginHost } fails { Error } {
-    errdefer close_record(.Some(move candidate))
+    errdefer close_record(move candidate)
     if runtime.host.running.any({ active => active.name == candidate.name }) {
         fail Error { message: "plugin ${candidate.name} is running" }
     }
     if candidate.plugin.is_none() { fail Error { message: "missing prepared Lua plugin" } }
     let slot = lua_slot(runtime.registry, candidate.name)
     if slot is .Some(i) {
-        if runtime.registry.records[i] is .Some(old) && old.kind != .Lua {
+        if runtime.registry.record(i) is .Some(old) && old.kind != .Lua {
             fail Error { message: "unload ${candidate.name} before changing engines" }
         }
     }
@@ -88,7 +88,7 @@ pub fn Runtime.activate_prepared_lua(
 
     if slot is .Some(i) {
         replace_lua(mut runtime, i, mut candidate)?
-        close_record(exchange_record(mut runtime.registry, i, .Some(move candidate)))
+        put_record(mut runtime.registry, i, move candidate)
     } else {
         begin_initial_activation(mut runtime.host)
         activate_candidate(mut runtime, mut candidate, .None)?
@@ -110,14 +110,15 @@ pub fn Runtime.load_plugin_from_path(
 
 pub fn Runtime.unload_plugin(mut runtime: Runtime, name: str) needs { PluginHost } fails { Error } {
     let .Some(i) = lua_slot(runtime.registry, name) else { return }
-    if runtime.registry.records[i] is .Some(record) && record.kind != .Lua {
+    if runtime.registry.record(i) is .Some(record) && record.kind != .Lua {
         fail Error { message: "not a Lua plugin: $name" }
     }
-    let .Some(record) = exchange_record(mut runtime.registry, i, .None) else { return }
+    if runtime.registry.records[i].vacant { return }
+    let record = take_record(mut runtime.registry, i)
     runtime.registry.revision += 1
     mark_running(mut runtime.host, record, i)
     defer unmark_running(mut runtime.host)
-    defer close_record(.Some(move record))
+    defer close_record(move record)
     defer runtime.processes.shutdown_plugin(name)
     if record.plugin.is_some() { let _ = run_record(mut runtime, mut record, .Dispose)? }
 }
@@ -177,9 +178,10 @@ priv fn commit_reload(mut runtime: Runtime) needs { TimerClock, std.sys.Fs, lua.
 priv fn rollback_reload(mut runtime: Runtime, slot: Option<u64>) needs { lua.Vm } {
     let .Some(stage) = runtime.host.stage.take() else { return }
     let .Some(i) = slot else { return }
-    let .Some(old) = exchange_record(mut runtime.registry, i, .None) else { return }
+    if runtime.registry.records[i].vacant { return }
+    let old = take_record(mut runtime.registry, i)
     restore_export(mut old, mut stage)
-    close_record(exchange_record(mut runtime.registry, i, .Some(move old)))
+    put_record(mut runtime.registry, i, move old)
 }
 
 /// Prepare on the thread that will activate and close this interpreter.
@@ -205,15 +207,15 @@ priv fn prepare_startup(
 
 priv fn lua_slot(registry: PluginRegistry, name: str) -> Option<u64> {
     for i in 0..registry.records.len() {
-        if registry.records[i] is .Some(record) && record.name == name { return .Some(i) }
+        if registry.record(i) is .Some(record) && record.name == name { return .Some(i) }
     }
     .None
 }
 
 priv fn active_lua_names(registry: PluginRegistry) -> Vec<str> {
     let names: Vec<str> = []
-    for slot in registry.records {
-        if slot is .Some(record) && record.plugin.is_some() { names.push(record.name.clone()) }
+    for i in 0..registry.records.len() {
+        if registry.record(i) is .Some(record) && record.plugin.is_some() { names.push(record.name.clone()) }
     }
     names.sort()
     names
@@ -221,23 +223,24 @@ priv fn active_lua_names(registry: PluginRegistry) -> Vec<str> {
 
 priv fn insert_lua(mut runtime: Runtime, move candidate: PluginRecord) needs { lua.Vm } {
     for i in 0..runtime.registry.records.len() {
-        if runtime.registry.records[i].is_some() { continue }
+        if !runtime.registry.records[i].vacant { continue }
         if runtime.host.running.any({ active => active.slot == i }) { continue }
-        close_record(exchange_record(mut runtime.registry, i, .Some(move candidate)))
+        put_record(mut runtime.registry, i, move candidate)
         return
     }
-    runtime.registry.records.push_linear(.Some(move candidate))
+    runtime.registry.records.push_linear(move candidate)
 }
 
 priv fn replace_lua(mut runtime: Runtime, slot: u64, mut candidate: PluginRecord)
     needs { PluginHost } fails { Error } {
-    let .Some(old) = exchange_record(mut runtime.registry, slot, .None) else {
+    if runtime.registry.records[slot].vacant {
         fail Error { message: "plugin ${candidate.name} is running" }
     }
+    let old = take_record(mut runtime.registry, slot)
     mark_running(mut runtime.host, old, slot)
     defer unmark_running(mut runtime.host)
     errdefer {
-        close_record(exchange_record(mut runtime.registry, slot, .Some(move old)))
+        put_record(mut runtime.registry, slot, move old)
         rollback_reload(mut runtime, .Some(slot))
     }
     if candidate.metadata.is_none() { candidate.metadata = old.metadata.clone() }
@@ -262,7 +265,7 @@ priv fn replace_lua(mut runtime: Runtime, slot: u64, mut candidate: PluginRecord
         runtime.processes.shutdown_plugin(old.name)
     }
     return_registrations(mut runtime.host, mut candidate)
-    close_record(.Some(move old))
+    close_record(move old)
 }
 
 priv fn return_registrations(mut host: RedHost, mut candidate: PluginRecord) {
@@ -309,13 +312,14 @@ priv fn commit_effects(mut runtime: Runtime, move effects: Vec<StagedHostEffect>
 priv fn commit_timer(mut runtime: Runtime, generation: Option<u64>, id: str, delay: u64)
     needs { TimerClock, lua.Vm } {
     for i in 0..runtime.registry.records.len() {
-        let .Some(active) = runtime.registry.records[i] else { continue }
+        let .Some(active) = runtime.registry.record(i) else { continue }
         if generation is .Some(owner) && owner != active.generation { continue }
         if generation.is_none() && !active.registrations.timers.any({ timer => timer.id == id }) { continue }
-        let .Some(record) = exchange_record(mut runtime.registry, i, .None) else { continue }
+        if runtime.registry.records[i].vacant { continue }
+        let record = take_record(mut runtime.registry, i)
         if generation.is_some() { schedule_timeout_with_id(mut runtime.host, mut record, id.clone(), delay) }
         else { cancel_timeout_now(mut runtime.host, mut record, id) }
-        close_record(exchange_record(mut runtime.registry, i, .Some(move record)))
+        put_record(mut runtime.registry, i, move record)
         return
     }
     // Rust commits export effects but resets its claims before teardown.
