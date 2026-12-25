@@ -353,7 +353,8 @@ The reviews also found these. `probes/redproblems/run.py` shows the first eight 
 - If two buffers have the same file, a save writes the right one, but without formatting it. Rust red can write the other one's text (`BUGS.md`).
 - `:wqa` doesn't quit if a file couldn't be written, also if the buffer looks saved again without the spaces at its line ends.
 - If you type on right after `:w`, before red has found out that a new file has no server, what you typed is saved, too.
-- Red looks for a new file's servers in the background, so its problems can show up a moment later than in Rust red.
+- `V}gq` that ends on an empty line leaves the cursor one line lower than in Rust red, as Neovim does.
+- Red looks for a new file's servers in the background, so its problems can show up a moment later than in Rust red, and in the status line also the project folder of a file outside of Git.
 - Where the older Vim commands (number 9) differ from vimlet, the check shows it. You get that list and decide.
 
 ### What stays as it is
@@ -832,6 +833,7 @@ From phase 6:
 - A server that broke is gone. Rust red may report a second error of the same server.
 - **`:languages reload`:** servers that go say goodbye in the background, while Rust red waits for each, up to a second. If a server can't be told of an open file, the new settings stay and the error shows. Rust red goes back to the old ones. A save that waits for a formatter gets written without it (improvement 16).
 - When a detached session ends, its language servers are told. Rust red just kills them.
+- In Markdown, the message of a problem starts behind the label of an alert (`> [!NOTE]`). Rust red draws it over the label (B23).
 - The log names the server in each line about language servers, and says how each one ended. `:di` writes the problems as JSON, sorted by file, where Rust red prints its own data types in any order.
 - `ClearDiagnostics`, `BufferText`, `ShowProgress` and `DoPing` answer "not ported yet". Nothing in Rust red uses the first three. `DoPing` asks the servers for all symbols of the project, only to see whether they answer.
 
