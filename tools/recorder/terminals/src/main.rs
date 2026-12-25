@@ -4,8 +4,12 @@
 //! which bytes arrive together, sees everything that would go to the program, and starts nothing.
 #![allow(dead_code, unused_imports)] // red's files are complete, and this asks only a part of them
 
+mod approvals;
 mod cases;
 mod color;
+mod agent_tools {
+    pub mod terminal;
+}
 mod embedded_terminal;
 mod key_cases;
 mod keyboard;
@@ -28,9 +32,10 @@ fn main() {
         ["screens"] => cases::all().iter().for_each(|case| println!("{}", player::play(case))),
         ["keys"] => key_cases::record(),
         ["sgr"] => embedded_terminal::recorder::sgr(),
+        ["approvals"] => approvals::record(),
         ["programs"] => programs::record(),
         ["hold", kind] => programs::hold(kind),
         ["check", file] => player::check(file),
-        _ => panic!("screens, keys, sgr, programs or check FILE"),
+        _ => panic!("screens, keys, sgr, programs, approvals or check FILE"),
     }
 }

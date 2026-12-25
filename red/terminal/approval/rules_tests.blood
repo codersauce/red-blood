@@ -1,0 +1,73 @@
+// From src/codex/terminal_tests.rs: the rules of a user, with a stand-in for `codex execpolicy check`.
+namespace red.terminal.approval
+
+priv bundle TestHost = {
+    std.sys.Host, std.os.Libc, std.sys.ProcSys, std.os.KqueueSys, red.system.children.Native
+}
+
+priv const FORBID_CURL: str = r#"case "$*" in *curl*) echo '{"decision":"forbidden"}';; *) echo '{"matchedRules":[]}';; esac"#
+priv const BLOCKING: str = r#"prefix_rule(pattern=["curl"], decision="forbidden")"#
+priv const ALLOWING: str = r#"prefix_rule(pattern=["cargo"], decision="allow")"#
+
+// Writes down what it was asked, and then gives the answer.
+priv fn checker(root: str, answer: str, rules: str) -> RuleChecker needs { std.sys.Fs } fails { std.sys.IoError } {
+    let codex = "$root/codex"
+    std.sys.write_text(codex, "#!/bin/sh\necho \"$$*\" >> '$root/asked'\n$answer\n")?
+    std.sys.Fs.set_mode(codex, 0o755)?
+    std.sys.Fs.make_dir_all("$root/home/rules")?
+    if !rules.is_empty() { std.sys.write_text("$root/home/rules/default.rules", rules)? }
+    let entry = std.sys.EnvEntryBytes { key: std.bytes.of_str("CODEX_HOME"), value: std.bytes.of_str("$root/home") }
+    RuleChecker {
+        command: std.path.OsPath.from_str(codex), environment: [entry], root: std.path.OsPath.from_str(root)
+    }
+}
+
+test "rules are checked for every command, and doubt is reported" {
+    provide { TestHost } {
+        let cases: Vec<(str, str, str, Verdict)> = [
+            ("exit 1", "", "curl x", .Clear)
+            (FORBID_CURL, BLOCKING, "cargo test && curl x", .Forbidden)
+            (FORBID_CURL, BLOCKING, "cargo test", .Clear)
+            // Only a shell knows what these run.
+            (FORBID_CURL, BLOCKING, "cargo $$(x)", .Unknown)
+            (FORBID_CURL, BLOCKING, "if true; then cargo x; fi", .Unknown)
+            (FORBID_CURL, ALLOWING, "cargo $$(x)", .Clear)
+            ("exit 1", ALLOWING, "cargo test", .Unknown)
+            ("echo oops", ALLOWING, "cargo test", .Unknown)
+            (r#"echo '{"decision":"later"}'"#, ALLOWING, "cargo test", .Unknown)
+            (r#"echo '{"decision":"prompt"}'"#, ALLOWING, "cargo test", .Prompt)
+        ]
+        let service = red.system.children.Service.open()?
+        defer { let _ = try red.system.children.Service.close(move service) }
+        let logger = red.system.logger.Logger.disabled()
+        for (answer, rules, script, expected) in cases {
+            let dir = std.r#test.TempDir.new_in(std.sys.Fs.resolve(".")?, "rules")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let asked = checker(dir.path(), answer, rules)?
+            provide { red.system.children.Programs.Alone(service) } {
+                std.r#test.assert_msg(asked.check(script, logger) == expected, "$script, $answer")
+            }
+        }
+    }
+}
+
+test "the rules of a project count too, and Codex gets the words of the command" {
+    provide { TestHost } {
+        let dir = std.r#test.TempDir.new_in(std.sys.Fs.resolve(".")?, "rules")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        std.sys.Fs.make_dir_all("$root/.codex/rules")?
+        std.sys.write_text("$root/.codex/rules/team.rules", BLOCKING)?
+        std.sys.write_text("$root/.codex/rules/notes.txt", "not a rule")?
+        let asking = checker(root, FORBID_CURL, "")?
+        let service = red.system.children.Service.open()?
+        defer { let _ = try red.system.children.Service.close(move service) }
+        provide { red.system.children.Programs.Alone(service) } {
+            assert asking.check("curl x", red.system.logger.Logger.disabled()) == .Forbidden
+        }
+        let asked = std.sys.Fs.read_text("$root/asked")?
+        assert asked.starts_with("execpolicy check --resolve-host-executables --rules ")
+        assert asked.contains("team.rules -- curl x")
+        assert !asked.contains("notes.txt")
+    }
+}
