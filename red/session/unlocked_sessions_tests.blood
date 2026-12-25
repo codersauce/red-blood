@@ -1,0 +1,229 @@
+// Which folders from before red 0.17 go, and which stay. From the tests of the newer src/session/cleanup.rs, with
+// cases for the port's own folder, which Rust red doesn't have. All of it happens in temporary folders.
+namespace red.session
+
+priv const DAY_NS: i64 = 24 * 60 * 60 * 1_000_000_000
+priv const TODAY: std.time.Timestamp = std.time.Timestamp { ns: 1_790_000_000 * 1_000_000_000 }
+
+/// As in Rust's tests, the snapshot before the latest one has unsaved work, as after an edit.
+priv fn unlocked_folder(
+    root: std.path.OsPath,
+    name: str,
+    days: i64,
+    latest: SessionSnapshot
+) -> SessionStore needs { std.sys.Fs, std.os.Libc } fails { Error, std.sys.IoError, std.os.Errno } {
+    let store = SessionStore.for_owner(root, name)?
+    std.sys.Fs.create_dir_os(store.directory)?
+    let before = folder_snapshot("text")
+    before.generation = 1
+    std.sys.Fs.write_os(previous_path(store), encode_snapshot(before)?)?
+    let last = latest.clone()
+    last.generation = 2
+    std.sys.Fs.write_os(store.latest_path(), encode_snapshot(last)?)?
+    std.sys.Fs.write_os(store.directory.join_str(SNAPSHOT_LOCK), [])?
+    set_age(store, days)?
+    store
+}
+
+priv fn set_age(store: SessionStore, days: i64) needs { std.os.Libc } fails { std.os.Errno } {
+    let written = std.os.Timespec { sec: (TODAY.ns - days * DAY_NS) / 1_000_000_000, nsec: 0 }
+    std.os.utimens(store.latest_path().to_str_lossy(), std.os.FileTimes { access: written, modified: written }, 0)?
+}
+
+priv fn editor_name(number: u64) -> str {
+    let id = std.Uuid.nil()
+    for _ in 0..number { id = std.Uuid.after(id) }
+    "editor-${id.text()}"
+}
+
+/// All files of a folder with their text, to see that nothing has changed.
+priv fn folder_contents(folder: std.path.OsPath) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let files = [entry.name.clone() for entry in std.sys.Fs.list(folder.to_str()?)?]
+    files.sort()
+    std.text.join(["$name=${std.sys.Fs.read_text_os(folder.join_str(name))?}" for name in files], "\n")
+}
+
+priv fn clean_unlocked(
+    config: std.path.OsPath,
+    rust_folders: [std.path.OsPath],
+    observe: Step -> ()
+) -> CleanupReport needs { std.sys.Fs, std.os.Libc, red.system.file_io.RenameSys } fails { Error } {
+    let rules = UnlockedCleanup { now: TODAY, rust_folders: rust_folders.to_vec() }
+    cleanup_old_sessions(config, config.join_str("sessions"), observe, .Some(move rules))?
+}
+
+test "a folder without a lock stays for a month" {
+    // a_folder_from_before_claims_stays_for_a_month
+    provide { red.system.file_io.TestFiles } {
+        let dir = session_temp()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let config = std.path.OsPath.from_str(dir.path())
+        let root = populate_sessions(config)?
+        let recent = unlocked_folder(root, editor_name(1), 29, clean_image())?
+        let month = unlocked_folder(root, editor_name(2), 30, clean_image())?
+        let old = unlocked_folder(root, editor_name(3), 31, clean_image())?
+        let later = unlocked_folder(root, editor_name(4), -1, clean_image())?
+        // Some have no file for the other lock either.
+        let bare = unlocked_folder(root, editor_name(5), 31, clean_image())?
+        std.sys.Fs.remove_os(bare.directory.join_str(SNAPSHOT_LOCK))?
+        let before = folder_contents(recent.directory)?
+
+        assert cleanup_old_sessions(config, root, { _ => () })?.removed == 0
+        let report = clean_unlocked(config, [], { _ => () })?
+        assert report.failures.is_empty() && report.removed == 3
+        for store in [month, old, bare] { assert !std.sys.Fs.exists_os(store.directory)? }
+        assert std.sys.Fs.exists_os(later.directory)?
+        assert folder_contents(recent.directory)? == before
+        assert std.sys.Fs.list(config.join_str(RETIRED_SESSIONS).to_str()?)?.is_empty()
+        assert_recent_sessions(root)?
+    }
+}
+
+test "folders without a lock stay if anything about them is unclear" {
+    // a_session_with_unsaved_work_stays, folders_that_are_not_clearly_finished_editors_stay and
+    // a_link_to_another_folder_is_left_alone
+    provide { red.system.file_io.TestFiles } {
+        let dir = session_temp()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let config = std.path.OsPath.from_str(dir.path())
+        let root = populate_sessions(config)?
+        let clean = clean_image()
+        let kept: Vec<SessionStore> = []
+        kept.push(unlocked_folder(root, editor_name(1), 90, folder_snapshot("unsaved"))?)
+        for name in ["detached-work", "detached-work-${std.Uuid.nil().text()}", "editor-notes", "mine"] {
+            kept.push(unlocked_folder(root, name, 90, clean)?)
+        }
+        let damaged = unlocked_folder(root, editor_name(2), 90, clean)?
+        std.sys.Fs.write_os(damaged.latest_path(), b"{")?
+        set_age(damaged, 90)?
+        kept.push(move damaged)
+        let half = unlocked_folder(root, editor_name(3), 90, clean)?
+        std.sys.Fs.write_os(previous_path(half), b"{")?
+        kept.push(move half)
+        for (number, extra) in [(4u64, "snapshot-1-1.tmp"), (5, JOURNAL_NAME), (6, REPLAY_MARKER)] {
+            let store = unlocked_folder(root, editor_name(number), 90, clean)?
+            std.sys.Fs.write_os(store.directory.join_str(extra), [])?
+            kept.push(move store)
+        }
+        // From 0.17 on, with a lock. This one is still open.
+        let open = unlocked_folder(root, editor_name(7), 90, clean)?
+        std.sys.Fs.write_os(open.directory.join_str(EDITOR_LOCK), [])?
+        let held = test_claim(open)?
+        defer EditorClaim.release(move held)?
+        kept.push(move open)
+        let ended = unlocked_folder(root, editor_name(8), 90, clean)?
+        std.sys.Fs.write_os(ended.directory.join_str(EDITOR_LOCK), [])?
+        kept.push(move ended)
+        // Links to another folder, and from inside a folder to a file elsewhere.
+        std.sys.Fs.create_dir_os(config.join_str("elsewhere"))?
+        let real = unlocked_folder(config.join_str("elsewhere"), editor_name(9), 90, clean)?
+        std.sys.Fs.symlink(real.directory.to_str()?, root.join_str(editor_name(9)).to_str()?)?
+        kept.push(move real)
+        let linked = unlocked_folder(root, editor_name(10), 90, clean)?
+        let outside = config.join_str("outside.json")
+        std.sys.Fs.write_os(outside, encode_snapshot(clean)?)?
+        std.sys.Fs.remove_os(previous_path(linked))?
+        std.sys.Fs.symlink(outside.to_str()?, previous_path(linked).to_str()?)?
+        kept.push(move linked)
+
+        let before = [folder_contents(store.directory)? for store in kept]
+        assert clean_unlocked(config, [], { _ => () })?.removed == 0
+        for i in 0..kept.len() { assert folder_contents(kept[i].directory)? == before[i] }
+        assert std.sys.Fs.lstat(root.join_str(editor_name(9)).to_str()?)?.kind == .Symlink
+        assert std.sys.Fs.exists_os(outside)?
+    }
+}
+
+test "the newest sessions stay, also without a lock" {
+    // only_the_newest_finished_sessions_stay
+    provide { red.system.file_io.TestFiles } {
+        let dir = session_temp()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let config = std.path.OsPath.from_str(dir.path())
+        let root = config.join_str("sessions")
+        std.sys.Fs.create_dir_os(root)?
+        let stores: Vec<SessionStore> = []
+        for i in 0..KEEP_CLEAN_SESSIONS + 2 {
+            let clean = clean_image()
+            clean.saved_at_ms = 1000 - i
+            stores.push(unlocked_folder(root, editor_name(i), 90 + i.to_i64(), clean)?)
+        }
+        assert clean_unlocked(config, [], { _ => () })?.removed == 2
+        for i in 0..stores.len() { assert std.sys.Fs.exists_os(stores[i].directory)? == (i < KEEP_CLEAN_SESSIONS) }
+        assert clean_unlocked(config, [], { _ => () })?.removed == 0
+    }
+}
+
+test "nothing without a lock goes from a folder that Rust red uses" {
+    provide { red.system.file_io.TestFiles } {
+        let dir = session_temp()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let base = std.path.OsPath.from_str(dir.path())
+        let own = base.join_str("red-blood")
+        std.sys.Fs.create_dir_os(own)?
+        let root = populate_sessions(own)?
+        let old = unlocked_folder(root, editor_name(1), 90, clean_image())?
+        let before = folder_contents(old.directory)?
+
+        // The same folder, one around ours and one inside it, by their own path or through a link.
+        let link = base.join_str("red")
+        std.sys.Fs.symlink(own.to_str()?, link.to_str()?)?
+        let around = base.join_str("around")
+        std.sys.Fs.symlink(base.to_str()?, around.to_str()?)?
+        std.sys.Fs.create_dir_os(own.join_str("inside"))?
+        // Its settings are elsewhere, and only its sessions are ours.
+        let sessions_only = base.join_str("sessions-only")
+        std.sys.Fs.create_dir_os(sessions_only)?
+        std.sys.Fs.symlink(root.to_str()?, sessions_only.join_str("sessions").to_str()?)?
+        // A link that leads nowhere is unclear.
+        let broken = base.join_str("broken")
+        std.sys.Fs.symlink(base.join_str("missing").to_str()?, broken.to_str()?)?
+        for rust in [own.clone(), link, base.clone(), around, own.join_str("inside"), sessions_only, root.clone(), broken] {
+            assert clean_unlocked(own, [base.join_str("missing"), rust.clone()], { _ => () })?.removed == 0
+            assert folder_contents(old.directory)? == before
+        }
+
+        // A folder of its own next to ours, as on every normal computer.
+        let apart = base.join_str("apart")
+        std.sys.Fs.create_dir_os(apart)?
+        std.sys.Fs.create_dir_os(apart.join_str("sessions"))?
+        let theirs = unlocked_folder(apart.join_str("sessions"), editor_name(1), 90, clean_image())?
+        assert clean_unlocked(own, [base.join_str("missing"), apart], { _ => () })?.removed == 1
+        assert !std.sys.Fs.exists_os(old.directory)?
+        assert std.sys.Fs.exists_os(theirs.latest_path())?
+    }
+}
+
+test "a folder without a lock stays if a red opens or saves it at the last moment" {
+    provide { red.system.file_io.TestFiles } {
+        for when in [Step.Verified, .Claimed, .Renamed] {
+            let dir = session_temp()?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let config = std.path.OsPath.from_str(dir.path())
+            let root = populate_sessions(config)?
+            let old = unlocked_folder(root, editor_name(1), 90, clean_image())?
+            let saved = encode_snapshot(folder_snapshot("unsaved"))?
+            let retired = config.join_str(RETIRED_SESSIONS)
+            let changed = false
+            let moved = false
+            let report = clean_unlocked(config, []) { step =>
+                if step == .Renamed { moved = true }
+                if step == when && !changed {
+                    changed = true
+                    // It had opened the folder before that moved.
+                    let folder = old.directory.clone()
+                    if when == .Renamed {
+                        let assert .Ok(found) = try std.sys.Fs.list(retired.to_str_lossy())
+                        folder = retired.join_str(found[0].name)
+                    }
+                    let assert .Ok(_) = try std.sys.Fs.write_os(folder.join_str(EDITOR_LOCK), [])
+                    let assert .Ok(_) = try std.sys.Fs.write_os(folder.join_str(LATEST), saved)
+                }
+            }?
+            assert moved == (when == .Renamed)
+            assert changed && report.removed == 0 && report.failures.is_empty()
+            assert old.load()?.buffers[0].contents == "unsaved"
+            assert std.sys.Fs.exists_os(old.directory.join_str(EDITOR_LOCK))?
+        }
+    }
+}
