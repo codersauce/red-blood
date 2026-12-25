@@ -1,0 +1,73 @@
+// Closing the terminal's window or a plain `kill` ends red in order, as if the terminal were gone: unsaved text stays
+// recoverable, and red stops the programs of plugins, language servers and agents. Rust red ends at once. There the
+// closed window also ends its programs, which run in red's process group, while here they have groups of their own
+// (improvement 3). `kill` leaves them behind in Rust red.
+namespace red.program
+
+/// From the signal to the end. After that the signal does what it always did.
+priv const ENDING_TIME_NS: u64 = 5_000_000_000
+
+/// Zero until a signal asks red to end.
+pub struct Ending { priv signal: Atomic<i32> = Atomic.new(0) }
+
+pub fn Ending.asked(ending: Ending) -> bool { ending.signal.load(.Acquire) != 0 }
+
+/// Runs on a thread of its own, because the main thread may be stuck. `ready` hears when signals are watched.
+priv fn watch_for_end(
+    slot: Mutex<Option<std.sys.Poller>>,
+    ending: Ending,
+    waker: tty.Waker,
+    ready: std.sync.Channel<bool>
+) needs { std.sys.Signals, std.sys.Poll, std.sys.ProcSys, std.sys.FsSys, tty.WakeSys } {
+    let assert .Some(taken) = slot.with { poller => poller.take() }
+    let poller = move taken
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    let opened = try std.sys.Signals.open([.Hup, .Term])
+    let .Ok(watcher) = move opened else {
+        // Then a signal ends red at once, as in Rust red.
+        let _ = ready.try_send(false)
+        return
+    }
+    let late = wait_for_end(mut poller, watcher, ending, waker, ready)
+    let _ = try std.sys.SignalWatcher.close(move watcher)
+    if late { end_by_signal(ending) }
+}
+
+/// True if a signal came and red didn't end in time.
+priv fn wait_for_end(
+    mut poller: std.sys.Poller,
+    watcher: std.sys.SignalWatcher,
+    ending: Ending,
+    waker: tty.Waker,
+    ready: std.sync.Channel<bool>
+) -> bool needs { std.sys.Signals, std.sys.Poll, tty.WakeSys } {
+    let added = if std.sys.Signals.poll_fd(watcher) is .Some(fd) {
+        (try std.sys.Poll.register_fd(mut poller, fd, SIGNAL_TOKEN, std.sys.Interest.of(.Readable))).is_ok()
+    } else { false }
+    let _ = ready.try_send(added)
+    if !added { return false }
+
+    let events: Vec<std.sys.PollEvent> = []
+    while !ending.asked() {
+        events.clear()
+        if (try std.sys.Poll.wait(mut poller, mut events, .None)).is_err() { return false }
+        if events.any({ event => event.token == ENDED_TOKEN }) { return false }
+        if (try std.sys.Signals.try_recv(watcher)) is .Ok(.Some(signal)) {
+            ending.signal.store(signal.number(), .Release)
+            waker.wake()
+        }
+    }
+    // Only the end of the editor counts now, not another signal.
+    if std.sys.Signals.poll_fd(watcher) is .Some(fd) { let _ = try std.sys.Poll.deregister_fd(mut poller, fd) }
+    events.clear()
+    let _ = try std.sys.Poll.wait(mut poller, mut events, .Some(ENDING_TIME_NS))
+    !events.any { event => event.token == ENDED_TOKEN }
+}
+
+priv const SIGNAL_TOKEN: std.sys.Token = std.sys.Token { raw: 0 }
+priv const ENDED_TOKEN: std.sys.Token = std.sys.Token { raw: 1 }
+
+/// So that a shell or a script sees what ended red. Nobody catches the signal any more.
+priv fn end_by_signal(ending: Ending) needs { std.sys.ProcSys, std.sys.FsSys } {
+    let _ = std.sys.ProcSys.kill(std.sys.FsSys.getpid(), ending.signal.load(.Acquire))
+}

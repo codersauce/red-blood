@@ -61,7 +61,7 @@ priv struct TypedEarly {
 /// Improvement 7. One reader serves input, keyboard negotiation and cleanup.
 /// Utility commands never open this layer. Keep the wake handle for workers
 /// before moving the reader in. Join them before dropping the layer.
-pub layer Terminal.Live(move reader: tty.Reader, crash_notice: str): red.editor.Terminal, red.editor.InputSource, red.editor.Interrupts, red.editor.JobControl
+pub layer Terminal.Live(move reader: tty.Reader, crash_notice: str, ending: view Ending): red.editor.Terminal, red.editor.InputSource, red.editor.Interrupts, red.editor.JobControl
     needs { tty.InputServices, std.os.ExitCleanup, std.sys.Stdio, std.sys.Env, std.sys.ProcSys } {
     // Layer operations borrow their state. Only this layer locks the reader.
     let input: Mutex<tty.Reader> = Mutex.new(move reader)
@@ -71,6 +71,8 @@ pub layer Terminal.Live(move reader: tty.Reader, crash_notice: str): red.editor.
 
     /// Improvement 7. Check the tty descriptors for hangup when reconciling size.
     fn size() -> (u16, u16) fails { red.editor.Error } {
+        // Also while the terminal is still there, the main loop then leaves it in order.
+        if ending.asked() { fail red.editor.Error { message: "asked to end" } }
         // With no requested events poll reports only hangup, error or a closed fd.
         for fd in [0i32, 1i32] {
             let result = std.os.term_poll(fd, 0, 0)
@@ -132,6 +134,7 @@ pub layer Terminal.Live(move reader: tty.Reader, crash_notice: str): red.editor.
     }
 
     fn pressed() -> bool {
+        if ending.asked() { return true }
         let now = std.sys.Clock.now()
         early.with { typed =>
             if now < typed.next_look { return false }
@@ -252,7 +255,48 @@ priv fn run_editor(args: red.cli.Args) needs { Host } fails { red.editor.Error }
     }
     let waker = reader.waker()
     defer tty.Waker.release(move waker)
-    provide { Terminal.Live(move reader, CRASH_NOTICE.clone()) } { run_editor_inner(args, waker)? }
+    let ending = Ending {}
+    let result = try run_until_asked(move reader, args, waker, ending)
+    if ending.asked() { end_by_signal(ending) }
+    (move result)?
+}
+
+/// Signals are watched before the terminal changes, and until red has put it back.
+priv fn run_until_asked(
+    move reader: tty.Reader,
+    args: red.cli.Args,
+    waker: tty.Waker,
+    ending: Ending
+) needs { Host } fails { red.editor.Error } {
+    let (poller, ended) = red.editor.open_picker_driver() catch { error => {
+        close_reader(move Mutex.new(move reader))
+        fail error
+    } }
+    let slot = Mutex.new<Option<std.sys.Poller>>(.Some(move poller))
+    let ready = std.sync.Channel.new<bool>(1)
+    let result = scope {
+        let watching = fork {
+            provide { std.sys.Signals.Live } { watch_for_end(slot, ending, waker, ready) }
+        }
+        let _ = try ready.recv()
+        let result = try run_in_terminal(move reader, args, waker, ending)
+        ended.wake()
+        std.tasks.Task.join_ok(move watching)
+        move result
+    }
+    std.sync.Channel.release(move ready)
+    std.sys.Waker.release(move ended)
+    assert Mutex.into_inner(move slot).is_none()
+    (move result)?
+}
+
+priv fn run_in_terminal(
+    move reader: tty.Reader,
+    args: red.cli.Args,
+    waker: tty.Waker,
+    ending: Ending
+) needs { Host } fails { red.editor.Error } {
+    provide { Terminal.Live(move reader, CRASH_NOTICE.clone(), ending) } { run_editor_inner(args, waker)? }
 }
 
 /// Prepare the editor before starting workers. Provide Workers with the
