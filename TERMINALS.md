@@ -1,6 +1,6 @@
 # Red's terminals in Blood: what they need, and the plan
 
-Written 2026-12-25 by Port terminals, before the pin. Read from Rust red `1fee481a7` (`origin/main`). Rows W26, W36 and W37 of `CATCHUP.md`. **No product code exists yet. It starts when the plan is approved and the pin is there.**
+Written 2026-12-25 by Port terminals, before the pin. Read from Rust red `1fee481a7` (`origin/main`). Rows W26, W36 and W37 of `CATCHUP.md`. **Approved on 2026-12-25,** see section 6 for the answers and for what may happen before the pin.
 
 ## What the trials showed
 
@@ -109,7 +109,29 @@ Real programs depend on the clock, the system and the shell's version. So most c
 - **Rights.** H and I decide what an agent may run and see. Their tests come first, and Ada reviews with only the Rust next to it.
 - **Red moves on.** Flare already changed three of these files. I compare again when the pin is named.
 
-## 6. Questions
+## 6. Decided by the user on 2026-12-25
 
-1. **May the trial run in the CI once, now?** It needs a small job with Zig 0.17.1 on Linux x86-64, through Port core. I recommend it: if the library fails there, the plan changes. The job runs `probes/ghosttyprobe/run.sh`.
-2. **What about Linux arm64?** `tools/check-linux` runs in a container on this Mac, and no Zig may be on the Macs. I recommend that the CI also builds the arm64 library and keeps it as a file, whose SHA-256 goes into our list. The container then only downloads it. Otherwise the container has to leave the terminals out, and only x86-64 gets checked.
+- **The plan is approved,** with Astra and Ada as in the table.
+- **The trial may run once in the CI,** on Linux x86-64 with Zig 0.17.1, through Port core.
+- **The CI also builds the library for Linux arm64** and keeps it as a file, from the same source archive and with the same pinned action. Only inside this private repository, as an artifact or in the CI's cache. No release, nothing public.
+- **Next to each sum** stands the commit and the run that built the file, and whether a second build gave the same one.
+- **Before the pin moves:** the trial on Linux, the recorder part "Screens", the signatures, and A, B, C and H up to the point where they'd touch files of others. The rest waits.
+- **`red` depends on `pkg/ghostty` only after the beta,** even if it'd be convenient earlier.
+- **Codex workers get the signatures and the recordings,** not the library.
+
+**To look at early,** because such code usually goes wrong there:
+
+1. A resize while a program prints
+2. Closing a window whose program ignores the hangup
+3. What happens to a terminal when red itself crashes
+
+## 7. The Linux library
+
+`.github/workflows/terminal-library.yml` builds it for x86-64 and arm64, twice each, and runs the trial on x86-64. The files, the licence and `built.txt` with the sums are in the run's artifact `libghostty-vt-1.0.1-linux` for 90 days.
+
+| Processor | SHA-256 of `libghostty-vt.a` | Commit and run | Same in a second build |
+|---|---|---|---|
+| x86-64 | – | not run yet | – |
+| arm64 | – | not run yet | – |
+
+**When the file has expired:** run the workflow again and compare the sums. If the second build gave the same file, the new one has to match the table. If it doesn't, find out why before anybody uses it.
