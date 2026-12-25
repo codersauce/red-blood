@@ -858,7 +858,7 @@ From phase 7:
 - When a plugin asks about a file without a language server, the answer can come a moment later, because red looks for servers in the background.
 - **Ending from outside:** after `kill`, a hangup or a closed window, red puts the terminal back, saves what's unsaved for `--resume` and stops its programs. It has five seconds, then the signal ends it. The exit status stays the signal's. Rust red ends at once (`BUGS.md`). The owner of a detached session still does that too.
 - **Limits for plugins that are programs of their own:** 100 documents without a name, 8 MB of stored values, 64 messages per plugin (also for Lua), and 16 MB of progress reports for one call of a companion. Rust red has none.
-- **Companions:** what a companion says without being asked isn't taken as the next answer, and one that closed its output starts again (`BUGS.md`).
+- **Companions:** what a companion says without being asked isn't taken as the next answer, and one that closed its output starts again (`BUGS.md`). A companion ends with its plugin, also when the plugin loads again, and `$cancel` ends a running call at once. In the pinned Rust red it goes on, and `$cancel` waits its turn. The next one does the same as the port (03064d0e2).
 
 ## Which Blood files each big Rust file becomes
 
