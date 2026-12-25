@@ -9,7 +9,7 @@ The user decided on 2026-12-25 how the port gets finished: first a beta without 
 | Area | Who | What |
 |---|---|---|
 | Merges, pin, beta | Port core | The merge queue, the new pin, and the beta |
-| Terminals | Port syntax, in a new conversation, after `phase-10-markdown-colors` | #587 and what followed (W26, W36, W37). It needs an answer to question 5 first |
+| Terminals | Port syntax, in a new conversation, after `phase-10-markdown-colors` | #587 and what followed (W26, W36, W37). The user said yes to Ghostty's library, see below |
 | Flare | Port catch-up, after the pin | #599 (W34) |
 | Finishing | Port agents and Port plugins | The live test with the real Codex and Claude Code, which the user has approved, the rest of `CATCHUP.md`, and packaging |
 
@@ -20,6 +20,9 @@ The user decided on 2026-12-25 how the port gets finished: first a beta without 
   - **Build and check in one command,** because all sessions share the checkout: `ssh m3pro port/run BRANCH sh -c "'blood build red.main --release --lto thin -o .jobs/red && tools/limited --gb 26 --seconds 900 tools/check-editor .jobs/red'"`.
   - **Only `~/port` is ours there.** No logins, settings or installs without asking. Rust red and the recorder aren't there yet: `tools/recorder/setup` in a lane.
   - **Speed numbers** say which Mac they come from.
+- **Terminals use `libghostty-vt` 1.0.1,** Ghostty's own C library. The user's conditions are in `QUESTIONS.md` under "Decided". No code before the pin and PR 31.
+  - **What to pin:** the values are in `GHOSTTY.lock` of the crate `ghostty-vt-sys` 0.9.0 (`~/.cargo/registry/src/…/ghostty-vt-sys-0.9.0+ghostty-vt.1.0.1`). That's the xcframework for macOS, and for Linux the source archive and the one with its dependencies. The licence is `LICENSE-GHOSTTY` there.
+  - **First task of the new Port syntax conversation:** list which of the library's C functions red's terminal code uses, and how `blood` would call them. That needs no library yet.
 - **The CI's test of the editor** gets split over two machines, with small parts bundled (branch `ci-parts`, for PR 31).
 
 **Ready for the pin:** the branch `next-pin`. It has `catch-up`, `syntax-after-pin`, `pin-config`, `symbols-after-pin` and `main`, and also the names of all new actions and the `[terminal]` section, as of red 4c391cf55. So the wire numbers change only once. What isn't ported yet says so when it's used.
@@ -29,6 +32,8 @@ When the user names the commit:
 1. **Port core:** the pin in `PLAN.md` and `tools/recorder/setup`, and new actions with their numbers if there are any. Then the jail gets the commit (`tools/codex-job setup`), after a word to the user.
 2. **Port catch-up:** the recorder's patches, all recordings again from a build of red without the option `terminal`, and a list of what changed and why. `CATCHUP.md`, "When the pin moves", has the ones outside of the shared recordings.
 3. **Port core:** the merge into `main`, with the complete checks.
+
+**Also with the pin: Escape cancels a count.** The user decided it, and Rust red does it from 0.18 on. Port core takes the behavior and the tests from the pin's commit. Recordings that change because of this rule, and only those, get a commit of their own.
 
 **What the beta still needs after that,** from `CATCHUP.md`. None of it needs the terminals, and it can go side by side:
 
@@ -218,9 +223,6 @@ They also wait in `QUESTIONS.md`.
 
 1. **The public repo:** one fix is waiting, the newer checkout action. I'd collect more before I ask for a second push.
 2. **Releases of the port:** where should they come from, and who signs them? `:update` is ready, but it needs an address and a public key. The repository is private, so its releases can't be downloaded without an account. This can wait until the port gets packaged at the end of phase 11.
-3. **Should Escape cancel a count that you've started?** After `2`, Escape, `dd`, both versions delete two lines, Vim deletes one. I recommend following Vim in both.
-4. **May the port get red's `LICENSE` (MIT) in its root?** I recommend yes. It's needed before a release, not for the beta.
-5. **May the terminals use the same library as Rust red?** That's `libghostty-vt`. I recommend yes. Port syntax needs the answer before it starts.
 
 ## In short
 
