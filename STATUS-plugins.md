@@ -4,7 +4,7 @@ On branch `phase-7-patterns` in `~/code/red-port.plugins`. The first session own
 
 **Ready to merge:** nothing yet. N20, N18 and N10 are on `main` with PR 23.
 
-**What I'm on:** the rows of `CATCHUP.md` that belong to plugins. W7 (a slow text pattern gets stopped) is done. W15 (the Git plugin's commit message, and who may close a scratch buffer) is next. Both go into one PR.
+**What I'm on:** the rows of `CATCHUP.md` that belong to plugins. W7 (a slow text pattern gets stopped) and W15 (the Git plugin's commit message, and who may close a scratch buffer) are done and get their last checks.
 
 **What's left of phase 7:** I compared the "Done when" list in PLAN.md with what's there.
 
@@ -40,6 +40,7 @@ Before that:
 Before each area I read the same list at the top of `STATUS.md` and `STATUS-syntax.md`.
 
 - **W7:** `pkg/lua/{patterns,state}.c`, `pkg/lua/internal.h`, `pkg/lua/package.blood`, `pkg/lua/README.md`, new `pkg/lua/patterns_tests.blood`
+- **W15:** `red/editor/plugins/{previews,requests}.blood`, `red/editor/state/plugins.blood`, `red/assets/bundled/plugins/git/{commit,controller}.lua`, `red/assets/files.c`, `red/plugin/bundled/git_live_generated_tests.blood`, `tools/check-editor` (new check `git_message`)
 
 The fourth session, `phase-10` in `/Users/fcoury/code/red-port.agents`, writes `red/agent` and `red/providers`. I read its list in `STATUS-agents.md` too. Agents' calls and events are its area.
 
