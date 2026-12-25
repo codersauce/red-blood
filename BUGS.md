@@ -167,6 +167,16 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **Status:** confirmed by calling `load_user_toml`. The second case is read in the code.
 - **The port** reports the mistake, as you approved. The valid actions of the group count. Found by Astra in the job `config-actions`.
 
+### red 0.17.0: one damaged package stops red from starting, even if it's disabled
+
+- **Where:** `inventory` in `src/plugin/package.rs:1159`. It reads the manifest of every installed package and gives up at the first one that it can't read. `finalize_runtime_config` in `src/startup.rs:169` passes that error on, and red ends. `active_packages` leaves out the disabled ones only after that.
+- **What happens:** a package's `red-plugin.toml` is missing or has a mistake in it. For a package installed with `--path`, it's enough to rename or delete your folder. red then ends with `Error: failed to read plugin manifest …`, whatever file you open. `red --resume` ends too, so after a crash you can't get to your unsaved text. `red plugin list` fails with the same message, which doesn't name the package or say what helps.
+- **Shortest test:** `red plugin install --path DIR`, `red plugin disable ID`, rename `DIR`, `red a.txt`.
+- **Status:** confirmed with the installed red in an empty home, with a missing folder and with a broken manifest.
+- **Until it's fixed:** `red plugin remove ID` still works. The ID is the folder's name in `~/.config/red/plugins`.
+- **Fix:** at the start, leave out a package that can't be read, and say so in a message that names it. Don't read the manifests of disabled ones there.
+- **The port** still does the same, tried with a build of this branch. Found by Ada in the review `plugins-review-session-data`.
+
 ### red 0.17.0: a full disk can cut off the file you save
 
 - **Where:** `write_contents` in `src/buffer.rs:912`. It overwrites the file in place, and only then sets its new length.
@@ -331,6 +341,15 @@ Read in the code by Ada, not tried in red.
 - **What happens:** the question about native grammars reads the package's name first and the digests of its files second. If another red installs a different version in between, the question shows the old name with the new files, and "Approve exact bytes" approves the new ones. "Remove" and "Disable" only know the package's ID, so they also hit a version that arrived after you opened the list.
 - **Status:** suspected. It takes two editors, and for the first one a moment of a few milliseconds.
 - **The port** asks again if the package has just changed, and refuses to remove or switch off another version than the one you chose. Found by Ada in the review of the package screens.
+
+### red 0.17.0: a value that a plugin has deleted can come back after a crash
+
+- **Where:** `merge_plugin_storage_snapshot` in `src/preferences.rs:564`, called at `src/editor.rs:27555`. After a crash, it adds every value of the session's snapshot that `preferences.json` lacks. It can't tell a deleted value from a lost one.
+- **What happens:** a plugin deletes a value with `red/StorageDelete`. That's in `preferences.json` at once, but the snapshot is up to five seconds older, or more if nothing on the screen has changed since. If red crashes before the next one, `red --resume` puts the deleted value back, also on disk. Only plugins that are programs of their own can delete values, the ones in Lua have no call for it.
+- **Shortest test:** install red's `examples/rpc-hello-plugin` (its `red_api` has to be raised to `^0.23.0`). Type something, run `:RpcStorage`, type again, and wait seven seconds. Then run `:RpcStorageClear`, `kill -9` red within half a second, and start `red --resume`. `rpc-hello:count` is back in `preferences.json`.
+- **Status:** confirmed with the installed red in an empty home. With seven seconds between deleting and the crash, the value stayed deleted.
+- **Fix:** note in `preferences.json` which values were deleted, and leave those out when a session is restored.
+- **The port** will do the same once `phase-7-rest` is on `main`. Until then it doesn't bring plugin data back at all. Found by Ada in the review `plugins-review-session-data`.
 
 ### red 0.17.0: an empty preview can be edited
 

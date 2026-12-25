@@ -2,23 +2,23 @@
 
 On branch `phase-7-packages` in `~/code/red-port.plugins`. The first session owns `STATUS.md`, `main` and all merges. Last updated 2026-12-24.
 
-**Ready to merge:** nothing yet. PR #8 (`phase-7-packages`) waits for question 1 and for PR #9.
+**Ready to merge:** nothing yet. PR #8 (`phase-7-packages`) waits for PR #9. Then I merge `main` and push once.
 
 - Its first run failed in nine recorded sessions. Eight of them had the same cause: Rust red hashes the computer's platform into the keys of `language-tools.json`, and the recordings come from a Mac. The replay makes those keys again for the computer that it runs on, and still compares them exactly. That's in 2e1b8993, which I push together with the merge of PR #9.
-- The ninth is `native_install`.
+- The ninth was `native_install`. The replay now leaves the system's own words out of one message there, see "Decided overnight". That's in 795cefed. All 47 sessions pass on this Mac.
 
 **Merged into `main`:** all of `phase-7` (PR #2, 5ead1e21): panels, trees, workspaces and dialogs of plugins, files, searches and Git, `red plugin test` and `try`, packages that load at startup, plugins that are programs of their own, and keys that wait for them.
 
 **In PR #8,** on top of `main` at 2c940442:
 
-- **The screens of the package manager and of the language tools.** Ada's seven findings are fixed. 46 of the 47 recorded sessions match Rust red in every step. The last one is question 1 below.
+- **The screens of the package manager and of the language tools.** Ada's seven findings are fixed. All 47 recorded sessions match Rust red in every step, with one exception for the system's own words.
 - **What plugins ask of language servers:** symbols, references, inlay hints, and the four plain actions such as hover. All 24 recorded sessions match, with 939 steps. Ada's seven findings are fixed.
 - **`:plugin-status` works now.** Its screen was there, but the command still said that it isn't ported, and long paths in it wrapped in other places. Eight new sessions, 1,176 steps.
 - **A gap from before is closed:** after `o` or `O`, plugins only heard of the text. Now they also hear of the mode and the cursor, as in Rust red.
 
 **Next, on `phase-7-rest`:**
 
-- **B28 of the audit: plugins get their data back after a crash,** and packages take over fields of old sessions. Written and tested. Two calls are missing, in `red/editor/session/revisions.blood` and `red/startup.blood`. I add them on top of the first session's next push, and Ada reviews them.
+- **B28 of the audit: plugins get their data back after a crash,** and packages take over fields of old sessions. Finished and reviewed by Ada: three of the six findings are repaired, Port catch-up takes one, and two are the same in Rust red (`BUGS.md`).
 - **The check for improvement 22 is done:** four scenes, each from a plugin in Lua and from a program, lead to the same screens in Rust red and in the port.
 - Port catch-up has B27, B1, B24, B32 and the plugin half of B23, and takes `Later.Plugins` away.
 
@@ -80,9 +80,10 @@ On 2026-12-24 the user let me decide some things alone until morning. Each one i
 
 - **Plugins hear when the window scrolls sideways.** Rust red never tells them, because it only draws after the event (`BUGS.md`). It's what the event is for, and following Rust red would leave plugins with a wrong column. The recording that showed it plays with wrapped lines now, and a test of the port covers this case.
 
+- **In step 7 of the recorded session `native_install`, the system's own words aren't compared.** red tries to load a grammar there that isn't a library, and macOS and Linux explain that differently. A replay has no real file there either. Everything around the explanation still has to match, in the error and in the message, and there has to be one. The recording is unchanged, and a test checks that no other step gets the exception. The coordinating session decided this on 2026-12-24, and you can overrule it. Commit 795cefed.
+
 ## Questions for you
 
-1. **May the replay leave the system's own words out of one message?** PR #8 waits for this. In the recorded session `native_install`, red tries to load a grammar that isn't a library. Its message ends with what the system says about that. macOS and Linux use other words, and a replay has no real file there, so that part can't match. I'd compare everything up to there, only in step 7 of this one session. Leaving the whole session out would check less.
 - **A leftover in the jail:** a stopped job left the folder `worktrees/red-port.plugins-registry-rpc` there, and `codex-job clean` doesn't see it any more. It only takes space. I renamed the task instead of going around the script.
 
 ## Where it stands
