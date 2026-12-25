@@ -502,7 +502,7 @@ None of them loses work, and the port does the same unless noted.
 | `src/config.rs` | Wrong kinds of value, such as `plugin_config = 3`, are ignored without a message. |
 | `src/editor/rendering.rs:3874` | The message of a problem covers the label of a Markdown alert, as in "ℹ Not■ problem 7". |
 | `src/editor.rs`, `--resume` | After a crash, a file that you hadn't changed comes back with its old text if another program changed it meanwhile. After a second `--resume` nothing says that it's old. `:w` refuses, so nothing gets overwritten. |
-| `src/ui/completion.rs:861` | After `co; co`, with the list of suggestions open in between, the list doesn't come back until Enter or Escape. |
+| `src/ui/completion.rs:861` | After `co; co`, with the list of suggestions open in between, the list doesn't come back until Enter or Escape. The newer Rust red (9521de7c8) fixes that for typed characters. After Tab or a paste, the emptied list still stays (read in the code, not tried). |
 | Not searched | The first typed character removes the background of the current line. It's back after Enter or Escape. |
 | `src/editor/mouse.rs` | The wheel over another window that can't scroll any further makes it the active one, but the status line shows that only after the next key. The port shows it at once. |
 | `src/cli.rs:172` | `red completions bash` ends with status 101 if its output is a pipe that's closed already. The port ends quietly. |
