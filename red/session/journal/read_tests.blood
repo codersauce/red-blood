@@ -174,3 +174,66 @@ test "an abandoned replay can start again, an archived one can't" {
         assert begin_replay(claim, snapshot, { _ => () })? is .SetAside(_)
     }
 }
+
+// Holding down a key appends actions while the snapshot worker still reads the earlier ones (B30 of the audit).
+test "a snapshot is saved although the editor goes on writing the journal" {
+    provide { red.system.file_io.TestFiles } {
+        let dir = session_temp()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let claim = journal_claim(dir.path())?
+        defer EditorClaim.release(move claim)?
+        let journal = start_test_journal(claim)?
+        defer JournalWriter.close(move journal)?
+        test_append(mut journal, claim, 1)?
+        let snapshots = claim.writer()?
+        let snapshot = journal_snapshot(1)
+        let next: u64 = 2
+        let revisions = store_revisions()
+        // With a journal, the parts are named after the buffers' own numbers.
+        let _ = revisions.parts.remove(.Buffer(0))
+        for part in [SnapshotPart.Buffer(1), .Journal] { revisions.parts.insert(part, 1) }
+        publish_capture(mut snapshots, claim.directory, mut snapshot, revisions, .Periodic, { step =>
+            if step == .Verified {
+                let assert .Ok(_) = try test_append(mut journal, claim, next)
+                next += 1
+            }
+        })?
+        assert next > 2
+        let saved = read_generation(claim.directory, LATEST, .Recover)?
+        assert test_binding(saved).position.sequence == 1
+        assert replay_test_actions(claim, saved)?.position.sequence == next - 1
+    }
+}
+
+/// What another program can do to the journal while the snapshot worker reads it.
+@derive(Copy, Eq)
+priv enum JournalHarm { Shorter, Removed, Overwritten, Renamed }
+
+test "a snapshot isn't saved if another program changes the journal meanwhile" {
+    provide { red.system.file_io.TestFiles } {
+        for harm in [JournalHarm.Shorter, .Removed, .Overwritten, .Renamed] {
+            let dir = session_temp()?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let claim = journal_claim(dir.path())?
+            defer EditorClaim.release(move claim)?
+            let journal = start_test_journal(claim)?
+            defer JournalWriter.close(move journal)?
+            test_append(mut journal, claim, 1)?
+            let snapshot = journal_snapshot(1)
+            let path = dir.join(JOURNAL_NAME)?
+            let result = try check_capture(claim.directory, snapshot, .Periodic, { _ =>
+                let harmed = match harm {
+                    .Shorter => (try std.sys.Fs.truncate(journal.file, FRAME_BYTES)).is_ok(),
+                    .Removed => (try std.sys.Fs.remove(path)).is_ok(),
+                    .Overwritten => {
+                        let done: Option<()> = try patch_journal(claim, b"x", 0)
+                        done.is_some()
+                    },
+                    .Renamed => (try std.sys.Fs.rename(path, "$path.aside")).is_ok(),
+                }
+                assert harmed
+            })
+            assert result.is_err()
+        }
+    }
+}
