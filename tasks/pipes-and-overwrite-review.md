@@ -2,11 +2,10 @@ model: ada
 effort: high
 kind: review
 on: pipes-and-overwrite
-check: blood check --all-errors && blood test red/system/utils_tests.blood red/text/buffer
 
 # Review: named pipes, and "Overwrite" in the dialog of :diffdisk
 
-Two repairs of the port that differ from Rust red on purpose. `git show HEAD` has both, with their entries in `BUGS.md`, `PLAN.md` and `STATUS.md`.
+Two repairs of the port that differ from Rust red on purpose. The folder has no older commits, so there's no diff. `BUGS.md` describes both bugs under "a named pipe freezes the editor" and "Overwrite". The tests are the last two in `red/editor/file_watch/file_watch_tests.blood`.
 
 1. **A named pipe never freezes the editor.** Opening one waits until another program opens it too. So `refuse_pipe` in `red/text/buffer/disk.blood` looks at the kind of file first, before opening, reloading, comparing and saving, also with `:w!`. `same_file_path` in `red/system/utils.blood` no longer opens anything that isn't a file or a folder. Only the files given on the command line may still be pipes, as in `red <(git diff)`, because red reads them before it runs.
 2. **"Overwrite" only counts for the version that the dialog shows.** The dialog keeps the text that it compared. When you accept, `confirmed_overwrite` in `red/editor/file_watch/dialog.blood` reads the file again. If it changed, the dialog closes and `:diffdisk` runs once more, instead of the forced save.
