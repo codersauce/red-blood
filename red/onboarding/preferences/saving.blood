@@ -1,0 +1,132 @@
+// How a window's preferences get into the file that all windows share. From Preferences::merged_into and
+// PreferencesStore::save in the newer src/preferences.rs. Rust writes at once, here the saver does (improvement 4).
+namespace red.onboarding.preferences
+
+/// A window's preferences, and what the file got from it last. The difference is what the window has changed.
+priv struct Snapshot {
+    priv ours: Preferences
+    priv base: Preferences
+    priv restored: Set<str>
+}
+
+/// Something has changed that the next save has to write.
+pub fn PreferencesStore.needs_save(store: PreferencesStore) -> bool {
+    store.needs_save && store.path.is_some()
+}
+
+/// The saver still has a copy. Wait for its result before you take the next one.
+pub fn PreferencesStore.saving(store: PreferencesStore) -> bool {
+    store.on_its_way.is_some()
+}
+
+/// The copy to submit. Call save_ended with its result. None if nothing has changed or the saver still has one.
+pub fn PreferencesStore.take_job(mut store: PreferencesStore) -> Option<red.system.save.Job<Change>> {
+    if !store.needs_save || store.on_its_way.is_some() { return .None }
+    let .Some(path) = store.path else { return .None }
+    let snapshot = Snapshot {
+        ours: store.preferences.clone(), base: store.saved.clone(), restored: store.restored.clone()
+    }
+    store.on_its_way = .Some(store.preferences.clone())
+    store.needs_save = false
+    let change = Change { update: .Preferences(Box.new(move snapshot)) }
+    .Some(.Update { path: path.clone(), settings: .Preferences, change: move change })
+}
+
+/// Also tries again what an earlier save couldn't write. For the last save before quitting.
+pub fn PreferencesStore.take_last_job(mut store: PreferencesStore) -> Option<red.system.save.Job<Change>> {
+    if store.behind { store.needs_save = true }
+    store.take_job()
+}
+
+/// After a failure, the changes stay the window's own, and the next save takes them along.
+pub fn PreferencesStore.save_ended(mut store: PreferencesStore, written: bool) {
+    let .Some(copy) = store.on_its_way.take() else { return }
+    store.behind = !written
+    if !written { return }
+    store.restored.retain { key => !copy.plugin_storage.values.contains(key) }
+    store.saved = move copy
+}
+
+/// Applies the changes to what the file contains now. A missing or damaged file gets everything that the window knows.
+/// I/O errors never reach this point, because the saver refuses unreadable or unsafe records.
+priv fn merge_snapshot(snapshot: Snapshot, current: Option<Vec<u8>>) -> Vec<u8> {
+    let prefs = match current {
+        .None => snapshot.ours.clone(),
+        .Some(bytes) => match (try std.json.decode_bytes<Preferences>(bytes)) {
+            .Ok(found) => merge_preferences(snapshot, move found),
+            .Err(_) => snapshot.ours.clone(),
+        },
+    }
+    std.bytes.of_str(std.json.encode_pretty(prefs))
+}
+
+priv fn merge_preferences(snapshot: Snapshot, move current: Preferences) -> Preferences {
+    let ours: view Preferences = snapshot.ours
+    let base: view Preferences = snapshot.base
+    let none: Vec<str> = []
+    merge_history(ours.command_history, base.command_history, mut current.command_history)
+    merge_history(ours.search_history, base.search_history, mut current.search_history)
+    ours.picker_history.for_each { key, history =>
+        let old = base.picker_history.get_view(key) ?? none
+        if history != old {
+            let index = current.picker_history.ensure_str(key, [])
+            let histories = current.picker_history.values_view_mut()
+            merge_history(history, old, mut histories[index])
+        }
+    }
+    for key in base.picker_history.keys_view() {
+        if !ours.picker_history.contains(key) { let _ = current.picker_history.remove(key) }
+    }
+    // A value from a session's copy is older than anything that another window has stored since.
+    let kept: Map<str, std.json.Value> = Map.new()
+    for key in snapshot.restored.items_view() {
+        if current.plugin_storage.values.get_view(key) is .Some(newer) { kept.insert(key.clone(), newer.to_owned()) }
+    }
+    merge_map(ours.plugin_storage.values, base.plugin_storage.values, mut current.plugin_storage.values)
+    kept.for_each { key, value => current.plugin_storage.values.insert(key.clone(), value.clone()) }
+
+    ours.panel_layouts.for_each { workspace, _ => merge_layouts(ours, base, mut current, workspace) }
+    for workspace in base.panel_layouts.keys_view() {
+        if !ours.panel_layouts.contains(workspace) { merge_layouts(ours, base, mut current, workspace) }
+    }
+    merge_set(ours.native_codex_workspaces, base.native_codex_workspaces, mut current.native_codex_workspaces)
+    merge_set(ours.learn_completed_lessons, base.learn_completed_lessons, mut current.learn_completed_lessons)
+    if ours.last_seen_version != base.last_seen_version { current.last_seen_version = ours.last_seen_version.clone() }
+    if ours.tutorial_progress != base.tutorial_progress { current.tutorial_progress = ours.tutorial_progress }
+    current.copilot_setup_hint_seen = current.copilot_setup_hint_seen || ours.copilot_setup_hint_seen
+    current.welcome_completed = current.welcome_completed || ours.welcome_completed
+    current
+}
+
+/// Appends what this window has added since its last save. A full history has lost its oldest entries in between.
+priv fn merge_history(ours: Vec<str>, base: Vec<str>, mut current: Vec<str>) {
+    let known = std.num.min(ours.len(), base.len())
+    while known > 0 && base.view_of()[base.len() - known..] != ours.view_of()[..known] { known -= 1 }
+    for i in known..ours.len() { let _ = append_history(mut current, ours[i]) }
+}
+
+priv fn merge_map<V: Clone + Eq>(ours: Map<str, V>, base: Map<str, V>, mut current: Map<str, V>) {
+    ours.for_each { key, value =>
+        let same = if base.get_view(key) is .Some(old) { old == value } else { false }
+        if !same { current.insert(key.clone(), value.clone()) }
+    }
+    for key in base.keys_view() {
+        if !ours.contains(key) { let _ = current.remove(key) }
+    }
+}
+
+priv fn merge_layouts(ours: Preferences, base: Preferences, mut current: Preferences, workspace: str) {
+    let none: Map<str, PanelLayoutPreference> = Map.new()
+    let mine = ours.panel_layouts.get_view(workspace) ?? none
+    let old = base.panel_layouts.get_view(workspace) ?? none
+    let index = current.panel_layouts.ensure_str(workspace, [])
+    let layouts = current.panel_layouts.values_view_mut()
+    merge_map(mine, old, mut layouts[index])
+    if current.panel_layouts.values_view()[index].is_empty() { let _ = current.panel_layouts.remove(workspace) }
+}
+
+priv fn merge_set(ours: Vec<str>, base: Vec<str>, mut current: Vec<str>) {
+    for entry in ours {
+        if !base.contains(entry) && !current.contains(entry) { current.push(entry.clone()) }
+    }
+}

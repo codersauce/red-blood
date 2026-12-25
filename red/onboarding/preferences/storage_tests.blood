@@ -1,191 +1,220 @@
-// Persistence, ordered shutdown writes and retry from src/preferences.rs.
+// What a save changes in the file that all windows share, from the newer src/preferences.rs. The last three tests are
+// for mistakes that the port's own queue can make.
 namespace red.onboarding.preferences
 
-@derive(Copy)
-priv enum PluginWrite { Single, Batch, Merge }
+priv bundle SavingTest = { std.r#test.Asserts, std.sys.Fs }
 
-test "plugin exit writes flush pending commands and the last value of each key" {
-    provide { std.sys.SystemFs, std.sys.Clock.Live } {
-        let dir = preferences_directory()?
-        defer std.r#test.TempDir.close_quiet(move dir)
-        let path = std.path.OsPath.from_str(dir.join("preferences.json")?)
-        let store = PreferencesStore.load(path)
-        assert store.record_command_deferred("q")
-        assert !store.record_command_deferred("q")
-        assert !store.record_command_deferred("  ")
-        store.flush_plugin_storage(move [])?
-        assert PreferencesStore.load(path).command_history().eq(["q"])
-
-        store.set_plugin_storage("other", "keep", std.json.Value.from_u64(1))?
-        store.flush_plugin_storage(move [
-            ("test", "key", std.json.Value.from_u64(2)),
-            ("test", "key", std.json.Value.from_u64(3)),
-            ("test", "second", std.json.Value.from_u64(4))
-        ])?
-        let reloaded = PreferencesStore.load(path)
-        assert reloaded.plugin_storage("other", "keep") is .Some(value) && value.as_u64() == .Some(1)
-        assert reloaded.plugin_storage("test", "key") is .Some(value) && value.as_u64() == .Some(3)
-        assert reloaded.plugin_storage("test", "second") is .Some(value) && value.as_u64() == .Some(4)
-    }
-}
-
-test "failed plugin writes leave the symlink target alone and retry unchanged values" {
-    provide { std.sys.SystemFs, std.sys.Clock.Live } {
-        for operation in [PluginWrite.Single, .Batch, .Merge] {
-            let dir = preferences_directory()?
-            defer std.r#test.TempDir.close_quiet(move dir)
-            check_storage_retry(dir, operation)?
-        }
-    }
-}
-
-priv fn check_storage_retry(
-    dir: std.r#test.TempDir,
-    operation: PluginWrite
-) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
-    let path = std.path.OsPath.from_str(dir.join("preferences.json")?)
-    let outside = dir.join("outside.json")?
-    std.sys.write_text(outside, "outside secret")?
-    std.sys.Fs.symlink(outside, path.to_str()?)?
-    let store = PreferencesStore.load(path)
-    assert (try attempt_plugin_write(mut store, operation)).is_err()
-    assert std.sys.Fs.read_text(outside)? == "outside secret"
-    std.sys.Fs.remove_os(path)?
-    store.set_plugin_storage("agent", "conversation", .Str("private response"))?
-    let reloaded = PreferencesStore.load(path)
-    assert reloaded.plugin_storage("agent", "conversation") is .Some(.Str("private response"))
-}
-
-priv fn attempt_plugin_write(
-    mut store: PreferencesStore,
-    operation: PluginWrite
-) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
-    let value = std.json.Value.Str("private response")
-    match operation {
-        .Single => store.set_plugin_storage("agent", "conversation", move value)?,
-        .Batch => store.flush_plugin_storage(move [("agent", "conversation", move value)])?,
-        .Merge => {
-            let snapshot: Map<str, std.json.Value> = []
-            snapshot.insert("agent:conversation", move value)
-            store.merge_plugin_storage_snapshot(snapshot)?
-        },
-    }
-}
-
-/// Another writer keeps the lock for the first tries.
-priv layer BusyLock(tries: u64): std.sys.Fs needs { std.sys.Fs } {
-    let left: Atomic<u64> = Atomic.new(tries)
-
-    fn lock(fd: std.os.Fd, how: std.os.FlockMode) fails { std.sys.IoError } {
-        if left.load(.Relaxed) > 0 {
-            let _ = left.fetch_sub(1, .Relaxed)
-            fail std.sys.io(.WouldBlock, "lock")
-        }
-        std.sys.Fs.lock(fd, how)?
-    }
-    fn allow_native_child_mutations(dir: std.os.Fd) -> bool { std.sys.Fs.allow_native_child_mutations(dir) }
-    ..
-}
-
-test "a plugin write waits for a busy saver, but not for long" {
-    provide { std.sys.SystemFs, std.sys.Clock.Live } {
-        let dir = preferences_directory()?
-        defer std.r#test.TempDir.close_quiet(move dir)
-        let path = std.path.OsPath.from_str(dir.join("preferences.json")?)
-        let store = PreferencesStore.load(path)
-        provide { BusyLock(5) } { store.set_plugin_storage("test", "key", std.json.Value.from_u64(1))? }
-        assert PreferencesStore.load(path).plugin_storage("test", "key") is .Some(value) && value.as_u64() == .Some(1)
-
-        let started = std.sys.Clock.now()
-        provide { BusyLock(std.u64.MAX) } {
-            assert (try store.set_plugin_storage("test", "key", std.json.Value.from_u64(2))).is_err()
-        }
-        assert std.sys.Clock.now() - started < 5_000_000_000
-        // The next write brings it along.
-        store.flush_plugin_storage(move [])?
-        assert PreferencesStore.load(path).plugin_storage("test", "key") is .Some(value) && value.as_u64() == .Some(2)
-    }
-}
-
-test "Rust red and the port wait for each other's preferences" {
-    provide { std.sys.SystemFs, std.sys.Clock.Live } {
-        let dir = preferences_directory()?
-        defer std.r#test.TempDir.close_quiet(move dir)
-        let store = PreferencesStore.load(std.path.OsPath.from_str(dir.join("preferences.json")?))
-        // The name is from Rust red's src/preferences.rs.
-        let lock = std.sys.Fs.open(dir.join(".preferences.lock")?, .CreateNew)?
-        defer std.sys.Fs.close_quiet(move lock)
-        std.sys.Fs.lock(lock, .ExclusiveNonBlocking)?
-        let busy = try store.set_plugin_storage("test", "key", std.json.Value.from_u64(1))
-        assert busy is .Err(error) && error.kind == .WouldBlock
-        std.sys.Fs.lock(lock, .Unlock)?
-        store.save_pending()?
-    }
-}
-
-/// A file system without locks, such as some network drives.
-priv layer NoLocks: std.sys.Fs needs { std.sys.Fs } {
-    fn lock(_fd: std.os.Fd, _how: std.os.FlockMode) fails { std.sys.IoError } {
-        fail std.sys.io(.Other { code: 45 }, "lock")
-    }
-    fn allow_native_child_mutations(dir: std.os.Fd) -> bool { std.sys.Fs.allow_native_child_mutations(dir) }
-    ..
-}
-
-test "a plugin's value is saved where files can't be locked" {
-    provide { std.sys.SystemFs, std.sys.Clock.Live } {
-        let dir = preferences_directory()?
-        defer std.r#test.TempDir.close_quiet(move dir)
-        let path = std.path.OsPath.from_str(dir.join("preferences.json")?)
-        let store = PreferencesStore.load(path)
-        provide { NoLocks } { store.set_plugin_storage("test", "key", std.json.Value.from_u64(1))? }
-        assert stored_number(path, "key") == .Some(1)
-    }
-}
-
-// a_value_that_is_set_again_replaces_another_windows_value in the newer red.
-test "a value that is set again replaces another window's value" {
-    provide { std.sys.SystemFs, std.sys.Clock.Live } {
-        let dir = preferences_directory()?
-        defer std.r#test.TempDir.close_quiet(move dir)
-        let path = std.path.OsPath.from_str(dir.join("preferences.json")?)
-        let first = PreferencesStore.load(path)
-        let second = PreferencesStore.load(path)
-        first.set_plugin_storage("test", "number", std.json.Value.from_u64(1))?
-        second.set_plugin_storage("test", "number", std.json.Value.from_u64(2))?
-
-        // Setting it again is no reason to write. The next write takes it along.
-        first.set_plugin_storage("test", "number", std.json.Value.from_u64(1))?
-        assert stored_number(path, "number") == .Some(2)
-        first.save_pending()?
-        assert stored_number(path, "number") == .Some(1)
-
-        // Setting it again doesn't get in the way of removing it.
-        first.set_plugin_storage("test", "number", std.json.Value.from_u64(1))?
-        assert first.remove_plugin_storage("test", "number")?
-        assert stored_number(path, "number") == .None
-    }
-}
-
-test "removing a value only removes what this window knows" {
-    provide { std.sys.SystemFs, std.sys.Clock.Live } {
-        let dir = preferences_directory()?
-        defer std.r#test.TempDir.close_quiet(move dir)
-        let path = std.path.OsPath.from_str(dir.join("preferences.json")?)
-        let first = PreferencesStore.load(path)
-        let second = PreferencesStore.load(path)
-        second.set_plugin_storage("test", "theirs", std.json.Value.from_u64(2))?
-        // A failed write leaves something pending, so that the removal writes as well.
-        provide { BusyLock(std.u64.MAX) } {
-            assert (try first.set_plugin_storage("test", "ours", std.json.Value.from_u64(1))).is_err()
-        }
-        assert !first.remove_plugin_storage("test", "theirs")?
-        assert stored_number(path, "ours") == .Some(1) && stored_number(path, "theirs") == .Some(2)
-    }
-}
+priv fn number(value: u64) -> std.json.Value { std.json.Value.from_u64(value) }
 
 priv fn stored_number(path: std.path.OsPath, key: str) -> Option<u64> needs { std.sys.Fs } {
     let store = PreferencesStore.load(path)
     let .Some(value) = store.plugin_storage("test", key) else { return .None }
     value.as_u64()
+}
+
+test "the last save writes pending commands and the last value of each key" {
+    provide { std.sys.SystemFs } {
+        let dir = preferences_directory()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.OsPath.from_str(dir.join("preferences.json")?)
+        let store = PreferencesStore.load(path)
+        assert store.record_command_deferred("q")
+        store.set_plugin_storage("other", "keep", number(1))
+        store.set_plugin_storage("test", "key", number(2))
+        store.set_plugin_storage("test", "key", number(3))
+        assert store.needs_save()
+        save(mut store)?
+        assert !store.needs_save() && store.take_last_job().is_none()
+
+        let reloaded = PreferencesStore.load(path)
+        assert reloaded.command_history().eq(["q"])
+        assert reloaded.plugin_storage("other", "keep") is .Some(value) && value.as_u64() == .Some(1)
+        assert stored_number(path, "key") == .Some(3)
+    }
+}
+
+test "a failed save is part of the next one" {
+    provide { std.sys.SystemFs } {
+        let dir = preferences_directory()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.OsPath.from_str(dir.join("preferences.json")?)
+        let outside = dir.join("outside.json")?
+        std.sys.write_text(outside, "outside secret")?
+        std.sys.Fs.symlink(outside, path.to_str()?)?
+        let store = PreferencesStore.load(path)
+        store.set_plugin_storage("test", "key", number(1))
+        store.record_command("write")
+        assert publication_error(store.take_job())?.is_some()
+        store.save_ended(false)
+        assert std.sys.Fs.read_text(outside)? == "outside secret"
+
+        // Not at once, because it would fail again. But quitting tries, and so does the next change.
+        assert store.take_job().is_none()
+        std.sys.Fs.remove_os(path)?
+        store.record_search("needle")
+        save(mut store)?
+        let reloaded = PreferencesStore.load(path)
+        assert reloaded.command_history().eq(["write"]) && reloaded.search_history().eq(["needle"])
+        assert stored_number(path, "key") == .Some(1)
+    }
+}
+
+test "a missing or damaged file gets everything that the window knows" {
+    provide { std.sys.SystemFs } {
+        let dir = preferences_directory()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.OsPath.from_str(dir.join("preferences.json")?)
+        let store = PreferencesStore.load(path)
+        store.record_command("write")
+        save(mut store)?
+        std.sys.Fs.remove_os(path)?
+        store.record_command("quit")
+        save(mut store)?
+        assert PreferencesStore.load(path).command_history().eq(["write", "quit"])
+
+        std.sys.write_text(path.to_str()?, "{damaged")?
+        store.record_command("edit")
+        save(mut store)?
+        assert PreferencesStore.load(path).command_history().eq(["write", "quit", "edit"])
+    }
+}
+
+// a_value_that_is_set_again_replaces_another_windows_value
+test "a value that is set again replaces another window's value" {
+    provide { std.sys.SystemFs } {
+        let dir = preferences_directory()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.OsPath.from_str(dir.join("preferences.json")?)
+        let first = PreferencesStore.load(path)
+        let second = PreferencesStore.load(path)
+        first.set_plugin_storage("test", "number", number(1))
+        save(mut first)?
+        second.set_plugin_storage("test", "number", number(2))
+        save(mut second)?
+
+        // Setting it again is no reason to write. The next save takes it along, also one that's about something else.
+        first.set_plugin_storage("test", "number", number(1))
+        assert !first.needs_save()
+        assert stored_number(path, "number") == .Some(2)
+        first.record_command("write")
+        save(mut first)?
+        assert stored_number(path, "number") == .Some(1)
+
+        // Setting it again doesn't get in the way of removing it.
+        first.set_plugin_storage("test", "number", number(1))
+        assert first.remove_plugin_storage("test", "number")
+        save(mut first)?
+        assert stored_number(path, "number") == .None
+    }
+}
+
+test "a save leaves alone what only another window knows" {
+    provide { std.sys.SystemFs } {
+        let dir = preferences_directory()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.OsPath.from_str(dir.join("preferences.json")?)
+        let workspace = std.path.OsPath.from_str("/work")
+        let layout = PanelLayoutPreference { side: .Left, horizontal_size: .Some(30) }
+        let first = PreferencesStore.load(path)
+        first.set_panel_layout(workspace, "tree", layout)
+        first.set_plugin_storage("test", "same", number(1))
+        save(mut first)?
+        let second = PreferencesStore.load(path)
+        second.set_panel_layout(workspace, "agent", layout)
+        second.set_plugin_storage("test", "theirs", number(2))
+        second.set_plugin_storage("test", "same", number(3))
+        save(mut second)?
+
+        assert !first.remove_plugin_storage("test", "theirs")
+        assert first.clear_panel_layouts(workspace)
+        save(mut first)?
+        let reloaded = PreferencesStore.load(path)
+        assert reloaded.panel_layout(workspace, "tree").is_none()
+        assert reloaded.panel_layout(workspace, "agent") == .Some(layout)
+        assert stored_number(path, "theirs") == .Some(2) && stored_number(path, "same") == .Some(3)
+    }
+}
+
+// Rust red replaces the newer value, because it only looks at the values that it has loaded.
+test "a session's copy fills gaps, also those that only the file knows of" {
+    provide { std.sys.SystemFs } {
+        let dir = preferences_directory()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.OsPath.from_str(dir.join("preferences.json")?)
+        let first = PreferencesStore.load(path)
+        let second = PreferencesStore.load(path)
+        second.set_plugin_storage("test", "newer", number(2))
+        save(mut second)?
+        let copy: Map<str, std.json.Value> = []
+        copy.insert("test:newer", number(1))
+        copy.insert("test:lost", number(1))
+        first.merge_plugin_storage_snapshot(copy)
+        save(mut first)?
+        assert stored_number(path, "newer") == .Some(2) && stored_number(path, "lost") == .Some(1)
+
+        // Nothing is missing any more, so nothing gets written.
+        first.merge_plugin_storage_snapshot(copy)
+        assert !first.needs_save()
+        // What a plugin sets after that is new.
+        first.set_plugin_storage("test", "newer", number(5))
+        save(mut first)?
+        assert stored_number(path, "newer") == .Some(5)
+    }
+}
+
+test "changes during a save are for the next one" {
+    provide { std.sys.SystemFs } {
+        let dir = preferences_directory()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.OsPath.from_str(dir.join("preferences.json")?)
+        let store = PreferencesStore.load(path)
+        store.record_command("one")
+        store.set_plugin_storage("test", "gone", number(1))
+        let job = store.take_job()
+        store.record_command("two")
+        let _ = store.remove_plugin_storage("test", "gone")
+        assert store.saving() && store.take_job().is_none()
+        publish(move job)?
+        store.save_ended(true)
+        assert stored_number(path, "gone") == .Some(1)
+        save(mut store)?
+        assert PreferencesStore.load(path).command_history().eq(["one", "two"])
+        assert stored_number(path, "gone") == .None
+    }
+}
+
+test "a value that's set again during a save still replaces another window's value" {
+    provide { std.sys.SystemFs } {
+        let dir = preferences_directory()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.OsPath.from_str(dir.join("preferences.json")?)
+        let first = PreferencesStore.load(path)
+        first.set_plugin_storage("test", "number", number(1))
+        let job = first.take_job()
+        first.set_plugin_storage("test", "number", number(1))
+        publish(move job)?
+        first.save_ended(true)
+        let second = PreferencesStore.load(path)
+        second.set_plugin_storage("test", "number", number(2))
+        save(mut second)?
+        first.record_command("write")
+        save(mut first)?
+        assert stored_number(path, "number") == .Some(1)
+    }
+}
+
+test "a full history appends only what's new" {
+    provide { std.sys.SystemFs } {
+        let dir = preferences_directory()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.OsPath.from_str(dir.join("preferences.json")?)
+        let store = PreferencesStore.load(path)
+        for i in 0..100u64 { store.record_command("command $i") }
+        save(mut store)?
+        store.record_command("command 100")
+        save(mut store)?
+        let reloaded = PreferencesStore.load(path)
+        assert reloaded.command_history().len() == 100
+        assert reloaded.command_history()[0] == "command 1" && reloaded.command_history()[99] == "command 100"
+    }
 }
