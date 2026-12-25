@@ -45,6 +45,14 @@ Tried out for the point about linked folders: the settings folder moved while re
 
 **`speed-quit`: one last snapshot instead of two.** Port plugins and Port core have read it. `save_last_values` in `red/editor/prompt/saves.blood` saves what plugins store in `before_exit` and waits for that, for 100 ms at most. If that isn't enough, the second snapshot corrects the first, as before. If a signal or a closed terminal ends red, it doesn't wait. A signal that arrives while red is already quitting doesn't shorten the wait.
 
+**Where to go on** (2026-12-25: red's release has priority on this Mac, so no big builds or full runs until the user's other session says so):
+
+1. `speed-28` at 49330ea9 is handed over for PR 29. Without a result on it: the tests in `red/editor/agent`, `red/editor/plugins` and `red/editor/state`, one folder at a time with `--dev` and 48 GB.
+2. `speed-typing` has `speed-registry` and the step for closing words on top of it. Missing: a release build, `type-rust` against Rust red and against the state before, the tests of `red/syntax`, `red/plugin` and `red/editor/edit`, `check-editor` and the recordings.
+3. Then a full board with `--save`, which also replaces the old table in `SPEED.md`, and the spare scenarios.
+4. The next ideas from the profile of typing in text: telling the plugins about each key (20%), and system calls in many places (24%).
+5. Port agents' `leave_out_damaged_history` in `red/session_writer.blood` (branch `phase-10-inline-sessions`): read. Run the scenarios for saving, quitting and `--resume` on it after PR 29.
+
 **Not mine:** the first frame of a Rust file (Port syntax, `red/editor/languages/startup_colors.blood`), and until its next PR `red/plugin/runtime/{timing,host,reload,companions}`, `red/plugin/registry/{events,commands}` and `red/editor/plugins/background.blood` (Port plugins).
 
 **When `speed-registry` meets `companion-stops`:** in `red/plugin/runtime/reload.blood`, `processes.shutdown_plugin(…)` became `stop_programs(mut runtime, …)` there, at two places. Keep that call. Port catch-up changes `Runtime.execute` after `speed-registry` is in.
