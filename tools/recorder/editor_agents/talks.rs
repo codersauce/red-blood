@@ -217,6 +217,7 @@ impl Talk {
             "prompt" => PluginRequest::AgentPromptWithContext { session_id: text(2), text: text(3), uri: "file:///a.rs".into(), context: "fn a() {}\n".into() },
             "cancel" => PluginRequest::AgentCancel { session_id: text(2) },
             "close" => PluginRequest::AgentCloseSession { session_id: text(2) },
+            "archive" => PluginRequest::AgentArchiveSession { session_id: text(2) },
             "forget" => PluginRequest::AgentForgetSession { session_id: text(2) },
             "models" => PluginRequest::AgentModelRequest { request_id, request: ModelQuery::List },
             "default model" => PluginRequest::AgentModelRequest {
@@ -273,6 +274,11 @@ impl Talk {
         // Another folder than the one where the agent runs is an error.
         let folder = if self.chance(12) { "/".to_string() } else { std::env::current_dir().unwrap().to_string_lossy().into_owned() };
         self.asked += 1;
+        if self.chance(6) {
+            // Also puts a conversation away whose turn still runs.
+            let busy: Vec<String> = self.threads.iter().filter(|(_, turn)| turn.is_some()).map(|(thread, _)| thread.clone()).collect();
+            if !busy.is_empty() { return json!(["ask", pick(&mut self.random, &["forget", "archive"]), pick(&mut self.random, &busy)]) }
+        }
         match self.random.below(32) {
             0..=8 => json!(["ask", "submit", pick(&mut self.random, &["fix it", "and test é\nit"]), transcript]),
             9 | 10 => json!(["ask", "stop"]),
@@ -287,8 +293,7 @@ impl Talk {
             22 | 23 => json!(["ask", "prompt", session, "directly"]),
             24 => json!(["ask", "cancel", session]),
             25 => json!(["ask", "close", session]),
-            // Forgetting a turn that runs is one of the port's own decisions (STATUS-agents.md).
-            26 if self.threads.get(&session).is_none_or(Option::is_none) => json!(["ask", "forget", session]),
+            26 => json!(["ask", pick(&mut self.random, &["forget", "archive"]), session]),
             27 | 30 | 31 => match self.random.below(3) {
                 0 => json!(["ask", "models"]),
                 1 => json!(["ask", "default model"]),
