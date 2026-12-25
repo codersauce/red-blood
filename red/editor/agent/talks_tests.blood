@@ -1,0 +1,255 @@
+// Whole conversations between plugins, the editor and Codex. Recorded by tools/recorder/editor_agents/talks.rs, which
+// also says what a step looks like. The app-server is a script here, but red's side of Codex is the real one.
+namespace red.editor
+
+test "conversations with Codex go as in Rust, 0 to 29" {
+    provide { SaveTestHost, std.sys.SystemStdio } { replay_talks(0)? }
+}
+
+test "conversations with Codex go as in Rust, 30 to 59" {
+    provide { SaveTestHost, std.sys.SystemStdio } { replay_talks(30)? }
+}
+
+priv bundle TalkNeeds = { SaveTestHost, std.sys.Stdio, std.r#test.Asserts }
+
+priv fn replay_talks(first: u64) needs { TalkNeeds } fails {
+    NotFound, Error, std.sys.IoError, std.json.Bad, std.Malformed
+} {
+    let rows = agent_rows("agent_talks", 60)?
+    let different: u64 = 0
+    let files = red.providers.AgentFileQueue.new()
+    defer files.close()
+    for i in first..first + 30 {
+        let script = Mutex.new(AgentScript {})
+        defer { let _ = Mutex.into_inner(move script) }
+        if !replay_talk(script, files, rows[i], i)? { different += 1 }
+    }
+    assert different == 0
+}
+
+priv fn replay_talk(
+    script: Mutex<AgentScript>, files: red.providers.AgentFileQueue, row: std.json.Value, number: u64
+) -> bool needs { TalkNeeds } fails { NotFound, Error } {
+    provide { ScriptedAgent(script), red.providers.AgentFiles.Queue(files) } {
+        let here = red.system.utils.get_workspace_path().to_str_lossy()
+        let services = save_test_services()
+        let editor = save_test_editor(services, [red.text.buffer.Buffer.new(services.buffer_ids, .None, "one\ntwo\n")])?
+        editor.plugins = event_plugins([])
+        editor.settings.config.agent.follow_tool_calls = number % 2 == 1
+        // The question about the workspace has a test of its own.
+        let config = red.config.AgentConfig { command: .Some("/bin/sh"), native_codex: false }
+        let talk = Talk {
+            editor, services: move services, here: here.clone(), script_seen: 0,
+            provider: red.providers.AgentProvider.from_config(config, "0", std.path.OsPath.from_str("/none"))
+        }
+        defer talk.provider.shutdown()
+        let .List(steps) = row else { fail NotFound {} }
+        let known: std.json.Value = .Null
+        for at in 0..steps.len() {
+            let step: view std.json.Value = steps[at]
+            let told = talk_in_folder(agent_field(step, 0)?, here)?
+            let (heard, frames) = talk.take(script, told)?
+            let state = agent_field(step, 3)?
+            let conversation = agent_field(state, 3)?
+            if conversation.is_null() { conversation = known.clone() }
+            if conversation.as_str().is_some() { conversation = .Null }
+            known = conversation.clone()
+            let expected = [
+                agent_field(step, 1)?, agent_field(step, 2)?,
+                plugin_list([if part == 3 { conversation.clone() } else { agent_field(state, part)? } for part in 0..7])
+            ]
+            let found = [plugin_list(move heard), plugin_list(move frames), talk.state()]
+            for part in 0..3 {
+                let port = talk.shown(red.system.sorted_json(found[part]).encode())
+                let rust = red.system.sorted_json(expected[part]).encode()
+                if port == rust { continue }
+                std.sys.Stdio.eprintln("talk $number, step $at at ${told.encode()}\nport: $port\nrust: $rust")
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv struct Talk {
+    priv editor: Editor
+    priv provider: red.providers.AgentProvider
+    priv services: Services
+    priv here: str
+    /// How many of red's messages the app-server has read.
+    priv script_seen: u64
+    /// What plugins and the pane still want, oldest first.
+    priv requests: Vec<red.plugin.HostCall> = []
+    priv asked: i64 = 0
+    /// Red's own turns. Their random numbers get replaced.
+    priv turns: Vec<str> = []
+}
+
+priv bundle TalkingNeeds = { TalkNeeds, red.providers.ProviderNeeds }
+
+/// Returns what plugins heard, and what red asked of the app-server.
+priv fn Talk.take(
+    mut talk: Talk, script: Mutex<AgentScript>, step: std.json.Value
+) -> (Vec<std.json.Value>, Vec<std.json.Value>) needs { TalkingNeeds } fails { NotFound, Error } {
+    match agent_text(step, 0)? {
+        "ask" => {
+            talk.asked += 1
+            talk.requests.push(talk_request(step)?)
+        },
+        "message" => agent_sends(script, agent_field(step, 1)?),
+        _ => {
+            agent_ends(script, agent_count(step, 1)?.to_u8(), agent_text(step, 2)?)
+        },
+    }
+    let heard: Vec<std.json.Value> = []
+    let frames: Vec<std.json.Value> = []
+    // Both sides go on until neither has more to say, twice in a row.
+    let quiet: u64 = 0
+    while quiet < 2 {
+        let more = talk.hear_program(script, mut frames)
+        talk.serve()?
+        let _ = note_agent_work(mut talk.editor.agents, talk.provider)
+        let notes = std.mem.take(mut talk.editor.plugins.notes)
+        for note in notes { talk.keep_note(note, mut heard) }
+        quiet = if more || !notes.is_empty() || !talk.requests.is_empty() { 0 } else { quiet + 1 }
+    }
+    (move heard, move frames)
+}
+
+/// Lets red read and write, and answers what the recorder always answers in the same way. True if red wrote something.
+priv fn Talk.hear_program(
+    mut talk: Talk, script: Mutex<AgentScript>, mut frames: Vec<std.json.Value>
+) -> bool needs { TalkingNeeds } {
+    let wrote = false
+    loop {
+        while talk.provider.advance(0) {}
+        let first = talk.script_seen
+        let fresh = script.with { state => state.heard.slice(first, state.heard.len()) }
+        if fresh.is_empty() { return wrote }
+        talk.script_seen += fresh.len()
+        wrote = true
+        for frame in fresh {
+            let .Some(method) = frame.get_view("method") else { continue }
+            let id = if frame.get_view("id") is .Some(known) { known.encode() } else { "" }
+            let answer = match method.as_str() ?? "" {
+                "initialized" => continue,
+                "initialize" => "{'userAgent':'codex/0.150.0 (test)'}",
+                "account/read" => "{'account':{'type':'test'},'requiresOpenaiAuth':true}",
+                "config/read" => "{'config':{'mcp_servers':{}}}",
+                "configRequirements/read" => "{'requirements':null}",
+                _ => {
+                    frames.push(short_talk_frame(frame))
+                    continue
+                },
+            }
+            agent_says(script, "{'id':$id,'result':$answer}")
+        }
+    }
+}
+
+/// One turn of the editor, as in `service_plugin_background`.
+priv fn Talk.serve(mut talk: Talk) needs { TalkingNeeds } fails { NotFound, Error } {
+    service_agent_events(mut talk.editor, mut talk.provider, 0)?
+    for _ in 0..PLUGIN_REQUESTS_PER_TICK {
+        talk.requests.append_move(pane_calls(mut talk.editor.agents.pane))
+        if talk.provider.has_ended() || talk.requests.is_empty() { return }
+        let call = talk.requests.remove(0)?
+        let answered = call is .AgentListModels | .AgentReadDefaultModel | .AgentSetModel { .. } | .AgentListSessions(_)
+            | .AgentReadSessionPreview(_)
+        let reply: red.plugin.Reply = if answered { .Result(red.plugin.RequestId.from_raw(talk.asked)) } else { .None }
+        apply_agent_request(mut talk.editor, mut talk.provider, call, reply, talk.services)?
+    }
+}
+
+priv fn Talk.keep_note(mut talk: Talk, note: PluginNote, mut heard: Vec<std.json.Value>) {
+    let .Event(event) = note else { return }
+    match event {
+        .Notify { topic, payload, .. } => {
+            if topic == "agent:turn_started" { talk.turns.push(payload_text(payload, "turn_id")) }
+            heard.push(plugin_list([.Str(topic.clone()), payload.clone()]))
+        },
+        .Resolve(id, payload) => heard.push(plugin_list([
+            .Str("answer"), plugin_list([std.json.Value.from_i64(id.get()), payload.clone()])
+        ])),
+        _ => (),
+    }
+}
+
+priv fn Talk.state(talk: Talk) -> std.json.Value {
+    let agents: view Agents = talk.editor.agents
+    let root: std.json.Value = if agents.root is .Some(path) { .Str(path.to_str_lossy()) } else { .Null }
+    let conversation: std.json.Value = .Null
+    if agents.conversation is .Some(known) { conversation = agent_payload_json(known) }
+    let model: std.json.Value = .Null
+    if agents.next_model is .Some(known) { model = agent_payload_json(known) }
+    plugin_list([
+        move root, optional_text(talk.editor.notifications.last_error), plugin_number(agents.queued.len()),
+        move conversation, move model, .Bool(talk.provider.is_running()),
+        optional_text(statusline_agent_activity(talk.editor))
+    ])
+}
+
+priv fn Talk.shown(talk: Talk, text: str) -> str {
+    let shown = text.replace(talk.here, "HERE")
+    for i in 0..talk.turns.len() { shown = shown.replace(talk.turns[i], "turn${i + 1}") }
+    shown
+}
+
+priv fn talk_in_folder(step: std.json.Value, here: str) -> std.json.Value fails { NotFound } {
+    let folder: std.json.Value = .Str(here.clone())
+    let .List(parts) = step else { fail NotFound {} }
+    plugin_list([if part.as_str() is .Some(word) && word == "HERE" { folder.clone() } else { part.clone() } for part in parts.view_of()])
+}
+
+/// The parts of a request that depend on the editor.
+priv fn short_talk_frame(frame: std.json.Value) -> std.json.Value {
+    let told: Vec<(str, std.json.Value)> = []
+    for key in ["id", "method"] { if frame.get_view(key) is .Some(value) { told.push((key.clone(), value.to_owned())) } }
+    if frame.get_view("params") is .Some(params) {
+        for key in ["threadId", "turnId", "cwd", "model", "effort", "input"] {
+            if params.get_view(key) is .Some(value) && !value.is_null() { told.push((key.clone(), value.to_owned())) }
+        }
+    }
+    plugin_object(move told)
+}
+
+priv fn talk_request(step: std.json.Value) -> red.plugin.HostCall fails { NotFound } {
+    match agent_text(step, 1)? {
+        "submit" => .AgentSubmit { text: agent_text(step, 2)?, transcript: agent_text(step, 3)? },
+        "stop" => .AgentStop,
+        "send queued" => .AgentSendQueued(agent_text(step, 2)?),
+        "discard queued" => .AgentDiscardQueued,
+        "reset" => .AgentReset(agent_flag(step, 2)?),
+        "prepare" => .AgentPrepare,
+        "resolve" => .AgentResolveInterruption { choice: agent_text(step, 2)?, transcript: agent_text(step, 3)? },
+        "new" => .AgentNewSession(talk_folder(step)?),
+        "resume" => .AgentResumeSession { cwd: talk_folder(step)?, session_id: agent_text(step, 3)? },
+        "switch" => .AgentSwitchSession {
+            cwd: talk_folder(step)?, session_id: agent_text(step, 3)?, resume: agent_flag(step, 4)?
+        },
+        "prompt" => .AgentPromptWithContext {
+            session_id: agent_text(step, 2)?, text: agent_text(step, 3)?, uri: "file:///a.rs", context: "fn a() {}\n"
+        },
+        "cancel" => .AgentCancel(agent_text(step, 2)?),
+        "close" => .AgentCloseSession(agent_text(step, 2)?),
+        "archive" => .AgentArchiveSession(agent_text(step, 2)?),
+        "forget" => .AgentForgetSession(agent_text(step, 2)?),
+        "models" => .AgentListModels,
+        "default model" => .AgentReadDefaultModel,
+        "set model" => .AgentSetModel {
+            session_id: agent_text(step, 2)?,
+            selection: red.plugin.ModelSelection { model: agent_text(step, 3)?, effort: .Some("high") }
+        },
+        "sessions" => .AgentListSessions(red.plugin.SessionQuery {
+            cwd: talk_folder(step)?, r#scope: .All, query: "", search_contents: false
+        }),
+        "preview" => .AgentReadSessionPreview(red.plugin.SessionPreviewRequest {
+            cwd: talk_folder(step)?, session_id: agent_text(step, 3)?
+        }),
+        _ => fail NotFound {},
+    }
+}
+
+priv fn talk_folder(step: std.json.Value) -> std.path.OsPath fails { NotFound } {
+    std.path.OsPath.from_str(agent_text(step, 2)?)
+}
