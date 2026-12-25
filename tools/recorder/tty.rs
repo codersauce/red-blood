@@ -18,6 +18,12 @@ const KNOWN: [&[u8]; 62] = [
     b"\xe4\xb8x",
 ];
 
+/// Known since red 77c52609. They only get asked alone, because the streams draw from `KNOWN` by its length.
+const FLAGS: [&[u8]; 10] = [
+    b"\x1b[?u", b"\x1b[?0u", b"\x1b[?15u", b"\x1b[?31u", b"\x1b[?255u", b"\x1b[?256u", b"\x1b[?+5u", b"\x1b[?-1u", b"\x1b[?1;2u",
+    b"\x1b[?xu",
+];
+
 /// Prints one JSON object per line: first what single inputs mean, then what comes out of whole streams.
 pub fn record() {
     for input in single_inputs() {
@@ -64,6 +70,7 @@ pub fn output() {
 
 fn single_inputs() -> Vec<Vec<u8>> {
     let mut all: Vec<Vec<u8>> = KNOWN.iter().flat_map(|known| (1..=known.len()).map(|end| known[..end].to_vec())).collect();
+    all.extend(FLAGS.map(<[u8]>::to_vec));
     for byte in 0..=255u8 {
         all.extend([vec![byte], vec![0x1b, byte], vec![0x1b, b'[', byte], vec![0x1b, b'O', byte]]);
         all.push(vec![0x1b, b'[', b'M', byte, 60, 70]);
