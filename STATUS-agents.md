@@ -1,10 +1,10 @@
 # The fourth port session: phase 10, "Agents"
 
-On branch `phase-10-annotations` in `~/code/red-port.agents`, on top of `main` with PR 18 (7f274bb0). The first session owns `STATUS.md`, `main` and all merges. Last updated 2026-12-25, 03:15.
+On branch `phase-10-annotations` in `~/code/red-port.agents`, on top of `main` with PR 18 (7f274bb0). The first session owns `STATUS.md`, `main` and all merges. Last updated 2026-12-25, 04:00.
 
-**Ready to merge:** nothing new. PR 15 (part 12, comments between the lines) is on `main`, after a green run with all 1,052 editor tests.
+**Ready to merge:** the last commit of `phase-10-annotations`, once the run of its PR to `main` is green. The PR is called "Agent notes and saved conversations (phase 10)". On this Mac, `check`, `lint` and the 34 tests of the changed files pass on top of 7f274bb0. PR 15 (part 12) is on `main`.
 
-**Done for the next PR:**
+**What this PR has:**
 
 - **Ignore files keep the same files from agents as in Rust red.** Port syntax found that Blood's `walk` reads some rules differently, such as braces with a slash, `private\/` or a broken `[`. A new recording has 1,647 projects and 22 paths each. The port differed for 3,225 of 36,234 answers, 2,892 of them showing a file that Rust red hides. Now none does. The matcher is Port syntax's, moved to `red/search/exclusions.blood`. Copilot uses it from there, and its tests moved along.
 - **Part 13, the notes that an agent attaches to lines:** adding and dismissing them, moving between them, following a link to one, and keeping their records up to date. Compared with Rust red in 104 walks, up to both limits and with damaged records.

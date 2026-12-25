@@ -16,7 +16,7 @@ const DRAFTS: &str = "/private/tmp/red-drafts";
 
 const COMMAND: &str = "local red = require('red')\nred.command{name='Hi', run=function() red.ui.message('hi') end}\n";
 const TEST: &str = "local red = require('red')\nred.test('says hi', function(t)\n  local state = t:run{command='Hi'}\n  assert(state.screen)\nend)\n";
-const MANIFEST: &str = "schema_version = 1\n\n[plugin]\nid = \"demo\"\nname = \"Demo\"\nversion = \"0.1.0\"\nred_api = \"*\"\nentry = \"init.lua\"\n";
+const MANIFEST: &str = "schema_version = 1\n\n[plugin]\nid = \"demo\"\nname = \"Demo\"\nversion = \"0.1.0\"\nred_api = \"^0.23.0\"\nentry = \"init.lua\"\n";
 
 /// What a file can hold, from working plugins to broken ones.
 const SOURCES: [&str; 12] = [
