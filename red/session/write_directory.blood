@@ -131,12 +131,25 @@ priv fn sync_directory(directory: SnapshotWriteDirectory) needs { std.sys.Fs } f
 
 /// Refuse a missing, moved or replaced lock or directory before starting
 /// another operation. Never redirect an operation already pinned to new paths.
-/// Only the pinned directory itself will do, so its path needn't be walked.
+/// Only the pinned directory itself will do, so its path needn't be walked. But the next start has to accept both
+/// folders too, or red would go on writing where `--resume` refuses to look.
 priv fn verify_claim(claim: EditorClaim) needs { std.sys.Fs, std.os.Libc } fails { Error } {
-    let place = std.sys.Fs.stat_os(claim.store.directory) catch { error => fail .Io(error) }
+    if claim.store.namespace_root is .Some(root) { let _ = own_folder(root)? }
+    let place = own_folder(claim.store.directory)?
     let held = session_metadata(claim.directory.directory)?.file_id()
     if held.is_none() || place.file_id() != held { fail .Invalid("session directory was replaced") }
     verify_lock(claim.directory, EDITOR_LOCK, claim.lock)?
+}
+
+/// The entry itself has to be a folder of this user, and no link to one.
+priv fn own_folder(path: std.path.OsPath) -> std.sys.Stat needs { std.os.Libc } fails { Error } {
+    let entry = std.os.lstat_bytes(path.view_of()) catch {
+        std.os.Errno { code } => fail .Io(std.sys.io_of(code, path.to_str_lossy()))
+    }
+    let found = std.sys.stat_meta(entry)
+    if found.kind != .Dir { fail .Invalid("session directory must be a folder and cannot be a symlink") }
+    if std.os.current_euid() != .Some(std.sys.stat_uid(entry)) { fail .Io(std.sys.io(.Denied, path.to_str_lossy())) }
+    move found
 }
 
 /// Refuse foreign private files and directories before chmod or mutation.
@@ -165,7 +178,7 @@ priv fn publish_snapshot(
     observe: Step -> ()
 ) needs { std.sys.Fs, std.os.Libc, red.system.file_io.RenameSys } fails { Error } {
     let known: Vec<CheckedGeneration> = []
-    publish_with_decoder(directory, mut snapshot, encode, { file => try check_generation(file, mut known) },
+    publish_with_decoder(directory, mut snapshot, encode, { file, proof => try check_generation(file, mut known, proof) },
         fault, observe)?
 }
 
@@ -224,7 +237,7 @@ priv fn publish_with_decoder(
     directory: SnapshotWriteDirectory,
     mut snapshot: SessionSnapshot,
     encode: SessionSnapshot -> Result<Vec<u8>, Error>,
-    read: std.os.Fd -> Result<CheckedGeneration, Error>,
+    read: (std.os.Fd, Proof) -> Result<CheckedGeneration, Error>,
     fault: SnapshotFault,
     observe: Step -> ()
 ) needs { std.sys.Fs, std.os.Libc, red.system.file_io.RenameSys } fails { Error } {
@@ -267,23 +280,33 @@ priv fn publish_with_decoder(
 priv fn prepare_rotation(
     directory: SnapshotWriteDirectory,
     incoming: SessionSnapshot,
-    read: std.os.Fd -> Result<CheckedGeneration, Error>
+    read: (std.os.Fd, Proof) -> Result<CheckedGeneration, Error>
 ) -> Rotation needs { std.sys.Fs, std.os.Libc } fails { Error } {
     let latest = entry_stamp(directory, LATEST)?
     let previous = entry_stamp(directory, PREVIOUS)?
     let marker = entry_stamp(directory, REPLAY_MARKER)?
-    let current = rotation_slot(directory, LATEST, latest, read)?
-    let prior = rotation_slot(directory, PREVIOUS, previous, read)?
+    let current = rotation_slot(directory, LATEST, latest, read, .Stamp)?
+    let prior = rotation_slot(directory, PREVIOUS, previous, read, .Stamp)?
+    let backup: Option<Vec<u8>> = if current.is_some() {
+        .Some(stamped_snapshot_bytes(directory, LATEST, latest)?)
+    } else { .None }
+    // These bytes are about to replace the previous generation, so the stamp alone isn't enough.
+    let is_known = backup is .Some(bytes) && describes(current, bytes)
+    if backup.is_some() && !is_known {
+        current = rotation_slot(directory, LATEST, latest, read, .Bytes)?
+        let is_valid = backup is .Some(bytes) && describes(current, bytes)
+        if current.is_some() && !is_valid { fail .Invalid("$LATEST changed while reading") }
+        if !is_valid { backup = .None }
+    }
     let rotate = current.is_some()
+    // Then the previous one is all that's left.
+    if !rotate { prior = rotation_slot(directory, PREVIOUS, previous, read, .Bytes)? }
     let selected = if rotate { move current } else { move prior }
     if selected.is_none() && (latest.is_some() || previous.is_some()) {
         fail .Invalid("cannot replace the latest session snapshot: last known-good snapshot is unavailable")
     }
     let generation = if selected is .Some(base) { base.generation } else { 0u64 }
     if generation == std.u64.MAX { fail .Invalid("session generation overflow") }
-    let backup: Option<Vec<u8>> = if rotate {
-        .Some(stamped_snapshot_bytes(directory, LATEST, latest)?)
-    } else { .None }
     let journal: Option<red.system.file_io.FileFingerprint> = .None
     if marker.is_some() {
         journal = entry_stamp(directory, JOURNAL_NAME)?
@@ -291,6 +314,10 @@ priv fn prepare_rotation(
         check_marked_rotation(directory, guard, selected, incoming, backup, previous)?
     }
     Rotation { latest, previous, marker, journal, generation: generation + 1, backup: move backup }
+}
+
+priv fn describes(checked: Option<CheckedGeneration>, bytes: [u8]) -> bool {
+    checked is .Some(generation) && generation.digest == std.crypto.sha256(bytes)
 }
 
 // A second rotation after replay could overwrite the only exact marked base.
