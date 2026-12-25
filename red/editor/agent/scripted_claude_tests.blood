@@ -1,0 +1,122 @@
+// Claude Code that only exists in a test. Unlike Codex, it calls several tools at the same time.
+namespace red.editor
+
+pub bundle ScriptedClaudeNeeds = { red.providers.ProviderNeeds, std.sys.Env.TestControl }
+
+/// A conversation with Claude whose first turn is running.
+pub struct ScriptedClaude {
+    priv provider: red.providers.AgentProvider
+    priv session: red.agent.SessionId
+}
+
+/// `home` is the test's own folder, with the project somewhere below it.
+priv fn working_claude(
+    script: Mutex<AgentScript>, home: str, root: str
+) -> ScriptedClaude needs { ScriptedClaudeNeeds } fails { NotFound, red.agent.AgentError, std.sys.IoError } {
+    let settings = std.path.join(home, "claude")
+    std.sys.Fs.make_dir_all(settings)?
+    let trusted = plugin_object([(root.clone(), plugin_object([("hasTrustDialogAccepted", .Bool(true))]))])
+    std.sys.write_text(std.path.join(settings, ".claude.json"), plugin_object([("projects", move trusted)]).encode())?
+    std.sys.Env.Test.set("CLAUDE_CONFIG_DIR", settings)
+    let config = red.config.AgentConfig { backend: .Claude, claude_command: .Some("/bin/sh") }
+    let locks = std.path.OsPath.from_str(std.path.join(home, "locks"))
+    let provider = red.providers.AgentProvider.from_config(config, "0", locks)
+    provider.run(.NewSession { cwd: std.path.OsPath.from_str(root), model: .None }, 0)?
+    // The first program only tells its version.
+    script.with { state =>
+        let message = red.system.children.Message {
+            bytes: std.bytes.of_str("2.1.322 (Claude Code)\n"), boundary: .Complete
+        }
+        state.words.push_back(.Other(.Output { stream: .Stdout, message: move message }))
+        state.words.push_back(script_end(0))
+    }
+    while provider.advance(0) {}
+    for (id, response) in [
+        ("red-initialize", "{'models':[{'value':'default'}]}"), ("red-settings", "{'applied':{'model':'opus'}}"),
+    ] {
+        let answer = "{'subtype':'success','request_id':'$id','response':$response}"
+        agent_says(script, "{'type':'control_response','response':$answer}")
+    }
+    while provider.advance(0) {}
+    let session: Option<red.agent.SessionId> = .None
+    while provider.next_event() is .Some(event) {
+        if event is .Session(.Created { session: made }) { session = .Some(made.clone()) }
+    }
+    let claude = ScriptedClaude { provider: move provider, session: session.get()? }
+    claude.starts_turn(script, agent_test_turn(), 0)?
+    claude
+}
+
+/// The user's next prompt, which Claude accepts at once.
+pub fn ScriptedClaude.starts_turn(
+    mut claude: ScriptedClaude, script: Mutex<AgentScript>, turn: red.agent.TurnId, now: u64
+) needs { ScriptedClaudeNeeds } fails { red.agent.AgentError } {
+    claude.provider.run(.Prompt {
+        session: claude.session.clone(), turn, prompt: red.agent.Prompt { text: "go on", context: .None, recap: .None }
+    }, now)?
+    let about = "'session_id':'${claude.session.raw}'"
+    let can = "'capabilities':['interrupt_receipt_v1','interrupt_cancel_queued_v1']"
+    let server = "'mcp_servers':[{'name':'red','source':'sdk','status':'connected'}]"
+    agent_says(script, "{'type':'system','subtype':'init',$about,$can,$server,'tools':['mcp__red__get_editor_state']}")
+    agent_says(script, "{'type':'user','isReplay':true,'uuid':'${turn.text()}',$about}")
+    claude.listens(now)
+}
+
+pub fn ScriptedClaude.ends_turn(
+    mut claude: ScriptedClaude, script: Mutex<AgentScript>, now: u64
+) needs { ScriptedClaudeNeeds } {
+    let about = "'session_id':'${claude.session.raw}'"
+    agent_says(script, "{'type':'result','subtype':'success','is_error':false,'result':'done',$about}")
+    claude.listens(now)
+}
+
+/// Claude doesn't stop, and goes on with its turn.
+pub fn ScriptedClaude.refuses_stop(
+    mut claude: ScriptedClaude, script: Mutex<AgentScript>, now: u64
+) needs { ScriptedClaudeNeeds } fails { NotFound } {
+    let id = script.with { state =>
+        let last = ""
+        for frame in state.heard {
+            if frame.get_view("request") is .Some(request) && request.get_view("subtype") is .Some(.Str("interrupt"))
+                && frame.get_view("request_id") is .Some(.Str(known)) { last = known.clone() }
+        }
+        last
+    }
+    if id == "" { fail NotFound {} }
+    agent_says(script, "{'type':'control_response','response':{'subtype':'error','request_id':'$id','error':'no'}}")
+    claude.listens(now)
+}
+
+/// Claude asks for red's state. A test can put any other request in its place.
+pub fn ScriptedClaude.calls(
+    mut claude: ScriptedClaude, script: Mutex<AgentScript>, id: str, now: u64
+) -> Option<(red.providers.ToolTicket, red.agent.EditorToolRequest)> needs { ScriptedClaudeNeeds } {
+    let offer = "{'type':'tool_use','id':'$id','name':'mcp__red__get_editor_state','input':{}}"
+    agent_says(script, "{'type':'assistant','session_id':'${claude.session.raw}','message':{'content':[$offer]}}")
+    let params = "{'name':'get_editor_state','arguments':{},'_meta':{'claudecode/toolUseId':'$id'}}"
+    let message = "{'id':1,'method':'tools/call','params':$params}"
+    let request = "{'subtype':'mcp_message','server_name':'red','message':$message}"
+    agent_says(script, "{'type':'control_request','request_id':'$id','request':$request}")
+    claude.listens(now)
+    claude.provider.next_tool()
+}
+
+pub fn ScriptedClaude.listens(mut claude: ScriptedClaude, now: u64) needs { ScriptedClaudeNeeds } {
+    while claude.provider.advance(now) {}
+    while claude.provider.next_event().is_some() {}
+}
+
+/// What Claude read as the result of a call. None as long as it waits.
+priv fn claude_heard(script: Mutex<AgentScript>, id: str) -> Option<std.json.Value> {
+    let reply = script.with { state =>
+        let found: Option<std.json.Value> = .None
+        for frame in state.heard {
+            let .Some(response) = frame.get_view("response") else { continue }
+            if response.get_view("request_id") is .Some(.Str(known)) && known == id { found = .Some(response.to_owned()) }
+        }
+        found
+    }?
+    let result = reply.get_view("response")?.get_view("mcp_response")?.get_view("result")?
+    let text = result.get_view("content")?.at_view(0)?.get_view("text")?.as_str()?
+    if (try std.json.Value.parse(text)) is .Ok(value) { .Some(value.clone()) } else { .Some(.Str(text)) }
+}
