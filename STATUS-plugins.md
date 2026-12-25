@@ -1,14 +1,16 @@
 # The third port session: phase 7, "Plugins"
 
-On branch `phase-7-rest` in `~/code/red-port.plugins`. The first session owns `STATUS.md`, `main` and all merges. Last updated 2026-12-24.
+On branch `phase-7-programs` in `~/code/red-port.plugins`. The first session owns `STATUS.md`, `main` and all merges. Last updated 2026-12-25.
 
-**Ready to merge:** the PR of `phase-7-rest`, once its CI run is green. It has `main` at 9c435c9c. It brings:
+**Ready to merge:** nothing yet. A PR of `phase-7-programs` comes next, with `main` at e2c3c8c0. It brings:
 
-- **B28 of the audit: `red --resume` gives plugins back what they stored,** if `preferences.json` lost it, and packages take over fields of old sessions. Ada reviewed it. Three of the six findings are repaired, Port catch-up takes one, and two are the same in Rust red (`BUGS.md`).
-- **The check for improvement 22:** four scenes, each from a plugin in Lua and from a program, lead to the same screens in Rust red and in the port. That's 8 new recorded sessions with 268 steps.
+- **The review of how red handles requests from program plugins,** by a Claude agent that hadn't seen the code. Of its eight findings six are repaired: two crashes from huge numbers, typing that froze while large answers came in, programs that went on after a closed window, and missing limits. One is the same in Rust red on purpose (companions get red's whole environment, improvement 3), and stored values are Port catch-up's.
+- **Red ends in order after `kill`, a hangup or a closed window,** with a second review by Ada and its repairs.
+- **101 recorded cases of programs that go wrong:** 54 calls to the companion of a package, and 47 programs that a plugin starts itself. They showed four small mistakes in the errors of the port, now repaired. Three calls to companions differ on purpose, see "Decided overnight".
 
 **Merged into `main`:**
 
+- **PR #12** (9cac8209): what `red --resume` gives back to plugins (B28), and the four scenes for improvement 22.
 - **PR #8** (9c435c9c): the screens of the package manager and of the language tools, what plugins ask of language servers, `:plugin-status`, and the mode and cursor that plugins hear of after `o` and `O`. All 47 + 24 + 8 new recorded sessions match Rust red, with one exception for the system's own words, see "Decided overnight".
 - **PR #2** (5ead1e21), all of `phase-7`: panels, trees, workspaces and dialogs of plugins, files, searches and Git, `red plugin test` and `try`, packages that load at startup, plugins that are programs of their own, and keys that wait for them.
 
@@ -18,8 +20,8 @@ On branch `phase-7-rest` in `~/code/red-port.plugins`. The first session owns `S
 
 Before each area I read the same list at the top of `STATUS.md` and `STATUS-syntax.md`. Everything from PR #8 is on `main`, so its files are free again.
 
-- **`red/editor`:** `plugins/session_data.blood` (new), `plugin_recordings/`, `state/sessions.blood`, `service_background.blood`, `session/{late_start,restore,revisions}.blood`, and `plugin_manager/`, `package_actions/`, `pack_tools/` for a note of the linter
-- **Elsewhere:** `red/onboarding/preferences/storage.blood`, `red/session/snapshot.blood`, `red/startup.blood`, `tools/recorder/record-editor-plugins`
+- **`red/editor`:** `plugins/{program_limits,program_requests,notices,lifecycle}.blood`, `run_loop.blood` (`run_with_programs`), `interactive_turns.blood` (two lines), `session/snapshot.blood` (`finish_session_writes`)
+- **Elsewhere:** `red/plugin/{companion,process,rpc,panel,workspace}`, `red/program.blood`, `red/program_signals.blood` (new), `red/program_sessions.blood`, `red/onboarding/preferences/storage.blood` (`plugin_storage_bytes`), `tools/check-editor`, `tools/recorder/red_parts/plugins`
 
 The fourth session, `phase-10` in `/Users/fcoury/code/red-port.agents`, writes `red/agent` and `red/providers`. I read its list in `STATUS-agents.md` too. Agents' calls and events are its area.
 
@@ -72,6 +74,13 @@ On 2026-12-24 the user let me decide some things alone until morning. Each one i
 
 - **In step 7 of the recorded session `native_install`, the system's own words aren't compared.** red tries to load a grammar there that isn't a library, and macOS and Linux explain that differently. A replay has no real file there either. Everything around the explanation still has to match, in the error and in the message, and there has to be one. The recording is unchanged, and a test checks that no other step gets the exception. The coordinating session decided this on 2026-12-24, and you can overrule it. Commit 795cefed.
 
+- **Red ends in order after `kill`, a hangup or a closed window.** Rust red ends at once and loses the last words, and in the port programs of plugins would have stayed. Red gets five seconds, then the signal ends it. After `nohup` a hangup stays ignored. Agreed with the first session. Commits 5b1a7fbd and the one after a8e9086b.
+- **Limits for broken plugins:** 100 documents without a name, 8 MB of stored values, 64 messages per plugin, and 16 MB of progress reports of a companion. Without them such a plugin can use up the memory. Commit 5b1a7fbd.
+- **Large messages of programs are decoded outside the main thread.** Before, typing could freeze for more than 15 seconds while a plugin sent large answers, now a letter takes up to 0.05. Commit 286ec4a5.
+- **What a companion says without being asked isn't the next answer,** and one that closed its output starts again. Rust red hands over the wrong answer or fails the call. The three recorded cases are named in the test. Commit a8e9086b.
+
+**Known and left as it was before** (from Ada's review of the endings): if red gets a `kill` while it's still repeating the journal after `--resume` and hangs for five seconds, the next `--resume` shows the older snapshot and puts the journal aside in `failed-journals`. And a `kill` in the middle of writing a file that must be overwritten in place can leave it cut off, if the write takes longer than five seconds.
+
 ## Questions for you
 
 - **A leftover in the jail:** a stopped job left the folder `worktrees/red-port.plugins-registry-rpc` there, and `codex-job clean` doesn't see it any more. It only takes space. I renamed the task instead of going around the script.
@@ -86,7 +95,7 @@ On 2026-12-24 the user let me decide some things alone until morning. Each one i
 | D. Registry | 120 walks | done | done | done |
 | E. Small models, tree | walks | done | done | done |
 | F. File operations | 866 operations | done | done | done |
-| G. Programs | Rust's tests | done | done | done |
+| G. Programs | Rust's tests, 101 cases that go wrong | done | done | done |
 | I. Panels | 96 walks | done | done | done, all walks pass |
 | Markdown view and links in text | 4,064 links, 2,009 renderings | done | done | done, all renderings pass |
 | J. Workspaces | 48 walks | done | done | done, all walks pass |

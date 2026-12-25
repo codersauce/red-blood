@@ -111,12 +111,12 @@ fn cases() -> Vec<Value> {
 }
 
 /// `{x*1000}` stands for a run of characters, so the recording stays small.
-fn long(text: &str) -> String {
+pub(super) fn long(text: &str) -> String {
     let runs = regex::Regex::new(r"\{(.)\*(\d+)\}").unwrap();
     runs.replace_all(text, |found: &regex::Captures| found[1].repeat(found[2].parse().unwrap())).into_owned()
 }
 
-fn short(value: Value) -> Value {
+pub(super) fn short(value: Value) -> Value {
     match value {
         Value::String(text) => {
             let mut told = String::new();

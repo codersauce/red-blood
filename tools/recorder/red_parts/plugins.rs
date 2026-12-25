@@ -9,6 +9,7 @@ mod lifecycle;
 mod models;
 mod panels;
 mod printed;
+mod processes;
 mod samples;
 mod screens;
 mod workspaces;
@@ -26,6 +27,7 @@ pub fn run(folder: &Path) -> anyhow::Result<()> {
     std::fs::write(folder.join("lifecycle.jsonl"), super::lines(runtime.block_on(lifecycle::answers())?))?;
     std::fs::write(folder.join("models.jsonl"), super::lines(models::answers()?))?;
     std::fs::write(folder.join("panels.jsonl"), super::lines(panels::answers()?))?;
+    std::fs::write(folder.join("processes.jsonl"), super::lines(processes::answers()?))?;
     std::fs::write(folder.join("rpc.jsonl"), super::lines(runtime.block_on(crate::editor::recorder::rpc::answers())?))?;
     std::fs::write(folder.join("workspaces.jsonl"), super::lines(workspaces::answers()?))?;
     Ok(())
