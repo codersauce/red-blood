@@ -2,7 +2,7 @@
 
 On branch `phase-7-programs` in `~/code/red-port.plugins`. The first session owns `STATUS.md`, `main` and all merges. Last updated 2026-12-25.
 
-**Ready to merge:** the PR of `phase-7-programs`, once its CI run is green. It has `main` at e2c3c8c0. On this Mac check, lint, the tests of the changed packages, `check-editor`, `check-sessions` and all 357 plugin sessions pass. It brings:
+**Ready to merge:** the PR of `phase-7-programs`, once its CI run is green. It has `main` at 410e94ae and `audit-core-4` at 3d9474af. On this Mac check, lint, the tests of the changed packages, `check-editor`, `check-sessions` and all 357 plugin sessions pass. It brings:
 
 - **The review of how red handles requests from program plugins,** by a Claude agent that hadn't seen the code. Of its eight findings six are repaired: two crashes from huge numbers, typing that froze while large answers came in, programs that went on after a closed window, and missing limits. One is the same in Rust red on purpose (companions get red's whole environment, improvement 3), and stored values are Port catch-up's.
 - **Red ends in order after `kill`, a hangup or a closed window,** with a second review by Ada and its repairs.
@@ -27,6 +27,7 @@ The fourth session, `phase-10` in `/Users/fcoury/code/red-port.agents`, writes `
 
 ## For the other sessions
 
+- **All, about signals on Linux:** the kernel gives a signal to any thread that doesn't block it, and Blood's `Signals.open` only blocks it on the thread that opens the watcher. Another thread then ends red at once, with its programs still running. So `run_until_asked` in `red/program.blood` blocks the watched signals before any other thread starts (`hold_signals` in `red/program_signals.blood`), and `end_by_signal` unblocks them again. Whoever watches another signal has to add it there. macOS doesn't need it.
 - **Second:** the port opens native grammars with `RTLD_NOW`, Rust red with `RTLD_LAZY` (seen in `native_install`). A grammar that lacks a function is refused at once here, and in Rust red only fails when the function is called.
 - **Fourth:** `state/pickers.blood` and `plugins/{dialogs,requests}.blood` are yours for the composer.
 
