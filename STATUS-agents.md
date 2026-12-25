@@ -2,7 +2,7 @@
 
 On branch `phase-10-claude-trust` in `~/code/red-port.agents`, with `main` ad4052f6 (PR 30) merged in. The first session owns `STATUS.md`, `main` and all merges. Last updated 2026-12-25.
 
-**Ready to merge:** PR 32 (1e9e020f), once its CI run passes: part 20, Claude Code's own question about trust, W19's check, and "agents" no longer missing. Parts 1 to 19 are on `main` (PR 30).
+**Ready to merge:** not yet. PR 32 has part 20, Claude Code's own question about trust, W19's check, and "agents" no longer missing. Parts 1 to 19 are on `main` (PR 30).
 
 **What it has:**
 
@@ -67,12 +67,13 @@ Before each area I read the same list in `STATUS.md`, `STATUS-syntax.md` and `ST
 
 The big runs happen on the second Mac now: `ssh m3pro port/run BRANCH COMMAND`, after `tools/push BRANCH`. On this Mac only `check`, `lint` and the tests of single files.
 
-1. PR 32: look at the CI run. `pictures` in `check-sessions` sometimes fails on the second Mac, also without this change (2 of 4 runs). Port core knows.
+1. PR 32: one new test failed on Linux, because it counted files that the CI runner left open. Repaired in c4ab8b66, and `main` with PR 31 is merged in. The checks of that state run on the second Mac (branch `agents-check`, without a PR). Linux itself is only in the CI: the jail is a Mac too, and Docker is off here. **Push to the PR once on 2026-12-26, not before:** the runs of 2026-12-25 are used up. The pushed commit's message must not say `[skip ci]`. `pictures` in `check-sessions` sometimes fails on the second Mac, also without this change (2 of 4 runs). Port core knows.
 2. Claude's real question was shown and cancelled. Never answer it with yes. For another try, take a new repository outside of the port's folders, send one key at a time, and look before Enter.
 3. `red/config/later.blood` is gone, because "Agents" was the last entry.
 4. Measure keys with drawing in a file with many notes (`ssh m3pro port/run --alone`). For every key red computes the lines of all notes several times, as Rust red does. The walk 61 needs 0.9 seconds of CPU for that, the others 0.1 to 0.4.
 5. From `CATCHUP.md`:
    - **W19:** the check is on `phase-10-claude-trust` (3d31afe4). The corrected jump targets wait for the pin on the branch `agents-after-pin` (26834718), because they change a recorded change summary, `["b\né\r\nc\rend", …]`. It has to be recorded again with the pin.
+   - **red#622,** the trust of worktrees, with the pin.
    - **W25, W33** and my part of **W11** wait for the pin and aren't started. Port plugins takes W16, W17 and W18.
 
 ## The live test with the real programs
@@ -119,7 +120,7 @@ Inline requests go to Codex with this setting too, so they weren't tried again.
 - Nobody has answered yes with the real program. `claude_setup` in `tools/check-editor` does that with a stand-in.
 - With an empty record, red asks in a folder outside of any repository too, so its check doesn't say yes too easily. With the user's record it didn't ask there, in two new folders. Something above them must be trusted.
 
-**A dead end in worktrees, in Rust red as well.** In a folder below this worktree, Claude Code ran `/exit` without a question, because it goes by the main checkout. red looks from the folder up to the first `.git`, finds no entry in the worktree, and refuses. So nobody gets past that inside red. The adviser found that Claude has an entry for the main checkout only, and has told Rust red's bug session. The port keeps the rule (`workspace_trusted` in `src/claude/launch.rs`) until that's decided.
+**A dead end in worktrees, in Rust red as well.** In a folder below this worktree, Claude Code ran `/exit` without a question, because it goes by the main checkout. red looks from the folder up to the first `.git`, finds no entry in the worktree, and refuses. So nobody gets past that inside red. Claude has an entry for the main checkout only. **Decided on 2026-12-25:** Rust red gets the fix in codersauce/red#622 (`src/claude/trust.rs`), and the port takes it over with the pin, with its tests for foreign projects. A worktree then has the trust of its main checkout, but only if the repository's own `worktrees/NAME/gitdir` leads back to exactly this folder. Until then the port keeps the old rule.
 
 ## The split
 
