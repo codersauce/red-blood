@@ -107,16 +107,17 @@ def show(name, result):
 def overall(results, measure):
     """The geometric mean of the ratios, and the scenarios where the port is slower."""
     ratios = {name: result["ratio"][measure][0] for name, result in results.items() if measure in result["ratio"]}
+    if not ratios:
+        return None, []
     mean = math.exp(statistics.fmean(math.log(ratio) for ratio in ratios.values()))
     return mean, sorted((name for name, ratio in ratios.items() if ratio < 1), key=ratios.get)
 
 
 def report(results):
     for measure in ("instructions", "processor_ms", "time_ms"):
-        if not any(measure in result["ratio"] for result in results.values()):
-            continue
         mean, slower = overall(results, measure)
-        print(f"{measure:<13} {mean:.2f} times as good as Rust red over all {len(results)}. Worse in: {', '.join(slower) or 'none'}")
+        if mean:
+            print(f"{measure:<13} {mean:.2f} times as good as Rust red over all {len(results)}. Worse in: {', '.join(slower) or 'none'}")
 
 
 # --- Keeping the results ---
@@ -139,6 +140,9 @@ def table(runs):
     lines = []
     for measure, title in (("instructions", "Instructions"), ("time_ms", "Time")):
         mean, slower = overall(results, measure)
+        if not mean:
+            lines.append(f"- **{title}:** not measured yet, this needs a quiet Mac.")
+            continue
         names = ", ".join(SCENARIOS[name].title for name in slower) or "none"
         lines.append(f"- **{title}: {mean:.2f} times as fast as Rust red** over all scenarios. Slower in {len(slower)} of them: {names}.")
     lines += ["", "| Scenario | Instructions | Time | Rust red, p50 and p95 | Port, p50 and p95 | Memory, MB | Output, KB | Commit, date, load |",
