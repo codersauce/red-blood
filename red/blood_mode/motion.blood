@@ -1,0 +1,217 @@
+// A spill, or its way back, from src/editor/blood_mode.rs. It never touches the editor's state. `compose.blood` paints
+// each moment on a copy of the finished frame.
+namespace red.blood_mode
+
+/// A slow terminal gets slower blood instead of large jumps, but only for so long.
+priv const MAX_STEPS_PER_FRAME: u64 = 6
+priv const GIVE_UP: u64 = 9_000_000_000
+
+// The cursor beats twice, then bursts. Times are in seconds.
+priv const BURST: f32 = 0.62
+priv const POUR_END: f32 = 1.7
+priv const SOAK_ALL: f32 = 2.7
+priv const SPILL_END: f32 = 4.6
+priv const RETURN_END: f32 = 1.9
+
+/// A drop on its way home.
+@derive(Copy)
+priv struct Thread {
+    x: f32
+    y: f32
+    leaves_at: f32
+    takes: f32
+    bend: f32
+}
+
+pub struct Motion {
+    /// Whether blood runs back into the cursor instead of pouring out of it.
+    priv returning: bool
+    /// What pours out. Stays empty on the way back.
+    priv fluid: Fluid
+    /// What runs back. Stays empty during a spill.
+    priv threads: Vec<Thread>
+    /// The last frame in the old theme. Cells keep its colors until blood reaches them.
+    priv before: red.ui.RenderBuffer
+    priv before_style: red.theme.Style
+    /// When blood reached each cell.
+    priv reached: Vec<f32>
+    /// How long each cell takes to soak its neighbors.
+    priv absorbs: Vec<f32>
+    /// Cells that hold a part of a word.
+    priv solid: Vec<bool>
+    /// Center of the cursor's cell when the motion started, in pixels.
+    priv heart: (f32, f32)
+    priv field: Field
+    priv clock: f32 = 0.0
+    priv poured: u64 = 0
+    priv started: u64
+    priv last_step: u64
+}
+
+/// `wound` is the cell of the cursor. Times are the nanoseconds of the monotonic clock.
+pub fn Motion.new(
+    move before: red.ui.RenderBuffer,
+    before_style: red.theme.Style,
+    wound: (u64, u64),
+    returning: bool,
+    now: u64
+) -> Motion {
+    let (width, height) = (before.width, before.height)
+    let heart = (wound.0.to_f32() + 0.5, wound.1.to_f32() * 2.0 + 1.0)
+    let dice = Dice.new(0x5eed)
+    let absorbs: Vec<f32> = []
+    for _ in 0..width * height {
+        let slow = dice.between(0.02, 1.0)
+        absorbs.push(slow * slow * 0.42 + 0.03)
+    }
+    let solid: Vec<bool> = []
+    mark_words(before, mut solid)
+    let reached = Vec.filled(width * height, std.f32.INFINITY)
+    let threads = if returning { draw_threads(mut dice, solid, width, height, heart, mut reached) } else { [] }
+    Motion {
+        returning, fluid: Fluid.new(width, height.saturating_sub(2) * 2), threads: move threads,
+        before: move before, before_style, reached: move reached, absorbs: move absorbs,
+        solid: move solid, heart, field: Field.new(width, height), started: now, last_step: now
+    }
+}
+
+priv fn mark_words(buffer: red.ui.RenderBuffer, mut solid: Vec<bool>) {
+    solid.clear()
+    for _ in buffer.cells { solid.push(false) }
+    for index in 0..buffer.cells.len() {
+        let cell = buffer.cells[index]
+        if cell.c == ' ' { continue }
+        let width = std.num.max(red.text.unicode_utils.display_width(cell.text), 1)
+        for covered in index..std.num.min(index + width, solid.len()) { solid[covered] = true }
+    }
+}
+
+/// The far cells let go first. A few of them send a drop, most often the words.
+priv fn draw_threads(
+    mut dice: Dice,
+    solid: [bool],
+    width: u64,
+    height: u64,
+    heart: (f32, f32),
+    mut reached: [f32]
+) -> Vec<Thread> {
+    let far = std.f32.hypot(width.to_f32(), height.to_f32() * 2.0)
+    let threads: Vec<Thread> = []
+    for index in 0..reached.len() {
+        let x = (index % width).to_f32() + 0.5
+        let y = (index / width).to_f32() * 2.0 + 1.0
+        let distance = std.f32.hypot(x - heart.0, y - heart.1) / far
+        let leaves_at = (1.0 - distance) * 0.75 + dice.between(0.0, 0.18)
+        reached[index] = leaves_at
+        if dice.unit() >= (if solid[index] { 0.42 } else { 0.05 }) { continue }
+        let angle = std.f32.atan2(y - heart.1, x - heart.0)
+        // Neighbors bend the same way, so drops gather into veins.
+        let bend = 0.75 * std.f32.sin(angle * 7.0)
+        threads.push(Thread { x, y, leaves_at, takes: dice.between(0.55, 0.8), bend })
+    }
+    threads
+}
+
+pub fn Motion.length(motion: Motion) -> f32 { if motion.returning { RETURN_END } else { SPILL_END } }
+
+pub fn Motion.is_over(motion: Motion, now: u64) -> bool {
+    motion.clock >= motion.length() || now.saturating_sub(motion.started) > GIVE_UP
+}
+
+pub fn Motion.fits(motion: Motion, live: red.ui.RenderBuffer) -> bool {
+    live.width == motion.before.width && live.height == motion.before.height
+}
+
+/// Advances to `now` in fixed steps, so the spill looks the same at any frame rate.
+pub fn Motion.advance(mut motion: Motion, live: red.ui.RenderBuffer, now: u64) {
+    // Text can change between two steps, and `compose` must not draw over it.
+    mark_words(live, mut motion.solid)
+    let due = (now.saturating_sub(motion.last_step).to_f32() / 1_000_000_000.0 / STEP).to_u64()
+    if due == 0 { return }
+    motion.last_step = if due > MAX_STEPS_PER_FRAME {
+        now
+    } else {
+        motion.last_step + (due.to_f32() * STEP * 1_000_000_000.0).to_u64()
+    }
+    for _ in 0..std.num.min(due, MAX_STEPS_PER_FRAME) { motion.step() }
+    motion.paint_field()
+    motion.soak()
+}
+
+pub fn Motion.step(mut motion: Motion) {
+    motion.clock += STEP
+    if motion.returning { return }
+    let total = std.num.clamp(motion.before.width * motion.fluid.floor * 13 / 100, 120, 4200)
+    let poured = (std.f32.pow(smooth(BURST, POUR_END, motion.clock), 0.8) * total.to_f32()).to_u64()
+    if poured > motion.poured {
+        let (x, y) = motion.heart
+        motion.fluid.erupt(x, y, poured - motion.poured, motion.clock, SPILL_END - 0.1)
+        motion.poured = poured
+    }
+    motion.fluid.step(motion.clock, motion.solid)
+}
+
+pub fn Motion.paint_field(mut motion: Motion) {
+    motion.field.clear()
+    let (x, y) = motion.heart
+    let clock = motion.clock
+    let swell = if motion.returning {
+        for thread in motion.threads { splat_thread(mut motion.field, thread, motion.heart, clock) }
+        smooth(0.6, 1.4, clock) * (1.0 - smooth(1.5, RETURN_END, clock)) * 3.6
+    } else {
+        motion.field.beads(motion.fluid.beads, clock)
+        // Two beats, each stronger than the last, then the wound closes.
+        let open = smooth(0.5, BURST, clock) * (1.0 - smooth(POUR_END, 2.1, clock))
+        beat(clock, 0.12, 1.6) + beat(clock, 0.42, 3.0) + open * 2.6
+    }
+    if swell > 0.3 { motion.field.splat(x, y, swell + 1.0, 1.6) }
+}
+
+priv fn beat(clock: f32, at: f32, size: f32) -> f32 {
+    let away = (clock - at) / 0.085
+    size * std.f32.exp(-(away * away))
+}
+
+priv fn splat_thread(mut field: Field, thread: Thread, heart: (f32, f32), clock: f32) {
+    let t = (clock - thread.leaves_at) / thread.takes
+    if t < 0.0 || t >= 1.0 { return }
+    let pull = t * t * (1.6 - 0.6 * t)
+    let dx = thread.x - heart.0
+    let dy = thread.y - heart.1
+    let (sin, cos) = std.f32.sin_cos(thread.bend * std.f32.min(t * 2.4, 1.0))
+    let away = 1.0 - pull
+    field.splat(heart.0 + (dx * cos - dy * sin) * away, heart.1 + (dx * sin + dy * cos) * away, 1.6 - 0.35 * t, 0.75)
+}
+
+/// Spreads blood from cell to cell, the way ink runs through paper.
+pub fn Motion.soak(mut motion: Motion) {
+    if motion.returning { return }
+    let (width, height) = (motion.before.width, motion.before.height)
+    let hurry = 1.0 - 0.93 * smooth(SOAK_ALL - 0.9, SOAK_ALL, motion.clock)
+    for row in 0..height {
+        for column in 0..width {
+            let index = row * width + column
+            if motion.reached[index] <= motion.clock { continue }
+            if is_wet(motion.field, column, row) || motion.soaks(column, row, motion.absorbs[index] * hurry) {
+                motion.reached[index] = motion.clock
+            }
+        }
+    }
+}
+
+priv fn is_wet(field: Field, column: u64, row: u64) -> bool {
+    let x = column.to_i64() * 2
+    let y = row.to_i64() * 2
+    field.at(x, y) > 0.5 || field.at(x + 1, y) > 0.5 || field.at(x, y + 1) > 0.5 || field.at(x + 1, y + 1) > 0.5
+}
+
+/// Blood comes fastest from above, and slowest from below.
+pub fn Motion.soaks(motion: Motion, column: u64, row: u64, wait: f32) -> bool {
+    if motion.clock <= BURST { return false }
+    let (width, height) = (motion.before.width, motion.before.height)
+    let index = row * width + column
+    (row > 0 && motion.clock - motion.reached[index - width] > wait)
+        || (column > 0 && motion.clock - motion.reached[index - 1] > wait * 1.3)
+        || (column + 1 < width && motion.clock - motion.reached[index + 1] > wait * 1.3)
+        || (row + 1 < height && motion.clock - motion.reached[index + width] > wait * 3.0)
+}
