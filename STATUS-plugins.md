@@ -1,6 +1,6 @@
 # The third port session: phase 7, "Plugins"
 
-On branch `phase-7-patterns` in `~/code/red-port.plugins`. The first session owns `STATUS.md`, `main` and all merges. Last updated 2026-12-25.
+On branch `phase-7-symbols` in `~/code/red-port.plugins`. The first session owns `STATUS.md`, `main` and all merges. Last updated 2026-12-25.
 
 **Ready to merge: 203bb763,** W7 and W15 from `CATCHUP.md`, on top of `main` with PR 26.
 
@@ -8,7 +8,11 @@ On branch `phase-7-patterns` in `~/code/red-port.plugins`. The first session own
 - **W15:** a plugin can only close a scratch buffer that it opened itself, and "Submit Git message" never commits the text of another file.
 - **Checked here:** `blood check` and lint, 400 tests of the touched folders (one ran into its time limit under load and passed alone), all of `tools/check-editor` and `tools/check-sessions` before the merge with PR 26. The CI hasn't run for this branch.
 
-**What I'm on:** nothing else from `CATCHUP.md` right now. The newer `lsp_symbols.lua` isn't taken over yet: whoever does it adds it to `TAKEN` in `tools/recorder/record-author` and runs that with `--newer`.
+Port core has approved it for PR 28.
+
+**Then the first part of W9:** a list that opens before its entries arrive shows the unsaved text of open files in its preview, not the file on disk. That's how the symbols of the workspace and references work. 277 tests of `red/ui/picker`, `red/editor/plugins` and `red/editor/package_actions` pass.
+
+**What I'm on:** the second part of W9, on `symbols-after-pin`. "Document symbols" opens at once, so what you type goes into its filter. It changes the shared recording `lsp_symbols_document`, so it waits for the pin together with `pin-config`, where it starts from.
 
 **What's left of phase 7:** I compared the "Done when" list in PLAN.md with what's there.
 
@@ -44,6 +48,7 @@ Before that:
 Before each area I read the same list at the top of `STATUS.md` and `STATUS-syntax.md`.
 
 - **W7:** `pkg/lua/{patterns,state}.c`, `pkg/lua/internal.h`, `pkg/lua/package.blood`, `pkg/lua/README.md`, new `pkg/lua/patterns_tests.blood`
+- **W9, first part:** `red/ui/picker/update.blood`, new `red/ui/picker/late_previews_tests.blood`, `red/editor/plugins/dialogs.blood` and its tests
 - **W15:** `red/editor/plugins/{previews,requests}.blood`, `red/editor/state/plugins.blood`, `red/assets/bundled/plugins/git/{commit,controller}.lua`, `red/assets/files.c`, `red/plugin/bundled/git_live_generated_tests.blood`, `tools/check-editor` (new check `git_message`)
 
 The fourth session, `phase-10` in `/Users/fcoury/code/red-port.agents`, writes `red/agent` and `red/providers`. I read its list in `STATUS-agents.md` too. Agents' calls and events are its area.
