@@ -2,7 +2,8 @@ model: astra
 effort: high
 kind: translate
 on: runtime-files-base
-write: red/assets/, red/cli/
+write: red/assets/
+write: red/cli/
 check: blood check --all-errors && blood lint red red/assets && blood test red/assets red/cli
 
 # Port the commands for red's built-in files
