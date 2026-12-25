@@ -2,7 +2,7 @@
 
 On the branches `catch-up` and `audit-core-*` in `~/code/red-port.catch-up`. The first session owns `STATUS.md`, `main` and all merges. Last updated 2026-12-25.
 
-**Ready to merge:** `markdown-motions`, see below. `catch-up` isn't ready: N1 needs the new pin at the same time, see "Before the merge".
+**Ready to merge:** `companion-stops` (its last commit), with N24, N14, W6 and `main` up to 0f7b2275. It contains `markdown-motions`, `pipes` and `current-line`. `catch-up` isn't ready: N1 needs the new pin at the same time, see "Before the merge".
 
 **N21 is done** on `catch-up` (2c66d0b9): accents and skin tones that are typed one by one. It changes one shared recording, so it waits for the pin.
 
@@ -10,7 +10,11 @@ On the branches `catch-up` and `audit-core-*` in `~/code/red-port.catch-up`. The
 
 **N14 is on `current-line`,** which starts from `pipes`: the current line keeps its background while suggestions are open. No shared recording changes. `red/fixtures/next/current_line.jsonl` has 18 sessions of red 9ca8e4c1d, 6 of which failed before.
 
-**W6 is on `companion-stops`,** which starts from `current-line`: a plugin's companion ends with its plugin, and `$cancel` ends a running call at once. The recorded calls all give the same answers. Port plugins left W6 and W10 to me.
+**W6 is on `companion-stops`,** which starts from `current-line`: a plugin's companion ends with its plugin, and `$cancel` ends a running call at once. The recorded calls all give the same answers. Port plugins left W6 and W10 to me, and compared W6 with the Rust. It found that a plugin's last calls could start the companion again, which is repaired and has a test.
+
+**What was checked on `companion-stops`:** a release build passes `named_pipes`, `watched_files`, `plugins`, `plugin_programs`, `stuck_save`, `no_room_for_recovery`, `last_session`, `filter_lines`, `file_picker`, `ended_from_outside` and `copilot` in `tools/check-editor`. 15 recorded files that it could affect play without a difference, 870 sessions. An independent review of N24 found eight points. Repaired: files that report a huge size, writes above 2 GiB on macOS, a linked file and a saved one that turn into a pipe, a reader that leaves, and three weak spots in the tests. N14 had no review by anyone else.
+
+**W10 waits for the pin,** because `status/a_command_fails` runs a stopped command. It will be on `catch-up`. Port speed's `speed-registry` goes first in `red/plugin/registry/`.
 
 **The audit's entries are all done** (`AUDIT.md` in `~/code/red-port.audit`). PR 13 with `audit-core-6` is on `main`. **Now: the rest of `CATCHUP.md`,** where N1 to N9 are done on `catch-up`.
 
