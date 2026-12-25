@@ -1,0 +1,115 @@
+// Real loss of the last master, as in the crash recording in programs.rs.
+// Only the holder dies. Keeping the test as parent lets it reap even the stubborn child.
+namespace red.terminal.programs
+
+priv fn drop_pair(move pair: Pair) needs { std.os.Libc } {
+    let Pair { master, slave, .. } = move pair
+    close_descriptor(move slave)
+    close_descriptor(.Some(move master))
+}
+
+// These stand-ins never fork. Each PID remains waitable until this one consumer reaps it.
+priv fn reap_test_child(move child: Leader) needs { Worker } fails { Error, std.os.Errno } {
+    let Leader { pid } = move child
+    let _ = std.sys.ProcSys.kill(pid, std.sys.SIGKILL)
+    let until = deadline()
+    let status = std.sys.SpawnStatus { value: 0 }
+    loop {
+        check_time(until)?
+        let result = try std.sys.ProcSys.wait(pid, mut status, std.sys.WNOHANG)
+        if result is .Ok(reaped) && reaped == pid { return }
+        if result is .Err(error) && error.code != std.os.EINTR { fail error }
+        std.sys.Clock.sleep(std.time.Duration { ns: 1_000_000 })
+    }
+}
+
+priv fn ended(child: Leader) -> bool needs { std.sys.ProcSys } fails { std.os.Errno } {
+    let info = std.sys.WaitSigInfo.zero()
+    let flags = std.sys.WEXITED | std.sys.WNOHANG | std.sys.WNOWAIT
+    let _ = std.sys.ProcSys.waitid(std.sys.P_PID, child.pid.to_u32(), mut info, flags)?
+    std.sys.decode_waitid_siginfo(std.os.linux(), info).is_some()
+}
+
+priv fn checked_spawn(code: i32) fails { std.os.Errno } {
+    if code != 0 { fail std.os.Errno { code } }
+}
+
+// No CLOEXEC_DEFAULT here. The unrelated child would inherit an unprotected
+// master. The holder deliberately duplicates it onto stdin across exec.
+priv fn sleeper(master: Option<i32>) -> Leader needs { Worker } fails { std.os.Errno } {
+    let actions = std.sys.SpawnActions { words: [0u64; 12] }
+    checked_spawn(std.sys.ProcSys.actions_init(mut actions))?
+    defer { let _ = std.sys.ProcSys.actions_destroy(mut actions) }
+    if master is .Some(fd) { checked_spawn(std.sys.ProcSys.actions_dup(mut actions, fd, 0))? }
+
+    let child = std.sys.SpawnPid { value: 0 }
+    checked_spawn(std.sys.ProcSys.spawn_attrs(mut child, "/bin/sh", .Some(actions), .None,
+        ["sh", "-c", "exec /bin/sleep 40"], [])?)?
+    Leader { pid: child.value }
+}
+
+priv fn ready_file(path: str) needs { Worker } fails { Error, std.sys.IoError } {
+    let until = deadline()
+    while !std.sys.Fs.exists(path)? {
+        check_time(until)?
+        std.sys.Clock.sleep(std.time.Duration { ns: 1_000_000 })
+    }
+}
+
+/// The script blocked on stdin can create detached only after the master is
+/// gone. That handshake proves the HUP-ignoring process survived the crash.
+priv fn crash(stubborn: bool) -> bool
+    needs { TestHost } fails { Error, std.sys.IoError, std.os.Errno } {
+    let dir = red.system.file_io.test_directory("terminal-crash")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let service = test_service()?
+    defer Service.close(move service)?
+    let script = if stubborn {
+        "trap '' HUP; : > ready; read line; : > detached; exec /bin/sleep 40"
+    } else { ": > ready; exec /bin/sleep 40" }
+    let spec = options(.Some(script), false)
+    spec.cwd = std.path.OsPath.from_str(dir.path())
+    let pair = open_pty((20, 4))?
+    let master = pair.master.raw
+    let held = Option.Some(move pair)
+    defer { if move held is .Some(pair) { drop_pair(move pair) } }
+
+    let unrelated = sleeper(.None)?
+    defer reap_test_child(move unrelated)?
+    let child = launch_subject(held, command(service, spec)?)?
+    defer reap_test_child(move child)?
+    ready_file(dir.join("ready")?)?
+    let holder = sleeper(.Some(master))?
+    if held.take() is .Some(pair) { drop_pair(move pair) }
+    reap_test_child(move holder)?
+
+    if stubborn {
+        ready_file(dir.join("detached")?)?
+        return !ended(child)? && !ended(unrelated)?
+    }
+    let until = deadline()
+    while !ended(child)? {
+        check_time(until)?
+        std.sys.Clock.sleep(std.time.Duration { ns: 1_000_000 })
+    }
+    !ended(unrelated)?
+}
+
+priv fn launch_subject(held: Option<Pair>, spec: Command) -> Leader needs { Worker } fails { Error } {
+    if held is .Some(pair) { return spawn_command(pair, spec)? }
+    fail Error { message: "missing test PTY" }
+}
+
+test "killing the holder hangs up its child despite an unrelated exec" {
+    provide { LiveTests } {
+        let expected = recorded("red itself is killed")?.get("a program that ends at the hangup, ends")?
+        assert crash(false)? == expected.as_bool().get()?
+    }
+}
+
+test "killing the holder leaves a program that ignores HUP alive" {
+    provide { LiveTests } {
+        let expected = recorded("red itself is killed")?.get("one that ignores it stays")?
+        assert crash(true)? == expected.as_bool().get()?
+    }
+}
