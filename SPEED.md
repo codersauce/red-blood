@@ -62,7 +62,7 @@ How fast the Blood port is next to Rust red, step by step. **The goal is twice a
 | **Check the last snapshots without building their texts.** Skipping a JSON text checks it as strictly as reading it: no difference in 400,000 random texts | A quarter of the work when saving 60 MB | Saving twice: 4.5 → 3.35 billion, Rust red 3.9. Start with 60 MB: 2.15 → 1.6, Rust red 0.83 | yes |
 | **Look up one line per screen row** instead of two, and check the session's folder with one lookup instead of opening each folder on its path | 5 to 7% while typing | Typing 1.28 in text and 1.11 in Rust, scrolling 1.04, quitting 1.40, five runs each | yes |
 | **Markdown: move the rows of unchanged tables over** instead of laying out every table after each key | 1.5 or better, as that was 41% of a key | Typing in Markdown 1.74, and 1.94 against Rust red. Everything else the same | yes |
-| **Quitting: save the preferences once** instead of twice | 8 ms less waiting for the disk | First try: no gain, a mistake of mine still saved twice. The corrected one isn't measured yet | open |
+| **Quitting: save the preferences once** instead of twice | 8 ms less waiting for the disk | The first try still saved twice by mistake. Corrected: 8 syncs instead of 10. The time isn't known yet: the same build took 55 and 94 ms on a busy Mac | yes, for the syncs |
 | **Color only what an edit changed** | At most 14% of a key in Rust | Not built. A color can depend on neighbors outside the changed part, so it could differ from Rust red | no |
 | **A faster hash than SHA-256** to recognize a snapshot that was copied | 30 ms less for each 60 MB | Trial: 43 → 13 ms, but only 4% fewer instructions, and all of it in the background. Not worth a weaker check | no |
 
@@ -70,7 +70,7 @@ How fast the Blood port is next to Rust red, step by step. **The goal is twice a
 
 - **Starting.** macOS alone takes 42 million instructions before the port does anything, and 59 for Rust red (measured with `--version`). An empty start takes 278 against 331 in all. For 2x, everything else would have to take half as long as now. The biggest parts are loading the plugins (18%), compiling the color queries (13%) and reading the settings (9%).
 - **Starting with 60 MB of text.** The port writes its first snapshot right away, because the crash journal builds on it, and Rust red writes its first one about five seconds later. So this scenario measures the port's snapshot against nothing. It happens in the background: nobody waits for it.
-- **Quitting.** Most of the time is waiting for the disk. With a 1.4 MB file, the port asks it 10 times to write everything down, Rust red twice. After that, up to 18 ms go into freeing memory that macOS would take back anyway: the index of `:explore` and the syntax trees. Blood has no way to skip that. That's what crash safety costs, and it stays.
+- **Quitting.** Most of the time is waiting for the disk. With a 1.4 MB file, the port asks it 8 times to write everything down, Rust red twice. After that, up to 18 ms go into freeing memory that macOS would take back anyway: the index of `:explore` and the syntax trees. Blood has no way to skip that. That's what crash safety costs, and it stays.
 
 ## Ideas that would also help Rust red
 
