@@ -10,7 +10,7 @@ On the branches `catch-up` and `audit-core-*` in `~/code/red-port.catch-up`. The
 
 **The 11 commits of red from 2026-12-25** (#583 to #590, #593, #595, #596) are in `CATCHUP.md`: N10 to N25 can be done before the pin if their recordings allow it, W24 to W28 wait for it, and R25 to R33 are right already. I only read the code for that. #593 is mostly in the port, with three gaps (N10).
 
-**Next:** the rest of the motions in Markdown (see "Left over from B31"), on a branch of their own from `main`. Then W6 and W10, once the plugin session's next PR is on `main`.
+**Next:** the rest of the motions in Markdown (see "Left over from B31"), on the branch `markdown-motions` from `main`. Then N13, N21 and N24, and N14 if no shared recording changes. W6 and W10, once the plugin session's next PR is on `main`.
 
 **The audit's entries are all done** (`AUDIT.md` in `~/code/red-port.audit`). PR 13 with `audit-core-6` is on `main`. **Now: the rest of `CATCHUP.md`,** where N1 to N9 are done on `catch-up`.
 
