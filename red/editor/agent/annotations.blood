@@ -1,0 +1,315 @@
+// The notes that an agent attaches to lines. They show like the comments of inline requests. From
+// src/editor/agent_annotations.rs.
+//
+// The conversation has a record of each note. While its file is open, the comment in the text counts instead, because it
+// moves with its lines.
+namespace red.editor
+
+priv const NOTE_IS_GONE: str = "Annotation is no longer available"
+
+/// Opens the file if needed and shows it in the active window. False if there's no such file.
+priv fn show_agent_file(
+    mut editor: Editor, path: std.path.OsPath, services: Services
+) -> bool needs { ActionServices } fails { Error } {
+    let file = document_path(path.to_str_lossy())?
+    if !file_exists(file) { return false }
+    let (index, _, _) = load_or_reuse_file_buffer(mut editor.documents, services.buffer_ids, file.to_str_lossy())?
+    if index != active_index(editor.documents) {
+        select_buffer(mut editor.documents, editor.settings, mut editor.syntax, mut editor.screen, index)
+        editor.screen.prev_highlight_y = .None
+        request_diagnostics(mut editor, index, services)?
+        note_change(mut editor.changes, .Everything)
+    }
+    true
+}
+
+/// Attaches the notes to the file and goes to the first one. With a single bad note, none is added.
+priv fn add_agent_notes(
+    mut editor: Editor, provider: red.providers.AgentProvider, session: red.agent.SessionId, path: std.path.OsPath,
+    expected_revision: u64, notes: [red.agent.EditorAnnotationInput], services: Services
+) -> std.json.Value needs { ActionServices } fails { Error } {
+    let name = path.to_str_lossy()
+    if !show_agent_file(mut editor, path, services)? { fail Error { message: "annotation file does not exist: $name" } }
+    let .Some(turn) = provider.turn(session) else { fail Error { message: "Agent annotation has no active turn" } }
+    check_note_count(editor.documents, notes.len(), expected_revision)?
+    let messages = [checked_note(current_buffer(editor.documents), note)? for note in notes]
+
+    let added: Vec<InlineComment> = []
+    for i in 0..notes.len() {
+        let origin = InlineCommentOrigin.AgentAnnotation { session_id: session.raw.clone(), turn_id: turn.id.text() }
+        let id = fresh_id() catch { std.os.Errno { .. } => fail Error { message: "no random numbers for an annotation" } }
+        let last = notes[i].end_line ?? notes[i].start_line
+        added.push(make_inline_comment(
+            current_buffer(editor.documents), id, notes[i].start_line, last, messages[i].clone(), move origin
+        ))
+    }
+    let answers = [added_note(added[i], notes[i]) for i in 0..notes.len()]
+    set_active_inline_comment(mut editor.documents, editor.screen, .Some(added[0].id))
+    for note in move added { editor.documents.comments.push(move note) }
+    go_to_comment_line(mut editor, notes[0].start_line)
+    note_change(mut editor.changes, .Everything)
+
+    let buffer = current_buffer(editor.documents)
+    plugin_object([
+        ("annotations", plugin_list(move answers)), ("dirty", .Bool(buffer.is_dirty())), ("ok", .Bool(true)),
+        ("path", .Str(move name)), ("revision", plugin_number(buffer.revision())),
+    ])
+}
+
+priv fn added_note(comment: InlineComment, note: red.agent.EditorAnnotationInput) -> std.json.Value {
+    plugin_object([
+        ("end_line", plugin_number(note.end_line ?? note.start_line)),
+        ("href", .Str(red.ui.text_link.annotation_link_destination(comment_uuid(comment.id)))),
+        ("id", .Str(comment_id_text(comment.id))), ("message", .Str(comment.message.clone())),
+        ("start_line", plugin_number(note.start_line)),
+    ])
+}
+
+priv fn is_agent_note(comment: InlineComment) -> bool { comment.origin is .AgentAnnotation { .. } }
+
+priv fn check_note_count(documents: Documents, count: u64, expected_revision: u64) fails { Error } {
+    let most = red.agent.MAX_COMMENTS
+    if count == 0 || count > most { fail Error { message: "Agent annotation call must contain 1–$most comments" } }
+    let buffer = current_buffer(documents)
+    if !agent_revision_matches(buffer, expected_revision) {
+        fail Error { message: "stale editor revision: expected $expected_revision, current ${buffer.revision()}" }
+    }
+    let known = documents.comments.items.count { comment => is_agent_note(comment) }
+    if known + count > red.agent.MAX_AGENT_ANNOTATIONS {
+        fail Error { message: "Agent annotation limit reached; dismiss existing annotations first" }
+    }
+    // No group has the empty name, so this counts all comments of the buffer.
+    check_comment_capacity(documents.comments, buffer.id(), "", count)?
+}
+
+/// The message as red shows it.
+priv fn checked_note(buffer: red.text.buffer.Buffer, note: red.agent.EditorAnnotationInput) -> str fails { Error } {
+    let last = note.end_line ?? note.start_line
+    if note.start_line > last || last > buffer.navigable_line_count().saturating_sub(1) {
+        fail Error { message: "Agent annotation range is outside the file" }
+    }
+    let tidy = note.message.replace("\r\n", "\n").replace("\t", "    ")
+    let message = red.text.unicode_utils.trim_text(tidy).to_owned()
+    if message.is_empty() { fail Error { message: "Agent annotation cannot be empty" } }
+    if message.len() > red.agent.MAX_COMMENT_BYTES {
+        fail Error { message: "Agent annotation exceeds ${red.agent.MAX_COMMENT_BYTES} bytes" }
+    }
+    if red.agent.has_hidden_characters(message) {
+        fail Error { message: "Agent annotation contains control characters" }
+    }
+    message
+}
+
+/// Dismisses notes in any file. With a single bad ID, all stay.
+priv fn dismiss_agent_notes(
+    mut editor: Editor, root: std.path.OsPath, named: [str], services: Services
+) -> std.json.Value needs { ActionServices } fails { Error } {
+    let ids = note_ids(named)?
+    let paths = [note_path(editor, root, id)? for id in ids]
+    for path in paths {
+        if !show_agent_file(mut editor, path, services)? {
+            fail Error { message: "annotation file no longer exists: ${path.to_str_lossy()}" }
+        }
+    }
+    let now = services.now.monotonic
+    for i in 0..ids.len() {
+        let _ = show_agent_file(mut editor, paths[i], services)?
+        if !select_comment_by_id(mut editor, ids[i], now) {
+            fail Error { message: "annotation is no longer visible: ${comment_id_text(ids[i])}" }
+        }
+        dismiss_inline_comment(mut editor, now)
+    }
+    settle_agent_view(mut editor)
+    note_change(mut editor.changes, .Everything)
+    plugin_object([
+        ("annotations", agent_note_state(editor)),
+        ("dismissed", plugin_list([std.json.Value.Str(comment_id_text(id)) for id in ids])), ("ok", .Bool(true)),
+    ])
+}
+
+priv fn note_ids(named: [str]) -> Vec<[u8; 16]> fails { Error } {
+    let most = red.agent.MAX_COMMENTS
+    if named.is_empty() || named.len() > most {
+        fail Error { message: "dismiss call must contain 1–$most annotation IDs" }
+    }
+    let ids: Vec<[u8; 16]> = []
+    for name in named {
+        let .Some(id) = read_comment_id(name) else { fail Error { message: "invalid annotation ID: $name" } }
+        if ids.contains(id) { fail Error { message: "duplicate annotation ID: $name" } }
+        ids.push(id)
+    }
+    ids
+}
+
+/// The file of a note that may be dismissed.
+priv fn note_path(
+    editor: Editor, root: std.path.OsPath, id: [u8; 16]
+) -> std.path.OsPath needs { std.sys.Fs } fails { Error } {
+    let comments: view InlineComments = editor.documents.comments
+    let name = comment_id_text(id)
+    let found: Option<u64> = comments.visible_index_of(id)
+    let .Some(index) = found else { fail Error { message: "annotation is not visible: $name" } }
+    let comment: view InlineComment = comments.items[index]
+    if comment.origin is .Activity { .. } { fail Error { message: "running activity annotations cannot be dismissed" } }
+    if buffer_index(editor.documents, comment.anchor.buffer_id) is .Some(buffer)
+        && editor.documents.buffers[buffer].file is .Some(file) {
+        return checked_agent_path(editor, root, file, .File)?
+    }
+    fail Error { message: "annotation buffer has no workspace file: $name" }
+}
+
+/// What the agent hears of the notes in the shown file, also of those that others made.
+priv fn agent_note_state(editor: Editor) -> std.json.Value {
+    let buffer = current_buffer(editor.documents)
+    let comments: view InlineComments = editor.documents.comments
+    let visible = comments.items.count { comment => comments.is_shown_in(comment, buffer.id()) }
+    let current: std.json.Value = .Null
+    if current_comment_index(editor.documents, editor.screen) is .Some(index) {
+        let comment: view InlineComment = comments.items[index]
+        let (start, end) = comment.lines(buffer)
+        let (kind, session, turn) = note_source(comment.origin)
+        current = plugin_object([
+            ("end_line", plugin_number(end)), ("id", .Str(comment_id_text(comment.id))), ("kind", .Str(kind)),
+            ("message", .Str(comment.message.clone())), ("session_id", optional_text(session)),
+            ("stale", .Bool(comment.stale)), ("start_line", plugin_number(start)), ("turn_id", optional_text(turn)),
+        ])
+    }
+    plugin_object([("current", move current), ("visible_count", plugin_number(visible))])
+}
+
+/// The kind of a comment, its session and its turn.
+priv fn note_source(origin: InlineCommentOrigin) -> (str, Option<str>, Option<str>) {
+    match origin {
+        .Sample => ("sample", .None, .None),
+        .Activity { .. } => ("activity", .None, .None),
+        .ChangeSummary { .. } => ("inline_change_summary", .None, .None),
+        .AgentOutcome { .. } => ("agent_change_summary", .None, .None),
+        .AgentAnnotation { session_id, turn_id } => ("agent", .Some(session_id.clone()), .Some(turn_id.clone())),
+        .HistoryPreview { .. } => ("history_preview", .None, .None),
+        .Assist { session_id, .. } => ("inline_assist", .Some(session_id.clone()), .None),
+    }
+}
+
+/// Follows a link in the conversation. If the note's file was closed, it opens again.
+priv fn open_agent_note(
+    mut editor: Editor, id: [u8; 16], services: Services, mut step: ActionStep
+) needs { ActionServices } fails { Error } {
+    let now = services.now.monotonic
+    step.damage = .Everything
+    if shown_note_buffer(editor.documents, id).is_none() { reopen_agent_note(mut editor, id, services)? }
+    let place: Option<u64> = .None
+    if shown_note_buffer(editor.documents, id) is .Some(buffer) { place = buffer_index(editor.documents, buffer) }
+    let .Some(index) = place else {
+        set_quiet_message(mut editor.notifications, .Some(NOTE_IS_GONE), now)
+        return
+    }
+    editor.screen.panels.focus_editor()
+    if index != active_index(editor.documents) { set_current_buffer(mut editor, index, mut step) }
+    open_inline_comment(mut editor, id, now)
+}
+
+priv fn shown_note_buffer(documents: Documents, id: [u8; 16]) -> Option<red.text.buffer.BufferId> {
+    let comments: view InlineComments = documents.comments
+    let found = comments.items.find_index { comment =>
+        comment.id == id && is_agent_note(comment) && comments.is_visible(comment)
+    }
+    let index = found?
+    .Some(comments.items[index].anchor.buffer_id)
+}
+
+priv fn reopen_agent_note(
+    mut editor: Editor, id: [u8; 16], services: Services
+) needs { ActionServices } fails { Error } {
+    let .Some(conversation) = editor.agents.conversation else { return }
+    let name = comment_id_text(id)
+    let .Some(at) = conversation.annotations.find_index({ record => record.id == name }) else { return }
+    let root = std.path.OsPath.from_str(conversation.cwd)
+    let found = try red.system.workspace_access.resolve_agent_tool_path(root, conversation.annotations[at].path)
+    let .Ok(path) = found else { return }
+    if show_agent_file(mut editor, path, services)? { restore_agent_notes(mut editor) }
+}
+
+/// Brings the records up to date with the comments in the text. Notes on files that aren't open keep theirs, so that they
+/// come back with the file.
+priv fn sync_agent_notes(mut editor: Editor) needs { std.sys.Fs } {
+    let .Some(conversation) = editor.agents.conversation else { return }
+    let records = [
+        record.clone() for record in conversation.annotations
+        if !editor.documents.buffers.any({ buffer => is_file_of(buffer, std.path.OsPath.from_str(record.path)) })
+    ]
+    for comment in editor.documents.comments.items {
+        if note_record(editor.documents, comment) is .Some(record) { records.push(record.clone()) }
+    }
+    records.truncate(red.agent.MAX_AGENT_ANNOTATIONS)
+    // Each change of the conversation gets it saved.
+    if records == conversation.annotations { return }
+    replace_note_records(mut editor.agents, move records)
+}
+
+priv fn replace_note_records(mut agents: Agents, move records: Vec<red.agent.AgentAnnotationRecord>) {
+    let .Some(conversation) = agents.conversation.take() else { return }
+    let changed = move conversation
+    changed.annotations = move records
+    set_conversation(mut agents, .Some(move changed))
+}
+
+priv fn is_file_of(buffer: red.text.buffer.Buffer, path: std.path.OsPath) -> bool needs { std.sys.Fs } {
+    buffer.file is .Some(file) && red.system.utils.same_file_path(std.path.OsPath.from_str(file), path)
+}
+
+/// None for the comments of others, and for a file without a name.
+priv fn note_record(documents: Documents, comment: InlineComment) -> Option<red.agent.AgentAnnotationRecord> {
+    let .AgentAnnotation { session_id, turn_id } = comment.origin else { return .None }
+    let buffer: view red.text.buffer.Buffer = documents.buffers[buffer_index(documents, comment.anchor.buffer_id)?]
+    let path = buffer.file.clone()?
+    let (start_line, end_line) = comment.lines(buffer)
+    let expected_fingerprint: Option<Vec<u8>> = .None
+    if comment.expected_fingerprint is .Some(bytes) { expected_fingerprint = .Some([byte for byte in bytes]) }
+    .Some(red.agent.AgentAnnotationRecord {
+        id: comment_id_text(comment.id), session_id: session_id.clone(), turn_id: turn_id.clone(), path: move path,
+        start_line, end_line, message: comment.message.clone(), expected_fingerprint: move expected_fingerprint
+    })
+}
+
+/// Shows the notes of the conversation again in the files that are open. One that makes no sense stays away.
+priv fn restore_agent_notes(mut editor: Editor) needs { std.sys.Fs } {
+    let .Some(conversation) = editor.agents.conversation else { return }
+    let restored: Vec<InlineComment> = []
+    for i in 0..std.num.min(conversation.annotations.len(), red.agent.MAX_AGENT_ANNOTATIONS) {
+        if restored_note(editor, conversation, conversation.annotations[i]) is .Some(note) { restored.push(note.clone()) }
+    }
+    editor.documents.comments.items.retain { comment => !is_agent_note(comment) }
+    for note in move restored { editor.documents.comments.push(move note) }
+    // Without a note there may still have been one before.
+    editor.documents.comments.epoch += 1
+}
+
+priv fn restored_note(
+    editor: Editor, conversation: red.agent.AgentConversationSnapshot, record: red.agent.AgentAnnotationRecord
+) -> Option<InlineComment> needs { std.sys.Fs } {
+    let id = read_comment_id(record.id)?
+    if record.message.is_empty() || record.message.len() > red.agent.MAX_COMMENT_BYTES
+        || red.agent.has_hidden_characters(record.message) { return .None }
+    let root = std.path.OsPath.from_str(conversation.cwd)
+    let path = (try checked_agent_path(editor, root, record.path, .File)).ok()?
+    let index = editor.documents.buffers.find_index({ buffer => is_file_of(buffer, path) })?
+    let buffer: view red.text.buffer.Buffer = editor.documents.buffers[index]
+    if record.start_line > record.end_line || record.end_line >= buffer.navigable_line_count() { return .None }
+
+    let session_id = if record.session_id.is_empty() { conversation.thread_id.clone() } else { record.session_id.clone() }
+    let note = make_inline_comment(
+        buffer, id, record.start_line, record.end_line, record.message.clone(),
+        .AgentAnnotation { session_id: move session_id, turn_id: record.turn_id.clone() }
+    )
+    note.expected_fingerprint = saved_fingerprint(record.expected_fingerprint)
+    note.refresh_staleness(buffer)
+    .Some(note)
+}
+
+priv fn saved_fingerprint(saved: Option<Vec<u8>>) -> Option<[u8; 32]> {
+    let .Some(bytes) = saved else { return .None }
+    if bytes.len() != 32 { return .None }
+    let fingerprint: [u8; 32] = [0; 32]
+    for i in 0..32 { fingerprint[i] = bytes[i] }
+    .Some(fingerprint)
+}

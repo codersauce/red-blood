@@ -1,8 +1,8 @@
-// The user's patterns for files that Copilot must not see. They mean the same as in Rust red, whose crates read a pattern as a
+// Patterns for files that an agent or Copilot must not see. They mean the same as in Rust red, whose crates read a pattern as a
 // whole: `!{public/a.key,b.key}` allows `b.key` only at the top. The rules in Blood's `walk` read each alternative by itself.
-namespace red.lsp.copilot
+namespace red.search
 
-priv struct Exclusions {
+pub struct Exclusions {
     priv rules: Vec<Exclusion> = []
 }
 
@@ -30,34 +30,56 @@ priv enum GlobPart {
     Either(Vec<Vec<GlobPart>>)
 }
 
-/// None if red can't read one of the patterns. Then no file may go to Copilot.
-priv fn parse_exclusions(patterns: [str]) -> Option<Exclusions> {
+/// None if red can't read one of the patterns.
+pub fn parse_exclusions(patterns: [str]) -> Option<Exclusions> {
     let exclusions = Exclusions {}
     for pattern in patterns {
-        let line: view str = if pattern.ends_with("\\ ") { pattern } else { pattern.trim_end_view() }
-        if line.is_empty() || line.starts_with("#") { continue }
-        exclusions.rules.push(parse_exclusion(line)?)
+        let line = pattern_of(pattern)
+        if !line.is_empty() { exclusions.rules.push(parse_exclusion(line, false)?) }
     }
     .Some(move exclusions)
 }
 
-/// The last pattern that matches the file decides, and then the ones that match its folders.
-priv fn excludes(exclusions: Exclusions, path: [u8]) -> bool {
+/// A line without the whitespace at its end. A comment has no pattern.
+priv fn pattern_of(line: str) -> view str from { line } {
+    if line.starts_with("#") { return line[..0] }
+    if line.ends_with("\\ ") { line[..] } else { trim_rule_end(line) }
+}
+
+/// The rules of an ignore file, up to its first line that isn't UTF-8. A line that isn't a pattern doesn't count, but as in
+/// Git, a "[" without its "]" is a letter.
+pub fn read_exclusions(data: [u8]) -> Exclusions {
+    let exclusions = Exclusions {}
+    for (start, end) in byte_lines(data) {
+        let line = std.text.from_utf8_slice(data[start..end]) catch { std.Malformed { .. } => break }
+        let text = line[..]
+        while start == 0 && text.starts_with("\u{feff}") { text = text["\u{feff}".len()..] }
+        let pattern = pattern_of(text)
+        if pattern.is_empty() { continue }
+        if parse_exclusion(pattern, true) is .Some(rule) { exclusions.rules.push(move rule) }
+    }
+    exclusions
+}
+
+pub fn excludes(exclusions: Exclusions, path: [u8]) -> bool { exclusion_verdict(exclusions, path, false) ?? false }
+
+/// The last pattern that matches the path decides, and then the ones that match its folders. None if there is none.
+pub fn exclusion_verdict(exclusions: Exclusions, path: [u8], is_dir: bool) -> Option<bool> {
     let end = path.len()
-    let folder = false
+    let folder = is_dir
     loop {
         let count = exclusions.rules.len()
         for i in 0..count {
             let rule: view Exclusion = exclusions.rules[count - 1 - i]
-            if (folder || !rule.only_folders) && matches_glob(rule.parts, path[..end]) { return !rule.allows }
+            if (folder || !rule.only_folders) && matches_glob(rule.parts, path[..end]) { return .Some(!rule.allows) }
         }
-        if end == 0 { return false }
+        if end == 0 { return .None }
         end = std.bytes.rfind_byte(path[..end], '/') ?? 0
         folder = true
     }
 }
 
-priv fn parse_exclusion(line: str) -> Option<Exclusion> {
+priv fn parse_exclusion(line: str, allow_open_class: bool) -> Option<Exclusion> {
     let rest: view str = line
     let allows = false
     let from_root = false
@@ -81,25 +103,25 @@ priv fn parse_exclusion(line: str) -> Option<Exclusion> {
     let glob = rest.to_owned()
     if !from_root && !rest.contains("/") && !rest.starts_with("**/") && rest != "**" { glob = "**/$rest" }
     if glob.ends_with("/**") { glob.push("/*") }
-    .Some(Exclusion { parts: parse_glob(glob)?, allows, only_folders })
+    .Some(Exclusion { parts: parse_glob(glob, allow_open_class)?, allows, only_folders })
 }
 
 /// The characters of a pattern, and which one comes next.
+@derive(Copy)
 priv struct GlobText {
-    priv rest: std.text.Chars
-    priv ahead: Option<std.text.Char>
+    priv glob: view str
+    priv at: u64 = 0
 }
 
-priv fn glob_text(glob: str) -> GlobText {
-    let rest = glob.chars()
-    let ahead = rest.next()
-    GlobText { rest, ahead }
+priv fn character_ahead(text: GlobText) -> Option<std.text.Char> {
+    if text.at < text.glob.len() { .Some(text.glob.decode_char(text.at).c) } else { .None }
 }
 
 priv fn next_character(mut text: GlobText) -> Option<std.text.Char> {
-    let next = text.ahead
-    text.ahead = text.rest.next()
-    next
+    if text.at >= text.glob.len() { return .None }
+    let next = text.glob.decode_char(text.at)
+    text.at += next.len
+    .Some(next.c)
 }
 
 /// One `{` that's still open, and the outermost level before all of them.
@@ -108,9 +130,10 @@ priv struct GlobLevel {
     priv parts: Vec<GlobPart> = []
 }
 
-priv fn parse_glob(glob: str) -> Option<Vec<GlobPart>> {
+priv fn parse_glob(glob: str, allow_open_class: bool) -> Option<Vec<GlobPart>> {
+    let found_open_class = false
     let levels: Vec<GlobLevel> = [GlobLevel {}]
-    let chars = glob_text(glob)
+    let chars = GlobText { glob }
     let before: Option<std.text.Char> = .None
     while next_character(mut chars) is .Some(c) {
         let inner = levels.len() - 1
@@ -118,17 +141,28 @@ priv fn parse_glob(glob: str) -> Option<Vec<GlobPart>> {
         before = .Some(c)
         match c {
             '?' => levels[inner].parts.push(.Any),
-            '*' if chars.ahead is .Some('*') => {
+            '*' if character_ahead(chars) is .Some('*') => {
                 let _ = next_character(mut chars)
                 before = .Some('*')
-                if parse_folders(mut levels[inner], chars.ahead, previous, inner > 0) {
+                if parse_folders(mut levels[inner], character_ahead(chars), previous, inner > 0) {
                     before = next_character(mut chars)
                 }
             },
             '*' => levels[inner].parts.push(.Name),
-            '[' => {
-                levels[inner].parts.push(parse_class(mut chars)?)
-                before = .Some(']')
+            '[' if !found_open_class => {
+                let after = chars
+                match parse_class(mut chars) {
+                    .Closed(class) => {
+                        levels[inner].parts.push(move class)
+                        before = .Some(']')
+                    },
+                    .Open if allow_open_class => {
+                        found_open_class = true
+                        chars = after
+                        levels[inner].parts.push(.Byte('['))
+                    },
+                    .Open | .Invalid => return .None,
+                }
             },
             '{' => levels.push(GlobLevel {}),
             '}' => {
@@ -179,20 +213,27 @@ priv fn parse_folders(
     false
 }
 
+priv enum ClassText {
+    Closed(GlobPart)
+    /// Without its "]".
+    Open
+    Invalid
+}
+
 /// A "]" at the start is a letter, and so is "-" at either end.
-priv fn parse_class(mut chars: GlobText) -> Option<GlobPart> {
-    let negated = chars.ahead is .Some('!' | '^')
+priv fn parse_class(mut chars: GlobText) -> ClassText {
+    let negated = character_ahead(chars) is .Some('!' | '^')
     if negated { let _ = next_character(mut chars) }
     let ranges: Vec<(std.text.Char, std.text.Char)> = []
     let first = true
     let in_range = false
     loop {
-        let c = next_character(mut chars)?
+        let .Some(c) = next_character(mut chars) else { return .Open }
         if c == ']' && !first { break }
         if c == '-' && !first && !in_range { in_range = true }
         else if in_range {
             let assert .Ok((start, _)) = try ranges.pop()
-            if c < start { return .None }
+            if c < start { return .Invalid }
             ranges.push((start, c))
             in_range = false
         } else { ranges.push((c, c)) }
@@ -209,11 +250,11 @@ priv fn parse_class(mut chars: GlobText) -> Option<GlobPart> {
         let highs = std.text.from_scalar(high)
         for i in 0..lows.len() - 1 { bytes.push((lows.byte(i), lows.byte(i))) }
         let (start, end) = (lows.byte(lows.len() - 1), highs.byte(0))
-        if start > end { return .None }
+        if start > end { return .Invalid }
         bytes.push((start, end))
         for i in 1..highs.len() { bytes.push((highs.byte(i), highs.byte(i))) }
     }
-    .Some(.Class { ranges: move bytes, negated })
+    .Closed(.Class { ranges: move bytes, negated })
 }
 
 priv fn push_character(mut parts: Vec<GlobPart>, c: std.text.Char) {
