@@ -353,7 +353,8 @@ The reviews also found these. `probes/redproblems/run.py` shows the first eight 
 - If two buffers have the same file, a save writes the right one, but without formatting it. Rust red can write the other one's text (`BUGS.md`).
 - `:wqa` doesn't quit if a file couldn't be written, also if the buffer looks saved again without the spaces at its line ends.
 - If you type on right after `:w`, before red has found out that a new file has no server, what you typed is saved, too.
-- Red looks for a new file's servers in the background, so its problems can show up a moment later than in Rust red.
+- `V}gq` that ends on an empty line leaves the cursor one line lower than in Rust red, as Neovim does.
+- Red looks for a new file's servers in the background, so its problems can show up a moment later than in Rust red, and in the status line also the project folder of a file outside of Git.
 - What a plugin stores gets into `preferences.json` at the end of the turn, all values at once, and not inside each call. A plugin that's a program of its own still gets its answer after the write.
 - If a save of `preferences.json` fails, its message comes a moment later. The next change tries again, and so does quitting.
 - After a crash, a session's copy of a plugin's value doesn't replace a newer one that another window has stored. In Rust red it does, if this window never saw the newer one.
@@ -763,6 +764,7 @@ Each phase adds what it finds.
 - Old session folders get deleted (proposal 5).
 - If red's private folder can't be read by its owner, because its permissions were changed by hand, the port reports an error. Rust red resets the permissions.
 - `red --resume` brings back edits made after the last snapshot. Rust red loses those.
+- If only the panes in a session file are damaged, `red --resume` leaves them out and still brings back the text. Rust red takes the snapshot before that.
 - Downloads need `curl`.
 - At most 64 shell commands run at the same time. The next one shows "shell command queue is full" (B3 in the audit).
 - A file type rule with a pattern of more than 4,096 bytes, or with something repeated more than 4,096 times, is refused, and with it all of `[filetypes]` (B18).
@@ -778,7 +780,7 @@ Each phase adds what it finds.
 - red refuses to start if its output goes into a pipe or a file ("stdout must be a terminal"). Rust red writes the screen into it.
 - A read-only preview isn't there after a crash. In Rust red it comes back as an editable "[No Name]".
 - The actions `ClearDiagnostics`, `BufferText`, `ShowProgress` and `DoPing` are left out and say so. Nothing in Rust red uses the first three, and `DoPing` only sends the language server an empty search.
-- Ctrl-C during a counted repeat such as `50000.` stops at once. Rust red types the first key of every round that's left.
+- Ctrl-C during a counted repeat such as `50000.` stops after the current round. Rust red types the first key of every round that's left.
 - A named pipe is refused while the editor runs. Rust red waits until another program opens it, and freezes until then.
 - "Overwrite" in the dialog of `:diffdisk` asks once more if the file changed again meanwhile. Rust red overwrites the version that nobody saw.
 - `:update` finds no releases, because the port has none yet, and so nothing checks for them once a day.
@@ -840,6 +842,7 @@ From phase 6:
 - A server that broke is gone. Rust red may report a second error of the same server.
 - **`:languages reload`:** servers that go say goodbye in the background, while Rust red waits for each, up to a second. If a server can't be told of an open file, the new settings stay and the error shows. Rust red goes back to the old ones. A save that waits for a formatter gets written without it (improvement 16).
 - When a detached session ends, its language servers are told. Rust red just kills them.
+- In Markdown, the message of a problem starts behind the label of an alert (`> [!NOTE]`). Rust red draws it over the label (B23).
 - The log names the server in each line about language servers, and says how each one ended. `:di` writes the problems as JSON, sorted by file, where Rust red prints its own data types in any order.
 - `ClearDiagnostics`, `BufferText`, `ShowProgress` and `DoPing` answer "not ported yet". Nothing in Rust red uses the first three. `DoPing` asks the servers for all symbols of the project, only to see whether they answer.
 
