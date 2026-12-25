@@ -122,7 +122,7 @@ The port covers 201,625 lines of red and 6,688 of vimlet. Left out:
 - **A journal record that doesn't fit.** The first `--resume` already has to do the same, without crashing.
 - **Old sessions that have to stay.** One session is open, another is detached and running. Both are saved, and older than the newest 20. The clean-up has to leave them alone, and may only delete them after they've ended. A third one has ended, but has unsaved edits in its journal, so it has to stay as well.
 
-`tools/crash-red` does the killing with random keys, and `tools/check-recovery` runs the three tests, except for the detached session of phase 9. `tools/compare-sessions` types the same random keys into both editors and compares the session files they leave behind. `tools/time-letters` measures typing in a big file while snapshots are written.
+`tools/crash-red` does the killing with random keys, and `tools/check-recovery` runs the three tests, except for the detached session of phase 9. `tools/compare-sessions` types the same random keys into both editors and compares the session files they leave behind. `tools/time-letters` measures typing in a big file while snapshots are written. A random key can open the agent pane, so the homes that `crash-red` and `check-editor` make always use a stand-in for Codex, and a path without a program for Claude. They never start the real ones.
 
 **Fixed problems.** `probes/redproblems/run.py` shows eight problems in Rust red (checked). Each phase runs it on the port for the features it has, and none may show up.
 
@@ -771,6 +771,8 @@ Each phase adds what it finds.
 - An `excludesFile` whose path has a space in it counts, as in Git. Rust red overlooks it.
 - Searching for a raw byte, such as `(?-u:\xFF)`, finds nothing. Rust red shows an error.
 - The cursor treats a few characters differently (checked). Blood and Rust agree on what counts as one character, except for 57 unassigned characters, and in broken Hindi or similar text, where a vowel-killing sign has no letter before it.
+- A named pipe is refused while the editor runs. Rust red waits until another program opens it, and freezes until then.
+- "Overwrite" in the dialog of `:diffdisk` asks once more if the file changed again meanwhile. Rust red overwrites the version that nobody saw.
 - `:update` finds no releases, because the port has none yet, and so nothing checks for them once a day.
 - Quitting during `:update` also stops the update. It either hasn't touched the installed program by then or has already replaced it. In Rust red the update goes on after red has ended.
 
@@ -814,7 +816,7 @@ From phase 5:
 - `red language` names the general usage after a mistake in the arguments. Rust red leaves out the options that don't matter for it.
 - `red language` refuses arguments that aren't UTF-8, as every other command does. Rust red takes them as file names.
 - On a Mac, a language server hears the folder of a project as it was typed, such as `~/CODE/red`. Rust red takes upper and lower case from the disk.
-- Lua packages can't be installed until phase 7, because checking them needs the Lua runtime. Packages with Husk are refused.
+- Packages with Husk are refused.
 
 From phase 6:
 
@@ -832,6 +834,12 @@ From phase 6:
 - When a detached session ends, its language servers are told. Rust red just kills them.
 - The log names the server in each line about language servers, and says how each one ended. `:di` writes the problems as JSON, sorted by file, where Rust red prints its own data types in any order.
 - `ClearDiagnostics`, `BufferText`, `ShowProgress` and `DoPing` answer "not ported yet". Nothing in Rust red uses the first three. `DoPing` asks the servers for all symbols of the project, only to see whether they answer.
+
+From phase 7:
+
+- **Packages:** if another red replaces a package while you decide about it, the port asks again or refuses. Rust red removes or approves whatever is there by then (`BUGS.md`).
+- With `wrap = false`, plugins hear when the window scrolls sideways. Rust red doesn't tell them (`BUGS.md`).
+- When a plugin asks about a file without a language server, the answer can come a moment later, because red looks for servers in the background.
 
 ## Which Blood files each big Rust file becomes
 
