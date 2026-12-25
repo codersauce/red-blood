@@ -29,6 +29,14 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **Status:** confirmed with the installed red in an empty home. `red --resume` brought the text back.
 - **The port** shows the message and stays open.
 
+### red 0.17.0: text from the shell disappears after a refused `:w` and an undo
+
+- **Where:** `Buffer::write` and `read_disk_contents` in `src/buffer.rs`, and `service_open_file_changes` in `src/editor/file_watch.rs`. After a refused save, red compares the file with what it loaded. What came through `/dev/fd/N` or `/dev/stdin` can be read only once, so this time it's empty, and red calls that a change on disk.
+- **What happens:** the undo makes the text clean again. A clean text with a change on disk gets loaded again, so the window is empty. red calls it saved, and `:q` ends without a question.
+- **Shortest test:** `red <(printf 'one\ntwo\n')`, then `ix`, Escape, `:w`, `u`. The same with `printf 'one\ntwo\n' | red /dev/stdin`. Another `u` brings the text back.
+- **Status:** confirmed with the installed red in an empty home, and with 9ca8e4c1d. Port core had the suspicion.
+- **The port** doesn't look for changes in such a file. `text_from_the_shell` in `tools/check-editor` tries it.
+
 ### red 0.17.0: a named pipe freezes the editor
 
 - **Where:** `read_disk_contents` in `src/buffer.rs:741`, and the reads for `:e` and `:diffdisk`. Opening a named pipe waits until another program opens it too.

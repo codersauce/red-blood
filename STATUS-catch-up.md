@@ -12,7 +12,10 @@ On the branches `catch-up` and `audit-core-*` in `~/code/red-port.catch-up`. The
 
 **W6 is on `companion-stops`,** which starts from `current-line`: a plugin's companion ends with its plugin, and `$cancel` ends a running call at once. The recorded calls all give the same answers. Port plugins left W6 and W10 to me, and compared W6 with the Rust. It found that a plugin's last calls could start the companion again, which is repaired and has a test.
 
-**What was checked on `companion-stops`:** a release build passes `named_pipes`, `watched_files`, `plugins`, `plugin_programs`, `stuck_save`, `no_room_for_recovery`, `last_session`, `filter_lines`, `file_picker`, `ended_from_outside` and `copilot` in `tools/check-editor`. 15 recorded files that it could affect play without a difference, 870 sessions. An independent review of N24 found eight points. Repaired: files that report a huge size, writes above 2 GiB on macOS, a linked file and a saved one that turn into a pipe, a reader that leaves, and three weak spots in the tests. N14 had no review by anyone else.
+**What was checked on `companion-stops`:** a release build passes `named_pipes`, `watched_files`, `plugins`, `plugin_programs`, `stuck_save`, `no_room_for_recovery`, `last_session`, `filter_lines`, `file_picker`, `ended_from_outside` and `copilot` in `tools/check-editor`. 15 recorded files that it could affect play without a difference, 870 sessions. An independent review of N24 found eight points. Repaired: files that report a huge size, writes above 2 GiB on macOS, a linked file and a saved one that turn into a pipe, a reader that leaves, and three weak spots in the tests. N14 had no review by anyone else. Port core read N24 with its repairs and asked two questions that led to two more, which nobody else has read yet:
+
+- **Text from the shell** (`red <(command)`, `red /dev/stdin`) disappeared after a refused `:w` and an undo. It's also in Rust red, see the top part of `BUGS.md`.
+- **`:w! PIPE` could hang** if the reader took a few bytes and then stopped. Both have a test and a live check that fail with the version before. `stuck_save` ran with the build before these two, all other checks with the last one.
 
 **W10 waits for the pin,** because `status/a_command_fails` runs a stopped command. It will be on `catch-up`. Port speed's `speed-registry` goes first in `red/plugin/registry/`.
 
@@ -85,7 +88,7 @@ Before each area I read the same list in the other four status files.
 
 - `CATCHUP.md` and `STATUS-catch-up.md` (new)
 - **On `pipes`:** `red/system/{file_io,utils}.blood`, `red/text/buffer/{disk,buffer}.blood`, `red/editor/file_watch/dialog.blood`, one line each in `red/editor/{documents/open,plugins/restore,agent/tool_calls}.blood`, `named_pipes` in `tools/check-editor`
-- **On `companion-stops`:** `red/plugin/companion.blood`, `red/plugin/runtime/{companions,reload}.blood`
+- **On `companion-stops`:** `red/system/file_io.blood`, `red/text/buffer/disk.blood`, `red/program.blood` (the SIGPIPE guard), `red/editor/plugins/background.blood`, `red/plugin/companion.blood`, `red/plugin/runtime/{companions,reload}.blood`
 - **On `current-line`:** `red/editor/rendering/{content,overlays}.blood`, `red/editor/recordings/changes_tests.blood` (new)
 - **On `markdown-motions`:** `red/editor/actions/{dispatch,motions,text_motions}.blood`, `red/editor/motions/{matchit,move_to,viewport}.blood`, `red/editor/{selection,scroll/targets,display_layout/lines,display_layout/edges,markdown/travel,file_vim/apply}.blood`, `tools/recorder/record-markdown`. **Next, for N21 and N24:** `red/editor/actions/edits.blood`, `red/text/buffer/disk.blood` and the callers of `refuse_pipe`
 - **For W20 and W5:** `red/preferences_writer.blood`, `red/editor/prompt/{history,picker_history}.blood`, `red/editor/prompt/saves.blood` (new), `red/editor/plugins/{settings,session_data,panel_sizes,programs}.blood`, a few lines in `red/editor/{run_loop,interactive_turns}.blood`, `red/editor/detached/turn.blood`, `red/editor/agent/trust.blood` and `red/program.blood`
