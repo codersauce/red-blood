@@ -1,0 +1,146 @@
+// A short confirmation inside a text panel, such as "Copied 3 lines". From src/plugin/panel/notice.rs (#578).
+// PanelManager holds at most one. It paints over a row that the panel already has, so nothing else moves.
+namespace red.plugin
+
+/// How long a notice stays when nobody types.
+priv const NOTICE_DURATION_NS: u64 = 3_000_000_000
+/// A key can't hide a notice sooner than this, or typing right after a copy would hide it unseen.
+priv const NOTICE_MINIMUM_NS: u64 = 1_000_000_000
+/// Blank columns between the status text and a notice on the same row.
+priv const NOTICE_STATUS_GAP: u64 = 2
+
+@derive(Copy, Eq)
+priv enum TextPanelNoticeKind {
+    Copied
+    Info
+    Failed
+}
+
+@derive(Eq)
+pub struct TextPanelNotice {
+    priv text: str
+    priv kind: TextPanelNoticeKind
+}
+
+/// The notice on display. Times are monotonic nanoseconds.
+priv struct ShownNotice {
+    priv panel_id: str
+    priv notice: TextPanelNotice
+    priv shown_at: u64
+    priv until: u64
+}
+
+/// The part of a row that a notice may use. A separator keeps a space at either side of the text.
+@derive(Copy, Eq)
+priv struct NoticeRow {
+    priv rect: red.ui.ScreenRect
+    priv separator: bool
+}
+
+/// Confirms a copy, for example `TextPanelNotice.copied("answer")`.
+pub fn TextPanelNotice.copied(what: str) -> TextPanelNotice {
+    TextPanelNotice { text: "Copied $what", kind: .Copied }
+}
+
+pub fn TextPanelNotice.info(move text: str) -> TextPanelNotice {
+    TextPanelNotice { text: move text, kind: .Info }
+}
+
+pub fn TextPanelNotice.failed(reason: str) -> TextPanelNotice {
+    TextPanelNotice { text: red.config.single_line(reason), kind: .Failed }
+}
+
+pub fn TextPanelNotice.text(notice: TextPanelNotice) -> view str from { notice } { notice.text }
+
+/// Names the copied amount: lines when there are several, otherwise characters.
+pub fn TextPanelYank.describe(yank: TextPanelYank) -> str {
+    let lines = std.num.max(yank.text.lines_views().len(), 1)
+    if yank.linewise || lines > 1 { return notice_amount(lines, "line") }
+    notice_amount(yank.text.grapheme_count(), "character")
+}
+
+priv fn notice_amount(amount: u64, unit: str) -> str {
+    if amount == 1 { "1 $unit" } else { "$amount ${unit}s" }
+}
+
+/// Shows a notice in place of an earlier one. Returns whether its whole text can be read in the panel.
+/// If not, the caller has to show it elsewhere too.
+pub fn PanelManager.show_text_panel_notice(
+    mut manager: PanelManager,
+    panel_id: str,
+    move notice: TextPanelNotice,
+    terminal_width: u64,
+    terminal_height: u64,
+    now: u64
+) -> bool needs { red.syntax.highlighter.Queries } {
+    manager.notice = .None
+    let .Some(index) = text_panel_index(manager, panel_id) else { return false }
+    for placement in panel_placements(manager, terminal_width, terminal_height) {
+        if placement.id != panel_id { continue }
+        let geometry = text_panel_geometry(mut manager.text_panels[index], panel_rect(placement))
+        let .Some(row) = text_panel_notice_row(geometry) else { return false }
+        let fits = red.text.unicode_utils.display_width(notice.text) <= notice_text_width(row)
+        manager.notice = .Some(ShownNotice {
+            panel_id: panel_id.clone(), notice: move notice,
+            shown_at: now, until: now.saturating_add(NOTICE_DURATION_NS)
+        })
+        return fits
+    }
+    false
+}
+
+/// Lets a key end the notice early. `poll_text_panel_notice` then removes it, because a key alone may not draw the panel.
+pub fn PanelManager.dismiss_text_panel_notice(mut manager: PanelManager, now: u64) {
+    let .Some(taken) = manager.notice.take() else { return }
+    let shown = move taken
+    let earliest = std.num.max(now, shown.shown_at.saturating_add(NOTICE_MINIMUM_NS))
+    shown.until = std.num.min(shown.until, earliest)
+    manager.notice = .Some(move shown)
+}
+
+/// Removes a notice whose time is up. True if the screen has to be drawn again.
+pub fn PanelManager.poll_text_panel_notice(mut manager: PanelManager, now: u64) -> bool {
+    let .Some(shown) = manager.notice else { return false }
+    if now < shown.until { return false }
+    manager.notice = .None
+    true
+}
+
+/// Paints the notice over the panel that was just drawn.
+priv fn render_text_panel_notice(
+    mut buffer: red.ui.RenderBuffer,
+    panel: TextPanel,
+    notice: TextPanelNotice,
+    geometry: TextPanelGeometry,
+    palette: red.theme.SurfacePalette,
+    now_ns: u64
+) {
+    let .Some(row) = text_panel_notice_row(geometry) else { return }
+    let style: view red.theme.Style = match notice.kind {
+        .Copied => palette.success,
+        .Info => palette.accent,
+        .Failed => palette.error,
+    }
+    let text = red.text.unicode_utils.truncate_display_width_with_marker(
+        notice.text, notice_text_width(row), "…", .Right
+    )
+    if row.separator { text = " $text " }
+    let start = row.rect.width.saturating_sub(red.text.unicode_utils.display_width(text))
+    if !row.separator && panel.current.status is .Some(status)
+        && text_panel_status_width(panel, status, now_ns) + NOTICE_STATUS_GAP > start {
+        buffer.set_text(row.rect.x, row.rect.y, " ".repeat(row.rect.width), palette.surface)
+    }
+    buffer.set_text(row.rect.x + start, row.rect.y, text, style)
+}
+
+/// The status row, or else the line above the prompt or, in a panel without one, below the title.
+priv fn text_panel_notice_row(geometry: TextPanelGeometry) -> Option<NoticeRow> {
+    if geometry.status is .Some(rect) { return .Some(NoticeRow { rect, separator: false }) }
+    let line = if geometry.composer is .Some(composer) { composer.divider } else { geometry.title_divider? }
+    let rect = red.ui.ScreenRect { x: geometry.content.x, width: geometry.content.width, ..line }
+    .Some(NoticeRow { rect, separator: true })
+}
+
+priv fn notice_text_width(row: NoticeRow) -> u64 {
+    if row.separator { row.rect.width.saturating_sub(2) } else { row.rect.width }
+}

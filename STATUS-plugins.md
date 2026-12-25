@@ -1,13 +1,19 @@
 # The third port session: phase 7, "Plugins"
 
-On branch `worker-ends` in `~/code/red-port.plugins`, on top of `main` d5decc15. The first session owns `STATUS.md`, `main` and all merges. Last updated 2026-12-25.
+On branch `panel-copies` in `~/code/red-port.plugins`, on top of `next-pin`. The first session owns `STATUS.md`, `main` and all merges. Last updated 2026-12-25.
 
-**Ready to merge: `worker-ends`, for PR 30.** Port core has read it.
+**Ready for the pin: `panel-copies`**, three rows of `CATCHUP.md`:
 
-- **The worker of `red plugin check`, `test` and `try` ends by itself** when its red was killed, after 20 seconds at the latest. Rust red leaves it running (`BUGS.md`). A companion already ended with its input. The new check `killed_red` in `tools/check-editor` kills both parents with SIGKILL. It fails with the port before this and with Rust red.
-- **Nothing stays after a stopped run:** `tools/check-editor`, `record-author`, `red_command.py` (three recorders) and `compare-packs` run red under `tools/limited`, which ends everything that red started. A `timeout` of Python only ended the first process. `tools/crash-red` could wait forever for a killed editor whose output nobody read.
-- **Checked here:** `blood check`, lint, 74 tests of `red/plugin/author`, `red/cli` and `red/editor/agent`, `record-author --check`, and the recorders `record-plugins`, `record-languages` and `record-damaged-packages`, which changed no recording.
-- **All 36 checks of `tools/check-editor` passed before the merge with PR 29,** in two parts, because the first run stopped at a memory limit of 16 GB that was too low for the checks that compile. It's 40 now. After the merge: `killed_red` and `one_last_snapshot`, check, lint and the tests of `red/plugin/author` and `red/cli`. Port core runs all checks once on PR 30.
+- **W16, copies:** a copy from a text panel is confirmed in the panel ("Copied 3 lines"), and letting go of a drag copies the text. `clipboard.copy_on_select = false` turns that off.
+- **W17, jumps:** when a question has scrolled out of sight, the top row shows it above its answer. Alt-u goes to the start of the answer, then to the one before, and Alt-d to the latest output. A label on the last row says that there's more below.
+- **W18:** a jump key that you chose wins over the pane's fixed keys, such as Alt-f.
+- **Tests:** all of Rust's for the three changes.
+- **Checked against `next-pin`** in 12 areas on the second Mac: 171 panel tests, 159 plugin tests and 20 tests of keys pass. The 96 walks of `red/plugin/fixtures/next/panels.jsonl` are recorded again (34 changed).
+- **What the pin has to record again because of this branch:**
+  - the default settings (`copy_on_select`, Alt-u, Alt-d), the palette's two new entries, and the messages between a window and its session;
+  - three conversations in `red/fixtures/plugins/surfaces.jsonl`: `conversation` (step 20) and `narrow_conversation` (step 6) show the question in the top row, and `conversation_text` (step 7) shows "Jump to bottom". I compared the condition for each with Rust's code, not with a recording of the new red.
+
+**On their own branches:** `plugin-purge` (#574 and #614, in Port core's `merge-32`) and `blood-mode` (W42, `:blood`). Their status files say how far they are.
 
 **Waits for the pin:** the second part of W9 (179a881b on `symbols-after-pin`). "Document symbols" opens at once, so what you type goes into its filter. It changes the shared recording `lsp_symbols_document`.
 
@@ -50,7 +56,8 @@ Before that:
 
 Before each area I read the same list at the top of `STATUS.md` and `STATUS-syntax.md`.
 
-- **`worker-ends`:** `red/plugin/author/worker.blood` and its tests, `red/plugin/package.blood`, one line each in `red/cli/plugins.blood` and `red/editor/agent/plugin_tool_work.blood`, `tools/{check-editor,crash-red,compare-packs}`, `tools/recorder/{record-author,red_command.py}`
+- **`panel-copies`:** `red/plugin/panel/`, `red/editor/plugins/{panel_*,transcript_jumps,surface_drawing}.blood`, a few lines in `red/editor/{input/key_to_action,actions/dispatch,events/runtime,detached/input,mouse/gestures}.blood` and `red/editor/plugins/background.blood`, `red/system/clipboard.blood`, `red/commands/command_palette/builtin/windows.blood`, `red/assets/bundled/default_config.toml`
+- **`plugin-purge`:** `red/onboarding/preferences/`, `red/plugin/package/update.blood`, `red/plugin/author/worker.blood`, `red/system/save/saver.blood`, `tools/compare-purge`
 
 The fourth session, `phase-10` in `/Users/fcoury/code/red-port.agents`, writes `red/agent` and `red/providers`. I read its list in `STATUS-agents.md` too. Agents' calls and events are its area.
 
