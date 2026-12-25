@@ -4,7 +4,7 @@ On branch `phase-7-programs` in `~/code/red-port.plugins`. The first session own
 
 **Ready to merge:** nothing right now. PR #19 is on `main`.
 
-**What I'm on:** three rows of `CATCHUP.md`, on the branch `phase-7-catch-up`: N20 (damaged packages) and N18 (deleted values of plugins after a crash) are written, N18 is in review. Then N10 (the end after a signal).
+**What I'm on:** three rows of `CATCHUP.md`, on the branch `phase-7-catch-up`: N20 (damaged packages), N18 (deleted values of plugins after a crash) and N10 (the end after a signal) are written. An independent review of N18 found two mistakes, both repaired. The checks on all three are running, then comes the PR.
 
 **What's left of phase 7:** I compared the "Done when" list in PLAN.md with what's there.
 
@@ -39,7 +39,7 @@ Before each area I read the same list at the top of `STATUS.md` and `STATUS-synt
 
 - **N20:** `red/plugin/package/{installed,update,records}.blood`, `red/plugin/metadata.blood`, `red/language/language.blood`, one line in `red/startup.blood`, `red/cli/plugins.blood`, `red/editor/package_actions/dispatch.blood`, `red/cli/recordings_tests.blood`, `red/fixtures/{plugins.json,next/plugins.json}`, `tools/check-editor`, `tools/recorder/{red_command.py,record-plugins,record-damaged-packages}`
 - **N18:** `red/onboarding/preferences/{store,files,storage}.blood`, `red/session/snapshot.blood`, `red/session_writer.blood`, `red/editor/plugins/session_data.blood`, a few lines in `red/editor/{run_loop,state/sessions,session/restore,session/revisions}.blood`, `tools/check-editor`
-- **N10, after that:** `red/program_signals.blood`, `ended_from_outside` in `tools/check-editor`
+- **N10:** `red/program_signals.blood`, `red/program.blood`, `attach` in `red/program_sessions.blood`, a line in `red/detach/attach.blood`, `red/editing/keyboard.blood`, new `pkg/tty/give_back.blood`, `tools/check-editor`, `tools/check-sessions`, a line in `tools/crash-red`
 
 The fourth session, `phase-10` in `/Users/fcoury/code/red-port.agents`, writes `red/agent` and `red/providers`. I read its list in `STATUS-agents.md` too. Agents' calls and events are its area.
 
@@ -101,7 +101,10 @@ On 2026-12-24 the user let me decide some things alone until morning. Each one i
 - **Two steps of the recording `a package from start to end` come from a newer Rust red now.** The pinned one stops with every command once a package is damaged (`BUGS.md`). 3e11bc81d (#588) repairs that. The last two commands moved from `red/fixtures/plugins.json` to `red/fixtures/next/plugins.json`, with all the steps before them. The newer red answers those like the pinned one, and nothing else in the old file changed.
 - **If an installation record is valid JSON with a value of the wrong type,** the port explains it in its own words. Cut-off and empty records and missing fields read as in Rust red.
 
-- **A snapshot also calls the values of plugins unsaved while they're still being saved.** Rust red saves them at once, so there it only means that saving had failed. In the port, a crash in that moment would lose the value otherwise. When red ends, it writes the last snapshot again if it had said so.
+- **A snapshot also calls the values of plugins unsaved while they're still being saved.** Rust red saves them at once, so there it only means that saving had failed. In the port, a crash in that moment would lose the value otherwise. So that this stays rare, a snapshot that's due waits up to a second for a running save. When red ends, it writes the last snapshot again if it had said so. **What's left:** if saving takes longer than a second, a value that a plugin deletes in the next five seconds can come back after a crash.
+- **A field that a package takes over from an old session leaves the session.** Before, the value came back at every `--resume`, even if the plugin had deleted it. Rust red drops all such fields with its first snapshot. The port keeps those that no package claims, so that a missing package loses nothing.
+- **A second hangup doesn't end red at once,** but a second `kill` or Ctrl-C does, as in the newer Rust red. When a window closes, the system and the shell both send a hangup. Rust red then loses what was typed last (`BUGS.md`).
+- **Ctrl-C from outside ends red at once while it's still reading its files,** as before. There's nothing to save at that point. If a script started red with Ctrl-C ignored, it stays ignored.
 
 **Known and left as it was before** (from Ada's review of the endings): if red gets a `kill` while it's still repeating the journal after `--resume` and hangs for five seconds, the next `--resume` shows the older snapshot and puts the journal aside in `failed-journals`. And a `kill` in the middle of writing a file that must be overwritten in place can leave it cut off, if the write takes longer than five seconds.
 

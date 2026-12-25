@@ -14,7 +14,15 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **What happens:** after `kill PID`, a closed session or Ctrl-C from outside, the shell stays in raw mode on the editor's screen. The same goes for `kill -TSTP` while red is paused. `reset` helps.
 - **What gets lost:** what you typed since the last snapshot, also when you close the terminal's window. Type a few words, wait two seconds, close the window: `red --resume` shows the text without them. A plugin's program that ignores its closed input goes on running after `kill`.
 - **Status:** confirmed by the session that audited the port, and the lost words by Port plugins with the installed red.
-- **The port** puts the terminal back, stops its programs and keeps every word. It has five seconds for that.
+- **Fixed in red** with 3e11bc81d (#588) and dcd769fe7 (#593), except for the next entry.
+- **The port** puts the terminal back, stops its programs and keeps every word. It has five seconds for that. After that it gives the terminal back without waiting for anything, as the newer red does.
+
+### red after 0.17.0 (9ca8e4c1d): closing the window can still lose the last words
+
+- **Where:** `watch` in `src/termination.rs`. It takes any second signal for "don't wait any longer". When a window closes, the system and the shell both send a hangup, right after each other. So red ends before it has written its snapshot.
+- **Test:** start red in a zsh, wait six seconds, type a few words and close the window half a second later. The words were in the snapshot in 7 of 15 runs. With the unchanged 0.17.0 it was 0 of 12, with the port 15 of 15. With bash it was 3 of 3 for both.
+- **Fix:** don't count a second hangup. A second `kill` or Ctrl-C can still end the wait.
+- **The port** does it that way. The case `hangups` of `ended_from_outside` in `tools/check-editor` checks it.
 
 ### red 0.17.0: Ctrl-O and Ctrl-I stop working after "Go to definition" without a language server
 

@@ -598,15 +598,19 @@ def deleted_values():
         window.type(crash_red.SENT["Escape"] + ":qa!\r")
         assert window.end(None) == 0, "doesn't quit"
 
-    window = start(str(file))
-    window.type(":Keep\r")
-    until(window, stored, "the value isn't saved")
-    window.type(f"ix{crash_red.SENT['Escape']}")  # The pinned red only writes a snapshot after a change in the text.
-    until(window, lambda: snapshot() == (True, False), "no snapshot has the saved value")
-    window.type(":Forget\r")
-    until(window, lambda: not stored(), "the value isn't deleted")
-    window.end()
-    assert snapshot()[0], "the snapshot is newer than the deletion, so this checked nothing"
+    for _ in range(5):
+        window = start(str(file))
+        window.type(":Keep\r")
+        until(window, stored, "the value isn't saved")
+        window.type(f"ix{crash_red.SENT['Escape']}")  # The pinned red only writes a snapshot after a change in the text.
+        until(window, lambda: snapshot() == (True, False), "no snapshot has the saved value")
+        window.type(":Forget\r")
+        until(window, lambda: not stored(), "the value isn't deleted")
+        window.end()
+        if snapshot()[0]:
+            break  # Otherwise the next snapshot was faster, and there's nothing to bring back.
+    else:
+        raise AssertionError("each snapshot was newer than the deletion, so this checked nothing")
     resume()
     assert not stored(), "the deleted value is back"
 
@@ -732,27 +736,59 @@ def few_file_handles():
 
 
 ENDINGS = [("term", signal.SIGTERM), ("hangup", signal.SIGHUP), ("window", signal.SIGHUP), ("macro", signal.SIGTERM),
-           ("unread", signal.SIGTERM)]
+           ("unread", signal.SIGTERM), ("unread twice", signal.SIGTERM), ("interrupt", signal.SIGINT), ("hangups", signal.SIGHUP)]
+
+
+# Starts red as a shell does, and notes how it ended and what it left of the terminal. Without it, red would be the first
+# process of the terminal, and macOS keeps such a process until somebody has read all it wrote.
+SHELL = """#!/usr/bin/env python3
+import json, os, signal, sys, termios
+signal.signal(signal.SIGHUP, signal.SIG_IGN)
+red = os.fork()
+if red == 0:
+    signal.signal(signal.SIGHUP, signal.SIG_DFL)
+    os.execv(RED, ["red", *sys.argv[1:]])
+signal.signal(signal.SIGHUP, lambda *_: os.kill(red, signal.SIGHUP))
+def note(name, value):
+    with open(NOTES + name + ".new", "w") as file:
+        json.dump(value, file)
+    os.rename(NOTES + name + ".new", NOTES + name)
+note("pid", red)
+_, status = os.waitpid(red, 0)
+try:
+    raw = not termios.tcgetattr(0)[3] & termios.ICANON
+except termios.error:
+    raw = None  # The window is closed.
+note("ended", [status, raw])
+"""
 
 
 def ended_from_outside():
     """A signal or a closed window ends red with its programs, also one that doesn't want to, and the text comes back."""
-    for name, sign in ENDINGS:
+    for name, sign in [each for each in ENDINGS if os.environ.get("ENDING", each[0]) == each[0]]:
         lines = "".join(f"{i} " + "x" * 120 + "\n" for i in range(2000))
-        editor = Editor(str(BINARY[0]), f"ended_{name}", text=lines, settings=PLUGINS)
+        folder = f"ended_{name.replace(' ', '_')}"
+        shell, notes = WORK / f"{folder}.shell", WORK / f"{folder}."
+        shell.parent.mkdir(parents=True, exist_ok=True)
+        for note in ("pid", "ended"):
+            Path(f"{notes}{note}").unlink(missing_ok=True)
+        shell.write_text(SHELL.replace("RED", repr(str(BINARY[0]))).replace("NOTES", repr(str(notes))))
+        shell.chmod(0o755)
+        editor = Editor(str(shell), folder, text=lines, settings=PLUGINS)
+        red, ended = json.loads(Path(f"{notes}pid").read_text()), Path(f"{notes}ended")
         started = editor.config.parent / "plugins/silent/started"
         editor.until(lambda: started.exists() and started.read_text(), "the program of a plugin starts")
         program = started.read_text().strip()
         # The signal comes while red is still in Insert mode.
         editor.type("iunsaved words ")
         editor.until(lambda: b"\x1b[2;22H\x1b[?25h" in editor.seen, "the cursor stands behind the words")
-        if name == "macro":
+        if name in ("macro", "hangups"):
             editor.type(crash_red.SENT["Escape"] + "qaVG~ggq1500@a")
             editor.read(0.5)
-            busy = processor_time(editor.pid)
+            busy = processor_time(red)
             editor.read(1)
-            assert processor_time(editor.pid) - busy > 0.2, "the macro isn't running"
-        if name == "unread":
+            assert processor_time(red) - busy > 0.2, "the macro isn't running"
+        if name.startswith("unread"):
             # Nobody reads the terminal, as after a lost connection, so red waits in the middle of a frame.
             os.write(editor.terminal, crash_red.SENT["Escape"].encode())
             for key in b"\x04\x06" * 30:
@@ -761,27 +797,40 @@ def ended_from_outside():
         before = time.time()
         if name == "window":
             os.close(editor.terminal)
-            status = None
-            while status is None:
-                assert time.time() - before < 8, "goes on without its window"
-                time.sleep(0.02)
-                pid, ended = os.waitpid(editor.pid, os.WNOHANG)
-                status = ended if pid else None
         else:
-            os.kill(editor.pid, sign)
-            if name == "unread":
-                time.sleep(6)
-            status = editor.end(None)
+            os.kill(red, sign)
+        if name == "hangups":  # The system and the shell both tell red that its window is gone.
+            for _ in range(3):
+                time.sleep(0.02)
+                with contextlib.suppress(ProcessLookupError):
+                    os.kill(red, sign)
+        if name == "unread twice":  # Somebody doesn't want to wait.
+            time.sleep(0.5)
+            os.kill(red, sign)
+        while not ended.exists():
+            if time.time() - before > 9:
+                os.kill(red, signal.SIGKILL)
+                raise AssertionError(f"{name}: goes on although it was asked to end")
+            if name == "window" or name.startswith("unread"):
+                time.sleep(0.02)
+            else:
+                editor.read(0.02)
         took = time.time() - before
-        assert status is not None and os.WIFSIGNALED(status) and os.WTERMSIG(status) == sign, f"{name}: ended with status {status}"
+        status, raw = json.loads(ended.read_text())
+        if name == "window":
+            os.waitpid(editor.pid, 0)
+        else:
+            editor.end(None)
+        assert os.WIFSIGNALED(status) and os.WTERMSIG(status) == sign, f"{name}: ended with status {status}"
         # Five seconds are the limit after which red ends without a goodbye.
-        assert took < (8 if name == "unread" else 4.5), f"{name}: took {took:.1f} seconds"
-        assert name in ("unread", "window") or left_screen(editor), f"{name}: the terminal stays as it was"
+        assert took < {"unread": 8, "unread twice": 3}.get(name, 4.5), f"{name}: took {took:.1f} seconds"
+        assert name in ("unread", "unread twice", "window") or left_screen(editor), f"{name}: the terminal stays as it was"
+        assert name == "window" or raw is False, f"{name}: the shell gets the terminal in raw mode"
         left = subprocess.run(["ps", "-p", program], capture_output=True).returncode == 0
         if left:
             os.kill(int(program), signal.SIGKILL)
         # Red had no chance to stop it if it was stuck itself.
-        assert name == "unread" or not left, f"{name}: the program of a plugin goes on"
+        assert name.startswith("unread") or not left, f"{name}: the program of a plugin goes on"
         back = crash_red.Window(str(BINARY[0]), editor.home, "--resume")
         assert back.wait_for(rb"NORMAL"), f"{name}: red --resume doesn't start"
         back.read(0.2)
