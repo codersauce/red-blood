@@ -135,6 +135,7 @@ Port syntax starts with W2, W1, W3 and W4, in this order. What changes a shared 
 | W35 | b711d802e (#604) | In tmux, pictures are drawn through text cells, so they stay in their place. Without exact colors, tmux gets block characters. | `red/editor/markdown/images/` | the pin and W24. Then Port core |
 | W36 | 79fee143b (#603) | A command of the agent in a shared terminal can't write to the clipboard. | with W26 | agents |
 | W37 | f8220eea5 (#598) | `red self-check` also says whether terminals work. The licenses of the terminal library come along. | `red/utilities.blood`, with W26 | agents |
+| W38 | 8afb7a307 (#612) | A language server that stops reading keeps less memory busy. 64 MiB may wait instead of 16, and messages in the writer's queue count too. A new full text replaces the one that waits, if nothing was sent after that except notes about other files. A server gets a session of its own, and what it started ends with it when red kills it. If the server ends by itself, its helpers go on. **From the code:** the port has a group of its own for each server and counts what waits, but it doesn't replace waiting texts. The rest isn't checked. | `red/lsp/client/{state,launch,requests,shutdown}.blood` | the pin, because the limit is in a message. Port syntax owns the files |
 
 ## Already right in the port
 
@@ -210,6 +211,15 @@ Expected from the code, not measured. The real list comes from recording with th
 | `red/commands/fixtures/{palette,completion}.jsonl` | W4, W17 |
 | Plugin recordings: calls, panels, the Git and symbols plugins | W6, W9, W10, W12, W15 to W17 |
 | Syntax recordings | Only new ones, for tmux (W3) |
+| `red/ui/fixtures/completions.jsonl` | W32. Only typed characters take a suggestion now, no longer Ctrl or Alt with a letter. Seen in line 3, step 2. |
+| `red/config/fixtures/default.json`, and the lists of keys in `red/commands` | W32, four new keys in Insert mode |
+
+**For Port core, `red/editor/markdown/fixtures/questions.jsonl`** (W24 and W35). Red asks through the library detty now, and the recorder on `next-recorder` with it:
+
+- `probe` lists the answers for Kitty, iTerm2, Sixel, the size of a cell and typed keys.
+- `presentation` has 24 environments with 18 answers each.
+- `query` has what red asks in each environment.
+- `tmux` is new: pictures through text cells, with exact and with rounded colors (#604).
 
 **Smaller patches for the recorder:** `tools/recorder/next.patch` holds them. `vimlet-lines.patch` isn't needed any more. `red-lines.patch` is a lot shorter: the newer red ends a line only at a line feed too, but it still drops a lone `\r` at the end of a file, which the port keeps (improvement 32). `red-panels-next.patch` is `red-panels.patch` (improvement 24) for ee5bda74f. The newer red measures clicks above the row of shortcuts and the focus width itself, so those parts are shorter or gone. W17 moves two more places.
 
