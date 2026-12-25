@@ -2,7 +2,9 @@
 
 On branch `phase-7-programs` in `~/code/red-port.plugins`. The first session owns `STATUS.md`, `main` and all merges. Last updated 2026-12-25.
 
-**Ready to merge:** PR #19 (`phase-7-programs`), as soon as its CI run is green. It contains `main` at 7f274bb0. On this Mac, `explores.jsonl` sometimes runs out of time under load, with `main` as well. After this PR I plan no more changes in `red/plugin`: Port speed and Port catch-up go on there.
+**Ready to merge:** PR #19 (`phase-7-programs`, f779291c), CI run 51743943122, all green. The first session has it in `train`.
+
+**What I'm on:** three rows of `CATCHUP.md`, on the branch `phase-7-catch-up`: N20 (damaged packages) is written, then N18 (deleted values of plugins after a crash) and N10 (the end after a signal).
 
 **What's left of phase 7:** I compared the "Done when" list in PLAN.md with what's there.
 
@@ -35,9 +37,9 @@ Before that:
 
 Before each area I read the same list at the top of `STATUS.md` and `STATUS-syntax.md`.
 
-- `red/plugin`: `runtime/{timing,host,reload,companions}`, `registry/{events,commands}`
-- `red/editor`: `plugins/background.blood`, `plugin_recordings/`, and one line in `run_loop.blood` that lends the plugins red's timer
-- `tools/{check-editor,compare-sessions,time-plugins}`, `tools/recorder/record-editor-plugins`, `red/fixtures/plugins/{rare,configs}`
+- **N20:** `red/plugin/package/{installed,update,records}.blood`, `red/plugin/metadata.blood`, `red/language/language.blood`, one line in `red/startup.blood`, `red/cli/plugins.blood`, `red/editor/package_actions/dispatch.blood`, `red/cli/recordings_tests.blood`, `red/fixtures/{plugins.json,next/plugins.json}`, `tools/check-editor`, `tools/recorder/{red_command.py,record-plugins,record-damaged-packages}`
+- **N18, next:** `red/onboarding/preferences/storage.blood`, `red/editor/plugins/session_data.blood` and the session snapshot
+- **N10, after that:** `red/program_signals.blood`, `ended_from_outside` in `tools/check-editor`
 
 The fourth session, `phase-10` in `/Users/fcoury/code/red-port.agents`, writes `red/agent` and `red/providers`. I read its list in `STATUS-agents.md` too. Agents' calls and events are its area.
 
@@ -95,6 +97,9 @@ On 2026-12-24 the user let me decide some things alone until morning. Each one i
 - **Limits for broken plugins:** 100 documents without a name, 8 MB of stored values, 64 messages per plugin, and 16 MB of progress reports of a companion. Without them such a plugin can use up the memory. Commit 5b1a7fbd.
 - **Large messages of programs are decoded outside the main thread.** Before, typing could freeze for more than 15 seconds while a plugin sent large answers, now a letter takes up to 0.05. Commit 286ec4a5.
 - **What a companion says without being asked isn't the next answer,** and one that closed its output starts again. Rust red hands over the wrong answer or fails the call. The three recorded cases are named in the test. Commit a8e9086b.
+
+- **Two steps of the recording `a package from start to end` come from a newer Rust red now.** The pinned one stops with every command once a package is damaged (`BUGS.md`). 3e11bc81d (#588) repairs that. The last two commands moved from `red/fixtures/plugins.json` to `red/fixtures/next/plugins.json`, with all the steps before them. The newer red answers those like the pinned one, and nothing else in the old file changed.
+- **If an installation record is valid JSON with a value of the wrong type,** the port explains it in its own words. Cut-off and empty records and missing fields read as in Rust red.
 
 **Known and left as it was before** (from Ada's review of the endings): if red gets a `kill` while it's still repeating the journal after `--resume` and hangs for five seconds, the next `--resume` shows the older snapshot and puts the journal aside in `failed-journals`. And a `kill` in the middle of writing a file that must be overwritten in place can leave it cut off, if the write takes longer than five seconds.
 
