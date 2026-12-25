@@ -85,7 +85,7 @@ How fast the Blood port is next to Rust red, step by step. **The goal is twice a
 
 - **Starting.** macOS alone takes 42 million instructions before the port does anything, and 59 for Rust red (measured with `--version`). An empty start takes 278 against 331 in all. For 2x, everything else would have to take half as long as now. The biggest parts are loading the plugins (18%), compiling the color queries (13%) and reading the settings (9%).
 - **Starting with 60 MB of text.** The port writes its first snapshot right away, because the crash journal builds on it, and Rust red writes its first one about five seconds later. So this scenario measures the port's snapshot against nothing. It happens in the background: nobody waits for it.
-- **Quitting.** Most of the time is waiting for the disk. With a 1.4 MB file, the port asks it 8 times to write everything down, Rust red twice. After that, up to 18 ms go into freeing memory that macOS would take back anyway: the index of `:explore` and the syntax trees. Blood has no way to skip that. That's what crash safety costs, and it stays.
+- **Quitting.** The terminal is free again after about 0.5 ms, but the shell's prompt only comes once red has ended. That takes about 50 ms, in Rust red 21 to 25. Most of the time is waiting for the disk: with a 100 KB file, the port asks it 10 times to write everything down, which takes 39 to 46 ms, and Rust red twice, for 13 to 16 ms (M5 Max, 2026-12-25). Four of the ten are for the preferences, which the port saves before the plugins' last word and again after it, and Rust red doesn't sync them at all. The others are for the snapshot, the one before it, and the journal. With a 1.4 MB file it was 8 in an earlier version. After that, up to 18 ms go into freeing memory that macOS would take back anyway: the index of `:explore` and the syntax trees. Blood has no way to skip that. That's what crash safety costs, and it stays.
 
 ## Where the memory goes
 
@@ -109,12 +109,14 @@ The highest amount in each scenario, in MB, medians of three runs each on 2026-1
 
 ## Not tried yet
 
+- **Quitting: save the preferences and the last snapshot at the same time.** They're different files, so no sync would be lost, and up to 10 of the 50 ms could go. But the order is there on purpose, because a slow disk could hold up one of them. That needs Ada's review and Port core's reading first.
 - **No SHA-256 for snapshots that the writer still has.** It could compare the file with the bytes it holds. A quarter of the time of a start with 60 MB is hashing, all of it in the background.
 
 ## Ideas that would also help Rust red
 
 From profiles of Rust red at the pin. None of them has been tried there.
 
+- **Starting: the answers of the terminal.** At the pin, Rust red always waits 60 ms for them, also when all of them are in. The port asks `ESC[c` once more at the end, and goes on as soon as that is answered. That's most of the time by which its first picture comes sooner. red's `main` leaves this to the library `detty` now, where I haven't looked.
 - **Typing: the state for plugins** is put together again after each key, for 15% of the time, also if no plugin asks for it.
 - **Typing: the current folder** is asked from macOS on every key (`getcwd`, 6%), and the project folder is looked at for Git's branch. Both could be remembered for a moment.
 - **Typing: splitting lines into characters as people see them** takes 11%. Lines that are plain ASCII don't need it.
