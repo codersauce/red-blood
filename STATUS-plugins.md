@@ -1,8 +1,15 @@
 # The third port session: phase 7, "Plugins"
 
-On branch `worker-ends` in `~/code/red-port.plugins`, on top of `main` d5decc15. The first session owns `STATUS.md`, `main` and all merges. Last updated 2026-12-25.
+On branch `plugin-purge` in `~/code/red-port.plugins`, on top of `worker-ends` and `main` d5decc15. The first session owns `STATUS.md`, `main` and all merges. Last updated 2026-12-25.
 
-**Ready to merge: `worker-ends`, for PR 30.** Port core has read it.
+**Not ready yet: `plugin-purge`** (14ab44d8), the two changes of the newest red that concern plugins:
+
+- **#574:** `red plugin remove NAME --purge` also removes the plugin's values from `preferences.json`. If that file is damaged or a link, the command fails and the package stays.
+- **#614:** the port already had the limit of 20 seconds for a worker. New: if the worker ends itself first, the message is the one about the 15 seconds.
+- **Checked:** `blood check`, lint, and four new tests with `--dev`.
+- **To continue,** when Port catch-up's big runs are done (the user's order: Port core, Port speed, Port syntax, Port catch-up, Port plugins): build the port, compare 14 kinds of `preferences.json` with Port catch-up's build of 4c391cf55 or later, and play the recordings of `red/cli` again.
+
+**In PR 30: `worker-ends`** (7b23a222). Port core has read it.
 
 - **The worker of `red plugin check`, `test` and `try` ends by itself** when its red was killed, after 20 seconds at the latest. Rust red leaves it running (`BUGS.md`). A companion already ended with its input. The new check `killed_red` in `tools/check-editor` kills both parents with SIGKILL. It fails with the port before this and with Rust red.
 - **Nothing stays after a stopped run:** `tools/check-editor`, `record-author`, `red_command.py` (three recorders) and `compare-packs` run red under `tools/limited`, which ends everything that red started. A `timeout` of Python only ended the first process. `tools/crash-red` could wait forever for a killed editor whose output nobody read.
@@ -50,7 +57,7 @@ Before that:
 
 Before each area I read the same list at the top of `STATUS.md` and `STATUS-syntax.md`.
 
-- **`worker-ends`:** `red/plugin/author/worker.blood` and its tests, `red/plugin/package.blood`, one line each in `red/cli/plugins.blood` and `red/editor/agent/plugin_tool_work.blood`, `tools/{check-editor,crash-red,compare-packs}`, `tools/recorder/{record-author,red_command.py}`
+- **`plugin-purge`:** `red/plugin/author/worker.blood`, `red/plugin/package/update.blood`, `red/onboarding/preferences/{files,purge}.blood`, `red/system/save/saver.blood` (`Job.run`), and tests
 
 The fourth session, `phase-10` in `/Users/fcoury/code/red-port.agents`, writes `red/agent` and `red/providers`. I read its list in `STATUS-agents.md` too. Agents' calls and events are its area.
 
