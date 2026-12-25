@@ -23,6 +23,10 @@ The user decided on 2026-12-25 how the port gets finished: first a beta without 
 - **Terminals use `libghostty-vt` 1.0.1,** Ghostty's own C library. The user's conditions are in `QUESTIONS.md` under "Decided". No code before the pin and PR 31.
   - **What to pin:** the values are in `GHOSTTY.lock` of the crate `ghostty-vt-sys` 0.9.0 (`~/.cargo/registry/src/…/ghostty-vt-sys-0.9.0+ghostty-vt.1.0.1`). That's the xcframework for macOS, and for Linux the source archive and the one with its dependencies. The licence is `LICENSE-GHOSTTY` there.
   - **First task of the new Port syntax conversation:** list which of the library's C functions red's terminal code uses, and how `blood` would call them. That needs no library yet.
+- **For the beta's release: which Linux systems can run the port?** Red's releases need glibc 2.34. The port's own C code calls none of the functions that made red need more, but nobody has measured a finished Linux program yet.
+  - **The CI says it from now on:** `tools/linux/check` makes a release build, and `tools/linux/needed-glibc` prints the version and each function that needs more than 2.34. It fails nothing yet.
+  - **A build on the CI's Ubuntu 24.04 may well need more,** because its headers send some old functions, such as `strtol`, to variants from glibc 2.38. If so, the release gets built on an older system, or with a workaround like red's `src/glibc.rs`.
+  - **Also to check then:** Blood asks for a processor with AVX2 on Linux (`RESEARCH.md`), and red's releases don't.
 - **The CI's test of the editor** runs on two machines, with small parts bundled (PR 31). It takes 8 minutes instead of 28.
 
 **Ready for the pin:** the branch `next-pin`. It has `catch-up`, `syntax-after-pin`, `pin-config`, `symbols-after-pin` and `main`, and also the names of all new actions and the `[terminal]` section, as of red 4c391cf55. So the wire numbers change only once. What isn't ported yet says so when it's used.
