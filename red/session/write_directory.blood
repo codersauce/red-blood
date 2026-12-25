@@ -131,11 +131,25 @@ priv fn sync_directory(directory: SnapshotWriteDirectory) needs { std.sys.Fs } f
 
 /// Refuse a missing, moved or replaced lock or directory before starting
 /// another operation. Never redirect an operation already pinned to new paths.
+/// Only the pinned directory itself will do, so its path needn't be walked. But the next start has to accept both
+/// folders too, or red would go on writing where `--resume` refuses to look.
 priv fn verify_claim(claim: EditorClaim) needs { std.sys.Fs, std.os.Libc } fails { Error } {
-    let current = open_read_directory(claim.store)?
-    defer close_directory(move current)
-    require_same_file(current.directory, claim.directory.directory, "session directory")?
-    verify_lock(current, EDITOR_LOCK, claim.lock)?
+    if claim.store.namespace_root is .Some(root) { let _ = own_folder(root)? }
+    let place = own_folder(claim.store.directory)?
+    let held = session_metadata(claim.directory.directory)?.file_id()
+    if held.is_none() || place.file_id() != held { fail .Invalid("session directory was replaced") }
+    verify_lock(claim.directory, EDITOR_LOCK, claim.lock)?
+}
+
+/// The entry itself has to be a folder of this user, and no link to one.
+priv fn own_folder(path: std.path.OsPath) -> std.sys.Stat needs { std.os.Libc } fails { Error } {
+    let entry = std.os.lstat_bytes(path.view_of()) catch {
+        std.os.Errno { code } => fail .Io(std.sys.io_of(code, path.to_str_lossy()))
+    }
+    let found = std.sys.stat_meta(entry)
+    if found.kind != .Dir { fail .Invalid("session directory must be a folder and cannot be a symlink") }
+    if std.os.current_euid() != .Some(std.sys.stat_uid(entry)) { fail .Io(std.sys.io(.Denied, path.to_str_lossy())) }
+    move found
 }
 
 /// Refuse foreign private files and directories before chmod or mutation.
@@ -163,8 +177,12 @@ priv fn publish_snapshot(
     fault: SnapshotFault,
     observe: Step -> ()
 ) needs { std.sys.Fs, std.os.Libc, red.system.file_io.RenameSys } fails { Error } {
-    publish_with_decoder(directory, mut snapshot, encode, { file => try decode(file, .Rotate) },
-        fault, observe)?
+    let known: Vec<CheckedGeneration> = []
+    let json = whole_snapshot([])
+    let published: Option<u64> = .None
+    publish_with_decoder(directory, mut snapshot, mut json, mut published,
+        { frozen, out => try use_whole(mut out, encode(frozen)) },
+        { file, proof => try check_generation(file, mut known, proof) }, fault, observe)?
 }
 
 priv fn require_same_file(
@@ -176,14 +194,20 @@ priv fn require_same_file(
     if session_metadata(current)?.file_id() != .Some(id) { fail .Invalid("$name was replaced") }
 }
 
+/// The name has to lead to the locked file itself, without a link and without an alias.
+/// Every action in the journal asks this twice, so it looks at the entry instead of opening it.
 priv fn verify_lock(
     directory: SnapshotWriteDirectory,
     name: str,
     lock: red.system.private_storage.WorkspaceLock
 ) needs { std.sys.Fs, std.os.Libc } fails { Error } {
-    let current = create(directory, name, .ExistingLock)?
-    defer std.sys.Fs.close_quiet(move current)
-    require_same_file(current, lock.file(), name)?
+    let .Some(entry) = entry_stat(directory, name)? else { fail .Io(std.sys.io(.NotFound, name)) }
+    let metadata = std.sys.stat_meta(entry)
+    if metadata.kind != .File || std.sys.stat_nlink(entry) != 1 {
+        fail .Invalid("$name must be an unaliased regular file")
+    }
+    let .Some(id) = session_metadata(lock.file())?.file_id() else { fail .Unsupported("unknown $name identity") }
+    if metadata.file_id() != .Some(id) { fail .Invalid("$name was replaced") }
 }
 
 // Check the entry itself, even if an invalid generation is a dangling link.
@@ -191,6 +215,14 @@ priv fn entry_metadata(
     directory: SnapshotWriteDirectory,
     name: str
 ) -> Option<std.sys.Stat> needs { std.os.Libc } fails { Error } {
+    let .Some(entry) = entry_stat(directory, name)? else { return .None }
+    .Some(std.sys.stat_meta(entry))
+}
+
+priv fn entry_stat(
+    directory: SnapshotWriteDirectory,
+    name: str
+) -> Option<std.sys.CStat> needs { std.os.Libc } fails { Error } {
     std.os.validate_single_leaf_bytes_in(false, name) catch {
         std.os.Errno { code } => fail .Io(std.sys.io_of(code, name))
     }
@@ -201,29 +233,40 @@ priv fn entry_metadata(
         std.os.Errno { code } => fail .Io(std.sys.io_of(code, name)),
     }
     if std.os.current_euid() != .Some(std.sys.stat_uid(st)) { fail .Io(std.sys.io(.Denied, name)) }
-    .Some(std.sys.stat_meta(st))
+    .Some(st)
 }
 
-priv fn publish_with_decoder(
-    directory: SnapshotWriteDirectory,
-    mut snapshot: SessionSnapshot,
-    encode: SessionSnapshot -> Result<Vec<u8>, Error>,
-    read: std.os.Fd -> Result<SessionSnapshot, Error>,
-    fault: SnapshotFault,
-    observe: Step -> ()
-) needs { std.sys.Fs, std.os.Libc, red.system.file_io.RenameSys } fails { Error } {
+priv fn lock_snapshots(
+    directory: SnapshotWriteDirectory
+) -> red.system.private_storage.WorkspaceLock needs { std.sys.Fs, std.os.Libc } fails { Error } {
     let file = create(directory, SNAPSHOT_LOCK, .Lock)?
     let claimed = red.system.private_storage.WorkspaceLock.try_claim(move file) catch {
         error => fail .Io(error)
     }
     let .Some(lock) = claimed else { fail .Busy("session snapshot is being updated, try again") }
+    move lock
+}
+
+/// `last` is the last generation that this writer has put in place. From then on it knows what has to be on disk, and
+/// writes even if neither file is usable any more.
+priv fn publish_with_decoder(
+    directory: SnapshotWriteDirectory,
+    mut snapshot: SessionSnapshot,
+    mut json: SnapshotJson,
+    mut last: Option<u64>,
+    encode: (SessionSnapshot, mut SnapshotJson) -> Result<(), Error>,
+    read: (std.os.Fd, Proof) -> Result<CheckedGeneration, Error>,
+    fault: SnapshotFault,
+    observe: Step -> ()
+) needs { std.sys.Fs, std.os.Libc, red.system.file_io.RenameSys } fails { Error } {
+    let lock = lock_snapshots(directory)?
     defer {
         red.system.private_storage.WorkspaceLock.release(move lock) catch { error => fail .Io(error) }
     }
     observe(.Claimed)
     verify_lock(directory, SNAPSHOT_LOCK, lock)?
 
-    let rotation = prepare_rotation(directory, snapshot, read)?
+    let rotation = prepare_rotation(directory, snapshot, last, read)?
     let original = snapshot_header(snapshot)
     let published = false
     defer { if !published { set_snapshot_header(mut snapshot, original) } }
@@ -234,40 +277,60 @@ priv fn publish_with_decoder(
     })
     check_rotation_binding(snapshot)?
 
-    match encode(snapshot) {
-        .Err(error) => fail error.clone(),
-        .Ok(bytes) => {
-            let result = try publish_latest(directory, lock, rotation, bytes, fault, observe)
-            if result is .Err(error) {
-                if !error.published() { fail .Write(error.clone()) }
-            }
-            published = true
-            if result.is_err() { verify_published_snapshot(directory, bytes)? }
-        },
+    encode(snapshot, mut json)?
+    let result = try publish_latest(directory, lock, rotation, json, fault, observe)
+    if result is .Err(error) {
+        if !error.published() { fail .Write(error.clone()) }
     }
+    published = true
+    last = .Some(rotation.generation)
+    if result.is_err() { verify_published_snapshot(directory, json)? }
     verify_lock(directory, SNAPSHOT_LOCK, lock)?
 }
 
 priv fn prepare_rotation(
     directory: SnapshotWriteDirectory,
     incoming: SessionSnapshot,
-    read: std.os.Fd -> Result<SessionSnapshot, Error>
+    last: Option<u64>,
+    read: (std.os.Fd, Proof) -> Result<CheckedGeneration, Error>
 ) -> Rotation needs { std.sys.Fs, std.os.Libc } fails { Error } {
     let latest = entry_stamp(directory, LATEST)?
     let previous = entry_stamp(directory, PREVIOUS)?
     let marker = entry_stamp(directory, REPLAY_MARKER)?
-    let current = rotation_slot(directory, LATEST, latest, read)?
-    let prior = rotation_slot(directory, PREVIOUS, previous, read)?
-    let rotate = current.is_some()
-    let selected = if rotate { move current } else { move prior }
-    if selected.is_none() && (latest.is_some() || previous.is_some()) {
-        fail .Invalid("cannot replace the latest session snapshot: last known-good snapshot is unavailable")
-    }
-    let generation = if selected is .Some(base) { base.generation } else { 0u64 }
-    if generation == std.u64.MAX { fail .Invalid("session generation overflow") }
-    let backup: Option<Vec<u8>> = if rotate {
+    let current = rotation_slot(directory, LATEST, latest, read, .Stamp)?
+    let prior = rotation_slot(directory, PREVIOUS, previous, read, .Stamp)?
+    let backup: Option<Vec<u8>> = if current.is_some() {
         .Some(stamped_snapshot_bytes(directory, LATEST, latest)?)
     } else { .None }
+    // These bytes are about to replace the previous generation, so the stamp alone isn't enough.
+    let is_known = backup is .Some(bytes) && describes(current, bytes)
+    if backup.is_some() && !is_known {
+        current = rotation_slot(directory, LATEST, latest, read, .Bytes)?
+        let is_valid = backup is .Some(bytes) && describes(current, bytes)
+        if current.is_some() && !is_valid { fail .Invalid("$LATEST changed while reading") }
+        if !is_valid { backup = .None }
+    }
+    let rotate = current.is_some()
+    // Then the previous one is all that's left.
+    if !rotate { prior = rotation_slot(directory, PREVIOUS, previous, read, .Bytes)? }
+    let selected = if rotate { move current } else { move prior }
+    if selected.is_none() && last.is_some() && latest.is_some() {
+        // After an error behind the rename, latest.json can be good although nobody has confirmed it. It's all that's left.
+        selected = rotation_slot(directory, LATEST, latest, read, .Valid) catch {
+            Error.Unsupported(_) => .None,
+            Error.Journal(_) => .None,
+            _ => ?
+        }
+        if selected.is_some() {
+            backup = .Some(stamped_snapshot_bytes(directory, LATEST, latest)?)
+            if !(backup is .Some(bytes) && describes(selected, bytes)) { fail .Invalid("$LATEST changed while reading") }
+        }
+    }
+    if selected.is_none() && last.is_none() && (latest.is_some() || previous.is_some()) {
+        fail .Invalid("cannot replace the latest session snapshot: last known-good snapshot is unavailable")
+    }
+    let generation = if selected is .Some(base) { base.generation } else { last ?? 0 }
+    if generation == std.u64.MAX { fail .Invalid("session generation overflow") }
     let journal: Option<red.system.file_io.FileFingerprint> = .None
     if marker.is_some() {
         journal = entry_stamp(directory, JOURNAL_NAME)?
@@ -277,12 +340,16 @@ priv fn prepare_rotation(
     Rotation { latest, previous, marker, journal, generation: generation + 1, backup: move backup }
 }
 
+priv fn describes(checked: Option<CheckedGeneration>, bytes: [u8]) -> bool {
+    checked is .Some(generation) && generation.digest == std.crypto.sha256(bytes)
+}
+
 // A second rotation after replay could overwrite the only exact marked base.
 // Only an archived fallback may start a new stream while the guard is present.
 priv fn check_marked_rotation(
     directory: SnapshotWriteDirectory,
     marker: ReplayMarker,
-    selected: Option<SessionSnapshot>,
+    selected: Option<CheckedGeneration>,
     incoming: SessionSnapshot,
     backup: Option<Vec<u8>>,
     previous: Option<red.system.file_io.FileFingerprint>
@@ -346,7 +413,7 @@ priv fn publish_latest(
     directory: SnapshotWriteDirectory,
     lock: red.system.private_storage.WorkspaceLock,
     rotation: Rotation,
-    bytes: [u8],
+    json: SnapshotJson,
     fault: SnapshotFault,
     observe: Step -> ()
 ) needs { std.sys.Fs, std.os.Libc, red.system.file_io.RenameSys } fails { red.system.save.Error } {
@@ -355,8 +422,8 @@ priv fn publish_latest(
     // then allow the rename only when that operation succeeded.
     let ready = std.cell.Cell.new(false)
     let backup_error: Option<red.system.save.Error> = .None
-    let result = try red.system.save.write_observed(.Some(directory.directory), std.path.OsPath.from_str(LATEST),
-        bytes, snapshot_options(rotation.latest.is_some()), { _ =>
+    let result = try red.system.save.write_pieces(.Some(directory.directory), std.path.OsPath.from_str(LATEST),
+        json, snapshot_options(rotation.latest.is_some()), { _ =>
             if ready.get() { .Ok(()) } else { .Err(rejected_rotation("backup was not synced")) }
         }, { step =>
             observe(.Snapshot(step))
@@ -420,14 +487,34 @@ priv fn rejected_rotation(reason: str) -> red.system.save.Error {
     }
 }
 
+/// Put the same snapshot in place once more, because the file isn't what was written. The previous one stays.
+priv fn write_again(
+    directory: SnapshotWriteDirectory,
+    json: SnapshotJson,
+    observe: Step -> ()
+) needs { std.sys.Fs, std.os.Libc, red.system.file_io.RenameSys } fails { Error } {
+    let lock = lock_snapshots(directory)?
+    defer {
+        red.system.private_storage.WorkspaceLock.release(move lock) catch { error => fail .Io(error) }
+    }
+    let rotation = Rotation {
+        latest: entry_stamp(directory, LATEST)?, previous: entry_stamp(directory, PREVIOUS)?,
+        marker: entry_stamp(directory, REPLAY_MARKER)?, journal: entry_stamp(directory, JOURNAL_NAME)?,
+        generation: 0, backup: .None
+    }
+    red.system.save.write_pieces(.Some(directory.directory), std.path.OsPath.from_str(LATEST), json,
+        snapshot_options(rotation.latest.is_some()), { _ => try check_rotation(directory, lock, rotation, true) },
+        { step => observe(.Snapshot(step)) }) catch { error => fail .Write(error) }
+}
+
 // Rename already happened. Retry durability only for the exact bytes we wrote.
 priv fn verify_published_snapshot(
     directory: SnapshotWriteDirectory,
-    expected: [u8]
+    expected: SnapshotJson
 ) needs { std.sys.Fs, std.os.Libc } fails { Error } {
     let stamp = entry_stamp(directory, LATEST)?
     let installed = stamped_snapshot_bytes(directory, LATEST, stamp)?
-    if !installed.view_of().eq(expected) { fail .Invalid("published session snapshot changed") }
+    if !red.system.save.same_bytes(installed, expected) { fail .Invalid("published session snapshot changed") }
     sync_directory(directory)?
     check_entry_stamp(directory, LATEST, stamp)?
 }

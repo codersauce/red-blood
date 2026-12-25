@@ -121,7 +121,18 @@ pub struct SnapshotWriter {
     priv directory_id: std.sys.FileId
     priv lock_id: std.sys.FileId
     priv saved: Option<Revisions>
-    priv encoded: std.BTreeMap<SnapshotPart, Vec<u8>>
+    /// What's in the last snapshot that was written, or nothing.
+    priv last: SnapshotJson
+    /// Buffers whose texts are only in `last` now.
+    priv emptied: Set<u64>
+    /// Buffers that came without their saved text, because it's the same as the current one.
+    priv saved_as_contents: Set<u64>
+    /// The good generations: the ones that were found, and then what this writer has written and read back.
+    priv known: Vec<CheckedGeneration>
+    /// The last generation that this writer has put in place. From then on, only `known` says what's good.
+    priv published: Option<u64>
+    /// The last snapshot is in `known`. While quitting, nobody reads it back at once.
+    priv read_back: bool
 }
 
 /// Creates a store rooted directly at directory.
@@ -152,12 +163,16 @@ pub fn SessionStore.for_editor(
     move claim
 }
 
-/// Claim and reload the preferred snapshot under lock. If it is busy, only
+// How long --resume waits for a session that somebody still holds.
+priv const RESUME_TRIES: u64 = 10
+priv const RESUME_PAUSE_MS: i64 = 10
+
+/// Claim and reload the preferred snapshot under lock. If it stays busy, only
 /// offer other unsaved work. Recheck the ranking and directory identity after
 /// claiming. Never recreate a directory that disappeared during selection.
 pub fn SessionStore.resume_for_editor(
     directory: std.path.OsPath
-) -> (EditorClaim, SessionSnapshot) needs { std.sys.Fs, std.os.Libc } fails { Error } {
+) -> (EditorClaim, SessionSnapshot) needs { std.sys.Fs, std.os.Libc, std.sys.Clock } fails { Error } {
     let excluded: Vec<std.path.OsPath> = []
     loop {
         let preferred = preferred_session(directory, excluded) catch {
@@ -167,7 +182,7 @@ pub fn SessionStore.resume_for_editor(
             }
         }
         if !excluded.is_empty() && !preferred.rank.unsaved { fail already_open() }
-        let .Some(claim) = claim_for_editor(preferred.store, .Resume)? else {
+        let .Some(claim) = claim_when_free(preferred.store)? else {
             excluded.push(move preferred.store.directory)
             continue
         }
@@ -181,6 +196,19 @@ pub fn SessionStore.resume_for_editor(
         EditorClaim.release(move claim)?
         continue
     }
+}
+
+/// If red ends while it's starting a program, macOS keeps its lock until that program really runs, a few milliseconds
+/// later. So a held lock gets another chance, and only that. Only its owner can free it, so this never takes a session
+/// from a red that's still running.
+priv fn claim_when_free(
+    store: SessionStore
+) -> Option<EditorClaim> needs { std.sys.Fs, std.os.Libc, std.sys.Clock } fails { Error } {
+    for _ in 0..RESUME_TRIES {
+        if claim_for_editor(store, .Resume)? is .Some(claim) { return .Some(move claim) }
+        std.sys.Clock.sleep(std.time.millis(RESUME_PAUSE_MS))
+    }
+    claim_for_editor(store, .Resume)?
 }
 
 /// Fail as --resume would if there is nothing to resume.
@@ -262,7 +290,9 @@ pub fn EditorClaim.writer(
         directory_id: open_file_identity(claim.directory.directory)?,
         lock_id: open_file_identity(claim.lock.file())?,
         saved: .None,
-        encoded: std.BTreeMap.new()
+        last: whole_snapshot([]),
+        emptied: [], saved_as_contents: [],
+        known: [], published: .None, read_back: false
     }
 }
 
@@ -328,23 +358,49 @@ priv fn publish_capture(
     verify_writer(writer, directory)?
     check_capture(directory, snapshot, reason, observe)?
 
-    let next = std.BTreeMap.new<SnapshotPart, Vec<u8>>()
+    let json = whole_snapshot([])
     let reused: Vec<SnapshotPart> = []
-    errdefer restore_cache(mut writer, mut next, reused)
-    publish_with_decoder(directory, mut snapshot, { frozen =>
+    errdefer restore_cache(mut writer, mut json.parts, reused)
+    let known = std.mem.take(mut writer.known)
+    defer writer.known = move known
+    if writer.saved.is_some() && !writer.read_back { let _ = confirm_latest(mut writer, directory, mut known)? }
+    let published = writer.published
+    defer writer.published = published
+    let has_published = published.is_some()
+    publish_with_decoder(directory, mut snapshot, mut json, mut published, { frozen, out =>
         try {
             verify_writer(writer, directory)?
-            encode_changed(mut writer, frozen, revisions, mut next, mut reused)?
+            encode_changed(mut writer, frozen, revisions, mut out.parts, mut reused)?
+            out.arrangement = assemble_snapshot(frozen, out.parts)?
         }
-    }, { file => try read_for_rotation(file) }, .None, observe)?
+    }, { file, proof => try read_slot(file, mut known, proof, has_published) }, .None, observe)?
     writer.saved = .Some(revisions.clone())
-    writer.encoded = move next
+    writer.last = move json
+    writer.read_back = false
+    // A file that was damaged later had this generation before.
+    known.retain { seen => seen.generation < snapshot.generation }
+}
+
+/// Free the texts of a published snapshot, which can take 100 MB. What's encoded has them too, and serves the next
+/// snapshots until a buffer changes. Then `got_texts` has to announce the new ones.
+pub fn SnapshotWriter.drop_texts(mut writer: SnapshotWriter, mut snapshot: SessionSnapshot) {
+    for i in 0..snapshot.buffers.len() {
+        writer.emptied.insert(buffer_identity(snapshot, snapshot.buffers[i].index))
+        snapshot.buffers[i].contents = ""
+        snapshot.buffers[i].saved_contents = .None
+        snapshot.buffers[i].disk_contents = .None
+    }
+}
+
+/// The next snapshot has this buffer's texts again. With `saved_is_contents`, it leaves out the saved one.
+pub fn SnapshotWriter.got_texts(mut writer: SnapshotWriter, id: u64, saved_is_contents: bool) {
+    let _ = writer.emptied.remove(id)
+    let _ = if saved_is_contents { writer.saved_as_contents.insert(id) } else { writer.saved_as_contents.remove(id) }
 }
 
 // Serde stops at a non-object token, even in an oversized file. Only a
 // possible snapshot needs the bounded version probe before replacement.
-priv fn read_for_rotation(file: std.os.Fd) -> SessionSnapshot needs { std.sys.Fs } fails { Error } {
-    if regular_len(file)? <= MAX_SESSION_SNAPSHOT_BYTES { return decode(file, .Rotate)? }
+priv fn check_oversized(file: std.os.Fd) needs { std.sys.Fs } fails { Error } {
     let bytes = std.bytes.Bytes.new()
     let offset: u64 = 0
     while offset < MAX_SESSION_SNAPSHOT_BYTES {
@@ -361,7 +417,7 @@ priv fn read_for_rotation(file: std.os.Fd) -> SessionSnapshot needs { std.sys.Fs
         }
         offset += read
     }
-    decode(file, .Rotate)?
+    check_prefix(file, regular_len(file)?, MAX_SESSION_SNAPSHOT_BYTES)?
 }
 
 /// Require exactly one normal component below the namespace root.
@@ -484,12 +540,12 @@ priv fn check_capture(
 
 priv fn restore_cache(
     mut writer: SnapshotWriter,
-    mut next: std.BTreeMap<SnapshotPart, Vec<u8>>,
+    mut next: std.BTreeMap<SnapshotPart, PartJson>,
     reused: [SnapshotPart]
 ) {
     for part in reused {
         let assert .Some(bytes) = next.remove(part)
-        writer.encoded.insert(part, move bytes)
+        writer.last.parts.insert(part, move bytes)
     }
 }
 
@@ -497,19 +553,23 @@ priv fn encode_changed(
     mut writer: SnapshotWriter,
     snapshot: SessionSnapshot,
     revisions: Revisions,
-    mut next: std.BTreeMap<SnapshotPart, Vec<u8>>,
+    mut next: std.BTreeMap<SnapshotPart, PartJson>,
     mut reused: Vec<SnapshotPart>
-) -> Vec<u8> fails { Error } {
+) fails { Error } {
     for part in revisions.parts.keys_cloned() {
         if writer.saved is .Some(saved) && saved.parts.get_cloned(part) == revisions.parts.get_cloned(part) {
-            let assert .Some(bytes) = writer.encoded.remove(part)
+            let assert .Some(bytes) = writer.last.parts.remove(part)
             next.insert(part, move bytes)
             reused.push(part)
         } else {
-            next.insert(part, encode_snapshot_part(snapshot, part)?)
+            let json = if part is .Buffer(id) {
+                // Without this, an empty text could end up as the user's file.
+                if writer.emptied.contains(id) { fail .Invalid("the text of buffer $id is gone") }
+                encode_buffer(snapshot_buffer(snapshot, id)?, writer.saved_as_contents.contains(id))
+            } else { encode_snapshot_part(snapshot, part)? }
+            next.insert(part, move json)
         }
     }
-    assemble_snapshot(snapshot, next)?
 }
 
 priv fn session_lock(

@@ -8,6 +8,8 @@ pub struct FrozenBuffer {
     pub id: u64
     pub image: red.session.SessionBufferSnapshot
     pub fingerprint: Option<red.system.file_io.FileFingerprint>
+    /// The saved text is the same as the current one. It can be 60 MB, so the image leaves it out.
+    pub saved_is_contents: bool = false
 }
 
 /// Complete order and revisions, sparse payload. The worker retains the last
@@ -28,9 +30,13 @@ pub enum SnapshotOutcome {
         checkpoint: red.session.JournalCheckpoint
         /// What the journal no longer has to keep. An error leaves the journal as it is.
         coverage: Result<Option<red.session.Coverage>, red.session.Error>
+        /// What the writer found when it read the snapshot back.
+        checked: Option<red.session.CheckedGeneration>
     }
     Skipped
     Failed(red.session.Error)
+    /// As Failed, but latest.json isn't the snapshot from before any more.
+    Replaced(red.session.Error)
 }
 
 pub struct SnapshotReply {
@@ -112,11 +118,12 @@ priv fn freeze_session_buffers(
         if !session_part_changed(sessions, .Buffer(id)) { continue }
 
         let position = session_buffer_position(buffer, sessions.positions)
-        let image = live_buffer_image(buffer, index, position)
+        let saved_is_contents = buffer.is_as_saved()
+        let image = live_buffer_image(buffer, index, position, !saved_is_contents)
         let fingerprint: Option<red.system.file_io.FileFingerprint> = if image.path is .Some(path) {
             red.session.capture_session_disk_fingerprint(std.path.OsPath.from_str(path)) ?? .None
         } else { .None }
-        buffers.push(FrozenBuffer { id, image, fingerprint })
+        buffers.push(FrozenBuffer { id, image, fingerprint, saved_is_contents })
     }
     (move order, move buffers)
 }
@@ -187,7 +194,10 @@ priv fn persist_shown_view(
     if forced || first || restarted {
         receive_session_writer(mut editor, services, true)?
         if editor.sessions is .Some(done) && done.saved is .Some(ticket) && ticket.number == number {
-            if restarted || late { resume_session_journal(mut editor, services) }
+            if restarted || late {
+                resume_session_journal(mut editor, services)
+                plan_second_snapshot(mut editor)
+            }
             return
         }
         fail Error { message: SESSION_SNAPSHOT_WARNING }
@@ -225,9 +235,18 @@ priv fn finish_session_snapshot(
             }
             if ticket.required { fail error }
         },
-        .Published { checkpoint, coverage } => {
+        .Replaced(cause) => {
+            let error = session_error(cause)
+            session_snapshot_failed(mut editor, services, error)
+            if editor.sessions.take() is .Some(damaged) {
+                damaged.replaced = true
+                editor.sessions = .Some(move damaged)
+            }
+            if ticket.required { fail error }
+        },
+        .Published { checkpoint, coverage, checked } => {
             if editor.sessions is .Some(current) && current.first.is_some() {
-                finish_first_snapshot(mut editor, services, checkpoint)?
+                finish_first_snapshot(mut editor, services, checkpoint, checked)?
             }
             let assert .Some(active) = editor.sessions.take()
             let warned = active.warning.is_some()
@@ -295,21 +314,24 @@ priv fn start_session_after_draw(
 priv fn finish_first_snapshot(
     mut editor: Editor,
     services: Services,
-    checkpoint: red.session.JournalCheckpoint
+    checkpoint: red.session.JournalCheckpoint,
+    checked: Option<red.session.CheckedGeneration>
 ) needs { SessionStorage } fails { Error } {
     let assert .Some(host) = services.session
     let assert .Some(sessions) = editor.sessions
     let assert .Some(first) = sessions.first
     let unmarked = host.files.with { files => try finish_marked_start(mut files, first, checkpoint.generation) }
     let result = if unmarked.is_err() { unmarked.clone() } else {
-        host.files.with { files => try open_session_journal(mut files, checkpoint) }
+        host.files.with { files => try open_session_journal(mut files, checkpoint, checked) }
     }
     let assert .Some(active) = editor.sessions.take()
     if result is .Err(error) {
-        // The stream belongs to the published snapshot already.
-        active.position = checkpoint.position
         // Nothing older has to stay as it is any more, so a later snapshot may replace this one.
-        if unmarked.is_ok() { active.first = .Some(.Initial) }
+        if unmarked.is_ok() {
+            // The stream belongs to the published snapshot already.
+            active.position = checkpoint.position
+            active.first = .Some(.Initial)
+        } else { active.replaced = true }
         editor.sessions = .Some(move active)
         fail session_error(error)
     }
