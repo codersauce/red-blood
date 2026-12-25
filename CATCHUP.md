@@ -72,7 +72,7 @@ Found by reading both sides, nothing is played yet. "Missing" means that I saw t
   - 9 in `servers` wait for W4, one each in `bundled` and `surfaces` for N15.
   - **Not compared yet,** because my recorder can't play them: 106 in `pictures`, all of which first differ at the notice, 7 in `copilot`, and 15 in `programs`, `rare`, `status`, `twins` and `waits`. They have to be compared when the pin moves.
 - **W7 and W15** by Port plugins, in 203bb763 on `phase-7-patterns`, handed to Port core. `tools/recorder/record-author --newer` records what the newer red's author commands say about the bundled plugins that we took over.
-- **By Port syntax:** W1 (PR 26), and on `syntax-after-pin` (163696a7), for the pin: W2, W3, W4 and N15. On 2026-12-25 I merged that branch with this one for a trial and played the shared recordings. W4 and N15 agree with red 9ca8e4c1d in all sessions that my recorder can play.
+- **By Port syntax:** W1 (PR 26), and on `syntax-after-pin` (b8b1c0c6), for the pin: W2, W3, W4 and N15. On 2026-12-25 I merged that branch at 163696a7 with this one for a trial and played the shared recordings. W4 and N15 agree with red 9ca8e4c1d in all sessions that my recorder can play.
 - **W9** by Port plugins: the first part is 6b12a78b (PR 28), the second 179a881b on `symbols-after-pin`, which starts from `pin-config` and waits for the pin.
 - **W5, W20, W21 and W22** by this session, on `main`.
 - **N13** on 2026-12-25, on `markdown-motions`. The port was right already: only the four values change. The test now has the newer red's spellings, too.
@@ -189,7 +189,7 @@ Expected from the code, not measured. The real list comes from recording with th
 
 ## When the pin moves
 
-- **Merge:** `catch-up`, `syntax-after-pin` (163696a7), `pin-config` (7ae9d01d) and `symbols-after-pin` (179a881b).
+- **Merge:** `catch-up`, `syntax-after-pin` (b8b1c0c6), `pin-config` (7ae9d01d) and `symbols-after-pin` (179a881b).
 - **Wire numbers** in `red/config/action` move up by one from 303 on, because of `:LspRestart`.
 - **Record again,** besides the shared recordings: `red/editor/fixtures/agent_servers.jsonl` (30 of its 278 rows differ after W4, unchecked behind the first difference), `lsp_symbols_document` in `red/fixtures/plugins/servers.jsonl`, and the `api describe`, `check` and `example` commands in `author.jsonl` that name `lsp_symbols.lua`. `tools/recorder/record-author --newer` does the last.
 - **Not compared with a newer red yet,** because my recorder of 9ca8e4c1d can't play them: sessions with pictures, Copilot, plugin programs, servers next to plugins, delays (9 in `lookups`), and reloads. In `setups`, `a_server_of_a_plugin_that_ends` shows "i language tools" in the messages and the newer red doesn't. The recorder's missing config folder probably explains it, but that's not proven.

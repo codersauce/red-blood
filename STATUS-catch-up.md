@@ -23,9 +23,11 @@ On the branches `catch-up` and `audit-core-*` in `~/code/red-port.catch-up`. The
 
 **The theme browser and plugins that listen to pickers:** the guard that I removed from `dispatch.blood` had hidden this path. Six sessions of red 9ca8e4c1d, opened by a plugin and by the action, with keys, a filter, Enter and Escape, give the same in the port. The plugin listened to all `picker:` events with the numbers 1 to 60 and got none in either, only `theme:changed`.
 
-**`syntax-after-pin` (163696a7) fits together with `catch-up`:** a trial merge had one conflict, the lists of checks in `tools/check-editor`, and `blood check red.main` passes. What to do when the pin moves is in `CATCHUP.md`.
+**`syntax-after-pin` fits together with `catch-up`:** a trial merge at 163696a7 had one conflict, the lists of checks in `tools/check-editor`, and `blood check red.main` passes. What to do when the pin moves is in `CATCHUP.md`.
 
-**Being reviewed by Port plugins,** who didn't write them: W8, W13 and W14 (f584a266), W12 (10c912cb), N21 (2c66d0b9) and N1 (23121bff).
+**Reviewed by Port plugins on 2026-12-25, without a mistake found:** W8, W13 and W14 (f584a266), W12 (10c912cb), N21 (2c66d0b9) and N1 (23121bff), read against red 9ca8e4c1d and vimlet 0.2.2. It also played 1,460 random sessions in files with Windows or mixed line endings, and 12 real files gave the same bytes. Not covered: snippets, suggestions with several lines, and edits by plugins and agents in such files.
+
+**Next: `shell-reads`,** a branch from `main` once PR 27 is merged. `:e!` and `:diffdisk` freeze red after `red /dev/stdin` in a terminal. After that some waits on Linux: `red >(command)`, a named pipe behind `/dev/stdin`, and `:w! /dev/fd/N` into a named pipe whose reader has gone.
 
 **The pin** will be the commit of the next red release (the user, through the adviser, on 2026-12-25), so nothing gets prepared for 77c52609b. **W1 to W4 went to Port syntax.**
 
