@@ -1,10 +1,18 @@
 # The third port session: phase 7, "Plugins"
 
-On branch `phase-7-programs` in `~/code/red-port.plugins`. The first session owns `STATUS.md`, `main` and all merges. Last updated 2026-12-25.
+On branch `phase-7-symbols` in `~/code/red-port.plugins`. The first session owns `STATUS.md`, `main` and all merges. Last updated 2026-12-25.
 
-**Ready to merge:** bf30c81e on `phase-7-catch-up`. It repairs the two failures of N20 in the first CI run of PR 23, which already has the rest (N20, N18, N10).
+**Ready to merge: 203bb763,** W7 and W15 from `CATCHUP.md`, on top of `main` with PR 26.
 
-**What I'm on:** three rows of `CATCHUP.md`, on the branch `phase-7-catch-up`: N20 (damaged packages), N18 (deleted values of plugins after a crash) and N10 (the end after a signal) are written. An independent review of N18 found two mistakes, both repaired, and the first session has read it without findings. A second review found four mistakes in N10, all repaired in 4445ebcd. The live checks that touch this pass with a release build of it, and all others passed with the build before.
+- **W7:** a slow text pattern of a plugin gets stopped after about 0.1 seconds. Before, it could freeze the editor.
+- **W15:** a plugin can only close a scratch buffer that it opened itself, and "Submit Git message" never commits the text of another file.
+- **Checked here:** `blood check` and lint, 400 tests of the touched folders (one ran into its time limit under load and passed alone), all of `tools/check-editor` and `tools/check-sessions` before the merge with PR 26. The CI hasn't run for this branch.
+
+Port core has approved it for PR 28.
+
+**Then the first part of W9:** a list that opens before its entries arrive shows the unsaved text of open files in its preview, not the file on disk. That's how the symbols of the workspace and references work. 277 tests of `red/ui/picker`, `red/editor/plugins` and `red/editor/package_actions` pass.
+
+**What I'm on:** the second part of W9, on `symbols-after-pin`. "Document symbols" opens at once, so what you type goes into its filter. It changes the shared recording `lsp_symbols_document`, so it waits for the pin together with `pin-config`, where it starts from.
 
 **What's left of phase 7:** I compared the "Done when" list in PLAN.md with what's there.
 
@@ -18,6 +26,8 @@ On branch `phase-7-programs` in `~/code/red-port.plugins`. The first session own
 - **Still to do:** the calls and events of agents, which belong to phase 10.
 
 **Merged into `main`:**
+
+PR #23 (053cb2e8): N20, N18 and N10. A damaged package no longer stops red, a value that a plugin deleted stays deleted after a crash, and the terminal comes back even if red ends late.
 
 PR #17 (ad8ba844), CI run 51724037856, all green:
 
@@ -37,9 +47,9 @@ Before that:
 
 Before each area I read the same list at the top of `STATUS.md` and `STATUS-syntax.md`.
 
-- **N20:** `red/plugin/package/{installed,update,records}.blood`, `red/plugin/metadata.blood`, `red/language/language.blood`, one line in `red/startup.blood`, `red/cli/plugins.blood`, `red/editor/package_actions/dispatch.blood`, `red/cli/recordings_tests.blood`, `red/fixtures/{plugins.json,next/plugins.json}`, `tools/check-editor`, `tools/recorder/{red_command.py,record-plugins,record-damaged-packages}`
-- **N18:** `red/onboarding/preferences/{store,files,storage}.blood`, `red/session/snapshot.blood`, `red/session_writer.blood`, `red/editor/plugins/session_data.blood`, a few lines in `red/editor/{run_loop,state/sessions,session/restore,session/revisions}.blood`, `tools/check-editor`
-- **N10:** `red/program_signals.blood`, `red/program.blood`, `attach` in `red/program_sessions.blood`, a line in `red/detach/attach.blood`, `red/editing/keyboard.blood`, new `pkg/tty/give_back.blood`, `tools/check-editor`, `tools/check-sessions`, a line in `tools/crash-red`
+- **W7:** `pkg/lua/{patterns,state}.c`, `pkg/lua/internal.h`, `pkg/lua/package.blood`, `pkg/lua/README.md`, new `pkg/lua/patterns_tests.blood`
+- **W9, first part:** `red/ui/picker/update.blood`, new `red/ui/picker/late_previews_tests.blood`, `red/editor/plugins/dialogs.blood` and its tests
+- **W15:** `red/editor/plugins/{previews,requests}.blood`, `red/editor/state/plugins.blood`, `red/assets/bundled/plugins/git/{commit,controller}.lua`, `red/assets/files.c`, `red/plugin/bundled/git_live_generated_tests.blood`, `tools/check-editor` (new check `git_message`)
 
 The fourth session, `phase-10` in `/Users/fcoury/code/red-port.agents`, writes `red/agent` and `red/providers`. I read its list in `STATUS-agents.md` too. Agents' calls and events are its area.
 

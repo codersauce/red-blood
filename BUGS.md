@@ -138,9 +138,10 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **Where:** `CloseScratchBuffer` in `src/editor.rs:10762`. It deletes the active buffer with `force` if its number fits, without checking that a plugin opened it. Numbers move up when an earlier buffer closes, and get used again.
 - **What happens:** the Git plugin remembers the number of the buffer with the commit message, and closes that number later. Open a commit message, close it with `:bd!` instead of `:q`, then open and change another file. If you now run "Cancel Git message" or "Submit Git message", red closes that file, and your changes are gone.
 - **Shortest test:** change a file that's the only buffer, then let a plugin call `red.buffers.close_scratch(0)`. An empty buffer is left.
-- **Status:** the call is confirmed with the recorder's copy of Rust red. The way through the Git plugin is read from its code (`plugins/git/commit.lua:288`), not tried.
-- **Fix:** only close a buffer that's in `scratch_buffers`.
-- **The port** does that. No recording shows the difference. Found by Ada.
+- **It can also commit your file's text:** with a file in place of the closed message, "Submit Git message" makes a commit with the text of that file as its message. Tried with the pinned red (`git_message` in `tools/check-editor`).
+- **Status:** the call is confirmed with the recorder's copy of Rust red.
+- **Fixed in red** with ee5bda74f, after 0.17.0: a plugin can only close a buffer that it opened itself, and the Git plugin knows its message by the buffer's ID.
+- **The port** does the same. Found by Ada.
 
 ### red 0.17.0: a plugin that undoes its edit while you type deletes the wrong text
 
@@ -204,8 +205,9 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **Where:** `limited_state` in `src/plugin/lua/mod.rs:109`. It stops a plugin after 2,000,000 Lua instructions, but a whole `string.find`, `match`, `gmatch` or `gsub` counts as one.
 - **What happens:** plugins run on the editor's thread. A pattern that has to try many combinations can keep it busy for minutes, and nothing stops it.
 - **Shortest test:** `('a'):rep(26):find(('a?'):rep(26) .. ('a'):rep(26))` takes 1.9 seconds, and every two letters more take four times as long. Run `tools/recorder/record-crates lua`, then `.rust/crates/release/crates lua-slow-pattern`.
-- **Status:** confirmed with mlua under red's limits, not in red itself. Rare in practice, because it takes an unusual pattern.
-- **The port** has the same limit so far. Lua's own code would have to count the steps in a pattern.
+- **Status:** confirmed in red too. `red plugin check` was still busy with `('a'):rep(3000):match(('.-'):rep(6) .. 'b')` after ten seconds. Rare in practice, because it takes an unusual pattern.
+- **Fixed in red** with 2805ba88b, after 0.17.0.
+- **The port** ends such a pattern after about 0.1 seconds and names the line.
 
 ### red 0.17.0 on Linux: a damaged file in the trash ends the editor
 

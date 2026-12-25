@@ -51,6 +51,9 @@ typedef struct {
 extern char red_array_key, red_roots_key, red_budget_error;
 uint64_t red_serial(void);
 State *red_owner(lua_State *L);
+// False if earlier work had used up the instructions of this turn.
+bool red_charge(lua_State *L, uint64_t instructions);
+void red_limit_patterns(lua_State *L);
 void *red_resize(void *ptr, size_t length);
 bool red_reserve(Buffer *b, size_t n);
 _Noreturn void red_stop(lua_State *L, int status);
