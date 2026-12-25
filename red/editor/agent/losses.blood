@@ -1,0 +1,134 @@
+// What happens when an agent's program ends without red asking. From src/editor/agent_events.rs:463.
+//
+// The provider has already closed what was open: the end of each turn and the answer to each question came before the
+// loss itself. Mostly the editor reads the loss as an event. A command that finds the program gone reads it right away
+// and says what that means for the command.
+namespace red.editor
+
+/// What plugins hear about a loss that a command found.
+priv enum LossNotice {
+    /// Nothing, because the command starts a new program.
+    Silent
+    /// This prompt never reached the agent, so it can be sent again.
+    Prompt(QueuedPrompt)
+    /// There is no new conversation. Without `always`, only if the lost program had one.
+    NewSession { always: bool }
+    /// This saved conversation couldn't come back.
+    Restore(str)
+}
+
+/// Does nothing unless the program has ended. `when` completes the sentence for the user if the agent gave no reason.
+priv fn settle_agent_loss(
+    mut editor: Editor, mut provider: red.providers.AgentProvider, when: str, move notice: LossNotice, now: u64
+) needs { red.providers.ProviderNeeds } {
+    if !provider.has_ended() { return }
+    let fallback = "${provider.kind.worker()} stopped $when"
+    while provider.next_event() is .Some(event) {
+        match event {
+            .Reply { id, kind, result } => {
+                if result is .Err(reason) {
+                    let known = loss_reason(provider.kind, reason, fallback)
+                    answer_agent_query(mut editor, id, agent_failure_payload(kind, known))
+                } else {
+                    answer_agent_query(mut editor, id, agent_reply_payload(kind, result))
+                }
+            },
+            .Lost(lost) => {
+                if lost.r#scope is .Session(session) {
+                    lose_agent_session(mut editor, mut provider, session.raw, lost.message, now)
+                    continue
+                }
+                let message = loss_reason(provider.kind, lost.message, fallback)
+                clear_lost_agent(mut editor, mut provider)
+                announce_loss(mut editor, notice, message, lost.had_sessions)
+                return
+            },
+            // Whatever else the program said before its end is about a state that's gone.
+            _ => (),
+        }
+    }
+}
+
+priv fn loss_reason(kind: red.agent.BackendKind, reason: str, fallback: str) -> str {
+    if reason == red.agent.unexplained_loss(kind) { fallback.clone() } else { reason.clone() }
+}
+
+priv fn announce_loss(mut editor: Editor, notice: LossNotice, message: str, had_sessions: bool) {
+    match notice {
+        .Silent => (),
+        .Prompt(prompt) => return_prompt(mut editor, prompt, message),
+        .NewSession { always } => if always || had_sessions {
+            notify_agent(mut editor, "agent:session_lost", plugin_object([("message", .Str(message.clone()))]))
+        },
+        .Restore(session) => fail_agent_restore(mut editor, session, message),
+    }
+}
+
+/// The loss comes as an event.
+priv fn lose_agent(mut editor: Editor, mut provider: red.providers.AgentProvider, lost: red.agent.Lost, now: u64) {
+    if lost.r#scope is .Session(session) {
+        lose_agent_session(mut editor, mut provider, session.raw, lost.message, now)
+        return
+    }
+    let message = lost.message
+    clear_lost_agent(mut editor, mut provider)
+    if editor.agents.conversation is .Some(conversation) {
+        let payload = conversation_payload(conversation)
+        notify_agent(mut editor, "agent:conversation_restore_pending", move payload)
+        set_legacy_message(
+            mut editor.notifications, .Some("$message; restoring the persisted agent session"), now
+        )
+    } else if lost.had_sessions {
+        notify_agent(mut editor, "agent:session_lost", plugin_object([("message", .Str(message.clone()))]))
+    }
+}
+
+/// Claude has a program for each conversation, so the others go on.
+priv fn lose_agent_session(
+    mut editor: Editor, mut provider: red.providers.AgentProvider, session: str, message: str, now: u64
+) {
+    let was_busy = provider.ended_turn().is_some()
+    abandon_edit(mut editor, mut provider, .Some(session), "the agent session stopped")
+    return_queued_prompts(mut editor, session, take_queued_texts(mut editor.agents, session))
+    let known: Option<std.json.Value> = .None
+    if conversation_of(editor.agents, session) is .Some(conversation) && !conversation.items.is_empty() {
+        known = .Some(conversation_payload(conversation))
+    }
+    let .Some(payload) = move known else {
+        notify_agent(mut editor, "agent:session_lost", plugin_object([
+            ("message", .Str(message.clone())), ("session_id", .Str(session.clone()))
+        ]))
+        return
+    }
+    set_legacy_message(mut editor.notifications, .Some(message.clone()), now)
+    if was_busy {
+        notify_agent(mut editor, "agent:conversation_restore_pending", payload)
+        return
+    }
+    // It comes back when the user needs it. Otherwise a broken Claude would start again and again by itself.
+    close_pane_session(mut editor.agents.pane, session)
+    notify_agent(mut editor, "agent:conversation_resumable", with_field(payload, "age", .Str("earlier")))
+}
+
+/// Forgets everything about the running program, but not the conversation.
+priv fn clear_lost_agent(mut editor: Editor, mut provider: red.providers.AgentProvider) {
+    abandon_edit(mut editor, mut provider, .None, "the ${provider.kind.worker()} stopped")
+    for (session, texts) in take_all_queued_texts(mut editor.agents) {
+        return_queued_prompts(mut editor, session, texts)
+    }
+    editor.agents.root = .None
+}
+
+/// Prompts that waited for a turn to end never reached the agent.
+priv fn return_queued_prompts(mut editor: Editor, session: str, texts: Vec<str>) {
+    if texts.is_empty() { return }
+    notify_agent(mut editor, "agent:prompts_returned", plugin_object([
+        ("prompts", plugin_list([.Str(text.clone()) for text in texts])), ("session_id", .Str(session.clone()))
+    ]))
+}
+
+/// No program runs, and none was lost.
+priv fn forget_agent_program(mut agents: Agents) {
+    agents.follow = Follow {}
+    agents.root = .None
+}

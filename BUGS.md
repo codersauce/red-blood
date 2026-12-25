@@ -194,6 +194,16 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **Status:** confirmed by calling `load_user_toml`. The second case is read in the code.
 - **The port** reports the mistake, as you approved. The valid actions of the group count. Found by Astra in the job `config-actions`.
 
+### red 0.17.0: one damaged package stops red from starting, even if it's disabled
+
+- **Where:** `inventory` in `src/plugin/package.rs:1159`. It reads the manifest of every installed package and gives up at the first one that it can't read. `finalize_runtime_config` in `src/startup.rs:169` passes that error on, and red ends. `active_packages` leaves out the disabled ones only after that.
+- **What happens:** a package's `red-plugin.toml` is missing or has a mistake in it. For a package installed with `--path`, it's enough to rename or delete your folder. red then ends with `Error: failed to read plugin manifest …`, whatever file you open. `red --resume` ends too, so after a crash you can't get to your unsaved text. `red plugin list` fails with the same message, which doesn't name the package or say what helps.
+- **Shortest test:** `red plugin install --path DIR`, `red plugin disable ID`, rename `DIR`, `red a.txt`.
+- **Status:** confirmed with the installed red in an empty home, with a missing folder and with a broken manifest.
+- **Until it's fixed:** `red plugin remove ID` still works. The ID is the folder's name in `~/.config/red/plugins`.
+- **Fix:** at the start, leave out a package that can't be read, and say so in a message that names it. Don't read the manifests of disabled ones there.
+- **The port** still does the same, tried with a build of this branch. Found by Ada in the review `plugins-review-session-data`.
+
 ### red 0.17.0: a full disk can cut off the file you save
 
 - **Where:** `write_contents` in `src/buffer.rs:912`. It overwrites the file in place, and only then sets its new length.
@@ -375,6 +385,29 @@ Read in the code by Ada, not tried in red.
 - **Status:** confirmed for the function, but red's settings don't run into it. They're written with `toml_edit`, which turns every `\r\n` into `\n` first.
 - **The port** keeps the line endings as they are. Found by Ada in the job `signatures-system`.
 
+### red 0.17.0: plugins don't hear when a long line scrolls the window sideways
+
+- **Where:** `ensure_cursor_visible` in `src/editor.rs:28494` moves the window while red draws. For keys, red draws after `notify_editor_event_changes` (line 7644) has told the plugins.
+- **What happens:** with `wrap = false`, `$` in a long line scrolls the text sideways, but there's no `viewport:changed`. Plugins also keep reading the old `vleft`, until something else refreshes it.
+- **Status:** confirmed by a recording.
+- **The port** sends the event, with the right column.
+
+### red 0.17.0: a package that's replaced at the wrong moment gets another one's approval, or is removed
+
+- **Where:** `Action::PluginManagerTrustConsent` in `src/editor/package_actions.rs:381`, and `apply_plugin_manager_operation` in `src/editor.rs:341`.
+- **What happens:** the question about native grammars reads the package's name first and the digests of its files second. If another red installs a different version in between, the question shows the old name with the new files, and "Approve exact bytes" approves the new ones. "Remove" and "Disable" only know the package's ID, so they also hit a version that arrived after you opened the list.
+- **Status:** suspected. It takes two editors, and for the first one a moment of a few milliseconds.
+- **The port** asks again if the package has just changed, and refuses to remove or switch off another version than the one you chose. Found by Ada in the review of the package screens.
+
+### red 0.17.0: a value that a plugin has deleted can come back after a crash
+
+- **Where:** `merge_plugin_storage_snapshot` in `src/preferences.rs:564`, called at `src/editor.rs:27555`. After a crash, it adds every value of the session's snapshot that `preferences.json` lacks. It can't tell a deleted value from a lost one.
+- **What happens:** a plugin deletes a value with `red/StorageDelete`. That's in `preferences.json` at once, but the snapshot is up to five seconds older, or more if nothing on the screen has changed since. If red crashes before the next one, `red --resume` puts the deleted value back, also on disk. Only plugins that are programs of their own can delete values, the ones in Lua have no call for it.
+- **Shortest test:** install red's `examples/rpc-hello-plugin` (its `red_api` has to be raised to `^0.23.0`). Type something, run `:RpcStorage`, type again, and wait seven seconds. Then run `:RpcStorageClear`, `kill -9` red within half a second, and start `red --resume`. `rpc-hello:count` is back in `preferences.json`.
+- **Status:** confirmed with the installed red in an empty home. With seven seconds between deleting and the crash, the value stayed deleted.
+- **Fix:** note in `preferences.json` which values were deleted, and leave those out when a session is restored.
+- **The port** will do the same once `phase-7-rest` is on `main`. Until then it doesn't bring plugin data back at all. Found by Ada in the review `plugins-review-session-data`.
+
 ### red 0.17.0: an empty preview can be edited
 
 - **Where:** `insert_str` in `src/buffer.rs:1009`. It takes another path for an empty text, which doesn't ask whether the buffer is read-only, while line 1098 does.
@@ -421,6 +454,8 @@ None of them loses work, and the port does the same unless noted.
 | `src/editor/mouse.rs` | The wheel over another window that can't scroll any further makes it the active one, but the status line shows that only after the next key. The port shows it at once. |
 | `src/cli.rs:172` | `red completions bash` ends with status 101 if its output is a pipe that's closed already. The port ends quietly. |
 | `src/editor/learning.rs:34` | Wrong arguments for `:tutorial` and `:learn` show nothing, because the usage text is never drawn. The port does the same. |
+
+- **`:explore` in a window of five rows or less** still makes room for its sidebar, but paints nothing there. The stripe has the terminal's own colors instead of the theme's (`explore_sidebar_rect` in `src/editor/explore_ui.rs:651`). The port does the same for now.
 
 ### red 0.17.0: smaller mistakes read in the code
 
@@ -607,6 +642,7 @@ None of them loses work, and the port does the same unless noted.
 | `src/plugin/author/cli.rs:316` | In the results of `red plugin check`, the path of a file can keep the tab from the start of a traceback line. Reported by a worker, read in the code. The port does the same. |
 | `src/plugin/rpc.rs:892` | A JSON-RPC plugin may call a method whose name is only spaces, while red refuses to send one itself (line 487). The port does the same. |
 | `src/editor.rs:9837`, `src/plugin/registry.rs:1716`, `src/plugin/rpc_commands.rs:86` | A JSON-RPC plugin starts a command in file A, and you switch to file B, which has the same revision number. If the plugin's edit without a target and the command's result arrive together, B can get the edit. Read in the code, not tried. The port keeps the order. |
+| `src/file_io.rs:191` | On macOS, `openat` can answer "No such file" if somebody else creates the same file at that moment. red opens the locks of session folders that way, without a second attempt, so a red that shares such a folder could fail to start its snapshots. It's unlikely, because every editor has a folder of its own. In a C program with two threads it happened in 97% of the rounds. The port tries again. |
 
 ### vimlet 0.2.1: `o` mixes line endings in a Windows file
 
@@ -934,3 +970,18 @@ Found in 0.0.19. Issues #917, #717 and #1610 are still open in 0.0.22, and #917 
 - **What happens:** a notification that was borrowed with `Option.get()` had wrong contents when it was read.
 - **Status:** suspected, not confirmed by a small test yet.
 - **The port** matches on the value with `is .Some(...)` instead.
+
+### `blood build` refuses to load an atomic value through a borrowed field
+
+- **Where:** the compiler, error `invalid_bir (rule 33)`
+- **What happens:** `scan.stopping.load(.Relaxed)` passes `blood check` if `stopping` is a `view Atomic<bool>` in a struct. The build then stops, without a place in the code. With `Option<view Atomic<bool>>`, `check` refuses it too.
+- **Status:** seen in 0.0.22 with `red/syntax/explore/index/scan.blood`, no small test yet.
+- **The port** passes the field to a small function that loads it (`is_set`).
+
+### A failed `let assert` inside a loop over moved values reports a double free
+
+- **Where:** the compiler, in the cleanup before the program ends
+- **What happens:** in `for note in move notes()`, inside `if note is .Event(event)`, a `let assert` that fails frees the note twice. The program ends anyway, but the message says `double_free` instead of which `let assert` failed. Leaving the loop with `return`, `break`, `fail` or a call's error is fine, and so is a plain `assert`.
+- **Shortest test:** an enum with a text in it, a `Vec` of three such values, and `let assert` on another case of the enum in that loop.
+- **Status:** confirmed in 0.0.22 with a small test. No issue filed.
+- **The port** needs nothing, since the program ends in both cases.

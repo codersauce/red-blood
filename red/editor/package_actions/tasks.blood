@@ -1,0 +1,316 @@
+// What the package workers do, from src/editor/package_actions.rs and pack_tools.rs.
+namespace red.editor
+
+priv enum PackageTask {
+    // For the worker of dialogs.
+    Review { source: str, update: bool }
+    Activate { trust: bool }
+    Discard
+    Tools(ToolSearch)
+    Candidates(red.language.Tool)
+    Updates(red.language.Tool)
+    Change { tool: red.language.Tool, change: red.language.Change, return_to_file: bool }
+    Use { tool: red.language.Tool, candidate: red.language.Candidate }
+    // For the worker of changes.
+    Install { catalog_url: str, package: red.config.CatalogPackage, trust: bool }
+    Trust { package: str, digests: std.BTreeMap<str, str> }
+    /// The installation that the user saw. An earlier change can replace it before this one starts.
+    Operation { operation: str, seen: Option<red.plugin.InstalledPlugin> }
+    // Each has a worker of its own.
+    Catalog
+    Daily { directory: std.path.OsPath, config: red.config.Config }
+}
+
+priv struct ToolSearch {
+    priv directory: std.path.OsPath
+    priv config: red.config.Config
+    /// None looks at the global defaults only.
+    priv file: Option<str>
+    priv project: bool
+    priv group: str
+    priv servers_only: bool
+    priv setup: bool
+}
+
+priv enum PackageOutcome {
+    Page(Result<PackagePage, str>)
+    Action(red.config.Plugins)
+    Nothing
+}
+
+priv const DAY_SECONDS: u64 = 24 * 60 * 60
+
+priv fn perform_package_task(work: PackageWork, task: PackageTask) -> PackageOutcome needs { PackageWorker } {
+    match task {
+        .Activate { trust } => activate_staged_package(work, trust),
+        .Discard => {
+            discard_staged_package(work)
+            .Nothing
+        },
+        .Install { catalog_url, package, trust } => .Action(install_catalog_pack(catalog_url, package, trust)),
+        .Trust { package, digests } => .Action(package_change_finished(
+            try trust_installed_pack(package, digests), "Native grammar approval failed"
+        )),
+        .Operation { operation, seen } => .Action(package_change_finished(
+            try apply_plugin_manager_operation(operation, seen), "Plugin operation failed"
+        )),
+        .Catalog => .Action(load_package_catalog()),
+        .Daily { directory, config } => {
+            check_every_tool(work, directory, config)
+            .Nothing
+        },
+        page => {
+            // A new dialog replaces the question about a staged package.
+            discard_staged_package(work)
+            let result = try perform_page_task(work, page)
+            .Page(match move result { .Ok(done) => .Ok(move done), .Err(error) => .Err(move error.message) })
+        },
+    }
+}
+
+priv fn perform_page_task(work: PackageWork, task: PackageTask) -> PackagePage needs { PackageWorker } fails { Error } {
+    match task {
+        .Review { source, update } => .Review(stage_package(work, source, update)?),
+        .Tools(search) => .Tools { tools: find_language_tools(search)?, setup: search.setup },
+        .Candidates(tool) => .Candidates(tool.setup_candidates()),
+        .Updates(tool) => {
+            let checked = tool.clone()
+            red.language.check_updates(mut checked) catch { error => fail Error { message: error.message } }
+            .Updates(move checked)
+        },
+        .Change { tool, change, return_to_file } => {
+            red.language.change(tool, change) catch { error => fail Error { message: error.message } }
+            .Changed { return_to_file }
+        },
+        .Use { tool, candidate } => {
+            tool.use_candidate(candidate) catch { error => fail Error { message: error.message } }
+            .Changed { return_to_file: true }
+        },
+        _ => { assert false; .Candidates([]) },
+    }
+}
+
+/// The staged files wait here until the user decides.
+priv fn stage_package(
+    work: PackageWork,
+    source: str,
+    update: bool
+) -> ReviewedPackage needs { PackageWorker } fails { Error } {
+    let manager = package_manager()
+    work.review.with { held =>
+        try {
+            let review = if update {
+                manager.review_update(red.assets.plugin_contract.PluginId.parse(source) catch {
+                    error => fail red.system.publication.Error { message: error.message }
+                })?
+            } else if (try std.sys.Fs.exists(source)) is .Ok(true) {
+                manager.review_path(std.path.OsPath.from_str(source))?
+            } else if (try source.rsplit_once("@")) is .Ok(split) {
+                manager.review_github(split.before, .Some(split.after.clone()))?
+            } else {
+                manager.review_github(source, .None)?
+            }
+            let facts = ReviewedPackage {
+                title: review.title(), source: review.source(), approval_notice: review.approval_notice(),
+                grammar_count: review.grammar_count(), preserve_unapproved: review.preserve_unapproved(),
+                update: review.is_update()
+            }
+            red.plugin.PackageReview.discard(move std.mem.replace(mut held, move .Some(move review)))
+            move facts
+        } catch { error => fail Error { message: error.message } }
+    }
+}
+
+priv fn discard_staged_package(work: PackageWork) needs { std.sys.Fs } {
+    work.review.with { held => red.plugin.PackageReview.discard(move held.take()) }
+}
+
+priv fn activate_staged_package(work: PackageWork, trust: bool) -> PackageOutcome needs { PackageWorker } {
+    let manager = package_manager()
+    work.review.with { held =>
+        if move held.take() is .Some(review) {
+            let update = review.is_update()
+            PackageOutcome.Action(installation_finished(try manager.activate_review(move review, trust), trust, update))
+        } else { .Nothing }
+    }
+}
+
+priv fn install_catalog_pack(
+    catalog_url: str,
+    package: red.config.CatalogPackage,
+    trust: bool
+) -> red.config.Plugins needs { PackageWorker } {
+    let result = try {
+        let checked = checked_package(package) catch {
+            error => fail red.system.publication.Error { message: error.message }
+        }
+        package_manager().install_catalog_package(catalog_url, checked, trust)?
+    }
+    installation_finished(move result, trust, false)
+}
+
+priv fn installation_finished(
+    move result: Result<red.plugin.InstalledPlugin, red.system.publication.Error>,
+    trust: bool,
+    update: bool
+) -> red.config.Plugins {
+    match move result {
+        .Ok(plugin) => {
+            let message = "${if update { "Updated" } else { "Installed" }} ${plugin.name} ${plugin.version}."
+            if plugin.has_native_grammars && !trust { message.push(" No new native grammar approvals.") }
+            .PluginManagerFinished {
+                package: .Some(plugin.id.as_str().to_owned()), message,
+                reload_languages: plugin.has_languages && plugin.enabled && (!plugin.has_native_grammars || trust),
+                restart_plugins: plugin.restart_required()
+            }
+        },
+        .Err(error) => .PluginManagerFinished {
+            package: .None, message: "Package operation failed: ${error.message}",
+            reload_languages: false, restart_plugins: false
+        },
+    }
+}
+
+/// What a change means for the running editor.
+priv struct PackageChange {
+    priv message: str
+    priv reload_languages: bool
+    priv restart_plugins: bool
+}
+
+priv fn package_change_finished(
+    move result: Result<PackageChange, red.system.publication.Error>,
+    failure: str
+) -> red.config.Plugins {
+    match move result {
+        .Ok(change) => .PluginManagerFinished {
+            package: .None, message: move change.message,
+            reload_languages: change.reload_languages, restart_plugins: change.restart_plugins
+        },
+        .Err(error) => .PluginManagerFinished {
+            package: .None, message: "$failure: ${error.message}", reload_languages: false, restart_plugins: false
+        },
+    }
+}
+
+priv fn trust_installed_pack(
+    package: str,
+    digests: std.BTreeMap<str, str>
+) -> PackageChange needs { PackageWorker } fails { red.system.publication.Error } {
+    let manager = package_manager()
+    let (id, installed) = require_installed_pack(manager, package)?
+    manager.trust_package_grammars_exact(id, digests)?
+    PackageChange {
+        message: "Approved the confirmed native grammars for ${installed.name}.",
+        reload_languages: installed.has_languages, restart_plugins: false
+    }
+}
+
+/// A verb and an ID, with a tab between them.
+priv fn apply_plugin_manager_operation(
+    operation: str,
+    seen: Option<red.plugin.InstalledPlugin>
+) -> PackageChange needs { PackageWorker } fails { red.system.publication.Error } {
+    let .Ok(split) = try operation.split_once("\t") else {
+        fail red.system.publication.Error { message: "invalid plugin operation" }
+    }
+    let manager = package_manager()
+    if !(split.before is "enable" | "disable" | "remove") {
+        let _ = parse_managed_id(split.after)?
+        fail red.system.publication.Error { message: "unknown plugin operation `${split.before}`" }
+    }
+    let (id, installed) = require_installed_pack(manager, split.after)?
+    if seen is .Some(chosen) && !same_installation(chosen, installed) {
+        fail red.system.publication.Error { message: "plugin `$id` was replaced in the meantime" }
+    }
+    let message = match split.before {
+        "enable" => {
+            manager.set_enabled(id, true)?
+            "Enabled plugin $id."
+        },
+        "disable" => {
+            manager.set_enabled(id, false)?
+            "Disabled plugin $id."
+        },
+        _ => {
+            manager.remove(id, false)?
+            "Removed plugin $id; its private data was preserved."
+        },
+    }
+    PackageChange {
+        message, reload_languages: installed.has_languages, restart_plugins: installed.restart_required()
+    }
+}
+
+/// Switching a package off or on doesn't make it another one.
+priv fn same_installation(seen: red.plugin.InstalledPlugin, found: red.plugin.InstalledPlugin) -> bool {
+    seen.id == found.id && seen.version == found.version && seen.source == found.source
+        && seen.package_root == found.package_root
+}
+
+priv fn require_installed_pack(
+    manager: red.plugin.PluginPackageManager,
+    raw: str
+) -> (red.assets.plugin_contract.PluginId, red.plugin.InstalledPlugin)
+needs { std.sys.Fs } fails { red.system.publication.Error } {
+    let id = parse_managed_id(raw)?
+    let .Some(installed) = manager.installed(id)? else {
+        fail red.system.publication.Error { message: "plugin `$id` is not installed" }
+    }
+    (move id, move installed)
+}
+
+priv fn parse_managed_id(raw: str) -> red.assets.plugin_contract.PluginId fails { red.system.publication.Error } {
+    red.assets.plugin_contract.PluginId.parse(raw) catch {
+        error => fail red.system.publication.Error { message: error.message }
+    }
+}
+
+priv fn load_package_catalog() -> red.config.Plugins needs { PackageWorker } {
+    let catalog_url = red.plugin.catalog_url()
+    match (try red.plugin.PluginCatalog.fetch(catalog_url)) {
+        .Ok(catalog) => .PluginManagerCatalogLoaded {
+            catalog_url, packages: [action_package(package) for package in catalog.packages], error: .None
+        },
+        .Err(error) => .PluginManagerCatalogLoaded { catalog_url, packages: [], error: .Some(move error.message) },
+    }
+}
+
+priv fn find_language_tools(search: ToolSearch) -> Vec<red.language.Tool> needs { PackageWorker } fails { Error } {
+    let path = std.path.OsPath.from_str(search.file ?? "")
+    let file: Option<view std.path.OsPath> = if search.file.is_some() { .Some(path) } else { .None }
+    let tools = red.language.reports(search.directory, search.config, file, search.project, search.group) catch {
+        error => fail Error { message: error.message }
+    }
+    if search.servers_only {
+        tools.retain { tool => tool.role == "lsp" && (search.group.is_empty() || tool.language == search.group) }
+    }
+    move tools
+}
+
+/// Asks each supplier once a day, for tools that are in use. The answers go into a cache that dialogs read later.
+priv fn check_every_tool(
+    work: PackageWork,
+    directory: std.path.OsPath,
+    config: red.config.Config
+) needs { PackageWorker } {
+    let .Ok(tools) = try red.language.inspect(directory, config, .None) else { return }
+    let now = std.num.max(std.sys.Clock.wall().ns, 0).to_u64() / 1_000_000_000
+    let checked = Set.new<str>()
+    for found in move tools {
+        if std.tasks.scope_cancelled() { return }
+        let tool = move found
+        if !tool.has_upstream || tool.status == "disabled" || tool.status == "overridden" { continue }
+        if tool.upstream_checked_at is .Some(last) && now.saturating_sub(last) < DAY_SECONDS { continue }
+        let source = if tool.check_source() is .Some(key) { "$key" } else { "" }
+        if !checked.insert(move source) { continue }
+        let command = tool.command.clone()
+        red.language.check_updates(mut tool) catch {
+            error => { let _ = work.problems.send("Tool version check for $command failed: ${error.message}") },
+        }
+    }
+}
+
+priv fn package_manager() -> red.plugin.PluginPackageManager needs { std.sys.Env } {
+    red.plugin.PluginPackageManager.new(red.config.Config.config_dir())
+}
