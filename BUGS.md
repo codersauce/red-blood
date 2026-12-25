@@ -14,7 +14,16 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **What happens:** after `kill PID`, a closed session or Ctrl-C from outside, the shell stays in raw mode on the editor's screen. The same goes for `kill -TSTP` while red is paused. `reset` helps.
 - **What gets lost:** what you typed since the last snapshot, also when you close the terminal's window. Type a few words, wait two seconds, close the window: `red --resume` shows the text without them. A plugin's program that ignores its closed input goes on running after `kill`.
 - **Status:** confirmed by the session that audited the port, and the lost words by Port plugins with the installed red.
-- **The port** puts the terminal back, stops its programs and keeps every word. It has five seconds for that.
+- **Fixed in red** with 3e11bc81d (#588) and dcd769fe7 (#593), except for the next entry.
+- **The port** puts the terminal back, stops its programs and keeps every word. It has five seconds for that. After that it gives the terminal back without waiting for anything, as the newer red does.
+
+### red after 0.17.0 (9ca8e4c1d): closing the window can still lose the last words
+
+- **Where:** `watch` in `src/termination.rs`. It takes any second signal for "don't wait any longer". When a window closes, the system and the shell both send a hangup, right after each other. So red ends before it has written its snapshot.
+- **Test:** start red in a zsh, wait six seconds, type a few words and close the window half a second later. The words were in the snapshot in 7 of 15 runs. With the unchanged 0.17.0 it was 0 of 12, with the port 15 of 15. With bash it was 3 of 3 for both.
+- **Always with a paused red in bash:** press `Ctrl-Z`, then close the window. Bash sends a hangup and a `kill` within the same millisecond, and red writes no snapshot at all.
+- **Fix:** don't count a second hangup, and give red a second to save after the first signal in any case. After that, a second `kill` or Ctrl-C can still end the wait.
+- **The port** does it that way. The cases `hangups` and `hangup and kill` of `ended_from_outside` in `tools/check-editor` check it.
 
 ### red 0.17.0: Ctrl-O and Ctrl-I stop working after "Go to definition" without a language server
 
@@ -219,7 +228,8 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **Status:** confirmed with the installed red in an empty home, with a missing folder and with a broken manifest.
 - **Until it's fixed:** `red plugin remove ID` still works. The ID is the folder's name in `~/.config/red/plugins`.
 - **Fix:** at the start, leave out a package that can't be read, and say so in a message that names it. Don't read the manifests of disabled ones there.
-- **The port** still does the same, tried with a build of this branch. Found by Ada in the review `plugins-review-session-data`.
+- **Fixed in red** with 3e11bc81d (#588). Two gaps are left there: if the installation record itself is broken, `red plugin install` fails, although the message says to install the package again. Only `red plugin remove` helps. And `red plugin update --all` skips a damaged package without a word.
+- **The port** does what the newer red does, with recordings from it, also in the two gaps. Found by Ada in the review `plugins-review-session-data`.
 
 ### red 0.17.0: a full disk can cut off the file you save
 
@@ -434,8 +444,8 @@ Read in the code by Ada, not tried in red.
 - **What happens:** a plugin deletes a value with `red/StorageDelete`. That's in `preferences.json` at once, but the snapshot is up to five seconds older, or more if nothing on the screen has changed since. If red crashes before the next one, `red --resume` puts the deleted value back, also on disk. Only plugins that are programs of their own can delete values, the ones in Lua have no call for it.
 - **Shortest test:** install red's `examples/rpc-hello-plugin` (its `red_api` has to be raised to `^0.23.0`). Type something, run `:RpcStorage`, type again, and wait seven seconds. Then run `:RpcStorageClear`, `kill -9` red within half a second, and start `red --resume`. `rpc-hello:count` is back in `preferences.json`.
 - **Status:** confirmed with the installed red in an empty home. With seven seconds between deleting and the crash, the value stayed deleted.
-- **Fix:** note in `preferences.json` which values were deleted, and leave those out when a session is restored.
-- **The port** does the same. Found by Ada in the review `plugins-review-session-data`.
+- **Fixed in red** with 9521de7c8 (#589): the snapshot says whether saving the values had failed. If not, and if `preferences.json` can be read, `--resume` leaves the values alone.
+- **The port** does the same as the newer red. Its preferences are saved by a thread of their own, so its snapshot also calls a value unsaved while that's still going on. Found by Ada in the review `plugins-review-session-data`.
 
 ### red 0.17.0: an empty preview can be edited
 
@@ -557,6 +567,7 @@ None of them loses work, and the port does the same unless noted.
 | `src/editor.rs:7874`, `check_bounds` | If `scrolloff` is at least half the window's height, the view jumps up and down with every key, because the upper and the lower margin take turns. It takes a small window, such as a split with 6 rows and `scrolloff = 4`. Vim limits the margin to half the window. With `wrap = true` red does so too, but only in one of two places. |
 | `src/editor.rs:5860`, `horizontal_scroll_settings` | The same happens sideways if `sidescrolloff` is about half the window's width. |
 | `src/editor.rs:22613` | After `0` or `^` in a first line that's partly scrolled out, with a `scrolloff`, an empty row appears on top, until the view moves again. |
+| `src/editor.rs:5546`, `layout_for_window` | In Markdown, the last line of the window can stay empty until the view moves. It happens if the window starts with a table row or picture that `skipcol` hides, for example with `wrap = false` after moving past a picture. red reads as many lines as the window has rows, and the hidden one counts too. The port does the same (`hidden_row_1` in `markdown_motions.jsonl`). |
 | `src/editor/rendering.rs:1670` | If the last line is taller than the window and there's a `scrolloff`, `G` shows it from its start, and the next full paint moves the view up by the margin. |
 | `src/editor.rs`, motions | A movement that goes nowhere, such as `3k` on the first line, takes away the cursor that red draws and shows the terminal's instead, until the next key. |
 | `src/main.rs:319` | If red ends with a panic, the terminal keeps sending mouse and color reports, because the panic hook forgets those two. |

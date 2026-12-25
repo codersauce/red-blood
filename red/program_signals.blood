@@ -1,21 +1,132 @@
-// Closing the terminal's window or a plain `kill` ends red in order, as if the terminal were gone: unsaved text stays
-// recoverable, and red stops the programs of plugins, language servers and agents. Rust red ends at once. There the
-// closed window also ends its programs, which run in red's process group, while here they have groups of their own
-// (improvement 3). `kill` leaves them behind in Rust red.
+// Closing the terminal's window, a plain `kill` or a Ctrl-C from outside ends red in order: unsaved text stays recoverable,
+// and red stops the programs of plugins, language servers and agents. From the newer src/termination.rs. In Rust red, the
+// programs run in red's process group, while here they have groups of their own (improvement 3).
 namespace red.program
 
 /// From the signal to the end. After that the signal does what it always did.
 priv const ENDING_TIME_NS: u64 = 5_000_000_000
+/// How much of that red gets even if somebody doesn't want to wait.
+priv const SAVING_TIME_NS: u64 = 1_000_000_000
+/// How long red may then still try to give the screen back.
+priv const RESTORE_TIME_NS: u64 = 1_000_000_000
 
-/// Zero until a signal asks red to end.
-pub struct Ending { priv signal: Atomic<i32> = Atomic.new(0) }
+pub struct Ending {
+    priv start: Start
+    /// Zero until a signal asks red to end.
+    priv signal: Atomic<i32> = Atomic.new(0)
+    /// NOT_TAKEN, LEFT, or TAKEN and the keyboard's mode.
+    priv terminal: Atomic<i32> = Atomic.new(NOT_TAKEN)
+}
+
+priv const NOT_TAKEN: i32 = 0
+priv const LEFT: i32 = 1
+priv const TAKEN: i32 = 2
+
+/// What red does before it takes the terminal, and so what a signal interrupts there.
+priv enum Start {
+    Reads
+    /// After --resume. If red doesn't get to the end of the journal, the next --resume puts the journal aside, and the
+    /// edits in it are missing from the text.
+    RepeatsEdits
+    /// Asks a detached session, which goes on by itself.
+    Attaches
+}
+
+/// What red shows in the terminal.
+priv enum Shown {
+    Editor(red.cli.Args)
+    /// A detached session, by its name.
+    Session(str)
+}
 
 pub fn Ending.asked(ending: Ending) -> bool { ending.signal.load(.Acquire) != 0 }
+
+/// The keyboard's mode while red has the terminal, and None once it's given back.
+priv fn note_terminal(ending: Ending, taken: Option<red.editing.keyboard.KeyboardProtocol>) {
+    let state: i32 = match taken {
+        .None => LEFT,
+        .Some(.Legacy | .NativeWindows) => TAKEN,
+        .Some(.Kitty) => TAKEN + 1,
+        .Some(.XtermRequested) => TAKEN + 2,
+    }
+    ending.terminal.store(state, .Release)
+}
+
+/// Capture the wake handle before lending the terminal to the interactive loop.
+priv fn run_with_signals(move reader: tty.Reader, shown: Shown) needs { Host } fails { red.editor.Error } {
+    let waker = reader.waker()
+    defer tty.Waker.release(move waker)
+    let saved = reader.saved_mode() catch { error => {
+        close_reader(move Mutex.new(move reader))
+        fail terminal_error(error)
+    } }
+    let start: Start = match shown {
+        .Editor(args) => if args.resume { .RepeatsEdits } else { .Reads },
+        .Session(_) => .Attaches,
+    }
+    let ending = Ending { start }
+    let result = try run_until_asked(move reader, shown, waker, ending, saved)
+    if ending.asked() { end_by_signal(ending) }
+    (move result)?
+}
+
+/// Signals are watched before the terminal changes, and until red has put it back.
+priv fn run_until_asked(
+    move reader: tty.Reader,
+    shown: Shown,
+    waker: tty.Waker,
+    ending: Ending,
+    saved: tty.SavedMode
+) needs { Host } fails { red.editor.Error } {
+    let (poller, ended) = red.editor.open_picker_driver() catch { error => {
+        close_reader(move Mutex.new(move reader))
+        fail error
+    } }
+    let slot = Mutex.new<Option<std.sys.Poller>>(.Some(move poller))
+    let signals = watched_signals()
+    let mask = hold_signals(signals)
+    let ready = std.sync.Channel.new<bool>(1)
+    let result = scope {
+        let watching = fork {
+            provide { std.sys.Signals.Live } { watch_for_end(slot, signals, ending, saved, waker, ready) }
+        }
+        // Without a watcher a signal ends red at once.
+        let _ = ready.recv() catch { std.sync.ChannelClosed { .. } => false }
+        let result = try run_in_terminal(move reader, shown, waker, ending)
+        ended.wake()
+        std.tasks.Task.join_ok(move watching)
+        move result
+    }
+    restore_signals(mut mask)
+    std.sync.Channel.release(move ready)
+    std.sys.Waker.release(move ended)
+    assert Mutex.into_inner(move slot).is_none()
+    (move result)?
+}
+
+priv fn run_in_terminal(
+    move reader: tty.Reader,
+    shown: Shown,
+    waker: tty.Waker,
+    ending: Ending
+) needs { Host } fails { red.editor.Error } {
+    // A session outlives its client, so --resume would open an older copy next to it.
+    let notice = match shown {
+        .Editor(_) => CRASH_NOTICE.clone(),
+        .Session(name) => "red stopped unexpectedly. Your session goes on: red --attach $name",
+    }
+    provide { Terminal.Live(move reader, notice, ending), red.detach.ClipboardOutput.Stdout } {
+        match shown {
+            .Editor(args) => run_editor_inner(args, waker)?,
+            .Session(name) => red.detach.attach_session(name) catch { error => fail session_failure(move error) },
+        }
+    }
+}
 
 /// `nohup` and some service managers start programs with a signal ignored. It stays ignored.
 priv fn watched_signals() -> Vec<std.sys.Signal> needs { std.sys.ProcSys } {
     let watched: Vec<std.sys.Signal> = []
-    for signal in [std.sys.Signal.Hup, std.sys.Signal.Term] {
+    for signal in [std.sys.Signal.Hup, std.sys.Signal.Term, std.sys.Signal.Int] {
         let before = std.sys.ProcSys.signal(signal.number(), std.sys.SIG_IGN)
         let _ = std.sys.ProcSys.signal(signal.number(), before)
         if before != std.sys.SIG_IGN { watched.push(signal) }
@@ -50,9 +161,10 @@ priv fn watch_for_end(
     slot: Mutex<Option<std.sys.Poller>>,
     signals: [std.sys.Signal],
     ending: Ending,
+    saved: tty.SavedMode,
     waker: tty.Waker,
     ready: std.sync.Channel<bool>
-) needs { std.sys.Signals, std.sys.Clock, std.sys.Poll, std.sys.ProcSys, std.sys.FsSys, tty.WakeSys } {
+) needs { std.sys.Signals, std.sys.Clock, std.sys.Poll, std.sys.ProcSys, std.sys.FsSys, std.os.Libc, tty.WakeSys } {
     let assert .Some(taken) = slot.with { poller => poller.take() }
     let poller = move taken
     defer { let _ = try std.sys.Poll.close(mut poller) }
@@ -63,12 +175,29 @@ priv fn watch_for_end(
         return
     }
     let late = wait_for_end(mut poller, watcher, ending, waker, ready)
+    // Before the watcher closes, because on macOS the next signal ends red right after that.
+    if late { give_terminal_back(ending, saved) }
     // Red ends next, whether or not this one closes.
     let _ = (try std.sys.SignalWatcher.close(move watcher)).is_ok()
     if late { end_by_signal(ending) }
 }
 
-/// True if a signal came and red didn't end in time.
+/// Whoever uses the terminal may be stuck, so this waits for nobody.
+priv fn give_terminal_back(ending: Ending, saved: tty.SavedMode) needs { std.os.Libc, std.sys.Clock } {
+    let terminal = ending.terminal.load(.Acquire)
+    if terminal < TAKEN { return }
+    let keyboard: red.editing.keyboard.KeyboardProtocol = match terminal - TAKEN {
+        1 => .Kitty, 2 => .XtermRequested, _ => .Legacy
+    }
+    let out = std.bytes.Bytes.new()
+    tty.end_synchronized_update(mut out)
+    out.push_str(keyboard.stop_sequence())
+    red.editor.stop_appearance_reports(mut out)
+    red.editor.restore_terminal_output(mut out)
+    let _ = saved.give_back(out, RESTORE_TIME_NS)
+}
+
+/// True if red has to end now: it didn't manage to in time, or somebody doesn't want to wait.
 priv fn wait_for_end(
     mut poller: std.sys.Poller,
     watcher: std.sys.SignalWatcher,
@@ -89,24 +218,45 @@ priv fn wait_for_end(
         if events.any({ event => event.token == ENDED_TOKEN }) { return false }
         if (try std.sys.Signals.try_recv(watcher)) is .Ok(.Some(signal)) {
             ending.signal.store(signal.number(), .Release)
+            if interrupts_start(ending, signal) { return true }
             waker.wake()
         }
     }
-    // Only the end of the editor counts now, not another signal.
-    if std.sys.Signals.poll_fd(watcher) is .Some(fd) {
-        // Otherwise another signal only wakes the wait below.
-        let _ = (try std.sys.Poll.deregister_fd(mut poller, fd)).is_ok()
-    }
-    let deadline = std.sys.Clock.now().saturating_add(ENDING_TIME_NS)
+    let asked = std.sys.Clock.now()
+    let deadline = asked.saturating_add(ENDING_TIME_NS)
     loop {
+        if asked_again(watcher, ending) { deadline = asked.saturating_add(SAVING_TIME_NS) }
         let now = std.sys.Clock.now()
         if now >= deadline { return true }
         events.clear()
-        // Another signal, such as the one for a new window size, interrupts the wait.
+        // Any signal, such as the one for a new window size, interrupts the wait.
         let waited = try std.sys.Poll.wait(mut poller, mut events, .Some(deadline - now))
         if events.any({ event => event.token == ENDED_TOKEN }) { return false }
         if waited.is_err() { std.sys.Clock.sleep(std.time.millis(10)) }
     }
+}
+
+/// Red may still read its files, or wait for a session, perhaps for long. There's nothing to save or to give back yet.
+priv fn interrupts_start(ending: Ending, signal: std.sys.Signal) -> bool {
+    if ending.terminal.load(.Acquire) != NOT_TAKEN { return false }
+    match ending.start {
+        .Reads => signal == .Int,
+        .RepeatsEdits => false,
+        .Attaches => true,
+    }
+}
+
+/// A second request doesn't want to wait. A second hangup is none: when a window closes, both the system and the shell
+/// send one. Bash even sends a hangup and a `kill` right after each other to a paused red, so red gets time to save in
+/// any case. Rust red counts every second signal, and loses what was typed last (BUGS.md).
+priv fn asked_again(watcher: std.sys.SignalWatcher, ending: Ending) -> bool needs { std.sys.Signals } {
+    while (try std.sys.Signals.try_recv(watcher)) is .Ok(.Some(signal)) {
+        if signal == .Hup { continue }
+        ending.signal.store(signal.number(), .Release)
+        if ending.start is .RepeatsEdits && ending.terminal.load(.Acquire) == NOT_TAKEN { continue }
+        return true
+    }
+    false
 }
 
 priv const SIGNAL_TOKEN: std.sys.Token = std.sys.Token { raw: 0 }

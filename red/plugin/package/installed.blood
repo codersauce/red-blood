@@ -4,6 +4,19 @@ namespace red.plugin
 // Temporary and retired directories can contain a valid record during publication.
 priv const INVENTORY_EXCLUDED_PREFIXES: [str; 3] = [".red-stage-", ".red-backup-", ".package-backup-"]
 
+/// An installation that can't be used, because a part of it is missing or can't be read.
+pub struct DamagedPackage {
+    /// The name of the package's folder, which is its ID in an intact installation.
+    pub name: str
+    pub message: str
+}
+
+/// A damaged installation must not take the others away.
+priv struct ScannedPackages {
+    priv intact: Vec<(InstalledPlugin, PluginPackageManifest)> = []
+    priv damaged: Vec<DamagedPackage> = []
+}
+
 /// Lists installed packages in stable identifier order.
 pub fn PluginPackageManager.list(
     manager: PluginPackageManager
@@ -16,11 +29,29 @@ pub fn PluginPackageManager.list(
     move plugins
 }
 
+/// Lists the installations that every other listing leaves out, in name order.
+pub fn PluginPackageManager.damaged(
+    manager: PluginPackageManager
+) -> Vec<DamagedPackage> needs { red.assets.plugin_manifest.Files } fails { red.system.publication.Error } {
+    let ScannedPackages { damaged, .. } = scan_packages(manager)?
+    move damaged
+}
+
 /// Snapshots current manifests in identifier order for one configuration pass.
 pub fn PluginPackageManager.active_packages(
     manager: PluginPackageManager
 ) -> Vec<ActivePackage> needs { red.assets.plugin_manifest.Files } fails { red.system.publication.Error } {
-    let packages = manager.inventory()?
+    let (active, _) = manager.active_and_damaged_packages()?
+    move active
+}
+
+/// Also returns the packages that the configuration has to do without.
+pub fn PluginPackageManager.active_and_damaged_packages(
+    manager: PluginPackageManager
+) -> (Vec<ActivePackage>, Vec<DamagedPackage>)
+needs { red.assets.plugin_manifest.Files }
+fails { red.system.publication.Error } {
+    let ScannedPackages { intact: packages, damaged } = scan_packages(manager)?
     packages.retain { pair => pair.0.enabled && pair.0.compatible }
     // The retired formatter must never claim the slot ahead of a custom pack.
     let custom = packages.any({ pair => pair.1.languages.contains("python") && !pair.0.is_legacy_python_pack() })
@@ -34,7 +65,7 @@ pub fn PluginPackageManager.active_packages(
         }
         active.push(ActivePackage { root: plugin.package_root.clone(), source: plugin.source.clone(), manifest: move manifest })
     }
-    move active
+    (move active, move damaged)
 }
 
 pub fn PluginPackageManager.inventory(
@@ -42,23 +73,40 @@ pub fn PluginPackageManager.inventory(
 ) -> Vec<(InstalledPlugin, PluginPackageManifest)>
 needs { red.assets.plugin_manifest.Files }
 fails { red.system.publication.Error } {
-    let plugins: Vec<(InstalledPlugin, PluginPackageManifest)> = []
+    let ScannedPackages { intact, .. } = scan_packages(manager)?
+    move intact
+}
+
+priv fn scan_packages(
+    manager: PluginPackageManager
+) -> ScannedPackages needs { red.assets.plugin_manifest.Files } fails { red.system.publication.Error } {
+    let scanned = ScannedPackages {}
     let directory = manager.packages_dir()
-    if !((try std.sys.Fs.stat_follow_os(directory)) is .Ok(stat) && stat.kind == .Dir) { return plugins }
+    if !((try std.sys.Fs.stat_follow_os(directory)) is .Ok(stat) && stat.kind == .Dir) { return scanned }
     let listing = package_listing(directory)?
     for entry in listing.entries {
         if entry.kind != .Dir || inventory_excluded(entry.name) { continue }
-        let .Some(record) = read_record(directory.join_str(entry.name))? else { continue }
-        plugins.push(installed_from_record(move record, manager.config_dir)?)
+        let installed = try {
+            if read_record(directory.join_str(entry.name))? is .Some(record) {
+                scanned.intact.push(installed_from_record(record, manager.config_dir)?)
+            }
+        }
+        if installed is .Err(error) {
+            scanned.damaged.push(DamagedPackage { name: entry.name.clone(), message: error.message.clone() })
+        }
     }
     for raw in listing.invalid {
         let path = directory.join(raw)
-        if inventory_excluded(std.text.from_utf8_lossy(raw)) { continue }
+        let name = std.text.from_utf8_lossy(raw)
+        if inventory_excluded(name) { continue }
         let stat = std.sys.Fs.stat_os(path) catch { error => fail package_io(error) }
-        if stat.kind == .Dir { let _ = read_record(path)? }
+        if stat.kind == .Dir && (try read_record(path)) is .Err(error) {
+            scanned.damaged.push(DamagedPackage { name, message: error.message.clone() })
+        }
     }
-    plugins.sort_by { a, b => a.0.id.as_str().cmp(b.0.id.as_str()) }
-    move plugins
+    scanned.intact.sort_by { a, b => a.0.id.as_str().cmp(b.0.id.as_str()) }
+    scanned.damaged.sort_by { a, b => a.name.cmp(b.name) }
+    move scanned
 }
 
 /// Returns enabled Husk entrypoints for editor startup.
@@ -81,19 +129,19 @@ fails { red.system.publication.Error } {
 
 /// Resolves manifest-declared legacy session fields into private plugin storage.
 ///
-/// Unknown fields remain in the session snapshot as well, so a missing or
-/// disabled package never destroys migration data.
+/// Each comes with the field's name. Whoever imports it drops the field, because the
+/// plugin may delete its value. Fields that no package claims stay in the session.
 pub fn PluginPackageManager.legacy_session_imports(
     manager: PluginPackageManager,
     legacy: std.BTreeMap<str, std.json.Value>
-) -> Vec<(red.assets.plugin_contract.PluginId, str, std.json.Value)>
+) -> Vec<(red.assets.plugin_contract.PluginId, str, str, std.json.Value)>
 needs { red.assets.plugin_manifest.Files }
 fails { red.system.publication.Error } {
-    let imports: Vec<(red.assets.plugin_contract.PluginId, str, std.json.Value)> = []
+    let imports: Vec<(red.assets.plugin_contract.PluginId, str, str, std.json.Value)> = []
     for package in manager.active_packages()? {
         package.manifest.migration.legacy_session_fields.for_each { field, key =>
             if legacy.get_view(field) is .Some(value) {
-                imports.push((package.manifest.plugin.id.clone(), key.clone(), value.to_owned()))
+                imports.push((package.manifest.plugin.id.clone(), field.clone(), key.clone(), value.to_owned()))
             }
         }
     }

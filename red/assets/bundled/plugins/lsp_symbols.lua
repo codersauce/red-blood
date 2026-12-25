@@ -45,9 +45,8 @@ function M.save_state(value)
 end
 
 function M.icon_config_loaded(_, event)
-    local symbols = event.value.lsp_symbols
-    local options = type(symbols) == "table" and symbols.icons
-    if type(options) ~= "table" then
+    local options = event.value.lsp_symbols.icons
+    if not util.present(options) then
         return
     end
     local current = util.copy(red.state)
