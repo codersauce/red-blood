@@ -1,4 +1,4 @@
-"""The files that both editors open: a copy of red's own source as a Git repository, and three generated ones."""
+"""The files that both editors open: a copy of red's own source as a Git repository, and four generated ones."""
 import random
 import subprocess
 from pathlib import Path
