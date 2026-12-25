@@ -2,7 +2,7 @@
 
 On branch `phase-7-programs` in `~/code/red-port.plugins`. The first session owns `STATUS.md`, `main` and all merges. Last updated 2026-12-25.
 
-**Ready to merge:** nothing yet. A PR of `phase-7-programs` comes next, with `main` at e2c3c8c0. It brings:
+**Ready to merge:** the PR of `phase-7-programs`, once its CI run is green. It has `main` at e2c3c8c0. On this Mac check, lint, the tests of the changed packages, `check-editor`, `check-sessions` and all 357 plugin sessions pass. It brings:
 
 - **The review of how red handles requests from program plugins,** by a Claude agent that hadn't seen the code. Of its eight findings six are repaired: two crashes from huge numbers, typing that froze while large answers came in, programs that went on after a closed window, and missing limits. One is the same in Rust red on purpose (companions get red's whole environment, improvement 3), and stored values are Port catch-up's.
 - **Red ends in order after `kill`, a hangup or a closed window,** with a second review by Ada and its repairs.
@@ -80,6 +80,8 @@ On 2026-12-24 the user let me decide some things alone until morning. Each one i
 - **What a companion says without being asked isn't the next answer,** and one that closed its output starts again. Rust red hands over the wrong answer or fails the call. The three recorded cases are named in the test. Commit a8e9086b.
 
 **Known and left as it was before** (from Ada's review of the endings): if red gets a `kill` while it's still repeating the journal after `--resume` and hangs for five seconds, the next `--resume` shows the older snapshot and puts the journal aside in `failed-journals`. And a `kill` in the middle of writing a file that must be overwritten in place can leave it cut off, if the write takes longer than five seconds.
+
+**A harmless difference in one message:** if a program plugin sends more than 8 MB in one message, the port stops it like Rust red, but may add what the program then wrote to its error output, such as a Python traceback about the closed pipe.
 
 ## Questions for you
 
