@@ -48,7 +48,7 @@ Tried out for the point about linked folders: the settings folder moved while re
 **Where to go on** (2026-12-25: red's release has priority on this Mac, so no big builds or full runs until the user's other session says so):
 
 1. `speed-28` at 49330ea9 is handed over for PR 29. Without a result on it: the tests in `red/editor/agent`, `red/editor/plugins` and `red/editor/state`, one folder at a time with `--dev` and 48 GB.
-2. `speed-typing` has `speed-registry`, the step for closing words (84eef87f) and the one for the margin check (ec630a89), all three measured and read by a separate Claude, and `main` d5decc15. Missing before the hand-over: a release build of the merged code, `check-editor`, `check-sessions`, the test folders and the recordings. `typing_checks.sh` in my scratch folder does all of it.
+2. `speed-typing` has `speed-registry`, the step for closing words (84eef87f) and the one for the margin check (ec630a89), all three measured and read by a separate Claude, and `main` d5decc15. The step for closing words now catches up on skipped texts in broken code, after the review. Missing before the hand-over: `type-rust` measured again with that, a release build of the merged code, `check-editor`, `check-sessions`, the test folders and the recordings. `typing_checks.sh` in my scratch folder does all of it.
 3. Then a full board with `--save`, which also replaces the old table in `SPEED.md`, and the spare scenarios.
 4. The next ideas from the profile of typing in text: telling the plugins about each key (20%), and system calls in many places (24%).
 5. Port agents' `leave_out_damaged_history` in `red/session_writer.blood` (branch `phase-10-inline-sessions`): read. Run the scenarios for saving, quitting and `--resume` on it after PR 29.
