@@ -10,17 +10,18 @@ pub enum PickerFilterKind {
 }
 
 /// A single project's filter values for one picker.
+@derive(Eq, Show)
 pub struct PickerFilterSlot {
     priv key: str
 }
 
-/// A batch of window-local edits or a replacement for one independent slot.
+/// A copy of this window's preferences, or a replacement for one independent slot.
 pub struct Change {
     priv update: Update
 }
 
 priv enum Update {
-    Preferences(Vec<Edit>)
+    Preferences(Box<Snapshot>)
     Filters(std.json.Value)
 }
 
@@ -41,6 +42,7 @@ pub fn PreferencesStore.load(
             Preferences.default()
         },
     }
+    store.saved = store.preferences.clone()
     store
 }
 
@@ -48,19 +50,11 @@ pub fn PreferencesStore.load_error(store: PreferencesStore) -> view Option<str> 
     store.load_error
 }
 
-/// Flush by handing this job to Saver.submit. No snapshot leaves the window.
-pub fn PreferencesStore.take_job(mut store: PreferencesStore) -> Option<red.system.save.Job<Change>> {
-    if store.pending.is_empty() { return .None }
-    let .Some(path) = store.path else { return .None }
-    let change = Change { update: .Preferences(std.mem.take(mut store.pending)) }
-    .Some(.Update { path: path.clone(), settings: .Preferences, change: move change })
-}
-
 impl red.system.save.Change for Change {
     fn apply(change: Change, current: Option<Vec<u8>>) -> Vec<u8> fails { red.system.save.MergeError } {
         match change.update {
             .Filters(value) => std.bytes.of_str(std.json.encode(value)),
-            .Preferences(edits) => merge_preferences(edits, current),
+            .Preferences(snapshot) => merge_snapshot(snapshot.view(), current),
         }
     }
 }
@@ -79,11 +73,13 @@ pub fn PreferencesStore.picker_filter_slot(
 }
 
 /// Missing slots are normal. Report other failures and use the picker's defaults.
+/// What this window has just saved counts before the file has it.
 pub fn PickerFilterSlot.load(
     slot: PickerFilterSlot,
     store: PreferencesStore
 ) -> Option<std.json.Value> needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad } {
-    let .Some(path) = store.path else { return store.memory_picker_filters.lookup(slot.key) }
+    if store.picker_filters.get_view(slot.key) is .Some(own) { return .Some(own.value.clone()) }
+    let .Some(path) = store.path else { return .None }
     let value = read_private<std.json.Value>(slot_path(path, slot)) catch {
         std.sys.IoError { kind: .NotFound, .. } => return .None,
         _ => ?,
@@ -91,18 +87,25 @@ pub fn PickerFilterSlot.load(
     .Some(move value)
 }
 
-/// Submit the returned job to the same saver. Each slot has its own lock.
+/// Submit the returned job to the same saver, and call filters_written when it has ended. Each slot has its own lock.
 pub fn PickerFilterSlot.save(
     slot: PickerFilterSlot,
     mut store: PreferencesStore,
     move value: std.json.Value
 ) -> Option<red.system.save.Job<Change>> {
-    let .Some(path) = store.path else {
-        store.memory_picker_filters.insert(slot.key.clone(), move value)
-        return .None
-    }
+    let earlier = if store.picker_filters.get_view(slot.key) is .Some(own) { own.writes } else { 0u64 }
+    store.picker_filters.insert(slot.key.clone(), FilterValue { value: value.clone(), writes: earlier + 1 })
+    let .Some(path) = store.path else { return .None }
     let change = Change { update: .Filters(move value) }
-    .Some(.Update { path: slot_path(path, slot), settings: .Preferences, change: move change })
+    .Some(.Update { path: slot_path(path, slot), settings: .Slot, change: move change })
+}
+
+/// From now on, the file counts again, unless a newer write is on its way.
+pub fn PreferencesStore.filters_written(mut store: PreferencesStore, slot: PickerFilterSlot) {
+    let .Some(index) = store.picker_filters.index_of_opt(slot.key) else { return }
+    let own = store.picker_filters.values_view_mut()
+    own[index].writes -= 1
+    if own[index].writes == 0 { let _ = store.picker_filters.remove(slot.key) }
 }
 
 /// Wire this layer for loads and Worker.run to check ownership on open
@@ -128,17 +131,6 @@ pub layer Fs.PrivateRecords: std.sys.Fs needs { std.sys.Fs, std.os.Libc } {
 
     fn allow_native_child_mutations(dir: std.os.Fd) -> bool { std.sys.Fs.allow_native_child_mutations(dir) }
     ..
-}
-
-// As on load, a damaged document starts empty. I/O errors never reach
-// this point because the saver refuses unreadable or unsafe records.
-priv fn merge_preferences(edits: Vec<Edit>, current: Option<Vec<u8>>) -> Vec<u8> {
-    let prefs = match current {
-        .None => Preferences.default(),
-        .Some(bytes) => std.json.decode_bytes<Preferences>(bytes) ?? Preferences.default(),
-    }
-    for edit in edits { let _ = apply_edit(mut prefs, edit) }
-    std.bytes.of_str(std.json.encode_pretty(prefs))
 }
 
 priv fn slot_path(path: std.path.OsPath, slot: PickerFilterSlot) -> std.path.OsPath {
