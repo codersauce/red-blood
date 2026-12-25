@@ -35,7 +35,8 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **What happens:** after `:e pipe`, or when another program replaces your open file with a pipe, no key works any more, also with unsaved text.
 - **Shortest test:** `mkfifo pipe`, then `:e pipe`. To get out, run `echo > pipe` in another terminal.
 - **Status:** confirmed in both editors by the session that audited the port. `red --resume` works after a `kill`.
-- **The port** says "is a named pipe, not a file" and goes on. Only as an argument, as in `red <(git diff)`, it still reads one.
+- **Fixed** in red 3e11bc81d (#588), which isn't released yet.
+- **The port** does the same as that version: it says "is a pipe or socket, not a file" and goes on, also for a pipe that you name when you start it. `red <(git diff)` still works. `:w! PIPE` writes into a pipe if a program is reading it, and waits a second at most.
 
 ### red 0.17.0: "Overwrite" can replace a version that you never saw
 
@@ -252,12 +253,35 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 
 - **The other seven of the 12 problems** are in the same table.
 
+### red 0.17.0: a line number of another file shows below an agent's edit
+
+- **Where:** `paint_agent_preview` in `src/editor/rendering.rs:2288`. If the window has no bar at the top, red makes room for the title and lowers the height by one. Then it clears the area from the old first row with the new height, so it misses the last row.
+- **What happens:** with Follow on, an agent changes a file that's shorter than the window. The last row of the preview still has the line number of the file underneath.
+- **Status:** seen in the recordings of Rust red (`red/editor/fixtures/agent_preview.jsonl`, walk 4).
+- **The port** does the same.
+
+### red 0.17.0: on a Mac, an agent that checks a plugin gets cut-off paths of a folder that's already gone
+
+- **Where:** `plugin_check` in `src/editor/agent_plugins.rs` checks a copy of the plugin in a temporary folder, and then replaces the copy's path in the answer with the plugin's own.
+- **What happens:** Lua shortens the name of a file to 60 characters in its messages. A Mac's temporary folder already has 48, so the message has `...` and the end of the copy's path. The replacement doesn't find the path, and the agent reads about a file that it can't open.
+- **Status:** seen in the recordings of Rust red (`red/editor/fixtures/agent_plugin_calls.jsonl`). With a short temporary folder the paths are right.
+- **The port** does the same.
+
 ### red 0.17.0: the guided tour stops at "press u to undo"
 
 - **Where:** `TutorialSession::observe` in `src/tutorial.rs` waits for `Action::Undo`. Since vimlet, the key `u` arrives as `Action::VimletInput`.
 - **What happens:** in the first lesson of `:tutorial`, you type `i`, a letter, Escape and `u`, as asked. The letter goes away, but the tour stays at the same step.
 - **Status:** confirmed with the release build. `:tutorial next` skips the step. Learn Red (`:learn`) isn't affected, because its lessons don't use vimlet's keys.
 - **The port** notices the undo and goes on.
+
+### red 0.17.0: Escape doesn't cancel a count
+
+- **Where:** `event_to_key_action` in `src/editor.rs:25885`. The count is only cleared once a key has an action. Escape has none in Normal mode, and neither do unknown keys such as `gp`.
+- **What happens:** you type `2`, change your mind, press Escape and then `dd`. Red deletes two lines. Pressing Escape several times doesn't help.
+- **Shortest test:** a file with three lines and the keys `2`, Escape, `dd`. Red leaves one line, Neovim leaves two.
+- **Status:** confirmed with the release build and with Neovim 0.12.1.
+- **Fix:** clear the count on Escape, and after a key that does nothing.
+- **The port** does the same, until you decide otherwise. Found by `tools/compare-sessions --suggestions`.
 
 ### red 0.17.0: `--self-check` passes with an unreadable theme
 
@@ -332,7 +356,7 @@ Read in the code by Ada, not tried in red.
 ### red 0.17.0: after a list was open, arrow keys and Delete do nothing until you leave Insert
 
 - **Where:** `continue_file_vim` in `src/editor/file_vim.rs:171`. The Vim engine types the text in Insert mode. Opening or closing a list, such as suggestions, the file picker or the command palette, is an action that it doesn't know. So red ends the engine's Insert, although the editor stays in Insert mode.
-- **What happens:** from then on Left, Right, Up, Down, Home, End and Delete do nothing, because only the engine handles them (`src/editor.rs:17169`). They work again after Escape. And `2o`, `b`, Escape adds one line instead of two if suggestions were open. `3i`, `3a`, `3A` and `3O` behave the same.
+- **What happens:** from then on Left, Right, Up, Down, Home, End and Delete do nothing, because only the engine handles them (`src/editor.rs:17169`). They work again after Escape. And `2o`, `b`, Escape adds one line instead of two if suggestions were open. `3i`, `3a`, `3A` and `3O` behave the same. `3.` makes three steps for undo instead of one. After `iax`, an emoji with a skin tone in two parts, Escape and `.`, the cursor is one place too far to the right.
 - **Shortest tests:** a file with the line `alpha beta`. `oal`, Tab, Left, `x` gives `alphax` instead of `alphxa`. `2ob`, Escape adds one line.
 - **Status:** the count is confirmed with the release build, the arrow keys with recordings of the unchanged editor: in 600 random sessions, Left and Home did nothing in 9 of 9 cases after an accepted suggestion. Seven older recordings in `dialogs.jsonl` show it after the palette and the pickers. Neovim moves the cursor and adds two lines.
 - **Fix:** `tools/recorder/red-suggestions.patch`. Opening and closing suggestions leaves the engine alone, and an arrow key or Delete gives Insert back to it. That's about 15 lines.
@@ -548,6 +572,7 @@ None of them loses work, and the port does the same unless noted.
 | `src/editor.rs:7874`, `check_bounds` | If `scrolloff` is at least half the window's height, the view jumps up and down with every key, because the upper and the lower margin take turns. It takes a small window, such as a split with 6 rows and `scrolloff = 4`. Vim limits the margin to half the window. With `wrap = true` red does so too, but only in one of two places. |
 | `src/editor.rs:5860`, `horizontal_scroll_settings` | The same happens sideways if `sidescrolloff` is about half the window's width. |
 | `src/editor.rs:22613` | After `0` or `^` in a first line that's partly scrolled out, with a `scrolloff`, an empty row appears on top, until the view moves again. |
+| `src/editor.rs:5546`, `layout_for_window` | In Markdown, the last line of the window can stay empty until the view moves. It happens if the window starts with a table row or picture that `skipcol` hides, for example with `wrap = false` after moving past a picture. red reads as many lines as the window has rows, and the hidden one counts too. The port does the same (`hidden_row_1` in `markdown_motions.jsonl`). |
 | `src/editor/rendering.rs:1670` | If the last line is taller than the window and there's a `scrolloff`, `G` shows it from its start, and the next full paint moves the view up by the margin. |
 | `src/editor.rs`, motions | A movement that goes nowhere, such as `3k` on the first line, takes away the cursor that red draws and shows the terminal's instead, until the next key. |
 | `src/main.rs:319` | If red ends with a panic, the terminal keeps sending mouse and color reports, because the panic hook forgets those two. |
@@ -1014,4 +1039,4 @@ Found in 0.0.19. Issues #917, #717 and #1610 are still open in 0.0.22, and #917 
 - **What happens:** `!{public/a.key,b.key}` allows a `b.key` in any folder. In the crate that Rust red uses, a slash anywhere ties the whole pattern to the top folder, so only the topmost `b.key` is allowed. `private\/` excludes nothing, where Rust's crate reads it as `private/`.
 - **Shortest test:** the rules `*.key` and `!{public/a.key,b.key}`, and the file `private/b.key`.
 - **Status:** confirmed for Copilot's `excluded_patterns`, found by Ada. Git itself knows no braces. No issue filed.
-- **The port** matches the patterns for Copilot with code of its own (`red/lsp/copilot/exclusions.blood`), which agrees with Rust red on 34,000 random lists. The agents' check of `.gitignore` files in `red/system/workspace_access.blood` still uses `walk`.
+- **The port** matches Copilot's patterns and the ignore files for agents with code of its own (`red/search/exclusions.blood`), which agrees with Rust red on 34,000 random lists and 36,000 paths. Project search, the file picker and an agent's file list still use `walk`.

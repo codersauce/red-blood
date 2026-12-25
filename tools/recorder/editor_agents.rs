@@ -16,7 +16,11 @@ use crate::theme::Theme;
 use crate::undo::{TextPosition, TextRange};
 use crate::recorder::{lines, Random};
 
+mod annotations;
 mod comments;
+mod continuity;
+mod plugin_calls;
+mod preview;
 mod talks;
 pub use talks::hear;
 
@@ -34,6 +38,10 @@ pub fn run(folder: &Path) -> anyhow::Result<()> {
     std::fs::write(folder.join("inline_comment_folders.jsonl"), lines(comments::folders()?))?;
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     std::fs::write(folder.join("agent_calls.jsonl"), lines(runtime.block_on(calls())?))?;
+    std::fs::write(folder.join("agent_annotations.jsonl"), lines(runtime.block_on(annotations::walks())?))?;
+    std::fs::write(folder.join("agent_continuity.jsonl"), lines(continuity::walks()?))?;
+    std::fs::write(folder.join("agent_plugin_calls.jsonl"), lines(runtime.block_on(plugin_calls::walks())?))?;
+    std::fs::write(folder.join("agent_preview.jsonl"), lines(runtime.block_on(preview::walks())?))?;
     // The wire to the program needs a thread that may wait.
     let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build()?;
     std::fs::write(folder.join("agent_talks.jsonl"), lines(runtime.block_on(talks::talks())?))?;
@@ -578,7 +586,7 @@ async fn send_call(
 ) -> anyhow::Result<Result<Value, String>> {
     let (response, _receiver) = tokio::sync::oneshot::channel();
     let request = crate::agent_tools::EditorToolRequest {
-        session_id: SessionId::from_raw("t".into()), turn: None, call: serde_json::from_value(told)?,
+        session_id: SessionId::from_raw("t".into()), turn: editor.agent_manager.live_turn("t"), call: serde_json::from_value(told)?,
     };
     let pending = crate::agent_tools::PendingEditorTool { request, response: response.into() };
     Ok(editor.run_staged_agent_tool(pending, None, frame, runtime).await)

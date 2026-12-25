@@ -2,15 +2,25 @@
 
 On the branches `catch-up` and `audit-core-*` in `~/code/red-port.catch-up`. The first session owns `STATUS.md`, `main` and all merges. Last updated 2026-12-25.
 
-**Ready to merge:** nothing new. `audit-core-8` is in PR 18. W23 is reviewed and in the first session's `train`. `catch-up` isn't ready: N1, W8 and W12 to W14 need the new pin at the same time, see "Before the merge".
+**Ready to merge:** `companion-stops` (its last commit), with N24, N14, W6 and `main` up to 0f7b2275. It contains `markdown-motions`, `pipes` and `current-line`. `catch-up` isn't ready: N1, N21, W8, W10 and W12 to W14 need the new pin at the same time, see "Before the merge".
+
+**N21 is done** on `catch-up` (2c66d0b9): accents and skin tones that are typed one by one. It changes one shared recording, so it waits for the pin.
+
+**N24 is on `pipes`,** which starts from `markdown-motions`: pipes and sockets as in the newer red. No shared recording changes. Port plugins and Port agents agreed to the line that went away in `red/editor/plugins/restore.blood` and `red/editor/agent/tool_calls.blood`, and Port agents to `same_file_path` in `red/system/utils.blood`. `tools/check-editor BINARY named_pipes` tries it with the real program.
+
+**N14 is on `current-line`,** which starts from `pipes`: the current line keeps its background while suggestions are open. No shared recording changes. `red/fixtures/next/current_line.jsonl` has 18 sessions of red 9ca8e4c1d, 6 of which failed before.
+
+**W6 is on `companion-stops`,** which starts from `current-line`: a plugin's companion ends with its plugin, and `$cancel` ends a running call at once. The recorded calls all give the same answers. Port plugins left W6 and W10 to me, and compared W6 with the Rust. It found that a plugin's last calls could start the companion again, which is repaired and has a test.
+
+**What was checked on `companion-stops`:** a release build passes `named_pipes`, `watched_files`, `plugins`, `plugin_programs`, `stuck_save`, `no_room_for_recovery`, `last_session`, `filter_lines`, `file_picker`, `ended_from_outside` and `copilot` in `tools/check-editor`. 15 recorded files that it could affect play without a difference, 870 sessions. An independent review of N24 found eight points. Repaired: files that report a huge size, writes above 2 GiB on macOS, a linked file and a saved one that turn into a pipe, a reader that leaves, and three weak spots in the tests. N14 had no review by anyone else.
+
+**W10 waits for the pin,** because `status/a_command_fails` runs a stopped command. It will be on `catch-up`. Port speed's `speed-registry` goes first in `red/plugin/registry/`.
 
 **Done on `catch-up` on 2026-12-25:** W8, W12 (panels leave room for the text), W13 (Windows line endings) and W14 (registers). They change what the pin's recordings expect, so they wait here for the pin. The evidence is in `CATCHUP.md`, "Done".
 
 **The pin** will be the commit of the next red release (the user, through the adviser, on 2026-12-25), so nothing gets prepared for 77c52609b. **W1 to W4 went to Port syntax.**
 
 **The 11 commits of red from 2026-12-25** (#583 to #590, #593, #595, #596) are in `CATCHUP.md`: N10 to N25 can be done before the pin if their recordings allow it, W24 to W28 wait for it, and R25 to R33 are right already. I only read the code for that. #593 is mostly in the port, with three gaps (N10).
-
-**Next:** the rest of the motions in Markdown (see "Left over from B31"), on the branch `markdown-motions` from `main`. Then N13, N21 and N24, and N14 if no shared recording changes. W6 and W10, once the plugin session's next PR is on `main`.
 
 **The audit's entries are all done** (`AUDIT.md` in `~/code/red-port.audit`). PR 13 with `audit-core-6` is on `main`. **Now: the rest of `CATCHUP.md`,** where N1 to N9 are done on `catch-up`.
 
@@ -30,19 +40,27 @@ On the branches `catch-up` and `audit-core-*` in `~/code/red-port.catch-up`. The
 
 **Playing recordings quickly:** `blood build red.editor.recordings.play --dev -o FILE` takes 15 seconds, and `FILE [--plugins] --file NAME --all` then plays a file in a few seconds. `blood run` compiles each time and needs up to 9 GB for that, so `tools/limited --gb 8` can stop it before a session starts.
 
-**Left over from B31:** a few motions still count the raw rows in Markdown: `%`, moving by one character across lines, `H`/`M`/`L`, sentences and paragraphs, and `selection.blood`. In a narrow window they may scroll differently than Rust red. I do them on a branch of their own.
+**What was left over from B31 is done** on `markdown-motions`:
 
-**Random keys against Rust red on 2026-12-24** (`tools/compare-keys`, seeds of `random_run`, the same on `main` and here):
+- Sentences, paragraphs, brackets, words, `f` and `t` as actions, and `H`, `M` and `L` prepare Markdown's rows at each step, like jumps to a line. They and all other ways to move to a place in the text now share `go_to_text_position`.
+- `gj` and `gk`, and `j` and `k` on a line with a picture, prepare the rows between the move and the scrolling.
+- After `o`, `O`, `gc` and `gq` the bounds are checked before the view follows the cursor, as in Rust red, which draws at the end of the batch. With a table on the screen, the view was one row off.
+- The upper margin counts from the first line that's drawn, which isn't `vtop` if that's inside a front matter block.
+- If a table row or picture at the top is hidden, the last row stays empty, as in Rust red (`BUGS.md`).
 
-| Texts | Runs | Differ on `main` | Differ here |
+Rust red recorded 62 new sessions with 1,743 steps (`markdown_motions.jsonl`). Before, 11 of them differed.
+
+**N13 was right already:** saving the status line keeps the comments of every spelling. The test has the newer red's spellings now.
+
+**Random keys against Rust red on 2026-12-25,** only Markdown, with tables, conceal, extended marks, front matter and math drawn:
+
+| Keys | Runs with the last build | Differ in text or position | Differ only in color |
 |---|---|---|---|
-| all kinds, `--colors --edit`, from 9000 | 150 | 9 | the same 9 |
-| only Markdown, drawn, moving, from 20000 | 120 | 25 | 8 |
-| only Markdown, drawn, editing, from 30000 | 100 | 19 | 3 |
+| moving, from 70000 | 200 | 0 | 1 |
+| editing, from 80000 | 100 | 2, both known | 2 |
 
-- Known: the indentation that goes away after `o` and `Up` (`BUGS.md`), in 9035, 9062, 9107, 9143, and probably in 9096 and 30421 too. 9085 is probably `gv` after changing a word, which `PLAN.md` lists.
-- Not looked into, view or cursor in Markdown: 20559, 20923, 20947, 20962, 21062, 21071, 30522, 30769.
-- Only colors: 9020 (YAML), 9056 and 9116 (`main.rs`) are explained by Port syntax, with nothing to change in the port (`PLAN.md` on `phase-6-rest`). 20621 and 20822 (Markdown) are open. All five are on `main` too.
+- **Known, and listed in `PLAN.md`:** `gv` after changing a word (80569, 30522, 50367), and the indentation that goes away after `o` and Down (81003, 61280).
+- **For Port syntax,** only colors: 20621, 20822, 40061, 50278, 51076, 70776, 80284 and 80559 in Markdown, 9020 (YAML, after `.`), 9056 and 9116 (`main.rs`, in Visual mode after an edit). In 40061 and 70776 it's one cell after `Ctrl-W v`, and the keys before that in 70776 are `40% 12k`. The seeds are those of `random_run(seed, 40, base, edits, True)` in `tools/compare-keys`, with the settings above.
 
 **On `main` (PR 16): W20 and W5.** `preferences.json` has the lock of Rust red, and only the saver's thread writes it. Each save carries a copy of the window's preferences and of what the file got last, so a failed one is part of the next. `red/StorageSet` and `red/StorageDelete` get their answer after the write. In a real terminal, a `kill -9` right after the answer lost nothing. As in the newer Rust red, values of other windows that a save finds in the file don't get into this window's copy.
 
@@ -66,9 +84,12 @@ The pin in `PLAN.md` and the shared recordings stay as they are. They change in 
 Before each area I read the same list in the other four status files.
 
 - `CATCHUP.md` and `STATUS-catch-up.md` (new)
+- **On `pipes`:** `red/system/{file_io,utils}.blood`, `red/text/buffer/{disk,buffer}.blood`, `red/editor/file_watch/dialog.blood`, one line each in `red/editor/{documents/open,plugins/restore,agent/tool_calls}.blood`, `named_pipes` in `tools/check-editor`
+- **On `companion-stops`:** `red/plugin/companion.blood`, `red/plugin/runtime/{companions,reload}.blood`
+- **On `current-line`:** `red/editor/rendering/{content,overlays}.blood`, `red/editor/recordings/changes_tests.blood` (new)
+- **On `markdown-motions`:** `red/editor/actions/{dispatch,motions,text_motions}.blood`, `red/editor/motions/{matchit,move_to,viewport}.blood`, `red/editor/{selection,scroll/targets,display_layout/lines,display_layout/edges,markdown/travel,file_vim/apply}.blood`, `tools/recorder/record-markdown`. **Next, for N21 and N24:** `red/editor/actions/edits.blood`, `red/text/buffer/disk.blood` and the callers of `refuse_pipe`
 - **For W20 and W5:** `red/preferences_writer.blood`, `red/editor/prompt/{history,picker_history}.blood`, `red/editor/prompt/saves.blood` (new), `red/editor/plugins/{settings,session_data,panel_sizes,programs}.blood`, a few lines in `red/editor/{run_loop,interactive_turns}.blood`, `red/editor/detached/turn.blood`, `red/editor/agent/trust.blood` and `red/program.blood`
 - **For W21 and W22:** `red/detach/{server,connection}.blood`, `red/detach/attachment.blood` (new), then `red/startup.blood`, `red/session/`, `red/editor/notifications/publish.blood`, `tools/check-sessions`, `markdown_wheel` in `red/editor/markdown/travel.blood` and `red/editor/recordings/suite_tests.blood`
-- **For W23:** `red/session/{old_sessions,unlocked_sessions}.blood` and their tests, `red/assets/own_folder.blood`, `red/session_writer.blood`, one line in `red/program.blood`, `tools/check-recovery`
 - **For W12:** `red/plugin/panel/{docking,placement}.blood`, `red/editor/geometry/window_layout.blood`, `red/editor/plugins/{panel_sizes,surface_drawing}.blood`, and tests of panels
 - **For W13 and W14:** `red/editor/file_vim.blood` and `file_vim/`, new `file_vim/registers.blood`, `red/editor/edit/{registers,positions,system_clipboard}.blood`, `red/editor/actions/{edits,lines}.blood`, `red/editor/input/{key_to_action,modes,macros}.blood`, `red/editor/state/{input,registers}.blood`
 - **On `audit-core-7`:** `red/editor/buffer/actions.blood`, `red/editor/plugins/snapshots.blood`, `red/editor/file_vim/{apply,commands}.blood`, `red/editor/events/finish.blood`, `tools/recorder/record-editor-plugins`

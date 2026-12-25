@@ -1,17 +1,18 @@
 # The fourth port session: phase 10, "Agents"
 
-On branch `phase-10-rest` in `~/code/red-port.agents`, on top of `train` (824be6f0: `main` with PRs 12 and 13). The first session owns `STATUS.md`, `main` and all merges. Last updated 2026-12-25, 00:00.
+On branch `phase-10-plugins` in `~/code/red-port.agents`, on top of `main` at 83ed45d9. The first session owns `STATUS.md`, `main` and all merges. Last updated 2026-12-25, 07:30.
 
-**Ready to merge:** part 12, comments between the lines, as the PR of `phase-10-rest`. **`train` goes first:** this branch contains it, because PR 13 and this one both change how the view follows the cursor. PR 11 is on `main`.
+**Ready to merge:** the PR of `phase-10-plugins` (parts 15 and 16), its last commit, once its run is green. On this Mac: `check` passes, 62 of 62 tests of the files around it, 0 findings. PR 20 (parts 13 and 14) is on `main`.
 
-**Part 12, comments between the lines:** boxes above the lines they are about, the rail beside them, the popup, the list of what's on a line, and all their keys and clicks. The view counts their rows everywhere: scrolling, `H`, `M`, `L`, half pages, clicks, Markdown and several windows. They follow edits, undo and redo, and say when their line has changed.
+**What this PR has:**
 
-- Compared with Rust red: 864 boxes, 120 walks through edits, motions, clicks, splits and popups (5,183 steps, each with its state, screen and comments), and 19 folder windows from 80 cells to 1.
-- What agents and inline requests put into comments comes with the next parts, and so do the actions on their history. Until then nothing but the sample action creates one.
-- **On this Mac:** `check`, `lint` and the tests of the changed files. The recordings run into their own time limit when all sessions work at once (load 40 to 75), and pass when each group runs alone. `check-editor` needs `tools/limited --gb 26` now, because its last check compiles the whole editor.
-- **`blood test --dev`** made no difference for a single small file: 63 seconds, and 62 for the optimized build. I'll measure it again with bigger ones.
+- **Part 15, what agents do with plugins:** read how red's functions work, check a plugin that they write, with the user's unsaved changes, and run the commands that the user has granted. Compared with Rust red in 72 rows.
+- **Part 16, the preview of an agent's edit:** with Follow on, the change shows over the user's window, and their file stays as it is. Alt-q asks about it, Alt-j and Alt-k go to the next change, a click opens the file. Compared with Rust red in 48 walks with 576 steps, every cell of the screen.
+- **A repair of part 10:** the edit history didn't get the changed lines of an agent's write, nor the turn and the prompt behind it.
 
-**Next:** a check of ignore rules with braces, which Port syntax found `walk` reads differently. Then the annotations, saving and restoring conversations, language servers for agents, the preview of what an agent looks at, and the rest of `red/editor/inline`.
+**Now:** the rest of `red/editor/inline`. Port syntax ports the language servers for agents (`src/editor/agent_lsp.rs`, new files in `red/editor/agent/lsp/`).
+
+**On this Mac:** the recordings run into their own time limit when all sessions work at once (load 40 to 75), and pass when each group runs alone. `check-editor` needs `tools/limited --gb 26`. `blood test --dev` made no difference for a small file of `red/editor` (63 seconds, and 62 optimized). For `red/system` it takes 3 to 5 seconds.
 
 **Tests:** the complete runs happen in the CI. On this Mac I only run `check`, `lint` and the tests of the files I change, one heavy command at a time. Each push to an open PR starts a run that costs money, so I collect commits and plan with three runs a day. `gitleaks` checks the new commits before every push, and no push is forced.
 
@@ -27,14 +28,17 @@ Before each area I read the same list in `STATUS.md`, `STATUS-syntax.md` and `ST
 - `red/cli/agent_check.blood` (new) and one color in `red/cli/style.blood`
 - `tools/recorder/red_parts/{agents,providers}.rs`, `agents/` and `providers/` (new), and their lines in `red_parts/mod.rs` and `setup`
 
+- **For saved conversations:** a few lines in `red/startup.blood`, `red/editor/session/{restore,revisions,snapshot}.blood`, `red/editor/state/sessions.blood`, `red/editor/plugins/lifecycle.blood` and `red/editor/prompt/saves.blood`
 - `red/editor/agent/` (new) and its recordings `red/editor/fixtures/agent_*.jsonl`
 - `tools/recorder/editor_agents.rs`, `editor_agents/` and `copy-agents` (new), and their lines in `setup`, `record-parts` and `red_parts/mod.rs`
 - `.github/`, `tools/linux/`, `tools/check-linux`: finished for now, and on `main`
 
+- **For the preview:** a few lines each in `red/editor/rendering/{frame,content,colors,motion}.blood`, `rendering/statusline/bar.blood` (Port syntax's folder), `mouse/gestures.blood`, `plugins/panel_keys.blood` and `edit_history.blood`
 - `red/ui/agent_composer.blood` with its tests and `red/ui/fixtures/composers.jsonl` (new), one variant in `red/ui/dialogs.blood`, and `tools/recorder/red_parts/dialogs.rs`
 - **A few lines each, for the main loop:** `red/editor/run_loop.blood`, `interactive_turns.blood`, `detached/{core,turn}.blood`, `plugins/{background,requests}.blood`, `actions/dispatch.blood`, `events/runtime.blood`, `documents/buffers.blood`, `language_servers/host.blood`, `state/{children,picker_driver}.blood`, some tests next to them, `red/program_sessions.blood`, `tools/check-editor` and `tools/crash-red`
 - Agreed with their owners: `red/editor/plugins/{dialogs,requests}.blood` for the agent prompt, one field in `red/editor/state/editor.blood`, and `agent_work_is_open` in `red/editor/onboarding/learning.blood`
 
+- `red/search/exclusions.blood` with its tests, moved from `red/lsp/copilot/`, and the lines that use it in `red/lsp/copilot/bridge.blood`
 - **Comments between the lines:** `red/editor/inline/` (new) and its recordings `red/editor/fixtures/inline_comment*.jsonl`. A few lines each in `red/editor/{state,display_layout,scroll,geometry,markdown,rendering,panes}`, `events/finish`, `input/key_actions`, `edit/anchors`, `edit_history`, `documents/{changes,buffers}`, `multi_cursor/actions`, `motions/move_to`, `mouse/gestures` and `actions/dispatch`. `tools/recorder/red-comments.patch` (new) and its line in `setup`
 
 ## The split
@@ -61,7 +65,7 @@ Parts 6 and 7 run on the program service, against scripted stand-ins with a home
 | `red/editor/agent/pane`, `red/ui/agent_composer`, `rendering/agent` | Panels of plugins in the editor |
 | `red/editor/agent/{plugins,callbacks,events}`, the 25 calls and 22 events of the plugin host | The plugin runtime in the editor's loop, and its queue of calls |
 | `red/editor/agent/{changes,edit_decision,trust}` and the dialogs of `red/editor/inline` | Dialogs that plugins open |
-| `red/editor/agent/lsp` | Phase 6, whose language servers are in the editor already |
+| `red/editor/agent/lsp*` | Port syntax, since 2026-12-25 |
 | `red/editor/agent/continuity`, the inline history in a saved session | `red/session`, once it takes its types from `red/agent` |
 
 ## What I need from others
@@ -102,6 +106,13 @@ Parts 6 and 7 run on the program service, against scripted stand-ins with a home
 | A count of changes to comments is part of the key of a layout | Rust red throws all layouts away instead. The same rows, without drawing the others again. | 7c977b3a |
 | Actions that Rust red draws later check the bounds before the view follows the cursor | The order decides where a small window ends up. | aa554ee1 |
 | The cursor's row stays in view under a comment on a long last line | Rust red scrolls it away and back (`BUGS.md`). The recorder patches it. No recording from before changed. | 9e98a953 |
+| Saved notes get a new record only if something changed | Rust red counts every look at them as a change, and then saves the conversation again. | this PR |
+| A comment that follows an edit is found by its place first, then by its ID | A damaged conversation can have two notes with one ID. | this PR |
+| A folder in the place of a saved conversation stays | Blood's `remove` also takes an empty folder, and Rust's doesn't. Found by the recording. | this PR |
+| The agents' part of a session is frozen when the conversation, a comment or a stored value has changed | Rust red writes everything each time. | this PR |
+| Two workers run the agents' plugin calls, next to the ones for plugins | Improvement 3. Rust red starts a task for each call. Checking a plugin runs its code, and the editor never waits for it. | 8d330f7a |
+| The preview is prepared with the other windows, and painted from that | Improvement 7. Rust red computes the layout and asks for the colors while it draws. The colors are only asked for again when the text or the place changes. | a2d90de3 |
+| Without a title bar, the preview's last row keeps a line number of the file underneath | As in Rust red (`BUGS.md`). The recording shows it. | a2d90de3 |
 
 ## Rules for the editor's part
 
@@ -113,12 +124,18 @@ Parts 6 and 7 run on the program service, against scripted stand-ins with a home
 
 All small, and found by the review of the tools:
 
+- Project search, the file picker and an agent's `list_files` and `search_files` still read ignore files with `walk`. It only matters for rules that Git doesn't know either, such as braces.
 - An ignore file over 4 MiB is left out. Rust red reads it.
 - A JSON object in a tool's answer has its fields in the order they're written. Rust red sorts them.
 - The texts of three errors: a number like `-0` or `1e2` where a whole one belongs, a path with a NUL, and a folder that can't be read.
 - An entry whose kind the file system doesn't tell, and that's gone when red asks, ends the listing of its folder for an inline request. Rust red only leaves out the entry.
 
 In the comments: a comment above a long last line doesn't push the cursor out of view (`BUGS.md`).
+
+In a restored session:
+
+- A transcript that can't be saved is reported a moment later, in a notice of its own, because `main` saves preferences in the background now. Rust red adds it to the one about changed files.
+- At quit, notes are brought up to date also when sessions are switched off or the last snapshot fails. Rust red then saves them at their old place.
 
 In the main loop:
 
@@ -151,3 +168,7 @@ The first four areas overlap: I worked on them side by side.
 | 10. Tool calls, the pane, commands and events | 4,900 | 12-24, 18:35 to 20:15 | me | The cursor stayed outside the text after an agent's write, and the selection wasn't updated: the recording. Three found by the review of another Claude model: I had red stop the turn of an archived or forgotten conversation, so the pane kept saying "stopping" and waiting prompts got stuck. Tools that aren't ported would have ended red. A plugin's scratch buffer counted as a file. The recordings hadn't covered the first, and do now |
 | 11. The main loop | 300 | 12-24, 19:30 to 21:56 | me | A first test that never ended, because its stand-in ignored that red quits: only the test was wrong. Seven found by the review of another Claude model: agents went on while red saved and quit, they stood still during a long macro, a plugin's question could hide the last words of a lost agent, three cases where a waiting call or question didn't wake red, requests behind one for the agent waited 10 ms each, Codex's notes never reached the log, and one turn could handle too many requests. The first two and the last words matter most. Three new tests cover the order, the macro, the last words and the log |
 | 12. Comments between the lines | 1,500 and their part of the drawing | 12-24, 21:56 to 24:00 | me | Four found by the recorded walks: old layouts after a new comment, scrolling in Markdown, comments that hadn't followed an edit yet, and the order of bounds and view. Three found by the review of another Claude model: a crash in a folder window of 3 cells or less, a jump in Markdown without `wrap`, and a label of special spaces. The new walks for those found the bug in Rust red |
+| 13. Notes of agents, and ignore files | 750 | 12-25, 00:00 to 01:35 | me | The recording found that two notes with one ID moved to wrong lines. My recorder had two faults: all its calls were refused, and it made up summaries without their history. The review found that notes could stay old at quit, and that the hidden one of two twins could open |
+| 14. Going on with a conversation | 700 with the session's part | 12-25, 01:05 to 02:10 | me | One found by the recording: an empty folder in the place of a record got deleted. Three found by the review: no pause after a slow save, a damaged conversation in a session, and a folder that's gone behind a link |
+| 15. What agents do with plugins | 272 | 12-25, 02:10 to 05:00 | me | The edit history didn't get the changed lines of an agent's write (part 10): found while answering Port syntax. Blood refused to compile a move that `blood check` had passed: the tests of the agent service found it. My recorder's first plugin was refused by Rust red, so 111 checks showed nothing. Copying a big plugin for a check took seconds, because Blood's `write_text` waits for the disk after each file: a test that ran into its time limit |
+| 16. The preview of an agent's edit | 330 | 12-25, 04:00 to 07:20 | me | The recording found two: one row too many was cleared, and the status line had the user's position instead of the preview's |

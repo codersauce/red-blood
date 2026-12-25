@@ -1,0 +1,294 @@
+// The next red goes on with the conversation of the last one. From src/editor/agent_continuity.rs:256.
+//
+// red only takes over what was saved. The agent's program starts when the pane opens or the user writes, so a red that
+// never uses an agent doesn't start one.
+namespace red.editor
+
+priv struct Continuity {
+    priv store: red.agent.ConversationStore
+    priv saved: Option<SavedMark> = .None
+    /// The folder with this editor's record.
+    priv workspace: Option<str> = .None
+    /// How old the conversation was that this editor took over. Said once.
+    priv adopted_age: Option<str> = .None
+}
+
+/// The last time that red saved the conversation, or tried to.
+@derive(Copy)
+priv struct SavedMark {
+    /// None if nothing has been saved yet.
+    priv revision: Option<u64>
+    priv at: u64
+}
+
+priv const HELD_ELSEWHERE: str = "Agent conversation is open in another Red window; this window starts its own"
+priv const RECOVERED_UNCHECKED: str =
+    "Could not check whether another Red uses this agent conversation; starting a new one"
+priv const SAVED_UNCHECKED: str =
+    "Could not check whether another Red uses this agent conversation; this window starts its own"
+
+/// Shortest pauses between two saves.
+priv const IDLE_SAVE_INTERVAL: u64 = 1_000_000_000
+priv const STREAMING_SAVE_INTERVAL: u64 = 10_000_000_000
+
+/// Takes over what an earlier red saved for this folder, and saves this editor's conversation from here on. The last step
+/// of a start, because `finish_agent_continuity` has to give the locks back.
+pub fn Editor.enable_agent_continuity(
+    mut editor: Editor, services: Services, directory: std.path.OsPath
+) needs { std.sys.Env, red.agent.StoreFiles } {
+    let workspace = (try std.sys.Fs.resolve(".")).ok() ?? editor.git.working_directory.to_str_lossy()
+    enable_agent_continuity_in(mut editor, directory, workspace, services.now)
+}
+
+priv fn enable_agent_continuity_in(
+    mut editor: Editor, directory: std.path.OsPath, workspace: str, now: red.config.NotificationTime
+) needs { std.sys.Env, red.agent.StoreFiles } {
+    let provider = agent_provider_of(editor)
+    let agent: view red.config.AgentConfig = editor.settings.config.agent
+    let folder = match provider.kind {
+        .Codex => if agent.native_codex { directory.join_str("codex-native") } else { directory.clone() },
+        .Claude => directory.join_str("claude"),
+    }
+    let continuity = Continuity { store: red.agent.ConversationStore.new(folder) }
+    if editor.agents.conversation is .Some(restored) {
+        // A session or a detached editor brought its own.
+        let own = restored.cwd.clone()
+        claim_restored_conversation(mut editor, mut continuity, own, now)
+    } else {
+        adopt_saved_conversation(mut editor, mut continuity, provider, workspace, now)
+    }
+    log_store_notes(editor.settings, mut continuity, now)
+    editor.agents.continuity = .Some(move continuity)
+}
+
+/// Its thread may only go on if no other editor uses it. Otherwise the transcript stays as context for a new one.
+priv fn claim_restored_conversation(
+    mut editor: Editor, mut continuity: Continuity, workspace: str, now: red.config.NotificationTime
+) needs { red.agent.StoreFiles } {
+    let message = match try continuity.store.claim(workspace) {
+        .Ok(.Owned) => {
+            continuity.workspace = .Some(workspace.clone())
+            return
+        },
+        .Ok(.HeldElsewhere) => {
+            log_agent_line(
+                editor.settings, now,
+                "recovered agent conversation for $workspace is open in another Red; not resuming it"
+            )
+            HELD_ELSEWHERE
+        },
+        // Another editor may be using the thread.
+        .Err(error) => {
+            log_agent_line(
+                editor.settings, now, "could not claim the recovered agent conversation: ${error.message}"
+            )
+            RECOVERED_UNCHECKED
+        },
+    }
+    discard_conversation(mut editor.agents)
+    continuity.saved = .Some(SavedMark { revision: .Some(editor.agents.conversation_revision), at: now.monotonic })
+    set_quiet_message(mut editor.notifications, .Some(message.clone()), now.monotonic)
+}
+
+priv fn adopt_saved_conversation(
+    mut editor: Editor, mut continuity: Continuity, provider: red.providers.AgentProvider, workspace: str,
+    now: red.config.NotificationTime
+) needs { red.agent.StoreFiles } {
+    let .Some(peeked) = continuity.store.load(workspace) else { return }
+    if !is_conversation_of(peeked.conversation, provider.kind) {
+        continuity.store.refuse(workspace)
+        return
+    }
+    match try continuity.store.claim(workspace) {
+        .Ok(.Owned) => take_over_conversation(mut editor, mut continuity, provider, workspace, now),
+        .Ok(.HeldElsewhere) => {
+            log_agent_line(
+                editor.settings, now, "agent conversation for $workspace is open in another Red; starting a separate one"
+            )
+            set_quiet_message(mut editor.notifications, .Some(HELD_ELSEWHERE.clone()), now.monotonic)
+        },
+        .Err(error) => {
+            log_agent_line(editor.settings, now, "could not claim the saved agent conversation: ${error.message}")
+            archive_conversation(mut editor, workspace, peeked.conversation)
+            continuity.store.refuse(workspace)
+            set_quiet_message(mut editor.notifications, .Some(SAVED_UNCHECKED.clone()), now.monotonic)
+        },
+    }
+}
+
+/// Reads the record again, because its last owner may have saved once more before it ended.
+priv fn take_over_conversation(
+    mut editor: Editor, mut continuity: Continuity, provider: red.providers.AgentProvider, workspace: str,
+    now: red.config.NotificationTime
+) needs { std.sys.Fs } {
+    let .Some(saved) = continuity.store.load(workspace) else { return }
+    let red.agent.SavedConversation { saved_at_ms, conversation } = move saved
+    if !is_conversation_of(conversation, provider.kind) {
+        continuity.store.release_all()
+        continuity.store.refuse(workspace)
+        return
+    }
+    let can_resume = conversation.tool_contract_version == provider.contract().value
+        && !conversation.thread_id.is_empty() && !conversation.items.is_empty()
+    if !can_resume {
+        // The next message tells it to a new thread.
+        archive_conversation(mut editor, workspace, conversation)
+        return
+    }
+    continuity.adopted_age = .Some(red.agent.describe_age(saved_at_ms, wall_milliseconds(now)))
+    restore_conversation(mut editor.agents, provider.kind, move conversation)
+    // Before anything brings the records up to date and drops the notes that don't show.
+    restore_agent_notes(mut editor)
+    continuity.saved = .Some(SavedMark { revision: .Some(editor.agents.conversation_revision), at: now.monotonic })
+    continuity.workspace = .Some(workspace.clone())
+}
+
+priv fn is_conversation_of(conversation: red.agent.AgentConversationSnapshot, kind: red.agent.BackendKind) -> bool {
+    (conversation.backend ?? .Codex) == kind
+}
+
+/// Keeps a conversation that can't go on as text, unless the pane already has some.
+priv fn archive_conversation(
+    mut editor: Editor, workspace: str, conversation: red.agent.AgentConversationSnapshot
+) {
+    let prefix = if is_conversation_of(conversation, .Claude) { "claude." } else { "" }
+    let key = "${prefix}transcript:$workspace"
+    let kept = editor.prompt.preferences.store.plugin_storage("agent", key)
+    let is_kept = kept is .Some(.Str(text)) && !red.text.unicode_utils.trim_text(text).is_empty()
+    if is_kept || conversation.items.is_empty() { return }
+    editor.prompt.preferences.store.set_plugin_storage("agent", key, .Str(conversation.flat_transcript()))
+    request_save(mut editor.prompt.preferences, .Recovery("could not archive the saved agent conversation"))
+}
+
+/// Saves a changed conversation, and not too often unless `force` is set. A forgotten one gets its record removed.
+priv fn save_conversation(
+    mut editor: Editor, streaming: bool, force: bool, now: red.config.NotificationTime
+) needs { red.agent.StoreFiles, std.sys.Clock } {
+    let .Some(continuity) = editor.agents.continuity.take() else { return }
+    let changed = move continuity
+    if force || conversation_save_due(changed, editor.agents.conversation_revision, streaming) <= now.monotonic {
+        let started = std.sys.Clock.now()
+        save_changed_conversation(mut editor, mut changed, now)
+        // The pause comes after the save, so a slow disk can't keep the editor busy with one save after the other.
+        let passed = std.sys.Clock.now().saturating_sub(started)
+        if changed.saved is .Some(mark) {
+            changed.saved = .Some(SavedMark { revision: mark.revision, at: mark.at.saturating_add(passed) })
+        }
+        log_store_notes(editor.settings, mut changed, now)
+    }
+    editor.agents.continuity = .Some(move changed)
+}
+
+/// When the next save may happen. The largest number if there's nothing to do.
+priv fn conversation_save_due(continuity: Continuity, revision: u64, streaming: bool) -> u64 {
+    let .Some(mark) = continuity.saved else { return 0 }
+    if mark.revision == .Some(revision) && !continuity.store.has_retirements() { return std.u64.MAX }
+    mark.at.saturating_add(if streaming { STREAMING_SAVE_INTERVAL } else { IDLE_SAVE_INTERVAL })
+}
+
+priv fn save_changed_conversation(
+    mut editor: Editor, mut continuity: Continuity, now: red.config.NotificationTime
+) needs { red.agent.StoreFiles } {
+    let revision = editor.agents.conversation_revision
+    let before: Option<u64> = if continuity.saved is .Some(mark) { mark.revision } else { .None }
+    if before == .Some(revision) {
+        if continuity.store.has_retirements() {
+            continuity.store.retry_retirements()
+            continuity.saved = .Some(SavedMark { revision: before, at: now.monotonic })
+        }
+        return
+    }
+    let result = try {
+        if editor.agents.conversation is .Some(conversation) && !conversation.items.is_empty() {
+            write_conversation(mut continuity, conversation, now)?
+        } else {
+            remove_conversation(mut continuity)?
+        }
+    }
+    let saved: Option<u64> = .Some(revision)
+    if result is .Err(error) {
+        // It stays old, so the next save tries again.
+        log_agent_line(editor.settings, now, "could not save the agent conversation: ${error.message}")
+        saved = before
+    }
+    continuity.saved = .Some(SavedMark { revision: saved, at: now.monotonic })
+}
+
+priv fn write_conversation(
+    mut continuity: Continuity, conversation: red.agent.AgentConversationSnapshot, now: red.config.NotificationTime
+) needs { red.agent.StoreFiles } fails { red.agent.StoreError } {
+    let workspace = conversation.cwd.clone()
+    if continuity.workspace.take() is .Some(previous) && previous != workspace {
+        continuity.store.retire(previous)
+    } else if continuity.store.has_retirements() {
+        continuity.store.retry_retirements()
+    }
+    continuity.workspace = .Some(workspace.clone())
+    // Another editor may own this folder's conversation.
+    if continuity.store.claim(workspace)? == .Owned {
+        let _ = continuity.store.save(workspace, conversation, wall_milliseconds(now))?
+    }
+}
+
+/// Without a message there's nothing to resume, as right after `:AgentNew`. The folder stays known until its record is
+/// really gone, or red would go on with a forgotten conversation.
+priv fn remove_conversation(
+    mut continuity: Continuity
+) needs { std.sys.Fs } fails { red.agent.StoreError } {
+    let .Some(workspace) = continuity.workspace else { return }
+    let _ = continuity.store.remove(workspace)?
+    continuity.workspace = .None
+}
+
+/// The last save. After it, the next red can go on.
+priv fn finish_agent_continuity(
+    mut editor: Editor, now: red.config.NotificationTime
+) needs { red.agent.StoreFiles, std.sys.Clock } {
+    save_conversation(mut editor, false, true, now)
+    let .Some(continuity) = editor.agents.continuity.take() else { return }
+    let finished = move continuity
+    finished.store.release_all()
+    log_store_notes(editor.settings, mut finished, now)
+    editor.agents.continuity = .Some(move finished)
+}
+
+/// Tells plugins and the pane at the start what there is to go on with. No agent runs yet.
+priv fn announce_saved_agent(mut editor: Editor) {
+    if editor.agents.conversation is .Some(conversation) {
+        let payload = conversation_payload(conversation)
+        if take_adopted_age(mut editor.agents) is .Some(age) {
+            notify_agent(mut editor, "agent:conversation_resumable", with_field(payload, "age", .Str(age.clone())))
+        } else {
+            notify_agent(mut editor, "agent:conversation_restore_pending", move payload)
+        }
+        return
+    }
+    let key = scoped_plugin_storage_key(editor, "agent", "transcript")
+    if editor.prompt.preferences.store.plugin_storage("agent", key) is .Some(.Str(text)) {
+        let payload = plugin_object([("transcript", .Str(text.clone()))])
+        notify_agent(mut editor, "agent:transcript_restored", move payload)
+    }
+}
+
+priv fn take_adopted_age(mut agents: Agents) -> Option<str> {
+    let .Some(continuity) = agents.continuity.take() else { return .None }
+    let changed = move continuity
+    let age = changed.adopted_age.take()
+    agents.continuity = .Some(move changed)
+    move age
+}
+
+priv fn wall_milliseconds(now: red.config.NotificationTime) -> u64 {
+    std.num.max(now.wall.ns, 0).to_u64() / 1_000_000
+}
+
+priv fn log_agent_line(settings: Settings, now: red.config.NotificationTime, line: str) needs { std.sys.Fs } {
+    write_log_lines(settings, now, [line.clone()])
+}
+
+priv fn log_store_notes(
+    settings: Settings, mut continuity: Continuity, now: red.config.NotificationTime
+) needs { std.sys.Fs } {
+    let notes = continuity.store.take_notes()
+    if !notes.is_empty() { write_log_lines(settings, now, notes) }
+}
