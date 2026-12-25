@@ -2,13 +2,13 @@
 
 On the branch `catch-up` in `~/code/red-port.catch-up`. Port core owns `STATUS.md`, `main` and all merges. Last updated 2026-12-25. What each change of red means for the port is in `CATCHUP.md`, and what's done has its evidence there. Older notes are in this file's history.
 
-**Ready to merge into `next-pin`:** nothing new on `catch-up` but notes. `insert-keys` (W32, 97642c8a) and `overwrite-lock` (W30, f019ea95) are written and reviewed. W32 still waits for the comparison of the whole suite.
+**Ready to merge into `next-pin`:** `overwrite-lock` (W30, f019ea95), written and reviewed. `insert-keys` (W32, 97642c8a) is too, but still waits for the comparison of the whole suite. On `catch-up` there's nothing new but notes.
 
-**Needs a review by someone else:** W28's last step (6287ebdc) and the line endings N26, N28 and N29 (c234e78f). N30, N33 and W31 are approved by Port core.
+**Needs a review by someone else:** the line endings N26, N28 and N29 (c234e78f), with GPT-Ada now (`catchup-line-endings-review`). W28's last step (6287ebdc) no longer does: N33 replaced it, and Port core has approved that. N30 and W31 are approved, too.
 
 ## What runs on the second Mac
 
-1. `tools/next-recorder/compare sessions` on `trial-pin`: the full comparison with red 9ca8e4c1d. That branch and that folder are for trying things and get deleted afterwards.
+1. `tools/next-recorder/compare sessions` on `trial-pin-2`: the port with everything for the new pin, against red 119a2d73e. That branch, `trial-pin` before it and the folder `tools/next-recorder` are for trying things and get deleted afterwards. The first run, on `trial-pin`, finished, but another run emptied `.jobs` before I could look at the differences. Since 4c06ef1b, Git ignores that folder.
 2. The editor's tests, those of `red/ui`, `red/config`, `red/onboarding`, `red/editing` and `vimlet`, and all recordings, on `next-pin` 966b1563. They're done on `insert-keys`. The difference is what W32 changes.
 
 ## Next
