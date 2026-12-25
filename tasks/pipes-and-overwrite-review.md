@@ -1,6 +1,7 @@
 model: ada
 effort: high
 kind: review
+on: pipes-and-overwrite
 check: blood check --all-errors && blood test red/system/utils_tests.blood red/text/buffer
 
 # Review: named pipes, and "Overwrite" in the dialog of :diffdisk
