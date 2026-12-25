@@ -37,6 +37,22 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **Status:** confirmed with the installed red in an empty home, and with 9ca8e4c1d. Port core had the suspicion.
 - **The port** doesn't look for changes in such a file. `text_from_the_shell` in `tools/check-editor` tries it.
 
+### red: `red /dev/stdin` in a terminal freezes when you save
+
+- **Where:** `read_disk_contents` in `src/buffer.rs`, and the reads for `:e!` and `:diffdisk`. They read the path again and wait for the end of the input. The terminal is in raw mode by then, so no key ends it.
+- **What happens:** after `:w`, `:w!`, `:e!` or `:diffdisk`, no key works any more, also with unsaved text.
+- **Shortest test:** `red /dev/stdin`, type `one`, Enter and Ctrl-D, then `:w`. To get out, `kill` red from another terminal.
+- **Status:** confirmed on macOS with 9ca8e4c1d in an empty home. In one try, `red --resume` found nothing to bring back after the kill. Not tried with the installed red.
+- **The port** has it too at 868470fc, except for `:w!`, and there `--resume` brought the text back.
+
+### red on Linux: saving text from the shell freezes the editor
+
+- **Where:** `write_buffer_contents` in `src/buffer.rs` of 9ca8e4c1d. Linux opens the reading end of the shell's pipe for writing too. `ensure_backing_file_unchanged` then waits for the end of a pipe that red itself keeps open.
+- **What happens:** after `red <(git diff)` and `:w`, no key should work any more. `:w!` should write into a pipe that nobody else reads and call the text saved, and with more than the pipe holds (usually 64 KiB) it should freeze as well.
+- **On Linux, reading should freeze too** with `red >(command)`, where red waits for the end of a pipe that it could write to itself.
+- **Status:** suspected, read in the code and not tried. In the port, the CI run of PR 27 timed out in the test for it. macOS refuses to open the pipe.
+- **The port:** Port core repairs the save on `merge-27`.
+
 ### red 0.17.0: a named pipe freezes the editor
 
 - **Where:** `read_disk_contents` in `src/buffer.rs:741`, and the reads for `:e` and `:diffdisk`. Opening a named pipe waits until another program opens it too.
