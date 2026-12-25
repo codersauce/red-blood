@@ -2,14 +2,15 @@
 
 On branch `plugin-purge` in `~/code/red-port.plugins`, on top of `worker-ends` and `main` d5decc15. The first session owns `STATUS.md`, `main` and all merges. Last updated 2026-12-25.
 
-**Not ready yet: `plugin-purge`** (14ab44d8), the two changes of the newest red that concern plugins:
+**Ready to merge: `plugin-purge`**, the two changes of the newest red that concern plugins (N31 and N32 in `CATCHUP.md`):
 
 - **#574:** `red plugin remove NAME --purge` also removes the plugin's values from `preferences.json`. If that file is damaged or a link, the command fails and the package stays.
 - **#614:** the port already had the limit of 20 seconds for a worker. New: if the worker ends itself first, the message is the one about the 15 seconds.
-- **Checked:** `blood check`, lint, and four new tests with `--dev`.
-- **To continue,** when Port catch-up's big runs are done (the user's order: Port core, Port speed, Port syntax, Port catch-up, Port plugins): build the port, compare 14 kinds of `preferences.json` with Port catch-up's build of 4c391cf55 or later, and play the recordings of `red/cli` again.
+- **Checked:** `blood check`, lint, the tests of `red/system/save`, `red/onboarding`, `red/plugin` and `red/cli` (909), six checks of `tools/check-editor`, and `tools/compare-purge` with red's newest `main` (8afb7a307): 14 kinds of `preferences.json` give the same result. Four messages have other words, listed in `PLAN.md` and with their exact text in the tool.
 
-**In PR 30: `worker-ends`** (7b23a222). Port core has read it.
+**Waits for the pin: `panel-copies`**, on top of `next-pin`: copies are confirmed in the panel and a drag copies (W16), the question is pinned above its answer with jumps to both ends (W17), and rebound jump keys win (W18). See the status file on that branch.
+
+**On `main` since PR 30: `worker-ends`** (7b23a222).
 
 - **The worker of `red plugin check`, `test` and `try` ends by itself** when its red was killed, after 20 seconds at the latest. Rust red leaves it running (`BUGS.md`). A companion already ended with its input. The new check `killed_red` in `tools/check-editor` kills both parents with SIGKILL. It fails with the port before this and with Rust red.
 - **Nothing stays after a stopped run:** `tools/check-editor`, `record-author`, `red_command.py` (three recorders) and `compare-packs` run red under `tools/limited`, which ends everything that red started. A `timeout` of Python only ended the first process. `tools/crash-red` could wait forever for a killed editor whose output nobody read.
