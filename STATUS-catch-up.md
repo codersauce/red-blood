@@ -38,14 +38,13 @@ On the branches `catch-up` and `audit-core-*` in `~/code/red-port.catch-up`. The
 
 **What you type at the end of a long paragraph** wasn't visible in a small window, in the installed red and in the port. W28 alone wasn't enough, 6287ebdc repairs it (`BUGS.md`). Tried in the real program with plain text and Markdown. The user has been asked whether the rest of it gets repaired in red before the release.
 
-**Big runs wait** (the user's order of 2026-12-25): none until the user's other session writes again. Then the order is Port core, Port speed, Port syntax, this session, Port plugins. In my turn, one after the other:
+**Big runs go to the second Mac** (`ssh m3pro port/run`). Queued there on 2026-12-25:
 
-1. The full comparison with red 9ca8e4c1d: branch `trial-pin` (1f267219, my own, to be deleted afterwards), without c234e78f. It passes `blood check`. The answers of seven files are there already.
-2. A debug build of the newest red, and recordings from it for N26 to N29. Port plugins needs that program for #574: tell it the path.
-3. A build of the port for N30 and `tools/check-editor`.
-4. Tell Port plugins that my big runs are done.
+1. `tools/next-recorder/compare red` on `trial-pin`: a plain debug build of red's newest `main`, for Port plugins (#574) too. It lands in `~/port/big/.rust/red-latest/target/debug/red`.
+2. `tools/next-recorder/compare sessions` on `trial-pin`: the full comparison with red 9ca8e4c1d. The branch and that folder are for trying things and get deleted afterwards.
+3. `check-editor` on `catch-up`, and the new case of `ended_from_outside` with the old signal code, where it has to fail (N30).
 
-**Open question to the user:** does the port's first release need Flare (W34)?
+**Next:** the recorder's patches for the commit that the user names as the pin, built without `terminal`. Then W31 and W32. After the pin, this session has Flare (W34), see "The finish line" in `PLAN.md`.
 
 **The pin** will be the commit of the next red release (the user, through the adviser, on 2026-12-25), so nothing gets prepared for 77c52609b. **W1 to W4 went to Port syntax.**
 
