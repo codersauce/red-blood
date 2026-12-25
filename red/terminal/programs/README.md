@@ -74,7 +74,7 @@ consume the endpoint with `Service.close(move service)`.
   INT, QUIT, TERM and ALRM. Undo red's watched dispositions and SIGPIPE ignore.
   Open the slave as fd 0 in the new session without O_NOCTTY to acquire the
   controlling terminal. Duplicate to 1 and 2. Close inherited extras with Darwin
-  CLOEXEC_DEFAULT or Linux addclosefrom_np (glibc 2.34+). Preserve umask.
+  CLOEXEC_DEFAULT or Linux close actions for those in /proc/self/fd without the flag. Preserve umask.
 - Protect Darwin fd creation through CLOEXEC and failure cleanup with WatchedSpawn.
   Use atomic CLOEXEC where available. Release the guard before native spawn.
   Size before spawn and reconcile any later resize under the publication lock.
