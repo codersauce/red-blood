@@ -3,6 +3,7 @@
 1. A second push to the public repo, once there's more to fix than the newer checkout action?
 2. Where should the port's own releases come from, and who signs them? `:update` needs an address and a public key. It can wait until the port gets packaged.
 3. Should Escape cancel a count that you've started to type? In Rust red it doesn't: `2`, Escape, `dd` deletes two lines, in Neovim one. The port does as Rust red until you decide. I recommend that Escape cancels it, in both. See "Escape doesn't cancel a count" in `BUGS.md`.
+4. May the port get red's own `LICENSE` (MIT) in its root? The bundled queries say "see LICENSE", and that file is missing here. It has to be there before a release. I recommend yes.
 
 ## Decided
 
