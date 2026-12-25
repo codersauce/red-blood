@@ -5,14 +5,14 @@ For a session that starts fresh. Session Port terminals, branch `terminals`, wor
 **Now:** the plan is approved (section 6 of `TERMINALS.md` has the answers and what may happen before the pin).
 
 - **Linux:** the user said tomorrow morning (2026-12-26), before `merge-32`. Port core pushes `terminals-linux` (90867188) then and tells me. Don't change that branch without telling Port core the commit. Afterwards the table in section 7 of `TERMINALS.md` gets filled.
-- **Running:** two jobs by Ada, `terminal-programs` (bodies of area C) and `terminal-keys-review` (review of `red/emulator/keys.blood`, which this session wrote). `tools/codex-job` keeps their replies in `.jobs/NAME`, and the code comes on `job/terminal-programs`.
+- **Running:** `terminal-programs` by Ada, the bodies of area C. `tools/codex-job` keeps the replies in `.jobs/terminal-programs`, and the code comes on `job/terminal-programs`.
 - **Next:** review area C line by line against `session.rs`, then a second review by Ada with fresh eyes, because it ends programs. Its Linux half needs a run in the CI.
 - **Waiting for the user:** a command that a Codex rule forbids can become a question when a later check fails (`BUGS.md`). The port does the same as Rust red until the user decides.
 
 | Area | State |
 |---|---|
 | A, library | done, except Linux |
-| B, colors, keys, input queue | done: `red/terminal/{sgr,input,terminal}.blood`, `red/emulator/keys.blood` (its review is running) |
+| B, colors, keys, input queue | done: `red/terminal/{sgr,input,terminal}.blood`, `red/emulator/keys.blood` (reviewed by Ada, no difference) |
 | C, programs | recorded, design merged (`red/terminal/programs/README.md`), bodies running |
 | H, what may run | done: `red/terminal/approval/`. The part that talks to Codex waits for the pin |
 | D to G, I, J | wait for the pin |
@@ -32,6 +32,7 @@ For a session that starts fresh. Session Port terminals, branch `terminals`, wor
 
 **Good to know:**
 
+- **For area D:** `sent_for` in `red/emulator/keys_tests.blood` has the order that `send_key` needs. If Ghostty can't tell the Kitty flags, Rust red still encodes the key.
 - **`red.terminal` needs no library, `red.emulator` does.** So workers in the jail can test the first, and `red` depends on the second only after the beta.
 - `blood test` needs a target, such as `blood test pkg/ghostty`. Without one it builds the whole workspace and needs more than 4 GB.
 - Downloaded so far: the release's macOS file (16 MB), and its two source archives, only to check the script. All three sums are right. The Codex jail runs macOS on arm64 too, so the same file works there.
