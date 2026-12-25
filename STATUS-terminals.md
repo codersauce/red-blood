@@ -20,7 +20,7 @@ For a session that starts fresh. Session Port terminals, branch `terminals`, wor
 **Differences from Rust red that stay:**
 
 - **No `HOME`:** without it and without `CODEX_HOME`, the port counts a command as not checked against the Codex rules, so it asks or refuses. Rust red looks the home up in the system's user list. The user's decision: the port keeps this, because it's on the safe side.
-- **A folder with rules whose path isn't UTF-8:** the port counts the command as not checked here too, because Blood's functions for listing a folder take text. Rust red reads the folder. Reported on 2026-12-25, after the decision about `HOME`.
+- **A project folder, or Codex's own, whose path isn't UTF-8** (on Linux only, macOS doesn't allow it): the port counts every command there as not checked, even without any rules, because Blood's functions for listing a folder take text. Rust red reads the folder. Reported on 2026-12-25, after the decision about `HOME`.
 
 **Reaching the session that gave the job:** it reads the last message in this session's tab. Messages to it get held and expire, so end with what's needed.
 
