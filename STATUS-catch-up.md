@@ -21,6 +21,8 @@ On the branches `catch-up` and `audit-core-*` in `~/code/red-port.catch-up`. The
 
 **Done on `catch-up` on 2026-12-25:** W8, W12 (panels leave room for the text), W13 (Windows line endings) and W14 (registers). They change what the pin's recordings expect, so they wait here for the pin. The evidence is in `CATCHUP.md`, "Done".
 
+**The theme browser and plugins that listen to pickers:** the guard that I removed from `dispatch.blood` had hidden this path. Six sessions of red 9ca8e4c1d, opened by a plugin and by the action, with keys, a filter, Enter and Escape, give the same in the port. The plugin listened to all `picker:` events with the numbers 1 to 60 and got none in either, only `theme:changed`.
+
 **Before `syntax-after-pin` gets merged:** W4 has to be finished there (Port syntax writes), and its change of `publish_resize` (d85ec17b) reverted, because that line is on `catch-up` with W10. N15 is Port syntax's, too.
 
 **The pin** will be the commit of the next red release (the user, through the adviser, on 2026-12-25), so nothing gets prepared for 77c52609b. **W1 to W4 went to Port syntax.**
