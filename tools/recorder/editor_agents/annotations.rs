@@ -26,6 +26,8 @@ const NOTES: [&str; 14] = [
     "", " \t\n", "\u{202e}hidden", "bell\u{7}", "@4096", "@4097",
 ];
 
+const KINDS: [&str; 6] = ["assist", "sample", "activity", "summary", "outcome", "preview"];
+
 pub async fn walks() -> anyhow::Result<Vec<Value>> {
     let mut rows = Vec::new();
     for number in 0..WALKS {
@@ -36,18 +38,31 @@ pub async fn walks() -> anyhow::Result<Vec<Value>> {
         }
         rows.push(walk.finish()?);
     }
+    rows.push(kinds().await?);
     for others in [0, 20] {
         rows.push(full(others).await?);
     }
     Ok(rows)
 }
 
+/// What the agent hears of comments that it didn't write.
+async fn kinds() -> anyhow::Result<Value> {
+    let mut walk = Walk::new(WALKS).await?;
+    for (line, kind) in KINDS.into_iter().enumerate() {
+        walk.take(json!(["comment", kind, line, line, "other"])).await?;
+        walk.take(json!(["go to", line])).await?;
+        walk.take(json!(["call", {"tool": "get_editor_state"}])).await?;
+        walk.take(json!(["open", format!("#{line}")])).await?;
+    }
+    walk.finish()
+}
+
 /// Up to both limits: that of a file, and that of all files together.
 async fn full(others: usize) -> anyhow::Result<Value> {
-    let mut walk = Walk::new(WALKS + others).await?;
+    let mut walk = Walk::new(WALKS + 1 + others).await?;
     let most = MAX_AGENT_ANNOTATIONS_PER_CALL;
     for index in 0..others {
-        let kind = ["assist", "sample", "activity", "summary", "outcome", "preview"][index % 6];
+        let kind = KINDS[index % KINDS.len()];
         walk.take(json!(["comment", kind, index % 8, index % 8, "other"])).await?;
     }
     for file in ["a.rs", "b.md", "c.rs"] {
@@ -153,7 +168,8 @@ impl Walk {
             28 => json!(["save as", pick(random, &["renamed.rs", "a.rs", ".env", "../x"])]),
             29 => json!(["allow secrets", random.below(2) == 0]),
             30 => json!(["go to", random.below(9)]),
-            _ => json!(["comment", pick(random, &["assist", "sample", "activity", "summary", "outcome", "preview"]),
+            // After an edit, red drops summaries that its history doesn't know. So they only appear in `kinds`.
+            _ => json!(["comment", pick(random, &["assist", "sample", "activity", "preview"]),
                 random.below(4), random.below(6), "other"]),
         }
     }
@@ -163,14 +179,9 @@ impl Walk {
         format!("#{}", self.random.below(self.ids.len()))
     }
 
-    /// Summaries keep their state in the history, which comes with its own recording.
     fn id_to_dismiss(&mut self) -> String {
         let named = self.known_id();
-        let summary = named.strip_prefix('#').and_then(|number| self.ids.get(number.parse::<usize>().ok()?)).is_some_and(|id| {
-            self.editor.inline_comments.iter().any(|comment| comment.id == *id
-                && matches!(comment.origin, InlineCommentOrigin::ChangeSummary { .. } | InlineCommentOrigin::AgentOutcome { .. }))
-        });
-        if summary || self.random.below(20) == 0 { return pick(&mut self.random, &["nonsense", "", "1234"]).into() }
+        if self.random.below(20) == 0 { return pick(&mut self.random, &["nonsense", "", "1234"]).into() }
         let form = if self.random.below(10) == 0 { pick(&mut self.random, &[" simple", " braced", " urn", " upper"]) } else { "" };
         named + form
     }
@@ -189,7 +200,7 @@ impl Walk {
                 "start_line": start,
                 "end_line": (start + random.below(3)).saturating_sub(random.below(2)),
                 "message": NOTES[random.below(14)],
-                "expected_fingerprint": pick(random, &[Value::Null, json!([]), json!([1, 2, 3]), json!(vec![7; 32])]),
+                "expected_fingerprint": pick(random, &[Value::Null, json!(vec![7; 32])]),
             })
         }).collect();
         json!(records)

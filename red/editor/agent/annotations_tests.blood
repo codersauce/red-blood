@@ -1,0 +1,232 @@
+// An agent attaches notes to lines while the user edits, closes and renames files, against Rust red. Recorded by
+// tools/recorder/editor_agents/annotations.rs, which describes the lines.
+namespace red.editor
+
+test "the notes of an agent show, move, get saved and come back as in Rust, walks 0 to 33" {
+    provide { SaveTestHost, std.sys.SystemStdio } { replay_note_walks(0, 34)? }
+}
+
+test "the notes of an agent show, move, get saved and come back as in Rust, walks 34 to 66" {
+    provide { SaveTestHost, std.sys.SystemStdio } { replay_note_walks(34, 67)? }
+}
+
+test "the notes of an agent show, move, get saved and come back as in Rust, walks 67 to 99" {
+    provide { SaveTestHost, std.sys.SystemStdio } { replay_note_walks(67, 100)? }
+}
+
+test "an agent hears of all kinds of comments, and can add notes up to the limits of Rust red" {
+    provide { SaveTestHost, std.sys.SystemStdio } { replay_note_walks(100, 103)? }
+}
+
+priv struct NoteWalk {
+    priv desk: AgentDesk
+    priv root: str
+    /// Of all comments so far, in the order in which they appeared.
+    priv ids: Vec<str> = []
+}
+
+priv fn replay_note_walks(first: u64, end: u64) needs { CallsNeeds } fails {
+    NotFound, Error, red.agent.AgentError, red.agent.ToolError, red.text.buffer.Error, std.sys.IoError, std.json.Bad,
+    std.Malformed
+} {
+    let rows = agent_rows("agent_annotations", 103)?
+    let different: u64 = 0
+    let files = red.providers.AgentFileQueue.new()
+    defer files.close()
+    for i in first..end {
+        let folder = std.r#test.TempDir.with_prefix("red-notes")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        // The folder above is outside the workspace, and some paths lead there.
+        let root = std.path.join(std.sys.Fs.resolve(folder.path())?, "work")
+        std.sys.Fs.make_dir_all(root)?
+        let script = Mutex.new(AgentScript {})
+        defer { let _ = Mutex.into_inner(move script) }
+        different += replay_note_walk(script, files, root, i, rows[i])?
+    }
+    assert different == 0
+}
+
+/// Stops at the first step that differs, because all later ones depend on it.
+priv fn replay_note_walk(
+    script: Mutex<AgentScript>, files: red.providers.AgentFileQueue, root: str, number: u64, row: std.json.Value
+) -> u64 needs { CallsNeeds } fails {
+    NotFound, Error, red.agent.AgentError, red.agent.ToolError, red.text.buffer.Error, std.sys.IoError, std.json.Bad,
+    std.Malformed
+} {
+    std.sys.write_text("$root/a.rs", "zero\none\ntwo\nthree\nfour\nfive\nsix\nseven\n")?
+    std.sys.write_text("$root/b.md", "# Title\n\nfirst\nsecond\nlast without an end")?
+    std.sys.write_text("$root/c.rs", "only\n")?
+    std.sys.write_text("$root/.env", "SECRET=1\nMORE=2\n")?
+    provide { ScriptedAgent(script), red.providers.AgentFiles.Queue(files) } {
+        let walk = NoteWalk { desk: AgentDesk.with_file(script, root, "a.rs")?, root: root.clone() }
+        defer walk.desk.provider.shutdown()
+        begin_conversation(mut walk.desk.editor.agents, walk.desk.provider, "t", std.path.OsPath.from_str(root))
+        let .List(steps) = row else { fail NotFound {} }
+        let state: std.json.Value = .Null
+        for at in 0..steps.len() {
+            let step: view std.json.Value = steps[at]
+            let told = agent_field(step, 0)?
+            let answer = take_note_step(mut walk, script, told)?
+            for comment in walk.desk.editor.documents.comments.items {
+                let id = comment_id_text(comment.id)
+                if !walk.ids.contains(id) { walk.ids.push(move id) }
+            }
+            let seen = note_walk_state(walk)?
+            walk.desk.editor.dialogs.current_dialog = .None
+            if !(agent_field(step, 2)? is .Null) { state = agent_field(step, 2)? }
+            let found = [move answer, move seen]
+            let expected = [agent_field(step, 1)?, state.clone()]
+            for part in 0..2 {
+                let text = with_numbers(walk, red.system.sorted_json(found[part]).encode())
+                let recorded = red.system.sorted_json(expected[part]).encode()
+                if text == recorded { continue }
+                std.sys.Stdio.eprintln("walk $number step $at differs at ${told.encode()}\nport: $text\nrust: $recorded")
+                return 1
+            }
+        }
+    }
+    0
+}
+
+priv fn take_note_step(
+    mut walk: NoteWalk, script: Mutex<AgentScript>, step: std.json.Value
+) -> std.json.Value needs { AgentDeskNeeds } fails { NotFound, Error, red.agent.ToolError, std.json.Bad } {
+    match agent_text(step, 0)? {
+        "call" => {
+            let told = std.json.Value.parse(with_ids(walk, agent_field(step, 1)?.encode()))?
+            let answer = sent_call(mut walk.desk, script, walk.root, told)?
+            let .Some(value) = answer.get_view("ok") else { return answer }
+            // The rest of the editor's state has its own recording.
+            if value.get_view("windows").is_none() { return answer }
+            return plugin_object([("annotations", value.get("annotations")?), ("cursor", value.get("cursor")?)])
+        },
+        "fill" => return fill_notes(mut walk, script, agent_text(step, 1)?, agent_count(step, 2)?)?,
+        "undo" => { let _ = walk.desk.editor.execute(.Edits(.Undo), walk.desk.services)? },
+        "open" => {
+            let id = std.json.Value.parse(with_ids(walk, agent_field(step, 1)?.encode()))?
+            let assert .Some(bytes) = read_comment_id(id.as_str().get()?)
+            let _ = walk.desk.editor.execute(.Agent(.OpenAgentAnnotation(bytes)), walk.desk.services)?
+        },
+        "file" => {
+            let path = "${walk.root}/${agent_text(step, 1)?}"
+            let _ = walk.desk.editor.execute(.Files(.OpenFile(path)), walk.desk.services)?
+        },
+        "close" => { let _ = walk.desk.editor.execute(.Files(.DeleteBuffer(true)), walk.desk.services)? },
+        "sync" => sync_agent_notes(mut walk.desk.editor),
+        "restore" => restore_agent_notes(mut walk.desk.editor),
+        "records" => {
+            let text = long_texts(agent_field(step, 1)?.encode()).replace("ROOT", walk.root)
+            let records = std.json.decode<Vec<red.agent.AgentAnnotationRecord>>(text)?
+            replace_note_records(mut walk.desk.editor.agents, move records)
+            restore_agent_notes(mut walk.desk.editor)
+        },
+        "save as" => {
+            let index = active_index(walk.desk.editor.documents)
+            let path = "${walk.root}/${agent_text(step, 1)?}"
+            return .Bool((try walk.desk.editor.documents.buffers[index].save_as(path)).is_ok())
+        },
+        "allow secrets" => {
+            walk.desk.editor.settings.config.agent.allow_sensitive_paths = agent_field(step, 1)? is .Bool(true)
+        },
+        "go to" => go_to_text_position(
+            mut walk.desk.editor, red.text.undo.TextPosition.new(agent_count(step, 1)?, 0)
+        ),
+        _ => {
+            let origin: InlineCommentOrigin = match agent_text(step, 1)? {
+                "assist" => .Assist { group_id: "g", session_id: "s", request_id: "r", comment_index: 0 },
+                "sample" => .Sample,
+                "activity" => .Activity { group_id: "g" },
+                "summary" => .ChangeSummary { request_id: "r" },
+                "outcome" => .AgentOutcome { request_id: "r", file: "a.rs" },
+                _ => .HistoryPreview { request_id: "r", comment_index: 0 },
+            }
+            let id = fresh_id() catch { std.os.Errno { .. } => fail NotFound {} }
+            let comment = make_inline_comment(
+                current_buffer(walk.desk.editor.documents), id, agent_count(step, 2)?, agent_count(step, 3)?,
+                agent_text(step, 4)?, move origin
+            )
+            walk.desk.editor.documents.comments.push(move comment)
+        },
+    }
+    .Null
+}
+
+/// Adds many notes at once. Tells how many there were, or why not.
+priv fn fill_notes(
+    mut walk: NoteWalk, script: Mutex<AgentScript>, file: str, count: u64
+) -> std.json.Value needs { AgentDeskNeeds } fails { NotFound, red.agent.ToolError } {
+    let notes = [
+        plugin_object([("message", .Str("note $i")), ("start_line", plugin_number(0))]) for i in 0..count
+    ]
+    let told = plugin_object([
+        ("annotations", plugin_list(move notes)), ("expected_revision", .Str("now")), ("path", .Str(file.clone())),
+        ("tool", .Str("add_annotations")),
+    ])
+    let answer = sent_call(mut walk.desk, script, walk.root, told)?
+    if answer.get_view("ok") is .Some(value) && value.get("annotations")? is .List(added) {
+        return plugin_number(added.len())
+    }
+    answer
+}
+
+/// `[file, [vtop, cx, cy], last error, comment in the dialog, comments, what the agent hears of them, saved records]`,
+/// where a comment is `[ID, file, first line, last line, stale, detached]`. With very many of them only their count.
+priv fn note_walk_state(walk: NoteWalk) -> std.json.Value fails { NotFound, std.json.Bad } {
+    let editor: view Editor = walk.desk.editor
+    let .Some(conversation) = editor.agents.conversation else { fail NotFound {} }
+    let comments: view InlineComments = editor.documents.comments
+    if comments.items.len() > 60 {
+        return plugin_list([plugin_number(comments.items.len()), plugin_number(conversation.annotations.len())])
+    }
+    let shown: Vec<std.json.Value> = []
+    for comment in comments.items {
+        let file: std.json.Value = .Null
+        let lines: (u64, u64) = (0, 0)
+        if buffer_index(editor.documents, comment.anchor.buffer_id) is .Some(index) {
+            file = optional_text(editor.documents.buffers[index].file)
+            lines = comment.lines(editor.documents.buffers[index])
+        }
+        shown.push(plugin_list([
+            .Str(comment_id_text(comment.id)), move file, plugin_number(lines.0), plugin_number(lines.1),
+            .Bool(comment.stale), .Bool(comment.detached),
+        ]))
+    }
+    let dialog: std.json.Value = .Null
+    if editor.dialogs.current_dialog is .Some(.Hover(popup)) && popup.inline_comment_id() is .Some(id) {
+        dialog = .Str(comment_id_text(id))
+    }
+    let pane = window(editor.screen)
+    plugin_list([
+        optional_text(current_buffer(editor.documents).file),
+        plugin_list([plugin_number(pane.vtop), plugin_number(pane.cx), plugin_number(pane.cy)]),
+        optional_text(editor.notifications.last_error), move dialog, plugin_list(move shown), agent_note_state(editor),
+        std.json.Value.parse(std.json.encode(conversation.annotations))?,
+    ])
+}
+
+/// "@40" is a text of 40 letters.
+priv fn long_texts(text: str) -> str {
+    text.replace("\"@4096\"", "\"${"x".repeat(4096)}\"").replace("\"@4097\"", "\"${"x".repeat(4097)}\"")
+}
+
+priv fn with_ids(walk: NoteWalk, told: str) -> str {
+    let text = long_texts(told)
+    for i in 0..walk.ids.len() {
+        let id = walk.ids[i].clone()
+        text = text.replace("\"#$i simple\"", "\"${id.replace("-", "")}\"").replace("\"#$i braced\"", "\"{$id}\"")
+            .replace("\"#$i urn\"", "\"urn:uuid:$id\"").replace("\"#$i upper\"", "\"${std.text.ascii_upper_str(id)}\"")
+            .replace("\"#$i\"", "\"$id\"")
+    }
+    let unknown = "00000000-0000-4000-8000-000000000900"
+    for form in [" simple", " braced", " urn", " upper"] { text = text.replace("$unknown$form", unknown) }
+    text
+}
+
+priv fn with_numbers(walk: NoteWalk, told: str) -> str {
+    let text = told.clone()
+    for i in 0..walk.ids.len() {
+        let id = walk.ids[i].clone()
+        text = text.replace(id, "#$i").replace(id.replace("-", ""), "#$i simple").replace(std.text.ascii_upper_str(id), "#$i upper")
+    }
+    text.replace(walk.root, "ROOT").replace(std.path.parent(walk.root) catch { NotFound { .. } => "?" }, "OUTSIDE")
+}

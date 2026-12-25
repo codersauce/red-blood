@@ -580,7 +580,7 @@ async fn send_call(
 ) -> anyhow::Result<Result<Value, String>> {
     let (response, _receiver) = tokio::sync::oneshot::channel();
     let request = crate::agent_tools::EditorToolRequest {
-        session_id: SessionId::from_raw("t".into()), turn: None, call: serde_json::from_value(told)?,
+        session_id: SessionId::from_raw("t".into()), turn: editor.agent_manager.live_turn("t"), call: serde_json::from_value(told)?,
     };
     let pending = crate::agent_tools::PendingEditorTool { request, response: response.into() };
     Ok(editor.run_staged_agent_tool(pending, None, frame, runtime).await)
