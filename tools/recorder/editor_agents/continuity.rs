@@ -305,7 +305,7 @@ impl Walk {
         for backend in BACKENDS { self.list(&self.store(backend), backend, &mut files)?; }
         let editors: Vec<_> = self.editors.iter().map(|editor| editor.as_ref().map(|editor| self.editor_state(editor))).collect();
         let mut text = json!([files, editors]).to_string().replace(&*self.root.to_string_lossy(), "ROOT");
-        for workspace in WORKSPACES {
+        for workspace in WORKSPACES.into_iter().chain(["link/gone"]) {
             text = text.replace(&format!("{:x}", Sha256::digest(self.source(workspace).as_bytes())), &workspace.to_uppercase());
         }
         Ok(serde_json::from_str(&text)?)

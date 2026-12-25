@@ -1,17 +1,19 @@
 # The fourth port session: phase 10, "Agents"
 
-On branch `phase-10-annotations` in `~/code/red-port.agents`, on top of `main` with PRs 14 to 17 (932c9496). The first session owns `STATUS.md`, `main` and all merges. Last updated 2026-12-25, 02:10.
+On branch `phase-10-annotations` in `~/code/red-port.agents`, on top of `main` with PR 18 (7f274bb0). The first session owns `STATUS.md`, `main` and all merges. Last updated 2026-12-25, 03:15.
 
 **Ready to merge:** nothing new. PR 15 (part 12, comments between the lines) is on `main`, after a green run with all 1,052 editor tests.
 
 **Done for the next PR:**
 
 - **Ignore files keep the same files from agents as in Rust red.** Port syntax found that Blood's `walk` reads some rules differently, such as braces with a slash, `private\/` or a broken `[`. A new recording has 1,647 projects and 22 paths each. The port differed for 3,225 of 36,234 answers, 2,892 of them showing a file that Rust red hides. Now none does. The matcher is Port syntax's, moved to `red/search/exclusions.blood`. Copilot uses it from there, and its tests moved along.
-- **Part 13, the notes that an agent attaches to lines:** adding and dismissing them, moving between them, following a link to one, and keeping their records up to date. Compared with Rust red in 103 walks with 2,608 steps, up to both limits and with damaged records.
+- **Part 13, the notes that an agent attaches to lines:** adding and dismissing them, moving between them, following a link to one, and keeping their records up to date. Compared with Rust red in 104 walks, up to both limits and with damaged records.
 
-- **Part 14, the next red goes on with a conversation:** red saves it for its folder, and the next start brings it back with its notes. The agent only starts when the user needs it. Two editors in one folder never use the same conversation. A session after a crash has it too. Compared with Rust red in 115 walks with 3,030 steps: up to three editors that start, talk, quit and crash in the same folders, with damaged and blocked files, for Codex, native Codex and Claude.
+- **Part 14, the next red goes on with a conversation:** red saves it for its folder, and the next start brings it back with its notes. The agent only starts when the user needs it. Two editors in one folder never use the same conversation. A session after a crash has it too. Compared with Rust red in 118 walks: up to three editors that start, talk, quit and crash in the same folders, with damaged and blocked files, for Codex, native Codex and Claude.
 
-**Now:** a review of both parts by another Claude model, then the PR. **Then:** language servers for agents, the preview of what an agent looks at, and the rest of `red/editor/inline`.
+- **A review of both parts by another Claude model** found six differences, all from reading only. Five are repaired: at quit, moved or dismissed notes could come back at their old place if the session made no last snapshot. Saves on a slow disk could follow each other without a pause. With two notes of one ID, red could open the hidden one. A session file with a damaged conversation opened without it, where Rust red takes the file before. And a folder that's gone, behind a link, got another record than in Rust red. The sixth is harmless: a start that fails keeps its lock until the process ends right after.
+
+**Now:** what agents do with plugins (`plugin_help`, `plugin_check`, `plugin_command`). **Then:** language servers for agents, the preview of what an agent looks at, and the rest of `red/editor/inline`.
 
 **On this Mac:** the recordings run into their own time limit when all sessions work at once (load 40 to 75), and pass when each group runs alone. `check-editor` needs `tools/limited --gb 26`. `blood test --dev` made no difference for a small file of `red/editor` (63 seconds, and 62 optimized). For `red/system` it takes 3 to 5 seconds.
 
@@ -132,7 +134,7 @@ In the comments: a comment above a long last line doesn't push the cursor out of
 In a restored session:
 
 - A transcript that can't be saved is reported a moment later, in a notice of its own, because `main` saves preferences in the background now. Rust red adds it to the one about changed files.
-- A session file whose saved conversation is damaged opens without it. Rust red refuses the file and takes the one before it. I want to change that together with the inline history, which has the same gap.
+- At quit, notes are brought up to date also when sessions are switched off or the last snapshot fails. Rust red then saves them at their old place.
 
 In the main loop:
 
@@ -165,5 +167,5 @@ The first four areas overlap: I worked on them side by side.
 | 10. Tool calls, the pane, commands and events | 4,900 | 12-24, 18:35 to 20:15 | me | The cursor stayed outside the text after an agent's write, and the selection wasn't updated: the recording. Three found by the review of another Claude model: I had red stop the turn of an archived or forgotten conversation, so the pane kept saying "stopping" and waiting prompts got stuck. Tools that aren't ported would have ended red. A plugin's scratch buffer counted as a file. The recordings hadn't covered the first, and do now |
 | 11. The main loop | 300 | 12-24, 19:30 to 21:56 | me | A first test that never ended, because its stand-in ignored that red quits: only the test was wrong. Seven found by the review of another Claude model: agents went on while red saved and quit, they stood still during a long macro, a plugin's question could hide the last words of a lost agent, three cases where a waiting call or question didn't wake red, requests behind one for the agent waited 10 ms each, Codex's notes never reached the log, and one turn could handle too many requests. The first two and the last words matter most. Three new tests cover the order, the macro, the last words and the log |
 | 12. Comments between the lines | 1,500 and their part of the drawing | 12-24, 21:56 to 24:00 | me | Four found by the recorded walks: old layouts after a new comment, scrolling in Markdown, comments that hadn't followed an edit yet, and the order of bounds and view. Three found by the review of another Claude model: a crash in a folder window of 3 cells or less, a jump in Markdown without `wrap`, and a label of special spaces. The new walks for those found the bug in Rust red |
-| 13. Notes of agents, and ignore files | 750 | 12-25, 00:00 to 01:35 | me | The recording found that two notes with one ID moved to wrong lines. My recorder had two faults: all its calls were refused, and it made up summaries without their history |
-| 14. Going on with a conversation | 700 with the session's part | 12-25, 01:05 to 02:10 | me | One found by the recording: an empty folder in the place of a record got deleted |
+| 13. Notes of agents, and ignore files | 750 | 12-25, 00:00 to 01:35 | me | The recording found that two notes with one ID moved to wrong lines. My recorder had two faults: all its calls were refused, and it made up summaries without their history. The review found that notes could stay old at quit, and that the hidden one of two twins could open |
+| 14. Going on with a conversation | 700 with the session's part | 12-25, 01:05 to 02:10 | me | One found by the recording: an empty folder in the place of a record got deleted. Three found by the review: no pause after a slow save, a damaged conversation in a session, and a folder that's gone behind a link |

@@ -44,9 +44,7 @@ const QUERIES: [&str; 22] = [
     "cursor:moved", "PICKER", " ui.message ", "é", "x*128", "x*129",
 ];
 
-/// The plugin "p" that's loaded in red, in two versions.
-const LOADED: [&str; 2] = ["1", "2"];
-
+/// The plugin "p" that's loaded in red, in version 1 or 2.
 fn loaded(version: &str) -> String {
     format!(
         "local red = require('red')\nlocal function add(name, args, result, run)\n  red.command{{name=name, \
@@ -307,7 +305,7 @@ async fn take(
             }
         }
         "empty buffers" => {
-            for _ in 0..step[1].as_u64().unwrap() { editor.buffer_manager.push(Buffer::new(None, String::new())) }
+            for _ in 0..step[1].as_u64().unwrap() { editor.buffer_manager.push_buffer(Buffer::new(None, String::new())) }
         }
         other => anyhow::bail!("unknown step {other}"),
     }
