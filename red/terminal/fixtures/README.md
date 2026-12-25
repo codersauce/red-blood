@@ -1,0 +1,15 @@
+# Recordings of terminals
+
+`tools/recorder/record-terminals` writes these files, from red's own code at the commit named there. `record-terminals check` plays them again and compares. No shell and no other program runs for them: the recorder hands over the bytes, and catches what would go to the program.
+
+- **`screens.jsonl`:** one case in each line. `steps` holds pairs of what to do and what happened then.
+- **`keys.jsonl`:** what each key sends. `modes` is what the program wrote before, and `keys` holds modifiers, key and the bytes sent.
+- **`sgr.jsonl`:** colored text from Ghostty, and the plain text and styles that red makes of it. Color `n` of the palette is `#nn0001`.
+
+How to read a case in `screens.jsonl`:
+
+- **Bytes** are texts with one character for each byte, so "é" from a program is `\u00c3\u00a9`. This holds for `write` and `program`. All other texts are normal.
+- **After each step** comes one `pump`, then everything visible. Only what differs from the step before is listed. `row 3` is a row of the screen, as a list of column, text and style.
+- **Rows that a smaller window no longer has** are forgotten. When they come back, they're listed again.
+- **These belong to their step alone,** and missing means nothing happened: `changed`, `title_changed`, `clipboard`, `exited`, `program`, `taken`, `error`, `log`, and the answers to `ask`.
+- **`wait`** lets time pass. No other step needs a clock, as long as a case takes less than 200 ms between two waits.
