@@ -1,0 +1,276 @@
+// What the servers have reported, for an agent. From agent_diagnostics_payload in src/editor/agent_lsp.rs:1070 and the part
+// of start_agent_lsp about problems. An agent must never take silence for good news, so each answer says how fresh it is.
+namespace red.editor
+
+priv const PULL_DIAGNOSTICS: str = "textDocument/diagnostic"
+
+/// For all items of one answer.
+priv const MAX_PROBLEM_BYTES: u64 = 128 * 1024
+priv const MAX_PROBLEM_DOCUMENTS: u64 = 100
+priv const MAX_RELATED_PLACES: u64 = 8
+
+/// Answers with the known reports, or asks the server for new ones first.
+priv fn start_problems(
+    mut editor: Editor, provider: red.providers.AgentProvider, number: u64, held: AgentCall, root: std.path.OsPath,
+    asked: red.agent.LspDiagnosticsCall, services: Services
+) -> QueryStart needs { ActionServices } fails { Error } {
+    let path = problem_path(editor, root, asked)?
+    check_problem_question(asked, editor.servers.reports.generation)?
+    let .Some(wanted) = path else { return .Answer(known_problems(editor, root, asked, "cached")?) }
+    if !asked.refresh { return .Answer(known_problems(editor, root, asked, "cached")?) }
+    let index = open_queried_file(mut editor, wanted, services)?
+    let ServedFile { context, capabilities } = match find_query_server(
+        mut editor, provider, held, index, PULL_DIAGNOSTICS, services
+    )? {
+        .Served(found) => move found,
+        .Answer(value) => return .Answer(move value),
+        .Discovering => return looks_for_servers(),
+    }
+    if capabilities.get_view("diagnosticProvider") is .Some(pull) && pull.is_object() {
+        let fields: Vec<(str, std.json.Value)> = []
+        if pull.get_view("identifier") is .Some(identifier) { fields.push(("identifier", identifier.to_owned())) }
+        fields.push(("textDocument", plugin_object([("uri", .Str(context.uri.clone()))])))
+        return ask_query_server(mut editor, number, move context, PULL_DIAGNOSTICS, plugin_object(move fields))?
+    }
+    // This server reports by itself, and never twice about the same text. So only a report that names the version it
+    // has now is an answer already. When a report came says nothing, since it can be about an older text.
+    if asked.wait_ms == 0 { return .Answer(known_problems(editor, root, asked, "push_only")?) }
+    let last: u64 = 0
+    if report_stamp(editor.servers.reports, context.uri, context.source.key) is .Some(stamp) {
+        let version = editor.servers.manager.document_version(context.file, .Some(context.source.clone()))
+        if stamp.source == context.source && stamp.version.is_some() && stamp.version == version {
+            return .Answer(known_problems(editor, root, asked, "already_reported")?)
+        }
+        last = stamp.number
+    }
+    .Wait { stage: .Listening(last), context: .Some(move context), time: asked.wait_ms * 1_000_000 }
+}
+
+priv fn problem_path(
+    editor: Editor, root: std.path.OsPath, asked: red.agent.LspDiagnosticsCall
+) -> Option<std.path.OsPath> needs { std.sys.Fs } fails { Error } {
+    let .Some(named) = asked.path else { return .None }
+    .Some(agent_tool_path(editor, root, named)?)
+}
+
+priv fn check_problem_question(asked: red.agent.LspDiagnosticsCall, generation: u64) fails { Error } {
+    let about_file = asked.r#scope == .File
+    let refusal = if asked.limit < 1 || asked.limit > 100 {
+        "diagnostic limit must be 1..100"
+    } else if asked.severity is .Some(level) && (level < 1 || level > 4) {
+        "diagnostic severity must be 1..4"
+    } else if asked.wait_ms > 20_000 {
+        "diagnostic wait_ms must be 0..20000"
+    } else if asked.range.is_some() && !about_file {
+        "diagnostic range requires file scope"
+    } else if asked.range is .Some(range) && comes_before(range.end, range.start) {
+        "diagnostic range end precedes start"
+    } else if about_file != asked.path.is_some() {
+        "only file scope requires a path"
+    } else if asked.refresh && (!about_file || asked.offset != 0) {
+        "refresh requires file scope and offset 0"
+    } else if asked.offset != 0 && asked.expected_generation.is_none() {
+        "diagnostic continuation requires expected_generation"
+    } else if asked.expected_generation is .Some(known) && known != generation {
+        "diagnostics changed; restart at offset 0"
+    } else { return }
+    fail Error { message: refusal.clone() }
+}
+
+/// Unlike red's own requests, a broken item spoils the answer, so that the agent doesn't miss it.
+priv fn take_pulled_problems(
+    mut editor: Editor, context: QueryContext, asked: red.agent.LspDiagnosticsCall, answer: std.json.Value, services: Services
+) -> std.json.Value needs { ActionServices } fails { Error } {
+    if !(answer.get_view("kind") is .Some(.Str("full"))) {
+        fail Error { message: "expected a full diagnostic report (no previous result ID was sent)" }
+    }
+    let items = if answer.get_view("items") is .Some(found) { found.to_owned() } else { std.json.Value.Null }
+    let problems = red.lsp.read_diagnostics(items) catch { error => fail Error { message: reading_problem(error) } }
+    if keep_diagnostics(mut editor, context.source, context.uri, .Pull, .None, move problems, services) {
+        note_change(mut editor.changes, .Everything)
+    }
+    known_problems(editor, context.root, asked, "received")?
+}
+
+/// One page of the known problems. `refresh` says what became of the agent's wish for new ones.
+priv fn known_problems(
+    editor: Editor, root: std.path.OsPath, asked: red.agent.LspDiagnosticsCall, refresh: str
+) -> std.json.Value needs { std.sys.Fs } fails { Error } {
+    let requested = problem_path(editor, root, asked)?
+    let page = ProblemPage.default()
+    let documents: Vec<std.json.Value> = []
+    let reported: view Map<str, DocumentReports> = editor.servers.reports.documents
+    let uris = std.BTreeSet<str>.new()
+    reported.for_each { uri, document => if !document.withdrawn { let _ = uris.insert(uri.clone()) } }
+    let count = uris.len()
+    if requested is .Some(path) { let _ = uris.insert(document_uri(path.to_str_lossy())) }
+    while uris.pop_first() is .Some(uri) {
+        // The agent hears nothing about files that it may not read.
+        let .Ok(file) = try red.lsp.file_path(uri) else { continue }
+        let .Ok(path) = try agent_tool_path(editor, root, file) else { continue }
+        if requested is .Some(only) && only != path { continue }
+        let index = file_buffer_index(editor.documents, path)
+        if asked.r#scope == .OpenBuffers && index.is_none() { continue }
+        let revision: Option<u64> = if index is .Some(at) { .Some(editor.documents.buffers[at].revision()) } else { .None }
+        let name = workspace_name(path.to_str_lossy(), root)
+        let known = report_freshness(editor, uri, path.to_str_lossy(), revision)
+        if documents.len() < MAX_PROBLEM_DOCUMENTS {
+            documents.push(plugin_object([
+                ("freshness", .Str(known.freshness.clone())), ("observed_revision", optional_number(known.observed)),
+                ("path", .Str(name.clone())), ("received_at_ms", optional_number(known.received)),
+                ("revision", optional_number(revision)),
+            ]))
+        }
+        let .Some(document) = document_reports(editor.servers.reports, .Some(uri)) else { continue }
+        for problem in document.merged {
+            if is_wanted(problem, asked) { add_problem(mut page, editor, root, asked, problem, name, known.freshness)? }
+        }
+    }
+    let next = asked.offset.saturating_add(page.items.len())
+    let is_late = refresh == "timeout"
+    let fields: Vec<(str, std.json.Value)> = [
+        ("coverage", .Str("known_reports_only")),
+        ("document_metadata_truncated", .Bool(count > MAX_PROBLEM_DOCUMENTS)),
+        ("documents", plugin_list(move documents)),
+        ("freshness_note", .Str("Reports may be unversioned or provisional. Receipt does not prove all compiler or workspace checks completed.")),
+        ("generation", plugin_number(editor.servers.reports.generation)), ("items", plugin_list(move page.items)),
+        ("next_offset", if next < page.total { plugin_number(next) } else { .Null }), ("ok", .Bool(!is_late)),
+    ]
+    if is_late {
+        fields.push(("refresh_note", .Str("No fresh report arrived before the deadline; these are the last known diagnostics, labelled by freshness. This is not a clean bill of health.")))
+    }
+    fields.push(("refresh_status", .Str(refresh.clone())))
+    fields.push(("scope", .Str(match asked.r#scope { .File => "file", .OpenBuffers => "open_buffers", .Workspace => "workspace" })))
+    if is_late { fields.push(("status", .Str("timeout"))) }
+    fields.push(("total", plugin_number(page.total)))
+    fields.push(("truncated", .Bool(next < page.total)))
+    fields.push(("workspace_complete", .Bool(false)))
+    plugin_object(move fields)
+}
+
+priv struct ReportFreshness {
+    priv freshness: str
+    /// The buffer's revision, if all reports are about it.
+    priv observed: Option<u64> = .None
+    /// When the oldest report came, in milliseconds.
+    priv received: Option<u64> = .None
+}
+
+priv fn report_freshness(editor: Editor, uri: str, file: str, revision: Option<u64>) -> ReportFreshness {
+    let reports: view DiagnosticReports = editor.servers.reports
+    let .Some(document) = reports.documents.get_view(uri) else { return ReportFreshness { freshness: "not_received" } }
+    let known = ReportFreshness { freshness: "unversioned" }
+    let stamped: u64 = 0
+    let is_stale = false
+    let same_revision = true
+    for producer in document.producers {
+        let .Some(stamp) = report_stamp(reports, uri, producer.producer) else { continue }
+        stamped += 1
+        // A report about an older version of the text is stale, even if it came after the last edit.
+        is_stale = is_stale || (stamp.version.is_some()
+            && stamp.version != editor.servers.manager.document_version(file, .Some(stamp.source.clone())))
+        same_revision = same_revision && stamp.revision == revision
+        let at = (std.num.max(stamp.received.ns, 0) / 1_000_000).to_u64()
+        known.received = .Some(if known.received is .Some(first) { std.num.min(first, at) } else { at })
+    }
+    if stamped > 0 && same_revision { known.observed = revision }
+    known.freshness = if document.withdrawn { "not_received" }
+        else if document.producers.any({ producer => producer.provisional }) { "provisional" }
+        else if stamped != document.producers.len() { "not_received" }
+        else if is_stale || !same_revision { "stale" }
+        else { "unversioned" }
+    known
+}
+
+/// Whether the problem passes the filters of the question.
+priv fn is_wanted(problem: red.lsp.Diagnostic, asked: red.agent.LspDiagnosticsCall) -> bool {
+    if asked.range is .Some(range) && !overlaps(problem.range, range) { return false }
+    if asked.severity is .Some(level) && severity_number(problem.severity) != .Some(level.to_u64()) { return false }
+    if asked.source.is_some() && problem.source != asked.source { return false }
+    let .Some(wanted) = asked.code else { return true }
+    match problem.code {
+        .Some(.Int(number)) => "$number" == wanted,
+        .Some(.String(name)) => name == wanted,
+        .None => wanted == "null",
+    }
+}
+
+/// An empty range counts as a point.
+priv fn overlaps(found: red.lsp.Range, wanted: red.agent.EditorLspRange) -> bool {
+    let start = red.agent.EditorPosition { line: found.start.line, character: found.start.character }
+    let end = red.agent.EditorPosition { line: found.end.line, character: found.end.character }
+    if wanted.start == wanted.end { return !comes_before(wanted.start, start) && !comes_before(end, wanted.start) }
+    if start == end { return !comes_before(start, wanted.start) && comes_before(start, wanted.end) }
+    comes_before(start, wanted.end) && comes_before(wanted.start, end)
+}
+
+priv fn comes_before(left: red.agent.EditorPosition, right: red.agent.EditorPosition) -> bool {
+    left.line < right.line || (left.line == right.line && left.character < right.character)
+}
+
+@derive(Default)
+priv struct ProblemPage {
+    priv items: Vec<std.json.Value>
+    priv bytes: u64
+    /// Of all pages.
+    priv total: u64
+}
+
+/// Counts the problem, and keeps it if it's on this page.
+priv fn add_problem(
+    mut page: ProblemPage, editor: Editor, root: std.path.OsPath, asked: red.agent.LspDiagnosticsCall,
+    problem: red.lsp.Diagnostic, name: str, freshness: str
+) needs { std.sys.Fs } fails { Error } {
+    page.total += 1
+    if page.total <= asked.offset || page.items.len() >= asked.limit || page.bytes >= MAX_PROBLEM_BYTES { return }
+    let item = plugin_object([
+        ("code", match problem.code {
+            .Some(.Int(number)) => plugin_number(number),
+            .Some(.String(text)) => .Str(text.clone()),
+            .None => .Null,
+        }),
+        ("freshness", .Str(freshness.clone())), ("message", .Str(bounded_text(problem.message, 8192))),
+        ("message_truncated", .Bool(problem.message.len() > 8192)), ("path", .Str(name.clone())),
+        ("range", plugin_range(problem.range)), ("related_information", related_places(editor, root, problem)),
+        ("severity", optional_number(severity_number(problem.severity))),
+        ("source", if problem.source is .Some(source) { .Str(bounded_text(source, 256)) } else { .Null }),
+        ("tags", if problem.tags is .Some(tags) {
+            plugin_list([plugin_number(match tag { .Unnecessary => 1, .Deprecated => 2 }) for tag in tags])
+        } else { .Null }),
+    ])
+    let size = item.encode().len()
+    if size > MAX_PROBLEM_BYTES { fail Error { message: "one diagnostic exceeds the output budget" } }
+    if page.bytes + size > MAX_PROBLEM_BYTES {
+        // Nothing after it fits either, or the next page would start in the wrong place.
+        page.bytes = MAX_PROBLEM_BYTES
+        return
+    }
+    page.bytes += size
+    page.items.push(move item)
+}
+
+/// Only places in files that the agent may read.
+priv fn related_places(
+    editor: Editor, root: std.path.OsPath, problem: red.lsp.Diagnostic
+) -> std.json.Value needs { std.sys.Fs } {
+    let places: Vec<std.json.Value> = []
+    if problem.related_information is .Some(all) {
+        for i in 0..std.num.min(all.len(), MAX_RELATED_PLACES) {
+            let .Ok(file) = try red.lsp.file_path(all[i].location.uri) else { continue }
+            let .Ok(path) = try agent_tool_path(editor, root, file) else { continue }
+            places.push(plugin_object([
+                ("message", .Str(bounded_text(all[i].message, 2048))),
+                ("path", .Str(workspace_name(path.to_str_lossy(), root))), ("range", plugin_range(all[i].location.range)),
+            ]))
+        }
+    }
+    plugin_list(move places)
+}
+
+priv fn severity_number(severity: Option<red.lsp.DiagnosticSeverity>) -> Option<u64> {
+    .Some(match severity? { .Error => 1, .Warning => 2, .Information => 3, .Hint => 4 })
+}
+
+priv fn optional_number(number: Option<u64>) -> std.json.Value {
+    if number is .Some(known) { plugin_number(known) } else { .Null }
+}

@@ -1,0 +1,675 @@
+// Calls of an agent for its language servers, mixed with what servers, the user and other programs do. Recorded by
+// tools/recorder/editor_agents/servers.rs, which also explains the steps.
+//
+// The port differs in one place: once its turn is over, a call gets no answer any more, since the agent doesn't wait for
+// it. Rust red still says why it gave up.
+namespace red.editor
+
+priv const RECORDED_WALKS: u64 = 268
+/// Longer texts are only recorded as their size and hash.
+priv const LONG_TEXT: u64 = 3000
+
+priv bundle ServerCallsHost = {
+    std.sys.SystemFs, std.sys.SystemStdio, std.sys.Random.Live, std.os.Libc, RenameHost, red.assets.Data,
+    red.filetype.Callback.Disabled, red.syntax.highlighter.Installation
+}
+
+priv bundle ServerCallsRoom = {
+    std.sys.Env.Test, std.sys.Clock.Test, Clipboard.Memory, red.syntax.Trees.None, red.syntax.highlighter.Queries,
+    red.lsp.grammar.ApprovalStorage, NoPrograms
+}
+
+priv bundle ServerCallsNeeds = {
+    ReplayServices, RenameHost, std.sys.Env.TestControl, std.sys.Random, std.r#test.Asserts
+}
+
+/// The editor, its servers and the agent.
+priv struct ServerDesk {
+    priv editor: Editor
+    priv claude: ScriptedClaude
+    priv services: Services
+    priv root: str
+    /// All files of the project, by their names in it.
+    priv files: Vec<str>
+    priv arrived: Arrived = .{}
+    /// The provider's ID of each call. Empty once it has its answer.
+    priv calls: Vec<str> = []
+    priv tickets: Vec<red.providers.ToolTicket> = []
+    /// IDs of the plans, in the order in which the agent got them.
+    priv plans: Vec<str> = []
+    /// What the last answer had.
+    priv generation: u64 = 0
+    priv turns: u64 = 0
+    /// The text of each document that a server knows, from the port and from Rust red.
+    priv ported: Map<str, str> = Map.new()
+    priv original: Map<str, str> = Map.new()
+    /// The turn's name in the recording.
+    priv turn: str = "u1"
+    /// The provider's ID of each turn so far, with that name.
+    priv seen: Vec<(str, str)> = []
+    /// Requests of each server in the recording and here, so that both can be numbered from 1.
+    priv recorded: Vec<Vec<std.json.Value>> = [[], []]
+    priv sent: Vec<Vec<std.json.Value>> = [[], []]
+    /// The texts of the last step. A recording only has those that changed.
+    priv known: Vec<std.json.Value> = [.Null, .Null]
+}
+
+test "an agent's calls for language servers go as in Rust, rows 0 to 44" {
+    provide { ServerCallsHost } { provide { ServerCallsRoom } { replay_server_walks(0)? } }
+}
+
+test "an agent's calls for language servers go as in Rust, rows 45 to 89" {
+    provide { ServerCallsHost } { provide { ServerCallsRoom } { replay_server_walks(45)? } }
+}
+
+test "an agent's calls for language servers go as in Rust, rows 90 to 134" {
+    provide { ServerCallsHost } { provide { ServerCallsRoom } { replay_server_walks(90)? } }
+}
+
+test "an agent's calls for language servers go as in Rust, rows 135 to 179" {
+    provide { ServerCallsHost } { provide { ServerCallsRoom } { replay_server_walks(135)? } }
+}
+
+test "an agent's calls for language servers go as in Rust, rows 180 to 224" {
+    provide { ServerCallsHost } { provide { ServerCallsRoom } { replay_server_walks(180)? } }
+}
+
+test "an agent's calls for language servers go as in Rust, rows 225 to 267" {
+    provide { ServerCallsHost } { provide { ServerCallsRoom } { replay_server_walks(225)? } }
+}
+
+priv fn replay_server_walks(first: u64) needs { ServerCallsNeeds, std.sys.Stdio } fails {
+    NotFound, Error, red.agent.AgentError, red.text.buffer.Error, std.sys.IoError, std.json.Bad,
+    std.Malformed
+} {
+    let rows = agent_rows("agent_servers", RECORDED_WALKS)?
+    let files = red.providers.AgentFileQueue.new()
+    defer files.close()
+    let different: u64 = 0
+    for i in first..std.num.min(first + 45, rows.len()) {
+        let folder = std.r#test.TempDir.with_prefix("red-servers")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let script = Mutex.new(AgentScript {})
+        defer { let _ = Mutex.into_inner(move script) }
+        let servers = Mutex.new(StandIns {})
+        defer { let _ = Mutex.into_inner(move servers) }
+        // Rust red's own files must not end up in the project.
+        let root = "${std.sys.Fs.resolve(folder.path())?}/work"
+        std.sys.Env.Test.set("HOME", folder.path())
+        different += replay_server_walk(script, files, servers, root, i, rows[i])?
+    }
+    assert different == 0
+}
+
+/// Stops at the first step that differs, because all later ones depend on it.
+priv fn replay_server_walk(
+    script: Mutex<AgentScript>, files: red.providers.AgentFileQueue, servers: Mutex<StandIns>, root: str, number: u64,
+    row: std.json.Value
+) -> u64 needs { ServerCallsNeeds, std.sys.Stdio } fails {
+    NotFound, Error, red.agent.AgentError, red.text.buffer.Error, std.sys.IoError
+} {
+    provide { ScriptedAgent(script), red.providers.AgentFiles.Queue(files) } {
+        replay_server_steps(script, servers, root, number, row)?
+    }
+}
+
+priv fn replay_server_steps(
+    script: Mutex<AgentScript>, servers: Mutex<StandIns>, root: str, number: u64, row: std.json.Value
+) -> u64 needs { ServerCallsNeeds, red.providers.ProviderNeeds } fails {
+    NotFound, Error, red.agent.AgentError, red.text.buffer.Error, std.sys.IoError
+} {
+    let desk = open_server_desk(script, servers, root, agent_field(row, 0)?)?
+    defer desk.claude.provider.shutdown()
+    let outside = std.path.parent(root)?
+    for at in 1..row.len() {
+        let step = agent_field(row, at)?
+        let told = agent_field(step, 0)?
+        take_server_step(mut desk, script, servers, told) catch {
+            _ => {
+                std.sys.Stdio.eprintln("row $number, step $at can't be played: ${told.encode()}")
+                return 1
+            },
+        }
+        let answers = heard_by_agent(mut desk, script)?
+        let sent = numbered_messages(sent_by_red(servers), mut desk.sent)?
+        let found = [move answers, short_texts(plugin_list(move sent)), short_texts(server_walk_state(desk))]
+        let expected = [
+            without_late_refusals(agent_field(step, 1)?),
+            plugin_list(numbered_messages(agent_field(step, 2)?.items_of(), mut desk.recorded)?),
+            full_walk_state(agent_field(step, 3)?, mut desk.known),
+        ]
+        for part in 0..3 {
+            let text = red.system.sorted_json(found[part]).encode().replace(root, "ROOT").replace(outside, "OUTSIDE")
+            let recorded = red.system.sorted_json(expected[part]).encode()
+            if part == 1 {
+                // What the servers know has to be the same, also if it's told in another way.
+                let ours: Option<str> = try told_effects(mut desk.ported, text)
+                let theirs: Option<str> = try told_effects(mut desk.original, recorded)
+                if ours is .Some(one) && theirs is .Some(other) && one == other { continue }
+            }
+            if text == recorded { continue }
+            std.sys.Stdio.eprintln("row $number, step $at differs at ${told.encode()}\nport: $text\nrust: $recorded")
+            return 1
+        }
+    }
+    0
+}
+
+priv fn std.json.Value.items_of(value: std.json.Value) -> Vec<std.json.Value> {
+    let items: Vec<std.json.Value> = []
+    for i in 0..value.len() { if value.at_view(i) is .Some(item) { items.push(item.to_owned()) } }
+    items
+}
+
+priv fn open_server_desk(
+    script: Mutex<AgentScript>, servers: Mutex<StandIns>, root: str, start: std.json.Value
+) -> ServerDesk needs { ServerCallsNeeds, red.providers.ProviderNeeds } fails {
+    NotFound, Error, red.agent.AgentError, red.text.buffer.Error, std.sys.IoError
+} {
+    let files = write_walk_files(root, start.get("files")?)?
+    let services = save_test_services()
+    // Early enough for `look`, which goes back in time.
+    services.now.monotonic = 1_000_000_000
+    let buffers: Vec<red.text.buffer.Buffer> = []
+    for name in start.get("open")?.items_of() {
+        let path = "$root/${name.as_str().get()?}"
+        buffers.push(red.text.buffer.Buffer.load_or_create(services.buffer_ids, .Some(path))?)
+    }
+    let features = start.get("servers")?.items_of()
+    let bundled = red.assets.Bundled.open() catch { std.Malformed { .. } => fail Error { message: "assets" } }
+    let config = red.config.Config.from_toml_with_overrides(mut bundled, walk_config(features.len()), []) catch {
+        red.config.Error { message, .. } => fail Error { message: message.clone() }
+    }
+    // Red's own servers would look after the files too.
+    for name in config.lsp.servers.keys_cloned() {
+        if !(name is "one" | "two") { let _ = config.lsp.servers.remove(name) }
+    }
+    let editor = Editor.test_with_size(services, 80, 24, move config, move red.theme.Theme.default(), move buffers)?
+    editor.agents.root = .Some(std.path.OsPath.from_str(root))
+    let template = std.sys.Fs.read("red/assets/bundled/initialize.json")?
+    editor.connect_language_servers(red.lsp.Initialization { template: move template, process_id: 1 })
+    let desk = ServerDesk {
+        editor: move editor, claude: working_claude(script, std.path.parent(root)?, root)?, services: move services,
+        root: root.clone(), files: move files, seen: [(std.Uuid.nil().text(), "u1")]
+    }
+    let _ = open_shown_document(mut desk.editor, 0, desk.services)?
+    exchange_with_servers(mut desk.editor, servers, mut desk.arrived, desk.services)?
+    for i in 0..features.len() {
+        let ready = plugin_object([("jsonrpc", .Str("2.0")), ("result", plugin_object([("capabilities", features[i].clone())]))])
+        // Its first request is still the newest one.
+        let _ = sent_to_servers(servers)
+        let _ = replay_server_input(servers, .Server(ServerLine { server: i, message: move ready, to: .Some(1) }))
+    }
+    settle_server_desk(mut desk, servers)?
+    let _ = sent_by_red(servers)
+    // The servers already know the file that's on the screen.
+    let shown = start.get("open")?.at(0)?.as_str().get()?
+    let text = start.get("files")?.get(shown)?.as_str().get()?
+    for i in 0..features.len() {
+        desk.ported.insert("$i file://ROOT/$shown", text.clone())
+        desk.original.insert("$i file://ROOT/$shown", text.clone())
+    }
+    move desk
+}
+
+/// Returns the names of all files.
+priv fn write_walk_files(
+    root: str, files: std.json.Value
+) -> Vec<str> needs { std.sys.Fs } fails { NotFound, std.sys.IoError } {
+    let names: Vec<str> = ["hard.rs"]
+    std.sys.Fs.make_dir_all(root)?
+    std.sys.write_text("${std.path.parent(root)?}/outside.rs", "old\n")?
+    let .Object { keys, values } = files else { fail NotFound {} }
+    for i in 0..keys.len() {
+        names.push(keys.get(i).clone())
+        let path = "$root/${keys.get(i)}"
+        std.sys.Fs.make_dir_all(std.path.parent(path)?)?
+        let text = if values.get(i) is .Str(known) { known.clone() } else {
+            let line = values.get(i).get("line")?.as_str().get()?.repeat(values.get(i).get("wide")?.as_u64().get()?)
+            "$line\n".repeat(values.get(i).get("times")?.as_u64().get()?)
+        }
+        std.sys.write_text(path, text)?
+    }
+    std.sys.Fs.symlink("other.rs", "$root/link.rs")?
+    std.sys.Fs.link_os(std.path.OsPath.from_str("$root/windows.rs"), std.path.OsPath.from_str("$root/hard.rs"))?
+    move names
+}
+
+priv fn walk_config(servers: u64) -> str {
+    let text = "theme = \"mocha.json\"\n[keys]\n[formatting]\non_save = false\n[lsp]\nenabled = true\n"
+    for name in ["one", "two"][..servers] {
+        text.push("[lsp.servers.$name]\ncommand = \"$name\"\nroot_markers = [\"$name.toml\"]\n")
+        text.push("documents = [{ language_id = \"rust\", file_extensions = [\"rs\"] }]\n")
+    }
+    text
+}
+
+/// One round of the main loop, without drawing.
+priv fn server_round(
+    mut desk: ServerDesk, servers: Mutex<StandIns>
+) needs { ServerCallsNeeds, red.providers.ProviderNeeds } fails { Error } {
+    // Rust red looks at the calls before it hears the servers, so a call that's over still gets cancelled.
+    service_server_queries(mut desk.editor, mut desk.claude.provider, desk.services)
+    deliver_server_events(mut desk.editor, servers, mut desk.arrived, desk.services)?
+    desk.editor.service_open_file_changes(desk.services)?
+    // Only a step says when red looks at its open files again.
+    desk.editor.open_file_watcher.last_poll = desk.services.now.monotonic
+    let _ = flush_edit_batch_changes(mut desk.editor, desk.services)?
+    while desk.claude.provider.advance(desk.services.now.monotonic) {}
+}
+
+/// Until red has nothing more to do by itself. The port needs some more rounds, since it finds servers in the background.
+priv fn settle_server_desk(
+    mut desk: ServerDesk, servers: Mutex<StandIns>
+) needs { ServerCallsNeeds, red.providers.ProviderNeeds } fails { Error } {
+    for _ in 0..6 {
+        server_round(mut desk, servers)?
+        exchange_with_servers(mut desk.editor, servers, mut desk.arrived, desk.services)?
+    }
+}
+
+priv fn take_server_step(
+    mut desk: ServerDesk, script: Mutex<AgentScript>, servers: Mutex<StandIns>, step: std.json.Value
+) needs { ServerCallsNeeds, red.providers.ProviderNeeds } fails {
+    NotFound, Error, red.agent.AgentError, red.agent.ToolError, std.sys.IoError
+} {
+    let told = filled_step(step, desk.root)
+    // It isn't time for the timer, see `server_round`.
+    desk.editor.open_file_watcher.last_poll = desk.services.now.monotonic
+    match agent_text(told, 0)? {
+        "call" => {
+            start_walk_call(mut desk, script, agent_field(told, 1)?, agent_text(told, 2)?)?
+            exchange_with_servers(mut desk.editor, servers, mut desk.arrived, desk.services)?
+        },
+        "start" => {
+            start_walk_call(mut desk, script, agent_field(told, 1)?, agent_text(told, 2)?)?
+            return
+        },
+        "answer" => say_to_red(desk, servers, told)?,
+        "answer slowly" => {
+            say_to_red(desk, servers, told)?
+            server_round(mut desk, servers)?
+            // This only starts to read the files. The next round looks at the result.
+            service_server_queries(mut desk.editor, mut desk.claude.provider, desk.services)
+            while desk.claude.provider.advance(desk.services.now.monotonic) {}
+            return
+        },
+        "say" => {
+            let line = ServerLine { server: agent_count(told, 1)?, message: agent_field(told, 2)? }
+            let _ = replay_server_input(servers, .Server(move line))
+        },
+        "fail" => {
+            let failure = ServerFailure { server: agent_count(told, 1)?, reason: agent_text(told, 2)? }
+            let _ = replay_server_input(servers, .ServerFails(move failure))
+        },
+        "wait" => {
+            let _ = replay_server_input(servers, .Wait(agent_count(told, 1)?))
+            desk.services.now.monotonic += agent_count(told, 1)? * 1_000_000
+            desk.editor.open_file_watcher.last_poll = desk.services.now.monotonic
+        },
+        "type" => {
+            let path = std.path.OsPath.from_str("${desk.root}/${agent_text(told, 1)?}")
+            let index = file_buffer_index(desk.editor.documents, path).get()?
+            desk.editor.documents.buffers[index].insert_str(0, agent_count(told, 2)?, agent_text(told, 3)?)
+            desk.editor.documents.buffers[index].refresh_dirty()
+            return
+        },
+        "action" => {
+            let action = red.config.Action.from_json(agent_field(told, 1)?, red.config.action_names()) catch {
+                _ => fail NotFound {}
+            }
+            // Rust's recording doesn't say either whether that worked.
+            let _ = try desk.editor.execute(action, desk.services)
+        },
+        "disk" => {
+            write_in_place("${desk.root}/${agent_text(told, 1)?}", agent_text(told, 2)?)?
+            return
+        },
+        "delete" => {
+            std.sys.Fs.remove("${desk.root}/${agent_text(told, 1)?}")?
+            return
+        },
+        "gone" => {
+            forget_walk_call(mut desk, agent_count(told, 1)? - 1)
+            return
+        },
+        "turn" => change_walk_turn(mut desk, script, agent_text(told, 1)?)?,
+        "root" => desk.editor.agents.root = .Some(std.path.OsPath.from_str("${desk.root}/${agent_text(told, 1)?}")),
+        "allow secrets" => desk.editor.settings.config.agent.allow_sensitive_paths = agent_flag(told, 1)?,
+        "look" => desk.editor.open_file_watcher.last_poll =
+            desk.services.now.monotonic.saturating_sub(OPEN_FILE_POLL_INTERVAL),
+        "round" => {},
+        _ => fail NotFound {},
+    }
+    settle_server_desk(mut desk, servers)?
+}
+
+/// Fills in what a step only names. `x*300` is 300 times the letter.
+priv fn filled_step(value: std.json.Value, root: str) -> std.json.Value {
+    match value {
+        .Str(text) => {
+            if (try std.text.split_once(text, "*")) is .Ok(parts) {
+                let times: Option<u64> = try std.num.parse_u64(parts.after)
+                if times is .Some(count) && parts.before.char_count() == 1 { return .Str(parts.before.repeat(count)) }
+            }
+            .Str(text.replace("ROOT", root))
+        },
+        .List(_) => plugin_list([filled_step(item, root) for item in value.items_of()]),
+        .Object { keys, values } => {
+            let fields: Vec<(str, std.json.Value)> = []
+            for i in 0..keys.len() { fields.push((keys.get(i).replace("ROOT", root), filled_step(values.get(i), root))) }
+            plugin_object(move fields)
+        },
+        _ => value.clone(),
+    }
+}
+
+/// The agent calls a tool of its running turn. Calls of another conversation have none.
+priv fn start_walk_call(
+    mut desk: ServerDesk, script: Mutex<AgentScript>, told: std.json.Value, session: str
+) needs { ServerCallsNeeds, red.providers.ProviderNeeds } fails { NotFound, red.agent.ToolError } {
+    let id = "c${desk.calls.len() + 1}"
+    let (ticket, live) = desk.claude.calls(script, id, desk.services.now.monotonic).get()?
+    let fields: Vec<(str, std.json.Value)> = []
+    let .Object { keys, values } = told else { fail NotFound {} }
+    for i in 0..keys.len() {
+        let value = values.get(i).clone()
+        match keys.get(i) {
+            "tool" => continue,
+            "expected_revision" if value is .Str(_) => value = plugin_number(revision_for_walk(desk, told.get("path")?)?),
+            "expected_generation" if value is .Str(_) => value = plugin_number(desk.generation),
+            "plan_id" => if value is .Str(name) && (try name.strip_prefix("PLAN ")) is .Ok(number) {
+                let at = (try std.num.parse_u64(number)).ok() ?? 0
+                if at > 0 && at <= desk.plans.len() { value = .Str(desk.plans[at - 1].clone()) }
+            },
+            _ => {},
+        }
+        fields.push((keys.get(i).clone(), move value))
+    }
+    let tool = told.get("tool")?.as_str().get()?
+    let own = session == "t"
+    let request = red.agent.EditorToolRequest {
+        session: if own { live.session.clone() } else { red.agent.SessionId { raw: session.clone() } },
+        turn: if own { live.turn } else { .None }, call: red.agent.EditorToolCall.parse(tool, plugin_object(move fields))?
+    }
+    desk.calls.push(move id)
+    desk.tickets.push(ticket)
+    start_agent_tool(mut desk.editor, mut desk.claude.provider, AgentCall { ticket, request }, desk.services)
+    while desk.claude.provider.advance(desk.services.now.monotonic) {}
+}
+
+/// As if the agent had just read the file.
+priv fn revision_for_walk(desk: ServerDesk, name: std.json.Value) -> u64 needs { std.sys.Fs } fails { NotFound } {
+    let path = "${desk.root}/${name.as_str().get()?}"
+    if file_buffer_index(desk.editor.documents, std.path.OsPath.from_str(path)) is .Some(index) {
+        return desk.editor.documents.buffers[index].revision()
+    }
+    let text: Option<str> = try std.sys.Fs.read_text(path)
+    if text is .Some(known) { agent_disk_revision(known) } else { 0 }
+}
+
+/// Nobody waits for the call any longer.
+priv fn forget_walk_call(mut desk: ServerDesk, at: u64) {
+    let id = std.mem.take(mut desk.calls[at])
+    let gone = std.Uuid.v7_from(1, 0, 0)
+    for query in mut desk.editor.agents.servers.queries {
+        if query.call.ticket == desk.tickets[at] && id != "" {
+            query.call.request.turn = .Some(red.agent.TurnId { uuid: gone })
+        }
+    }
+}
+
+/// The agent's turn ends, and another one starts.
+priv fn change_walk_turn(
+    mut desk: ServerDesk, script: Mutex<AgentScript>, name: str
+) needs { ServerCallsNeeds, red.providers.ProviderNeeds } fails { red.agent.AgentError } {
+    if name == desk.turn { return }
+    let now = desk.services.now.monotonic
+    desk.claude.ends_turn(script, now)
+    desk.turns += 1
+    desk.turn = name.clone()
+    // Another number each time, also when the recording goes back to an old name.
+    let uuid = std.Uuid.nil()
+    for _ in 0..desk.turns { uuid = std.Uuid.after(uuid) }
+    desk.seen.push((uuid.text(), name.clone()))
+    desk.claude.starts_turn(script, red.agent.TurnId { uuid }, now)?
+}
+
+/// The recording names a request by Rust's ID. Here the one at the same place gets the answer.
+priv fn say_to_red(
+    desk: ServerDesk, servers: Mutex<StandIns>, told: std.json.Value
+) needs { ServerCallsNeeds } fails { NotFound } {
+    let server = agent_count(told, 1)?
+    let number = agent_count(told, 2)?
+    if number == 1 {
+        // The server's very first answer, once more.
+        let line = ServerLine { server, message: agent_field(told, 3)?, to: .Some(1) }
+        let _ = replay_server_input(servers, .Server(move line))
+        return
+    }
+    let place = desk.sent[server].len()
+    if number != 0 {
+        place = desk.recorded[server].find_index({ id => id == plugin_number(number) }).get()? + 1
+    }
+    // An answer although red hasn't asked, for example since a file was too big.
+    if place == 0 { return }
+    let message = with_id(agent_field(told, 3)?, desk.sent[server][place - 1])
+    let _ = replay_server_input(servers, .Server(ServerLine { server, message: move message }))
+}
+
+/// `[server, message]` for all messages since the last look, as red wrote them.
+priv fn sent_by_red(servers: Mutex<StandIns>) -> Vec<std.json.Value> {
+    let all: Vec<std.json.Value> = []
+    servers.with { state =>
+        for index in 0..state.servers.len() {
+            for message in move std.mem.take(mut state.servers[index].sent) {
+                all.push(plugin_list([plugin_number(index), move message]))
+            }
+        }
+    }
+    all
+}
+
+/// Requests count from 1 for each server. The order only matters within one server, and not for requests that Rust red
+/// sends in the order of a hash map.
+priv fn numbered_messages(
+    messages: [std.json.Value], mut requests: Vec<Vec<std.json.Value>>
+) -> Vec<std.json.Value> fails { NotFound } {
+    let all: Vec<std.json.Value> = []
+    for server in 0..requests.len() {
+        let own: Vec<std.json.Value> = []
+        for message in messages { if agent_count(message, 0)? == server { own.push(agent_field(message, 1)?) } }
+        sort_diagnostic_requests(mut own)
+        for message in own {
+            let method = sent_method(message)
+            let shown = message.clone()
+            if method == "$$/cancelRequest" {
+                let id = message.get("params")?.get("id")?
+                let at = requests[server].find_index({ known => known == id })
+                shown = with_member(shown, "params", with_id(std.json.object().finish(), optional_number(at)))
+            } else if method != "" && message.get_view("id") is .Some(id) {
+                requests[server].push(id.to_owned())
+                shown = with_id(shown, plugin_number(requests[server].len()))
+            }
+            all.push(plugin_list([plugin_number(server), move shown]))
+        }
+    }
+    all
+}
+
+/// `[number of the call, answer]` for each call that has one since the last step.
+priv fn heard_by_agent(
+    mut desk: ServerDesk, script: Mutex<AgentScript>
+) -> std.json.Value fails { NotFound } {
+    let answers: Vec<std.json.Value> = []
+    for at in 0..desk.calls.len() {
+        if desk.calls[at].is_empty() { continue }
+        let .Some(answer) = claude_heard(script, desk.calls[at]) else { continue }
+        desk.calls[at] = ""
+        // The provider tells the agent more about an error.
+        let shown = if answer.get_view("error") is .Some(error) && error.get_view("recovery").is_some() {
+            plugin_object([("error", error.get("message")?)])
+        } else { plugin_object([("ok", masked_answer(mut desk, answer)?)]) }
+        answers.push(plugin_list([plugin_number(at + 1), move shown]))
+    }
+    short_texts(plugin_list(move answers))
+}
+
+/// Without what's different in each run.
+priv fn masked_answer(mut desk: ServerDesk, answer: std.json.Value) -> std.json.Value fails { NotFound } {
+    let shown = answer.clone()
+    if answer.get_view("plan_id") is .Some(.Str(id)) {
+        desk.plans.push(id.clone())
+        shown = with_member(shown, "plan_id", .Str("PLAN ${desk.plans.len()}"))
+    }
+    if answer.get_view("generation") is .Some(known) {
+        desk.generation = known.as_u64().get()?
+        shown = with_member(shown, "generation", .Str("KNOWN"))
+    }
+    shown
+}
+
+/// Texts that nobody would read, and times.
+priv fn short_texts(value: std.json.Value) -> std.json.Value {
+    match value {
+        .Str(text) if text.len() > LONG_TEXT => plugin_object([
+            ("bytes", plugin_number(text.len())), ("hash", plugin_number(agent_disk_revision(text))),
+        ]),
+        .List(_) => plugin_list([short_texts(item) for item in value.items_of()]),
+        .Object { keys, values } => {
+            let fields: Vec<(str, std.json.Value)> = []
+            for i in 0..keys.len() {
+                let is_time = keys.get(i) == "received_at_ms" && !values.get(i).is_null()
+                fields.push((keys.get(i).clone(), if is_time { .Str("TIME") } else { short_texts(values.get(i)) }))
+            }
+            plugin_object(move fields)
+        },
+        _ => value.clone(),
+    }
+}
+
+priv fn without_late_refusals(answers: std.json.Value) -> std.json.Value {
+    let kept: Vec<std.json.Value> = []
+    for answer in answers.items_of() {
+        let is_late = answer.at_view(1) is .Some(told) && told.get_view("error") is .Some(.Str("agent turn changed"))
+        if !is_late { kept.push(answer.clone()) }
+    }
+    plugin_list(move kept)
+}
+
+/// `[active file, [vtop, cx, cy], mode, last error, open files, files on disk]`
+priv fn server_walk_state(desk: ServerDesk) -> std.json.Value needs { std.sys.Fs } {
+    let editor: view Editor = desk.editor
+    let pane = window(editor.screen)
+    let buffers: Vec<std.json.Value> = []
+    for buffer in editor.documents.buffers {
+        let step: std.json.Value = .Null
+        if buffer.undo_history().latest_transaction() is .Some(last) {
+            step = plugin_list([.Str(last.label.clone()), .Str(shown_origin(last.origin, desk.seen))])
+        }
+        buffers.push(plugin_list([
+            optional_text(buffer.file), .Str(buffer.contents()), .Bool(buffer.is_dirty()),
+            plugin_number(buffer.revision()), move step,
+        ]))
+    }
+    let disk: Vec<(str, std.json.Value)> = []
+    for name in desk.files {
+        let text: Option<str> = try std.sys.Fs.read_text("${desk.root}/$name")
+        if text is .Some(known) { disk.push((name.clone(), .Str(known.clone()))) }
+    }
+    plugin_list([
+        optional_text(current_buffer(editor.documents).file),
+        plugin_list([plugin_number(pane.vtop), plugin_number(pane.cx), plugin_number(pane.cy)]),
+        .Str(if is_insert(editor.input.mode) { "Insert" } else { "Normal" }), optional_text(editor.notifications.last_error),
+        plugin_list(move buffers), plugin_object(move disk),
+    ])
+}
+
+/// As Rust prints it.
+priv fn shown_origin(origin: red.text.undo.EditOrigin, turns: [(str, str)]) -> str {
+    match origin {
+        .User => "User",
+        .Agent { turn_id, .. } => {
+            let turn = ""
+            for (id, name) in turns { if id == turn_id { turn = name.clone() } }
+            "Agent { session_id: \"t\", turn_id: \"$turn\" }"
+        },
+        .Plugin { name } => "Plugin { name: \"$name\" }",
+        .Lsp { server } => "Lsp { server: \"$server\" }",
+        _ => "?",
+    }
+}
+
+priv fn full_walk_state(
+    state: std.json.Value, mut known: Vec<std.json.Value>
+) -> std.json.Value {
+    let parts = state.items_of()
+    for at in 0..2 {
+        if parts[4 + at].is_null() { parts[4 + at] = known[at].clone() } else { known[at] = parts[4 + at].clone() }
+    }
+    plugin_list(move parts)
+}
+
+/// Other names of the file show the new text too.
+priv fn write_in_place(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.Fs.open(path, .Truncate)?
+    defer { let _ = try std.sys.Fs.close(move file) }
+    std.sys.Fs.write_all(file, std.bytes.of_str(text))?
+}
+
+/// The messages with the whole text in place of each change, and sorted by file if only documents are told of in between.
+/// Rust red works out the difference between two texts, while the port passes on the edits. And the port asks a worker who
+/// looks after a file, so its messages about different files can come in another order. What a request finds when it
+/// arrives is the same. Fails for texts that the recording shortens.
+priv fn told_effects(mut texts: Map<str, str>, messages: str) -> str fails { NotFound, Error } {
+    let .Ok(known) = try std.json.Value.parse(messages) else { fail NotFound {} }
+    let all: Vec<std.json.Value> = []
+    let run: Vec<(str, std.json.Value)> = []
+    for told in known.items_of() {
+        let message = agent_field(told, 1)?
+        let method = sent_method(message)
+        if method == "$$/cancelRequest" {
+            // Only about its request, so it can come before or after what red tells about a file.
+            run.push(("~", told.clone()))
+            continue
+        }
+        if !(method is "textDocument/didOpen" | "textDocument/didChange" | "textDocument/didClose") {
+            end_document_run(mut all, mut run)
+            all.push(told.clone())
+            continue
+        }
+        let params = message.get("params")?
+        let document = params.get("textDocument")?
+        let name = "${agent_count(told, 0)?} ${document.get("uri")?.as_str().get()?}"
+        let shown = message.clone()
+        if method == "textDocument/didOpen" { texts.insert(name.clone(), document.get("text")?.as_str().get()?) }
+        if method == "textDocument/didChange" {
+            let changes = params.get("contentChanges")?
+            let text = texts.get_cloned(name).get()?
+            for change in changes.items_of() { text = changed_text(text, change)? }
+            texts.insert(name.clone(), text.clone())
+            let is_full = changes.at_view(0) is .Some(first) && first.get_view("range").is_none()
+            shown = with_member(message, "params", plugin_object([
+                ("is_full", .Bool(is_full)), ("text", .Str(move text)), ("textDocument", move document),
+            ]))
+        }
+        run.push((move name, plugin_list([agent_field(told, 0)?, move shown])))
+    }
+    end_document_run(mut all, mut run)
+    red.system.sorted_json(plugin_list(move all)).encode()
+}
+
+priv fn end_document_run(mut all: Vec<std.json.Value>, mut run: Vec<(str, std.json.Value)>) {
+    // Stable, so the messages about one file stay in their order.
+    run.sort_by { a, b => a.0.cmp(b.0) }
+    for (_, message) in move std.mem.take(mut run) { all.push(move message) }
+}
+
+priv fn changed_text(text: str, change: std.json.Value) -> str fails { NotFound, Error } {
+    let new = change.get("text")?.as_str().get()?
+    let .Some(range) = change.get_view("range") else { return new }
+    let ends = red.lsp.read_range(range) catch { _ => fail NotFound {} }
+    let start = agent_text_offset(text, .{ line: ends.start.line, character: ends.start.character })?
+    let end = agent_text_offset(text, .{ line: ends.end.line, character: ends.end.character })?
+    "${text[..start]}$new${text[end..]}"
+}
