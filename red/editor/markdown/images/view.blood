@@ -1,4 +1,4 @@
-// Image layout, staging and output from src/editor/markdown_images.rs.
+// Picture rows of a window, from src/editor/markdown_images.rs and src/editor/image_frame.rs.
 namespace red.editor
 
 priv fn markdown_image_max_rows(editor: Editor) -> u64 {
@@ -26,13 +26,14 @@ priv fn markdown_image_source_reveal(
 }
 
 priv fn prepare_markdown_images(
-    mut images: ImageRuntime,
+    images: ImageRuntime,
     document: MarkdownDocument,
     key: MarkdownRowKey
 ) -> Option<ImageLayout> {
     let declared = declared_images(document)?
-    let layout = ImageRuntime.layout_for(mut images, document.id, declared, key.image_base, key.geometry.width,
-        key.image_max_rows, key.image_reveal, key.images)
+    let layout = ImageRuntime.layout_for(images, 
+        declared, key.image_base, key.geometry.width, key.image_max_rows, key.image_reveal, key.images
+    )
     if ImageLayout.is_empty(layout) { .None } else { .Some(move layout) }
 }
 
@@ -65,67 +66,94 @@ priv fn image_line_is_raw(viewport: RowViewport, line: u64) -> bool {
     layout.raw_lines.contains(line)
 }
 
-priv fn probe_terminal_graphics(
-    mut images: ImageRuntime
-) needs { GraphicsProbe } {
-    // The caller gates this service on the configured mode.
-    let probe = probe_terminal()
-    let fallback: Option<(u16, u16)> = if probe.cell_width == 0 || probe.cell_height == 0 {
-        ioctl_cell_pixels()
-    } else { .None }
-    apply_image_probe(mut images, probe, fallback)
-}
-
-priv fn poll_markdown_images(mut images: ImageRuntime, host: ImageHost) -> bool {
-    ImageRuntime.poll(mut images, host)
-}
-
-priv fn begin_markdown_image_frame(mut stage: ImageStage) {
-    ImageStage.begin_frame(mut stage)
-}
-
-priv fn seal_markdown_image_fingerprints(
-    mut stage: ImageStage,
-    images: ImageRuntime,
-    buffer: red.ui.RenderBuffer
-) {
-    ImageStage.seal_fingerprints(mut stage, images, buffer)
-}
-
-priv fn markdown_graphics_payload(
-    mut images: ImageRuntime,
-    output: TerminalOutput,
-    force: bool
-) -> str {
-    if !output.terminal_output_enabled { return "" }
-    ImageRuntime.graphics_payload(mut images, force)
-}
-
 priv fn commit_markdown_image_visibility(mut editor: Editor, buffer: red.ui.RenderBuffer) {
     let .Some(boxed) = editor.markdown.images.take() else { return }
     let images = boxed.take()
-    if ImageRuntime.commit_visible(mut images, buffer) {
-        // Only Kitty can move or retire placements without repainting cells.
-        let kitty = ImageRuntime.presentation(images, editor.settings.config.markdown_images) == .Graphics(.Kitty)
-            && !images.placed.is_empty()
-        for placed in images.placed.values_view() {
-            if placed.protocol != .Kitty { kitty = false }
-        }
-        if !kitty { editor.screen.force_full_redraw = true }
-    }
+    if ImageRuntime.commit_visible(mut images, buffer) { editor.screen.force_full_redraw = true }
     boxed.set(move images)
     editor.markdown.images = .Some(move boxed)
 }
 
-/// Queue in the same byte buffer as the cells. Terminal.write reports
-/// delivery errors at the existing flush boundary.
-priv fn write_markdown_graphics(mut images: ImageRuntime, mut output: TerminalOutput, force: bool) {
-    let payload = markdown_graphics_payload(mut images, output, force)
-    output.stdout.push_str(payload)
+/// Improvement 7. Rust red asks for the pixels while it paints. Here everything that the coming frame shows is asked for
+/// before, so that painting changes nothing.
+priv fn prepare_visible_pictures(mut editor: Editor, frame: Frame, host: Option<view ImageHost>) {
+    let mode = editor.settings.config.markdown_images
+    if editor.markdown.images is .Some(boxed) {
+        if !ImageStore.has_news(boxed.view().store) && editor.markdown.windows.is_empty() { return }
+    } else { return }
+    let shown: Vec<ShownPicture> = []
+    for pane in editor.screen.window_manager.windows() {
+        if frame.windows.get_view(pane.id) is .Some(viewport) { list_shown_pictures(mut shown, editor, pane, viewport) }
+    }
+    if frame.preview is .Some(preview) { list_shown_pictures(mut shown, editor, preview.window, preview.viewport) }
+
+    let assert .Some(boxed) = editor.markdown.images.take()
+    let images = boxed.take()
+    let presentation = ImageRuntime.presentation(images, mode)
+    if presentation != .Placeholder { ImageStore.show(mut images.store, [picture.source.clone() for picture in shown]) }
+    // The text cells of a picture name its number, so it has to be known before painting.
+    if presentation is .Graphics(protocol) && ImageRuntime.shows_in_text(images, protocol) {
+        for picture in shown {
+            let raster = ImageRuntime.raster(images, picture.source, protocol, picture.cols, picture.rows)
+            if raster is .Some(known) { let _ = ShownImages.image_id(mut images.shown, known) }
+        }
+    }
+    if host is .Some(workers) { ImageStore.hand_over(mut images.store, workers) }
+    boxed.set(move images)
+    editor.markdown.images = .Some(move boxed)
 }
 
-priv fn markdown_image_shutdown_sequence(editor: Editor) -> str {
-    if editor.markdown.images is .Some(images) { ImageRuntime.shutdown_sequence(images.view()) } else { "" }
+priv struct ShownPicture {
+    priv source: ImageSource
+    priv cols: u16
+    priv rows: u16
+}
+
+priv fn list_shown_pictures(
+    mut shown: Vec<ShownPicture>,
+    editor: Editor,
+    window: red.editing.window.Window,
+    viewport: WindowFrame
+) {
+    let .Some(rows) = painted_rows(editor, window) else { return }
+    let .Some(layout) = window_image_layout(rows.window) else { return }
+    let last: Option<u64> = .None
+    for segment in viewport.layout.rows {
+        if segment.kind != .Image || last == .Some(segment.line) { continue }
+        last = .Some(segment.line)
+        let span = layout.spans[segment.payload.to_u64() - 1]
+        if span.placeholder { continue }
+        let .Some(source) = shown_source(rows, segment.line) else { continue }
+        shown.push(ShownPicture { source: move source, cols: span.cols, rows: span.rows })
+    }
+}
+
+priv fn shown_source(rows: MarkdownRows, line: u64) -> Option<ImageSource> {
+    let .Some(declared) = declared_images(rows.document) else { return .None }
+    let .Some(picture) = declared.get_view(line) else { return .None }
+    .Some(resolve_image_source(picture.source, rows.window.key.image_base))
+}
+
+/// tmux moves text, but no pictures, so there they are drawn by text cells.
+pub fn ImageRuntime.shows_in_text(images: ImageRuntime, protocol: GraphicsProtocol) -> bool {
+    protocol == .Kitty && images.hints.tmux
+}
+
+/// The pixels that the terminal needs for a picture, if they are ready.
+pub fn ImageRuntime.raster(
+    images: ImageRuntime,
+    source: ImageSource,
+    protocol: GraphicsProtocol,
+    cols: u16,
+    rows: u16
+) -> Option<ImageRaster> {
+    let image = ImageStore.pixels(images.store, source)?
+    let (width, height) = if protocol == .Sixel { sixel_pixel_size(cols, rows, images.cell) }
+        else { graphics_pixel_size(image, cols, rows, images.cell) }
+    .Some(ImageRaster {
+        content: image.content ?? image_content_hash(image), width, height, protocol,
+        in_text: if ImageRuntime.shows_in_text(images, protocol) { .Some((cols, rows)) } else { .None }
+    })
 }
 
 priv fn paint_markdown_image_segment(
@@ -142,51 +170,80 @@ priv fn paint_markdown_image_segment(
     if segment.kind != .Image { return false }
     let assert .Image(span) = markdown_paint_payload(paint, window, segment)
     fill_line_in_window(paint.theme, mut buffer, origin_x, origin_y, content_width, paint.theme.style)
-    let .Some(picture) = images.paints.get_view((window.buffer_id, segment.line)) else {
-        return true
-    }
+    let .Some(declared) = declared_images(paint.rows.document) else { return true }
+    let .Some(picture) = declared.get_view(segment.line) else { return true }
+    let source = resolve_image_source(picture.source, paint.rows.window.key.image_base)
 
     let area = red.ui.ScreenRect { x: origin_x, y: origin_y, width: content_width, height: 1 }
     let presentation = ImageRuntime.presentation(images, paint.rows.window.key.images)
-    if span.placeholder || picture.image.is_none() || presentation is .Placeholder {
-        if span.index == 0 { paint_image_placeholder(mut buffer, paint.theme, area, picture) }
+    if span.placeholder || presentation is .Placeholder {
+        if span.index == 0 {
+            paint_image_placeholder(mut buffer, paint.theme, area, picture, ImageStore.note(images.store, source))
+        }
         return true
     }
-
-    let assert .Some(image) = picture.image
-    // Block backgrounds punch holes in a z=-1 graphic. Graphics mode keeps
-    // the rectangle blank even when a popup hides the placement.
-    if presentation is .Halfblocks {
-        let grid = ImageStage.text_samples(mut stage, images, image, span.cols, span.rows)
-        paint_image_halfblocks(mut buffer, area, span, grid)
+    let row = ImageRow {
+        slot: ImageSlot { window: window.id, buffer: window.buffer_id, line: segment.line },
+        x: origin_x, y: origin_y, cols: span.cols, rows: span.rows, index: span.index
     }
-    if presentation is .Graphics(protocol) {
-        if origin_x > std.u16.MAX || origin_y > std.u16.MAX { return true }
-        let id = ImageStage.id_for(mut stage, window.buffer_id, segment.line)
-        let assert .Some(decoded) = images.pixels.get_view(image)
-        let signature = image_signature(decoded, span.cols, span.rows, protocol, images.cell)
-        ImageStage.observe_graphics_row(mut stage, ObservedGraphics {
-            id,
-            x: origin_x.to_u16(),
-            y: origin_y.to_u16(),
-            cols: span.cols,
-            total_rows: span.rows,
-            index: span.index,
-            signature,
-            protocol,
-            image,
-        })
-    }
+    ImageRuntime.paint_row(images, mut stage, mut buffer, source, row, content_width, presentation)
     true
+}
+
+/// Paints one row of a picture at the size that its window reserved for it. The row stays blank until the pixels are
+/// ready.
+pub fn ImageRuntime.paint_row(
+    images: ImageRuntime,
+    mut stage: ImageStage,
+    mut buffer: red.ui.RenderBuffer,
+    source: ImageSource,
+    row: ImageRow,
+    max_cols: u64,
+    presentation: ImagePresentation
+) {
+    let .Some(image) = ImageStore.pixels(images.store, source) else { return }
+    match presentation {
+        .Placeholder => (),
+        // Graphics keep their cells blank. Block glyphs have their own background and would punch holes into a picture
+        // below the text.
+        .Graphics(protocol) => {
+            let .Some(raster) = ImageRuntime.raster(images, source, protocol, row.cols, row.rows) else { return }
+            ImageStage.observe(mut stage, row, source, raster)
+            if raster.in_text.is_some() && images.shown.resident.lookup(raster) is .Some(resident) {
+                paint_image_in_text(mut buffer, row, max_cols, resident.id)
+            }
+        },
+        .Halfblocks => {
+            let grid = ImageStage.text_samples(mut stage, image, row.cols, row.rows)
+            paint_image_halfblocks(mut buffer, row, max_cols, grid)
+        },
+    }
+}
+
+/// Writes the text cells that show one row of a picture.
+priv fn paint_image_in_text(mut buffer: red.ui.RenderBuffer, row: ImageRow, max_cols: u64, id: u32) {
+    let cols = std.num.min(std.num.min(row.cols.to_u64(), max_cols), buffer.width.saturating_sub(row.x))
+    for col in 0..cols {
+        let x = row.x + col
+        // There are marks for 297 columns, and none fit into the last one of the screen.
+        let marked: Option<str> = .None
+        if x + 1 < buffer.width { marked = placeholder(row.index, col.to_u16()) }
+        // Nothing to its left to continue, so this column stays empty.
+        if marked.is_none() && col == 0 { return }
+        let .Some(cell) = buffer.cells.get_view(row.y * buffer.width + x) else { return }
+        let style = red.theme.Style { fg: .Some(placeholder_color(id)), bg: cell.style.bg, ..red.theme.Style.default() }
+        buffer.set_text(x, row.y, marked ?? NEXT_PLACEHOLDER, style)
+    }
 }
 
 priv fn paint_image_placeholder(
     mut buffer: red.ui.RenderBuffer,
     theme: red.theme.Theme,
     area: red.ui.ScreenRect,
-    picture: ImagePaint
+    picture: ImageRef,
+    note: Option<str>
 ) {
-    let text = placeholder_text(picture.alt, picture.target, picture.note, area.width)
+    let text = placeholder_text(picture.alt, picture.target, note, area.width)
     let style = theme.get_style("markup.underline.link.markdown") ?? red.theme.Style {
         fg: .Some(.Rgb { r: 120, g: 170, b: 220 }),
         italic: true,
@@ -195,54 +252,21 @@ priv fn paint_image_placeholder(
     buffer.set_text(area.x, area.y, text, style)
 }
 
-priv fn paint_image_halfblocks(
-    mut buffer: red.ui.RenderBuffer,
-    area: red.ui.ScreenRect,
-    span: ImageSpan,
-    grid: DecodedImage
-) {
-    for col in 0..std.num.min(span.cols.to_u64(), area.width) {
-        let (glyph, fg, bg) = quadrant_cell(grid, col.to_u32(), span.index.to_u32())
+priv fn paint_image_halfblocks(mut buffer: red.ui.RenderBuffer, row: ImageRow, max_cols: u64, grid: DecodedImage) {
+    for col in 0..std.num.min(row.cols.to_u64(), max_cols) {
+        let (glyph, fg, bg) = quadrant_cell(grid, col.to_u32(), row.index.to_u32())
         let style = red.theme.Style { fg: .Some(fg), bg: .Some(bg), ..red.theme.Style.default() }
-        buffer.set_text(area.x + col, area.y, std.text.from_scalar(glyph), style)
+        buffer.set_text(row.x + col, row.y, std.text.from_scalar(glyph), style)
     }
 }
 
-/// The decode worker memoizes the pixel hash before publication. Uncached
-/// samples may compute the same hash without writing through the paint loan.
-priv fn image_signature(
-    image: DecodedImage,
-    cols: u16,
-    rows: u16,
-    protocol: GraphicsProtocol,
-    cell: CellPixels
-) -> u64 {
-    let bytes = std.bytes.Bytes.with_capacity(25)
-    bytes.push_u32_le(image.width)
-    bytes.push_u32_le(image.height)
-    bytes.push_u64_le(image.pixel_hash ?? image_pixel_hash(image))
-    bytes.push_u16_le(cell.width)
-    bytes.push_u16_le(cell.height)
-    bytes.push_u16_le(cols)
-    bytes.push_u16_le(rows)
-    bytes.push_byte(protocol_tag(protocol))
-    std.crypto.siphash13(0, 0, bytes)
-}
-
-priv fn protocol_tag(protocol: GraphicsProtocol) -> u8 {
-    match protocol {
-        .Kitty => 1,
-        .Iterm2 => 2,
-        .Sixel => 3,
-    }
-}
-
-// Rust Hash prefixes the slice with its usize length.
-priv fn image_pixel_hash(image: DecodedImage) -> u64 {
-    let bytes = std.bytes.Bytes.with_capacity(8 + image.rgba.len())
-    bytes.push_u64_le(image.rgba.len())
-    bytes.push_bytes(image.rgba)
-    std.crypto.siphash13(0, 0, bytes)
+/// Pixels that differ in anything have another hash, and so have the same bytes at another size.
+priv fn image_content_hash(image: DecodedImage) -> u64 {
+    let head = std.bytes.Bytes.with_capacity(16)
+    head.push_u32_le(image.width)
+    head.push_u32_le(image.height)
+    head.push_u64_le(std.crypto.siphash13(0, 0, image.rgba))
+    std.crypto.siphash13(0, 0, head)
 }
 
 priv fn window_image_layout(window: MarkdownWindow) -> Option<view ImageLayout> from { window } {

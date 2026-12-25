@@ -1,4 +1,4 @@
-// Bounded transfers from src/editor/markdown_images.rs and worker cancellation
+// Bounded transfers from src/images/store.rs and worker cancellation
 // from improvement 19. No command in these tests contacts a network.
 namespace red.editor
 
@@ -60,24 +60,30 @@ test "markdown picture shared downloads survive one close and stale replies cann
         defer ImageHost.close(move host)
         defer ImageHost.shutdown(host)
         let images = picture_runtime()
+        let source = ImageSource.Remote(PICTURE_TEST_URL.clone())
         let first = picture_document(1, 1, "![alt]($PICTURE_TEST_URL)")
         let second = picture_document(2, 1, first.source)
-        ImageRuntime.sync_document(mut images, first, "", .Kitty, .Some(host))
-        ImageRuntime.sync_document(mut images, second, "", .Kitty, .Some(host))
-        let assert .Ok(job) = host.jobs.try_recv()
-        defer release_image_job(move job)
-        assert host.jobs.len() == 0
-        ImageRuntime.forget_document(mut images, first.id, .Some(host))
+        ImageRuntime.sync_document(mut images, first, "", .Kitty)
+        ImageRuntime.sync_document(mut images, second, "", .Kitty)
+        assert !ImageRuntime.poll(mut images, host)
+        let assert .Ok(job) = host.downloads.try_recv()
+        defer { let _ = release_image_job(move job) }
+        assert !host.has_jobs()
+        ImageRuntime.forget_document(mut images, first.id)
+        assert !ImageRuntime.poll(mut images, host)
         assert !job.cancelled.is_cancelled()
-        ImageRuntime.sync_document(mut images, second, "", .Off, .Some(host))
+        ImageRuntime.sync_document(mut images, second, "", .Off)
+        assert !ImageRuntime.poll(mut images, host)
         assert job.cancelled.is_cancelled()
-        ImageRuntime.sync_document(mut images, second, "", .Kitty, .Some(host))
-        let epoch = images.epoch
-        let reply = ImageReply { request: job.request, url: job.url.clone(), result: .Err(.{ message: "late" }) }
+        ImageRuntime.sync_document(mut images, second, "", .Kitty)
+        let epoch = ImageRuntime.epoch(images)
+        let reply = ImageReply {
+            job: job.job, source: job.source.clone(), encoded: .None, result: .Err(Error { message: "late" })
+        }
         assert host.replies.try_send(move reply).is_ok()
         assert !ImageRuntime.poll(mut images, host)
-        assert images.epoch == epoch
-        assert images.remote.get_view(PICTURE_TEST_URL) is .Some(.Loading)
+        assert ImageRuntime.epoch(images) == epoch
+        assert ImageStore.note(images.store, source) == .Some("loading")
     }
 }
 
@@ -102,7 +108,7 @@ test "markdown picture shutdown interrupts a silent child before the download de
             defer std.sync.Channel.release(move started)
             let script = r"printf 'HTTP/1.1 200 OK\r\n\r\n'; exec sleep 6"
             let worker = fork { serve_picture_test(service, host, wake, script, started) }
-            assert ImageHost.submit(host, 1, PICTURE_TEST_URL.clone())
+            assert ImageHost.submit(host, 1, .Remote(PICTURE_TEST_URL.clone()), .None).is_ok()
             assert started.recv_timeout(PICTURE_TEST_WAIT).is_ok()
             assert service.counts().programs > 0
             let start = std.sys.Clock.now()
@@ -163,13 +169,13 @@ test "markdown picture worker publishes decoded pixels after a redirect" {
             defer std.tasks.Task.join_ok(move worker)
             defer ImageHost.shutdown(host)
             let images = picture_runtime()
-            ImageRuntime.ensure_remote(mut images, PICTURE_TEST_URL.clone(), .Some(host))
+            let source = ImageSource.Remote(PICTURE_TEST_URL.clone())
+            ImageStore.show(mut images.store, [source.clone()])
+            ImageStore.hand_over(mut images.store, host)
             let assert .Ok(reply) = host.replies.recv_timeout(PICTURE_TEST_WAIT)
             assert host.replies.try_send(move reply).is_ok()
             assert ImageRuntime.poll(mut images, host)
-            let source = ImageSource.Remote(PICTURE_TEST_URL.clone())
-            let id = ImageRuntime.pixels_for(images, source).0.get()?
-            let decoded = ImageRuntime.decoded(images, id)
+            let decoded = ImageStore.pixels(images.store, source).get()?
             assert (decoded.width, decoded.height) == (1, 1)
             assert decoded.rgba[..3].eq(b"\x00\xff\x00")
         }
@@ -182,15 +188,83 @@ test "markdown picture admission resumes when the queue has space" {
     defer ImageHost.close(move host)
     defer ImageHost.shutdown(host)
     let images = picture_runtime()
-    for i in 0..=IMAGE_JOB_LIMIT {
-        ImageRuntime.ensure_remote(mut images, "$PICTURE_TEST_URL?$i", .Some(host))
-    }
-    assert host.jobs.len() == IMAGE_JOB_LIMIT
-    let assert .Ok(job) = host.jobs.try_recv()
-    defer release_image_job(move job)
+    let sources: Vec<ImageSource> = []
+    for i in 0..=IMAGE_JOB_LIMIT { sources.push(.Remote("$PICTURE_TEST_URL?$i")) }
+    ImageStore.show(mut images.store, sources)
+    ImageStore.hand_over(mut images.store, host)
+    assert host.downloads.len() == IMAGE_JOB_LIMIT
+    assert images.store.waiting.len() == 1
+    let assert .Ok(job) = host.downloads.try_recv()
+    defer { let _ = release_image_job(move job) }
     let _ = ImageRuntime.poll(mut images, host)
-    assert images.deferred.is_empty()
-    assert host.jobs.len() == IMAGE_JOB_LIMIT
-    ImageRuntime.disable(mut images, .Some(host))
+    assert !ImageStore.has_news(images.store)
+    assert host.downloads.len() == IMAGE_JOB_LIMIT
+    for source in sources { let _ = ImageStore.forget(mut images.store, source) }
+    let _ = ImageRuntime.poll(mut images, host)
     assert job.cancelled.is_cancelled()
+}
+
+// A download that already arrived must not get lost when its pixels are needed again and the queue is full.
+test "markdown picture bytes that didn't fit into the queue stay with their picture" {
+    let host = ImageHost.open()
+    defer ImageHost.close(move host)
+    defer ImageHost.shutdown(host)
+    for i in 0..IMAGE_JOB_LIMIT { assert ImageHost.submit(host, i, .Local("/$i.png"), .None).is_ok() }
+    let store = ImageStore.new()
+    let source = ImageSource.Remote(PICTURE_TEST_URL.clone())
+    store.entries.insert(source.clone(), ImageEntry { job: 100, encoded: .Some([1, 2, 3]), encoded_len: 3 })
+    ImageStore.show(mut store, [source.clone()])
+    ImageStore.hand_over(mut store, host)
+    assert store.waiting.len() == 1
+    let assert .Some(entry) = store.entries.get_view(source)
+    assert entry.encoded == .Some([1, 2, 3])
+}
+
+/// Holds up every download, as a server that doesn't answer.
+priv layer StalledCurl(started: std.sync.Channel<bool>, go_on: std.sync.Channel<bool>): red.system.children.Programs {
+    fn run(
+        move spec: red.system.children.Spec,
+        input: [u8],
+        deliver: (red.system.children.Stream, [u8]) -> bool
+    ) -> red.system.children.Completion fails { red.system.children.Error } {
+        let _ = started.try_send(true)
+        let _ = try go_on.recv()
+        fail .Gone
+    }
+}
+
+test "markdown picture a stalled download doesn't hold up a picture on this computer" {
+    provide { GitTestHost, tty.WakeSys } {
+        let poller = std.sys.Poll.open()?
+        defer std.sys.Poll.close(mut poller)?
+        let wake = poller.waker(std.sys.Token { raw: 1 })?
+        defer std.sys.Waker.release(move wake)
+        let host = ImageHost.open()
+        defer ImageHost.close(move host)
+        let started = std.sync.Channel.new<bool>(1)
+        defer std.sync.Channel.release(move started)
+        let go_on = std.sync.Channel.new<bool>(1)
+        defer std.sync.Channel.release(move go_on)
+        scope {
+            let worker = fork { serve_stalled_test(host, wake, started, go_on) }
+            defer std.tasks.Task.join_ok(move worker)
+            defer ImageHost.shutdown(host)
+            defer go_on.close()
+            assert ImageHost.submit(host, 1, .Remote(PICTURE_TEST_URL.clone()), .None).is_ok()
+            assert started.recv_timeout(PICTURE_TEST_WAIT).is_ok()
+            assert ImageHost.submit(host, 2, .Local("red/fixtures/linked/gray.png"), .None).is_ok()
+            let assert .Ok(reply) = host.replies.recv_timeout(PICTURE_TEST_WAIT)
+            assert reply.job == 2
+            assert reply.result is .Ok(image) && (image.width, image.height) == (50, 30)
+        }
+    }
+}
+
+priv fn serve_stalled_test(
+    host: ImageHost,
+    wake: std.sys.Waker,
+    started: std.sync.Channel<bool>,
+    go_on: std.sync.Channel<bool>
+) needs { std.sys.Fs, std.tasks.Tasks, tty.WakeSys } {
+    provide { StalledCurl(started, go_on) } { ImageHost.serve(host, wake) }
 }

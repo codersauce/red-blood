@@ -1,155 +1,91 @@
-// Image state from src/editor/markdown_images.rs. Pixel IDs replace Arc and
-// Weak. Drop unused pixels only after staged, native and pending users retire.
-// Parsed declarations live with the document. The host owns both channels.
+// Picture state from src/editor/markdown_images.rs and src/editor/image_frame.rs. Parsed declarations live with the
+// document. The host owns the workers and their channels.
 namespace red.editor
 
-/// Take this small mutable part out during composition. The reference paint
-/// uses a fresh stage and borrows the same pixel store without committing.
+/// Take this small mutable part out during composition. The reference paint uses a fresh stage and borrows the same
+/// pixels without committing.
 @derive(Default)
 priv struct ImageStage {
     priv staged: Vec<StagedImage>
-    priv pending: Vec<PendingDraw>
-    priv ids: Map<(red.text.buffer.BufferId, u64), u32>
-    priv next_id: u32
+    /// Set between the start of a frame and its output.
     priv frame_open: bool
     priv text_grids: Vec<TextGrid>
 }
 
 priv struct ImageRuntime {
     priv users: Map<red.text.buffer.BufferId, ImageSources>
-    priv retired: bool
+    priv store: ImageStore
     priv stage: ImageStage
+    priv shown: ShownImages
     priv cleanup_armed: bool = false
-    priv native: bool
-    priv epoch: u64
+    /// Changes whenever a picture could need a different number of rows, other than for what the store learns.
+    priv changes: u64 = 0
     priv hints: TerminalHints
     priv probe: Probe
-    priv local: std.BTreeMap<str, LocalSlot>
-    priv remote: std.BTreeMap<str, RemoteSlot>
-    priv paints: Map<(red.text.buffer.BufferId, u64), ImagePaint>
-    priv placed: Map<(u32, u32), ImagePlacement>
-    /// Image id to the signature last transmitted with `a=t`. Placements can
-    /// come and go without sending the pixels again.
-    priv transmitted: Map<u32, u64>
-    priv visible_ids: Vec<(u32, u32)>
     priv cell: CellPixels
-    priv pixels: Map<PixelId, DecodedImage>
-    priv next_pixel: u64
-    priv next_request: u64
-    /// Request numbers by web address. A reply with another number is out of date.
-    priv cancelled: Vec<u64> = []
-    priv inflight: std.BTreeMap<str, u64>
-    /// Not admitted yet. Retry on worker wakes even without another paint.
-    priv deferred: std.BTreeMap<str, bool>
-    priv checked: std.BTreeMap<str, u64>
-    priv paint_number: u64
-    priv disk_checks: u64
 }
 
 pub fn ImageRuntime.new(move hints: TerminalHints) -> ImageRuntime {
     ImageRuntime {
-        stage: ImageStage.default(), native: false, epoch: 0, hints: move hints,
-        probe: Probe.default(), cell: CellPixels.default(),
-        local: std.BTreeMap.new(), remote: std.BTreeMap.new(), paints: [],
-        placed: [], transmitted: [], visible_ids: [], pixels: [], next_pixel: 0,
-        next_request: 0, deferred: std.BTreeMap.new(), inflight: std.BTreeMap.new(), checked: std.BTreeMap.new(),
-        paint_number: 0, disk_checks: 0, users: [], retired: false
+        users: [], hints: move hints, store: ImageStore.new(), stage: ImageStage.default(), shown: ShownImages.new(),
+        probe: Probe.default(), cell: CellPixels.default()
     }
 }
 
+/// Changes whenever a picture could need a different number of rows.
 pub fn ImageRuntime.epoch(images: ImageRuntime) -> u64 {
-    images.epoch
-}
-
-pub fn ImageRuntime.note_probe(mut images: ImageRuntime, probe: Probe) {
-    apply_image_probe(mut images, probe, .None)
+    images.changes + images.store.epoch
 }
 
 pub fn ImageRuntime.presentation(
     images: ImageRuntime,
     mode: red.config.MarkdownImagesMode
 ) -> ImagePresentation {
-    // Native frontends use Kitty clipping without encoding terminal payloads.
-    if images.native && !(mode is .Off | .Halfblocks) { return .Graphics(.Kitty) }
     choose_presentation(mode, images.hints, images.probe)
 }
 
-pub fn ImageRuntime.native_images(images: ImageRuntime) -> Vec<NativeImage> {
-    let visible: Vec<NativeImage> = []
-    for draw in images.stage.pending {
-        let .Some(staged) = images.stage.staged.get_view(draw.staged_index) else { continue }
-        let .Some(image) = staged.decoded else { continue }
-        let w = std.num.max(staged.pixel_w, 1).to_f32()
-        let h = std.num.max(staged.pixel_h, 1).to_f32()
-        let uv: [f32; 4] = if draw.source is .Some(s) {
-            [s.x.to_f32() / w, s.y.to_f32() / h, (s.x + s.w).to_f32() / w, (s.y + s.h).to_f32() / h]
-        } else { [0.0, 0.0, 1.0, 1.0] }
-        visible.push(NativeImage {
-            signature: draw.signature, origin: (draw.x, draw.y), size: (draw.cols, draw.rows), uv, image
-        })
-    }
-    visible
-}
-
+/// Quadrant samples for recent picture and size pairs, so that redraws and splits don't sample again.
 pub fn ImageStage.text_samples(
     mut stage: ImageStage,
-    images: ImageRuntime,
-    image: PixelId,
+    image: DecodedImage,
     cols: u16,
     rows: u16
 ) -> view DecodedImage from { stage } {
+    let content = image.content ?? image_content_hash(image)
     for i in 0..stage.text_grids.len() {
         let grid: view TextGrid = stage.text_grids[i]
-        if grid.source == image && grid.cols == cols && grid.rows == rows {
+        if grid.content == content && grid.cols == cols && grid.rows == rows {
             return stage.text_grids[i].samples
         }
     }
     let width = std.num.max(cols.to_u32() * 2, 1)
     let height = std.num.max(rows.to_u32() * 2, 1)
-    let rgba = resample_rgba(ImageRuntime.decoded(images, image), width, height)
-    let samples = DecodedImage.from_rgba(width, height, move rgba)
+    let samples = DecodedImage.from_rgba(width, height, resample_rgba(image, width, height))
     if stage.text_grids.len() == MAX_TEXT_GRIDS { let _ = stage.text_grids.try_remove(0) }
-    stage.text_grids.push(TextGrid { source: image, cols, rows, samples: move samples })
+    stage.text_grids.push(TextGrid { content, cols, rows, samples: move samples })
     stage.text_grids[stage.text_grids.len() - 1].samples
 }
 
-/// Returns true when a remote image finished and the screen should redraw.
+/// Takes in finished pictures and hands out what waits. Returns whether the screen should be drawn again.
 pub fn ImageRuntime.poll(mut images: ImageRuntime, host: ImageHost) -> bool {
-    for request in images.cancelled { ImageHost.cancel(host, request) }
-    images.cancelled.clear()
     let changed = false
     while host.replies.try_recv() is .Ok(reply) {
-        let ImageReply { request, url, result } = move reply
-        if images.inflight.get_cloned(url) != .Some(request) { continue }
-        ImageHost.cancel(host, request)
-        let _ = images.inflight.remove(url)
-        let slot = remote_slot(mut images, move result)
-        images.remote.insert(move url, move slot)
-        changed = true
+        ImageHost.cancel(host, reply.job)
+        changed = ImageStore.finish(mut images.store, move reply) || changed
     }
-    while !host.jobs.is_closed() && host.jobs.len() < IMAGE_JOB_LIMIT {
-        let .Some((url, _)) = images.deferred.pop_first() else { break }
-        ImageRuntime.ensure_remote(mut images, move url, .Some(host))
-    }
-    if changed { images.epoch = images.epoch.wrapping_add(1) }
+    ImageStore.hand_over(mut images.store, host)
     changed
 }
 
+/// Finds the pictures of a document and starts loading them if the terminal can show them.
 pub fn ImageRuntime.sync_document(
     mut images: ImageRuntime,
     document: MarkdownDocument,
     base: str,
-    mode: red.config.MarkdownImagesMode,
-    host: Option<view ImageHost>
+    mode: red.config.MarkdownImagesMode
 ) needs { ImageFiles } {
-    if mode == .Off {
-        images.disable(host)
-        return
-    }
-    let .Some(declared) = declared_images(document) else {
-        images.forget_document(document.id, host)
-        return
-    }
+    if mode == .Off { return images.disable() }
+    let .Some(declared) = declared_images(document) else { return images.forget_document(document.id) }
     let replaced = false
     let previous = images.users.remove(document.id)
     let sources = match move previous {
@@ -158,26 +94,20 @@ pub fn ImageRuntime.sync_document(
             replaced = true
             let paths: Vec<ImageSource> = []
             declared.for_each { _, picture => paths.push(resolve_image_source(picture.source, base)) }
-            clear_image_paints(mut images, document.id)
-            images.epoch = images.epoch.wrapping_add(1)
+            images.changes += 1
             ImageSources { revision: document.revision, base: base.clone(), paths: move paths }
         }
     }
+    let shows_pictures = images.presentation(mode) != .Placeholder
     for source in sources.paths {
-        if source is .Local(path) { ImageRuntime.ensure_local(mut images, path) }
-    }
-    for source in sources.paths {
-        if source is .Remote(url) && !images.remote.contains(url) && !images.deferred.contains(url) {
-            ImageRuntime.ensure_remote(mut images, url.clone(), host)
-        }
+        if shows_pictures { ImageStore.prefetch(mut images.store, source) } else { ImageStore.track(mut images.store, source) }
     }
     images.users.insert(document.id, move sources)
-    if replaced { prune_image_sources(mut images, host) }
+    if replaced { prune_image_sources(mut images) }
 }
 
 pub fn ImageRuntime.layout_for(
-    mut images: ImageRuntime,
-    id: red.text.buffer.BufferId,
+    images: ImageRuntime,
     declared: std.BTreeMap<u64, ImageRef>,
     base: str,
     width: u64,
@@ -185,149 +115,52 @@ pub fn ImageRuntime.layout_for(
     reveal: Option<MarkdownRange>,
     mode: red.config.MarkdownImagesMode
 ) -> ImageLayout {
-    clear_image_paints(mut images, id)
-    let presentation = ImageRuntime.presentation(images, mode)
+    let shows_pictures = images.presentation(mode) != .Placeholder
     let layout = ImageLayout { rows: std.BTreeMap.new(), raw_lines: [], spans: [] }
     declared.for_each { line, picture =>
-        let pixels = prepare_image_line(mut images, id, line, picture, base, mode)
-        let (cols, rows, placeholder) = image_layout_size(images, picture, pixels, presentation, width, max_rows)
+        let size: Option<(u32, u32)> = .None
+        if shows_pictures { size = ImageStore.size(images.store, resolve_image_source(picture.source, base)) }
+        let (cols, rows, placeholder) = image_layout_size(picture, size, width, max_rows, images.cell)
         reveal_image_line(mut layout.raw_lines, reveal, line)
         let segments = image_line_segments(line, rows, cols, placeholder, mut layout.spans)
         layout.rows.insert(line, move segments)
     }
-    images.collect_pixels()
     layout
 }
 
 pub fn ImageStage.begin_frame(mut stage: ImageStage) {
     stage.staged.clear()
-    stage.pending.clear()
     stage.frame_open = true
-}
-
-pub fn ImageStage.stage_graphics(mut stage: ImageStage, move image: StagedImage) {
-    stage.staged.push(move image)
-}
-
-pub fn ImageStage.observe_graphics_row(mut stage: ImageStage, row: ObservedGraphics) {
-    if !stage.frame_open { return }
-    for existing in mut stage.staged {
-        if existing.id != row.id { continue }
-        if row.index < existing.first_index {
-            existing.x = row.x
-            existing.y = row.y
-            existing.first_index = row.index
-        }
-        existing.painted = existing.painted.saturating_add(1)
-        return
-    }
-    stage.staged.push(StagedImage {
-        id: row.id, x: row.x, y: row.y, cols: row.cols, rows: row.total_rows,
-        total_rows: row.total_rows, first_index: row.index, painted: 1,
-        signature: row.signature, protocol: row.protocol, payload: "", source: .None,
-        pixel_w: 0, pixel_h: 0, decoded: .Some(row.image), cells: .None
-    })
 }
 
 /// Called once before checking all splits, independently of the two frame stages.
 pub fn ImageRuntime.begin_paint(mut images: ImageRuntime) {
-    images.paint_number = images.paint_number.wrapping_add(1)
-    images.collect_pixels()
+    ImageStore.begin_frame(mut images.store)
 }
 
-pub fn ImageRuntime.forget_document(
-    mut images: ImageRuntime,
-    id: red.text.buffer.BufferId,
-    host: Option<view ImageHost>
-) {
-    clear_image_paints(mut images, id)
-    for key in images.stage.ids.keys() {
-        if key.0 != id { continue }
-        if images.stage.ids.remove(key) is .Some(number) { let _ = images.transmitted.remove(number) }
-    }
-    if images.users.remove(id).is_some() {
-        images.epoch = images.epoch.wrapping_add(1)
-        prune_image_sources(mut images, host)
-    }
+pub fn ImageRuntime.forget_document(mut images: ImageRuntime, id: red.text.buffer.BufferId) {
+    if images.users.remove(id).is_none() { return }
+    images.changes += 1
+    prune_image_sources(mut images)
 }
 
 /// Off applies globally, including to documents outside the viewport.
-pub fn ImageRuntime.disable(mut images: ImageRuntime, host: Option<view ImageHost>) {
-    images.deferred.clear()
-    if images.users.is_empty() && images.local.is_empty() && images.remote.is_empty() { return }
+pub fn ImageRuntime.disable(mut images: ImageRuntime) {
+    if images.users.is_empty() { return }
     images.users.clear()
-    images.paints.clear()
-    images.epoch = images.epoch.wrapping_add(1)
-    prune_image_sources(mut images, host)
+    images.changes += 1
+    prune_image_sources(mut images)
 }
 
-pub fn ImageRuntime.decoded(images: ImageRuntime, id: PixelId) -> view DecodedImage from { images } {
-    let assert .Some(decoded) = images.pixels.get_view(id)
-    decoded
-}
-
-/// Pending draws and native pieces refer to the staged originals. Finish
-/// presentation and return the stage before mutating the runtime.
-pub fn ImageRuntime.collect_pixels(mut images: ImageRuntime) {
-    if !images.retired { return }
-    let live: Set<PixelId> = []
-    images.local.for_each { _, slot =>
-        if slot.result is .Some(.Ok(id)) { let _ = live.insert(id) }
-    }
-    images.remote.for_each { _, slot =>
-        if slot is .Ready(id) { let _ = live.insert(id) }
-    }
-    let residents = live.len()
-    for paint in images.paints.values_view() {
-        if paint.image is .Some(id) { let _ = live.insert(id) }
-    }
-    for staged in images.stage.staged {
-        if staged.decoded is .Some(id) { let _ = live.insert(id) }
-    }
-    images.retired = live.len() != residents
-    for id in images.pixels.keys() {
-        if !live.contains(id) { let _ = images.pixels.remove(id) }
-    }
-    images.stage.text_grids.retain { grid => live.contains(grid.source) }
-}
-
-priv fn store_image_pixels(mut images: ImageRuntime, move image: DecodedImage) -> PixelId {
-    images.next_pixel += 1
-    let id = PixelId { value: images.next_pixel }
-    images.pixels.insert(id, move image)
-    id
-}
-
-priv fn clear_image_paints(mut images: ImageRuntime, id: red.text.buffer.BufferId) {
-    for key in images.paints.keys() {
-        if key.0 == id { let _ = images.paints.remove(key) }
-    }
-}
-
-priv fn prune_image_sources(mut images: ImageRuntime, host: Option<view ImageHost>) {
-    let used: std.BTreeMap<ImageSource, bool> = std.BTreeMap.new()
+/// Improvement 19. Keep what a document still names, even one that no window shows. The memory limit counts for all.
+priv fn prune_image_sources(mut images: ImageRuntime) {
+    let used: Set<ImageSource> = []
     for users in images.users.values_view() {
-        for source in users.paths { used.insert(source.clone(), true) }
+        for source in users.paths { let _ = used.insert(source.clone()) }
     }
-    for path in images.local.keys_cloned() {
-        if used.contains(.Local(path.clone())) { continue }
-        let _ = images.local.remove(path)
-        let _ = images.checked.remove(path)
-        images.retired = true
+    for source in images.store.entries.keys() {
+        if !used.contains(source) { let _ = ImageStore.forget(mut images.store, source) }
     }
-    for url in images.deferred.keys_cloned() {
-        if !used.contains(.Remote(url.clone())) { let _ = images.deferred.remove(url) }
-    }
-    for url in images.remote.keys_cloned() {
-        if used.contains(.Remote(url.clone())) { continue }
-        if images.inflight.remove(url) is .Some(request) {
-            if host is .Some(worker) { ImageHost.cancel(worker, request) }
-            else { images.cancelled.push(request) }
-        }
-        let _ = images.remote.remove(url)
-        images.retired = true
-    }
-    images.collect_pixels()
 }
 
 priv fn declared_images(document: MarkdownDocument) -> Option<view std.BTreeMap<u64, ImageRef>> from { document } {
@@ -352,25 +185,6 @@ priv fn resolve_image_source(source: ImageSource, base: str) -> ImageSource {
     .Local(move clean)
 }
 
-// Off describes the declaration without inventing an error for an unread file.
-priv fn prepare_image_line(
-    mut images: ImageRuntime,
-    id: red.text.buffer.BufferId,
-    line: u64,
-    picture: ImageRef,
-    base: str,
-    mode: red.config.MarkdownImagesMode
-) -> Option<PixelId> {
-    // Without looking at the file nobody knows what's wrong with it (improvement 19).
-    let (pixels, note): (Option<PixelId>, Option<str>) = if mode == .Off {
-        (.None, .None)
-    } else { ImageRuntime.pixels_for(images, resolve_image_source(picture.source, base)) }
-    images.paints.insert((id, line), ImagePaint {
-        alt: picture.alt.clone(), target: picture.target.clone(), note: move note, image: pixels
-    })
-    pixels
-}
-
 // Revealing the declaration does not remove the reserved image rows.
 priv fn reveal_image_line(mut raw: Set<u64>, reveal: Option<MarkdownRange>, line: u64) {
     if reveal is .Some(range) && line >= range.start && line < range.end {
@@ -379,21 +193,15 @@ priv fn reveal_image_line(mut raw: Set<u64>, reveal: Option<MarkdownRange>, line
 }
 
 priv fn image_layout_size(
-    images: ImageRuntime,
     picture: ImageRef,
-    pixels: Option<PixelId>,
-    presentation: ImagePresentation,
+    size: Option<(u32, u32)>,
     width: u64,
-    max_rows: u64
+    max_rows: u64,
+    cell: CellPixels
 ) -> (u16, u16, bool) {
-    let placeholder = pixels.is_none() || presentation == .Placeholder
-    if placeholder && picture.width.is_none() && picture.height.is_none() { return (1, 1, true) }
-    let (w, h) = if pixels is .Some(id) && !placeholder {
-        let decoded = ImageRuntime.decoded(images, id)
-        (decoded.width, decoded.height)
-    } else { (0u32, 0u32) }
-    let (cols, rows) = sized_cell_grid(w, h, picture.width, picture.height, width, max_rows, images.cell)
-    if cols == 0 || rows == 0 { (1, 1, true) } else { (cols, rows, placeholder) }
+    let (w, h) = size ?? (0u32, 0u32)
+    let (cols, rows) = sized_cell_grid(w, h, picture.width, picture.height, width, max_rows, cell)
+    if cols == 0 || rows == 0 { (1, 1, true) } else { (cols, rows, size.is_none()) }
 }
 
 priv fn apply_image_probe(mut images: ImageRuntime, probe: Probe, fallback: Option<(u16, u16)>) {
@@ -405,7 +213,6 @@ priv fn apply_image_probe(mut images: ImageRuntime, probe: Probe, fallback: Opti
     if probe != images.probe || cell != images.cell {
         images.probe = probe
         images.cell = cell
-        images.stage.text_grids.clear()
-        images.epoch = images.epoch.wrapping_add(1)
+        images.changes += 1
     }
 }
