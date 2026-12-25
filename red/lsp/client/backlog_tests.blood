@@ -1,0 +1,128 @@
+// A running server that reads slowly or not at all. From the tests of `deliver` in the newer Rust red (8e2330177), but
+// with a longer grace, because nothing waits for the server here.
+namespace red.lsp
+
+priv const QUIET_NS: u64 = STALLED_SERVER_GRACE_NS - LAST_LOOK_NS
+
+priv fn send_change(mut session: Session, text: str) fails { LspError } {
+    let change = Notification { method: "textDocument/didChange", params: one_field("text", .Str(text.clone())) }
+    send_notification(mut session.client, move change, false)?
+}
+
+/// The server has taken the message that it was busy with. As before, it takes only one.
+priv fn take_one(mut session: Session, script: Mutex<ClientScript>) needs { std.r#test.Asserts } fails { LspError } {
+    push_event(script, .Other(.Written(1)))
+    let _ = pump(mut session, script)?
+}
+
+test "a server that stops reading is named, and its requests fail" { check_client { session, script =>
+    script.with { state => state.full = true }
+    ask(mut session, "textDocument/hover", .Null, false)?
+    for _ in 0..2_000 { send_change(mut session, "x")? }
+    let turn = pump(mut session, script)?
+    assert session.client.state is .Ready && turn.deadline == .Some(session.now + QUIET_NS)
+
+    session.now += QUIET_NS
+    assert pump(mut session, script)?.deadline == .Some(session.now + LAST_LOOK_NS)
+    assert session.client.state is .Ready
+    session.now += LAST_LOOK_NS
+    let _ = pump(mut session, script)?
+    assert session.client.state is .Failed(_) && queue_empty(session.client.outgoing)
+    let named: u64 = 0
+    let failed: u64 = 0
+    for outcome in session.requests.outcomes {
+        match outcome {
+            .Message { message: .ClientFailure { error, .. }, .. } => {
+                named += 1
+                assert error.message().contains("server stopped reading messages")
+            },
+            .Finished { request: .Some(request), reason: .Some(reason), .. } => {
+                failed += 1
+                assert request.method == "textDocument/hover" && reason.message().contains("stopped reading messages")
+            },
+            _ => (),
+        }
+    }
+    assert named == 1 && failed == 1
+    assert script.with({ state => state.stops == [.Kill] })
+}? }
+
+test "a slow server stays as long as it takes a message now and then" { check_client { session, script =>
+    script.with { state => state.full = true }
+    for _ in 0..600 { send_change(mut session, "x")? }
+    let _ = pump(mut session, script)?
+    for _ in 0..5 {
+        session.now += QUIET_NS + LAST_LOOK_NS / 2
+        take_one(mut session, script)?
+        assert session.client.state is .Ready
+    }
+    session.now += QUIET_NS
+    let _ = pump(mut session, script)?
+    session.now += LAST_LOOK_NS
+    let _ = pump(mut session, script)?
+    assert session.client.state is .Failed(_)
+}? }
+
+test "a server that has little to read may take its time" { check_client { session, script =>
+    script.with { state => state.full = true }
+    for _ in 0..MAX_PENDING_LSP_MESSAGES { send_change(mut session, "x")? }
+    let turn = pump(mut session, script)?
+    assert turn.deadline.is_none()
+    session.now += 100 * STALLED_SERVER_GRACE_NS
+    let _ = pump(mut session, script)?
+    assert session.client.state is .Ready
+}? }
+
+test "a burst doesn't fail a server that keeps reading" { check_client { session, script =>
+    for _ in 0..5_000 { send_change(mut session, "x")? }
+    // Each message takes a step to write it and one to look for an answer.
+    take_steps(mut session, script, 10_000)?
+    assert session.client.state is .Ready && queue_empty(session.client.outgoing) && session.client.outgoing.bytes == 0
+    assert script.with({ state => state.frames.len() }) == 5_000
+}? }
+
+test "a running server gets a text above the limit, but only waits for one" { check_client { session, script =>
+    let text = "x".repeat(MAX_PENDING_LSP_BYTES)
+    send_change(mut session, text)?
+    let _ = pump(mut session, script)?
+    assert frame(script, 0)?.get("params")?.get("text")? == .Str(text.clone())
+
+    script.with { state => state.full = true }
+    send_change(mut session, text)?
+    assert pump(mut session, script)?.deadline.is_none()
+    send_change(mut session, "x")?
+    assert pump(mut session, script)?.deadline == .Some(session.now + QUIET_NS)
+}? }
+
+test "time in which red was stopped doesn't count against a server" { check_client { session, script =>
+    script.with { state => state.full = true }
+    for _ in 0..600 { send_change(mut session, "x")? }
+    let _ = pump(mut session, script)?
+    // The user suspends red for a minute. What the server took meanwhile only shows a moment later.
+    session.now += 60_000_000_000
+    let _ = pump(mut session, script)?
+    assert session.client.state is .Ready
+    session.now += LAST_LOOK_NS / 2
+    take_one(mut session, script)?
+    assert pump(mut session, script)?.deadline == .Some(session.now + QUIET_NS)
+    assert session.client.state is .Ready
+}? }
+
+test "a message that has to wait is encoded only once" { check_client { session, script =>
+    script.with { state => state.full = true }
+    send_change(mut session, "first")?
+    send_change(mut session, "second")?
+    let _ = pump(mut session, script)?
+    let kept = session.client.outgoing.encoded.clone()
+    assert kept is .Some(bytes) && !bytes.is_empty()
+    for _ in 0..3 {
+        take_one(mut session, script)?
+        assert session.client.outgoing.encoded == kept
+    }
+    script.with { state => state.full = false }
+    take_one(mut session, script)?
+    assert session.client.outgoing.encoded.is_none()
+    for (index, text) in [(0u64, "first"), (1, "second")] {
+        assert frame(script, index)?.get("params")?.get("text")? == .Str(text.clone())
+    }
+}? }
