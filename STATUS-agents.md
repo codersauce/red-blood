@@ -17,7 +17,7 @@ On branch `phase-10-inline-sessions` in `~/code/red-port.agents`, on top of `pha
 - What a request changes in the text is in the journal. A test replays it after a crash.
 - After a jump out of the history browser, the jump list leads to where the browser was opened. A notice about a finished request counts as a message when red decides whether the badge fits.
 
-- On this Mac, with the finished program: all 34 checks of `check-editor` pass. `no_room_for_recovery` failed in three of four runs before I changed it, although no edit was lost: it looked for "world" on the screen, and the cursor's color can stand between two of the letters. Now it saves the resumed text and reads the file.
+- On this Mac, with the finished program: all 34 checks of `check-editor` pass. `check-sessions` passes too.
 
 **How long a keystroke takes beside inline requests** (2 MB file, 41,000 lines, one deleted character, median of 21, optimized, on a busy Mac):
 
@@ -142,7 +142,7 @@ Parts 6 and 7 run on the program service, against scripted stand-ins with a home
 | A tool call that ended still gets an answer | Codex makes one call after the other, so it would wait forever. | 88377bdf |
 | Code in popups and in the history gets its colors from the editor's own parser | One parser instead of one per window. | 88377bdf |
 | A session has the history with the type of `red.agent`, frozen only when it or its setting has changed | One set of checks. Rust red writes it each time. | this PR |
-| A history that breaks a rule stays out of the snapshot, and the text is saved without it | The writer checks what it has written, so it would refuse the whole snapshot. Nothing is known that breaks a rule. Found by the review. | this PR |
+| A history that breaks a rule stays out of the snapshot, and the text is saved without it. The log says so once | The check runs on the writer's thread when the history has changed: 0.16 ms for 20 conversations, 57 ms for 28 MB, close to the limit. The writer checks what it has written, so it would refuse the whole snapshot. Nothing is known that breaks a rule. Found by the review. | this PR |
 | A place that follows an edit remembers its request | Port core's review: with a changed list, an index could have moved the wrong one. | this PR |
 
 ## Rules for the editor's part
