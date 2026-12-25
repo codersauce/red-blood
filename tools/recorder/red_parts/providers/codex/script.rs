@@ -230,7 +230,7 @@ impl Script {
         let context = self.chance(3).then(|| EditorContext { uri: "file:///w/a.rs".into(), text: "fn a() {}\n".into() });
         let recap = self.chance(5).then(|| "You: hi\nAgent: hello".to_string());
         let told = json!([thread, self.turns, "Please é", context.as_ref().map(|context| json!([context.uri, context.text])), recap]);
-        let prompt = Prompt { text: "Please é".into(), context, recap };
+        let prompt = Prompt { text: "Please é".into(), context, recap, images: Vec::new() };
         let result = self.session.backend.prompt(&SessionId::from_raw(thread.clone()), turn_id(self.turns), prompt);
         self.sent.insert(thread, self.turns);
         self.note(json!(["command", "prompt", told[0], told[1], told[2], told[3], told[4]]), refusal(result)).await

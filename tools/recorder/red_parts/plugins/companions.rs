@@ -141,7 +141,7 @@ pub async fn answers() -> anyhow::Result<Vec<Value>> {
         let folder = tempfile::tempdir()?;
         let config = folder.path().canonicalize()?;
         build(&config, &case).await?;
-        let mut manager = CompanionManager::new(&config);
+        let manager = std::sync::Arc::new(CompanionManager::new(&config));
         let owner = case["owner"].as_str().unwrap_or("test").to_owned();
         let mut answers = Vec::new();
         for call in case["calls"].as_array().unwrap() {
@@ -152,7 +152,7 @@ pub async fn answers() -> anyhow::Result<Vec<Value>> {
             };
             let timeout = call["timeout"].as_u64().map(Duration::from_millis);
             // As the editor tells it to the plugin (PluginRequest::CompanionCall in src/editor.rs).
-            let payload = match manager.call(&owner, call["method"].as_str().unwrap(), params, timeout).await {
+            let payload = match manager.call(&owner, call["method"].as_str().unwrap().to_owned(), params, timeout).await {
                 Ok(response) => json!({"ok": true, "result": response.result, "progress": response.progress}),
                 Err(error) => json!({"ok": false, "error": error.to_string()}),
             };

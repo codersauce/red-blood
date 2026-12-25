@@ -118,7 +118,7 @@ impl Script {
         let recap = self.chance(5).then(|| "You: hi\nAgent: hello".to_string());
         let step = json!(["command", "prompt", "SESSION", self.turns, "Please é", context.as_ref().map(|context| json!([context.uri, context.text])), recap]);
         let turn = turn_id(self.turns);
-        let result = self.session.backend.prompt(&self.session.id, turn, Prompt { text: "Please é".into(), context, recap });
+        let result = self.session.backend.prompt(&self.session.id, turn, Prompt { text: "Please é".into(), context, recap, images: Vec::new() });
         if result.is_ok() {
             self.session.turn = Some(turn);
             self.turn = turn.to_string();

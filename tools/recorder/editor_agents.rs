@@ -122,6 +122,7 @@ fn named_events(text: &str) -> Vec<(String, Event)> {
                 full_title: format!("{text} in full"),
                 status,
                 detail: text.into(),
+                picture: String::new(),
             };
             let name = format!("{} {}", json!(kind).as_str().unwrap(), json!(status).as_str().unwrap());
             turns.push((format!("started {name}"), TurnEventKind::Activity(Activity::ToolStarted(tool.clone()))));

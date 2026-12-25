@@ -43,6 +43,7 @@ fn turn_event(kind: &TurnEventKind) -> Vec<Value> {
         TurnEventKind::Delta(text) => vec![json!("delta"), json!(text)],
         TurnEventKind::MessageDone(text) => vec![json!("message"), json!(text)],
         TurnEventKind::Activity(activity) => vec![json!("activity"), json!(activity)],
+        TurnEventKind::Command(event) => vec![json!("command"), command(event)],
         TurnEventKind::StopRequested => vec![json!("stopping")],
         TurnEventKind::StopFailed { message } => vec![json!("refused"), json!(message)],
         TurnEventKind::End(TurnEnd::Completed(Completion::EndTurn)) => vec![json!("done")],
@@ -75,6 +76,17 @@ fn inline(progress: &InlineEvent) -> Value {
     }
 }
 
+/// What Follow's terminal shows of a command that the agent runs outside red.
+fn command(event: &CommandEvent) -> Value {
+    match event {
+        CommandEvent::Started { id, command, cwd } => json!(["started", id, command, cwd]),
+        CommandEvent::Output { id, text } => json!(["output", id, text]),
+        CommandEvent::Finished { id, output, outcome, elapsed } => {
+            json!(["finished", id, output, format!("{outcome:?}"), elapsed.map(|elapsed| elapsed.as_millis() as u64)])
+        }
+    }
+}
+
 fn history(past: &RestoredHistory) -> Value {
     let turns: Vec<Value> = past.turns.iter().map(|turn| json!({"id": turn.id, "items": turn.items.iter().map(item).collect::<Vec<_>>()})).collect();
     json!({"truncated": past.truncated, "turns": turns})
@@ -82,7 +94,7 @@ fn history(past: &RestoredHistory) -> Value {
 
 fn item(item: &RestoredItem) -> Value {
     match item {
-        RestoredItem::User { id, text } => json!(["user", id, text]),
+        RestoredItem::User { id, text, images } => json!(["user", id, text, images]),
         RestoredItem::Agent { id, text } => json!(["agent", id, text]),
         RestoredItem::Annotations(AnnotationChange::Dismissed { ids }) => json!(["dismissed", ids]),
         RestoredItem::Annotations(AnnotationChange::Added { path, annotations }) => json!(["added", path, annotations.iter().map(|note| {

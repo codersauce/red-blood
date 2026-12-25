@@ -160,7 +160,7 @@ impl Script {
                 json!(["restore"])
             }
             3..=7 => {
-                let prompt = Prompt { text: "p".into(), context: None, recap: None };
+                let prompt = Prompt { text: "p".into(), context: None, recap: None, images: Vec::new() };
                 let _ = agent.prompt(&session, turn, prompt);
                 json!(["prompt", session.as_str(), number(turn)])
             }
@@ -260,6 +260,7 @@ fn told_kind(kind: &TurnEventKind) -> Vec<Value> {
         TurnEventKind::Delta(_) => vec![json!("delta")],
         TurnEventKind::MessageDone(_) => vec![json!("message")],
         TurnEventKind::Activity(_) => vec![json!("activity")],
+        TurnEventKind::Command(_) => vec![json!("command")],
         TurnEventKind::StopRequested => vec![json!("stopping")],
         TurnEventKind::StopFailed { .. } => vec![json!("refused")],
         TurnEventKind::End(TurnEnd::Completed(Completion::EndTurn)) => vec![json!("done")],

@@ -5,10 +5,15 @@ use std::path::Path;
 use base64::Engine as _;
 use serde_json::{json, Value};
 
+use super::super::image_frame::{image_hidden_by_overlays, uncovered_cell_rects};
 use super::super::markdown_blocks::inline_formula;
-use super::super::markdown_images::*;
+use super::super::markdown_images::{parse_image_line, placeholder_text};
 use super::super::Editor;
 use crate::config::MarkdownImagesMode;
+use crate::images::raster::{graphics_pixel_size, image_cell_grid, quadrant_cell, resample_rgba};
+use crate::images::store::decode_image_bytes;
+use crate::images::terminal::asked::recorder::terminals;
+use crate::images::{CellPixels, DecodedImage, GraphicsProtocol, ImagePresentation};
 use crate::recorder::{lines, Random};
 use crate::ui::ScreenRect;
 
@@ -20,19 +25,23 @@ use crate::ui::ScreenRect;
 /// - `sixel BYTES CHECKSUM` of the sequence itself.
 pub(super) fn sent(editor: &Editor) -> Vec<String> {
     let mode = editor.config.markdown_images;
-    let mut images = editor.markdown_images.borrow_mut();
+    let images = &mut *editor.images.borrow_mut();
     // The answer of `auto` depends on the terminal that records.
-    if mode == MarkdownImagesMode::Auto || !matches!(images.presentation(mode), ImagePresentation::Graphics(_)) {
+    if mode == MarkdownImagesMode::Auto || !matches!(images.terminal.presentation(mode), ImagePresentation::Graphics(_)) {
         return Vec::new();
     }
-    let kitty = images.presentation(mode) == ImagePresentation::Graphics(GraphicsProtocol::Kitty);
-    let mut found = described(&images.graphics_payload(false));
-    if kitty {
-        // red deletes what's gone in a random order, and always last.
-        let last = found.iter().rposition(|each| !each.starts_with("kitty a=d")).map_or(0, |at| at + 1);
-        found[last..].sort();
+    let mut found = described(&images.frame.payload(false, &images.terminal));
+    if images.terminal.presentation(mode) == ImagePresentation::Graphics(GraphicsProtocol::Kitty) {
+        // red deletes several pictures in a random order, one right after the other.
+        for run in found.chunk_by_mut(|one, next| deletes(one) && deletes(next)) {
+            run.sort();
+        }
     }
     found
+}
+
+fn deletes(sequence: &str) -> bool {
+    sequence.starts_with("kitty a=d")
 }
 
 fn described(payload: &str) -> Vec<String> {
@@ -105,7 +114,7 @@ pub fn questions(root: &Path) -> anyhow::Result<()> {
         for (width, height) in [(1, 1), (2, 40), (7, 5), (20, 20), (33, 90), (64, 32), (119, 39), (200, 130), (500, 300)] {
             let pixels = resample_rgba(&image, width, height);
             asked.push(json!(["resize", [json!(name), json!(width), json!(height)], checksum(&pixels)]));
-            let samples = DecodedImage::from_rgba(width, height, pixels);
+            let samples = DecodedImage::new(width, height, pixels);
             let cells: Vec<_> = (0..height / 2).flat_map(|row| (0..width / 2).map(move |column| (column, row))).take(12)
                 .map(|(column, row)| { let (letter, front, back) = quadrant_cell(&samples, column, row); json!([letter, front, back]) }).collect();
             asked.push(json!(["cells", [json!(name), json!(width), json!(height)], cells]));
@@ -128,41 +137,6 @@ pub fn questions(root: &Path) -> anyhow::Result<()> {
     let into = root.join("red/editor/markdown/fixtures");
     std::fs::create_dir_all(&into)?;
     std::fs::write(into.join("questions.jsonl"), lines(asked)).map_err(Into::into)
-}
-
-/// What red takes a terminal for, from its environment and from its answers.
-fn terminals() -> Vec<Value> {
-    let environments: [&[(&str, &str)]; 24] = [
-        &[], &[("TERM", "xterm-256color")], &[("TERM", "xterm-kitty")], &[("KITTY_WINDOW_ID", "1")], &[("TERM_PROGRAM", "Kitty")],
-        &[("WEZTERM_EXECUTABLE", "x")], &[("TERM_PROGRAM", "WezTerm")], &[("GHOSTTY_RESOURCES_DIR", "x")], &[("KONSOLE_VERSION", "1")],
-        &[("TERM_PROGRAM", "iTerm.app")], &[("LC_TERMINAL", "iTerm2")], &[("TERM_PROGRAM", "vscode")], &[("TERM", "foot")],
-        &[("TERM", "foot-direct")], &[("TERM", "mlterm-256color")], &[("WT_SESSION", "x")], &[("COLORTERM", "TrueColor")], &[("COLORTERM", "24bit")],
-        &[("TERM", "a-truecolor")], &[("TMUX", "x"), ("KITTY_WINDOW_ID", "1")], &[("HERDR_ENV", "1"), ("GHOSTTY_RESOURCES_DIR", "x")],
-        &[("ZELLIJ", "0"), ("COLORTERM", "truecolor")], &[("STY", "x"), ("TERM_PROGRAM", "iterm2")], &[("TERM", "screen.xterm-256color"), ("COLORTERM", "truecolor")],
-    ];
-    let answers = [
-        "", "\u{1b}_Gi=31;OK\u{1b}\\\u{1b}[?62;4;22c\u{1b}[6;20;10t", "\u{1b}[?62;4c", "\u{1b}[?4;62c", "\u{1b}[?62;44c\u{1b}[6;0;0t", "\u{1b}[?1;2c\u{1b}[6;17;8t",
-        "\u{1b}_Gi=31;ENOTSUP\u{1b}\\\u{1b}[?62;c", "\u{1b}[4;1;2t\u{1b}[6;33;15t", "\u{1b}[6;99999;3t", "\u{1b}[?62;x4c\u{1b}[?4c", "abc\u{1b}[", "\u{1b}[6;20t", "\u{1b}[?4",
-        "\u{1b}[6;18;9;1t", "\u{1b}[A\u{1b}[6;18;9t",
-    ];
-    let modes = [MarkdownImagesMode::Auto, MarkdownImagesMode::Off, MarkdownImagesMode::Halfblocks, MarkdownImagesMode::Kitty, MarkdownImagesMode::Iterm2, MarkdownImagesMode::Sixel];
-    let mut asked = Vec::new();
-    for answer in answers {
-        let probe = parse_probe_response(answer.as_bytes());
-        asked.push(json!(["probe", answer, [json!(probe.kitty), json!(probe.sixel), json!(probe.cell_width), json!(probe.cell_height)]]));
-    }
-    for environment in environments {
-        let find = |name: &str| environment.iter().find(|(key, _)| *key == name).map(|(_, value)| value.to_string());
-        let hints = TerminalHints::from_env(find);
-        for answer in &answers[..4] {
-            let probe = parse_probe_response(answer.as_bytes());
-            let shown: Vec<_> = modes.iter().map(|mode| format!("{:?}", choose_presentation(*mode, &hints, probe))).collect();
-            asked.push(json!(["presentation", [json!(environment), json!(answer)], shown]));
-        }
-    }
-    asked.push(json!(["query", false, probe_query(false)]));
-    asked.push(json!(["query", true, probe_query(true)]));
-    asked
 }
 
 fn image_lines() -> Vec<Value> {

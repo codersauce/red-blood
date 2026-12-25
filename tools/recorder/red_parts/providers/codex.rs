@@ -175,7 +175,7 @@ impl Session {
             let turn = request.request.turn.map(told::number);
             let asked = match &request.request.call {
                 EditorToolCall::InlineContext { request_id, call } => json!({"inline": request_id, "call": call}),
-                EditorToolCall::ApproveNative { message } => json!({"approve": message}),
+                EditorToolCall::ApproveNative { message, command, lasting } => json!({"approve": message, "command": command, "lasting": lasting}),
                 call => json!(call),
             };
             let call = json!([self.asked, request.request.session_id.as_str(), turn, asked]);
