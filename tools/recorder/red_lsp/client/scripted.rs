@@ -12,6 +12,7 @@ struct Server {
     to_red: mpsc::Sender<InboundMessage>,
     /// Red's number of each request, in the order it sent them.
     requests: Vec<i64>,
+    rustup_home: Option<String>,
 }
 
 thread_local! {
@@ -38,7 +39,7 @@ pub(in crate::lsp::client) fn start(config: &LanguageServerConfig, root: &Path) 
         let (to_red, events) = mpsc::channel(512);
         let mut client = RealLspClient::with_test_channels(sender, events, config.clone(), root.to_path_buf());
         client.initialized = false;
-        servers.push(Server { sent, to_red, requests: Vec::new() });
+        servers.push(Server { sent, to_red, requests: Vec::new(), rustup_home: config.env.get("RUSTUP_HOME").cloned() });
         Some(Ok(client))
     })
 }
@@ -65,12 +66,16 @@ pub fn asked(server: usize) -> usize {
     SERVERS.with_borrow(|servers| servers.as_ref().and_then(|servers| servers.get(server)).map_or(0, |server| server.requests.len()))
 }
 
-/// The connection to a server breaks.
+/// The connection to a server breaks. If the reason is rustup's message that rust-analyzer is missing, the server has
+/// ended with that message instead.
 pub async fn fail(server: usize, reason: String) {
-    let to_red = SERVERS.with_borrow(|servers| Some(servers.as_ref()?.get(server)?.to_red.clone()));
-    if let Some(to_red) = to_red {
-        let _ = to_red.send(InboundMessage::ProcessingError(LspError::ProtocolError(reason))).await;
-    }
+    let found = SERVERS.with_borrow(|servers| servers.as_ref()?.get(server).map(|server| (server.to_red.clone(), server.rustup_home.clone())));
+    let Some((to_red, rustup_home)) = found else { return };
+    let error = match missing_rust_analyzer(&reason) {
+        Some(toolchain) => LspError::MissingRustAnalyzer { toolchain: toolchain.to_owned(), rustup_home },
+        None => LspError::ProtocolError(reason),
+    };
+    let _ = to_red.send(InboundMessage::ProcessingError(error)).await;
 }
 
 /// What red has sent to each server since the last look.

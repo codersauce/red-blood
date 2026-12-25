@@ -56,6 +56,9 @@ pub struct Start {
     /// shortens it, so it has to be the same in every run. The names of files begin here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub folder: Option<PathBuf>,
+    /// Which of the languages in the config come from an installed plugin.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub package_languages: Vec<String>,
     /// As in a step.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub graphics: Vec<String>,
@@ -329,6 +332,7 @@ impl Editor {
                     Some(_) => std::env::current_dir().ok(),
                     None => self.recorder.started.clone(),
                 },
+                package_languages: BTreeSet::from_iter(self.config.package_language_ids.iter().cloned()).into_iter().collect(),
                 graphics: Vec::new(),
             },
             steps: Vec::new(),
