@@ -1,0 +1,255 @@
+// What an agent can do with plugins, as in Rust red: help, checks of a plugin with unsaved changes, and granted
+// commands. Recorded by tools/recorder/editor_agents/plugin_calls.rs. The program that runs a plugin
+// is in the test here.
+namespace red.editor
+
+priv const PLUGIN_CALL_ROWS: u64 = 72
+
+priv struct PluginCallDesk {
+    priv editor: Editor
+    priv runtime: red.plugin.Runtime
+    priv services: Services
+    /// The workspace, inside `home`. Copies of drafts go next to it.
+    priv root: str
+    priv home: str
+}
+
+test "an agent looks up functions, runs granted commands and sees no secrets, as in Rust" {
+    provide { FixtureRecordingHost } { replay_plugin_calls(0, 1)? }
+}
+
+test "an agent checks plugins with unsaved changes as in Rust, rows 1 to 20" {
+    provide { FixtureRecordingHost } { replay_plugin_calls(1, 21)? }
+}
+
+test "an agent checks plugins with unsaved changes as in Rust, rows 21 to 40" {
+    provide { FixtureRecordingHost } { replay_plugin_calls(21, 41)? }
+}
+
+test "an agent checks plugins with unsaved changes as in Rust, rows 41 to 60" {
+    provide { FixtureRecordingHost } { replay_plugin_calls(41, 61)? }
+}
+
+test "checks of plugins at the limits, with links and packages in packages, are as in Rust" {
+    provide { FixtureRecordingHost } { replay_plugin_calls(61, PLUGIN_CALL_ROWS)? }
+}
+
+priv bundle PluginCallNeeds = {
+    EditorHost, red.plugin.PluginHost, PluginToolWorker, std.sys.Env.TestControl, std.r#test.Asserts
+}
+
+priv fn replay_plugin_calls(first: u64, end: u64) needs { PluginCallNeeds } fails {
+    NotFound, Error, red.plugin.Error, red.agent.ToolError, red.text.buffer.Error, std.sys.IoError, std.json.Bad,
+    std.Malformed
+} {
+    let rows = agent_rows("agent_plugin_calls", PLUGIN_CALL_ROWS)?
+    let different: Vec<str> = []
+    for number in first..end {
+        let folder = short_folder()?
+        defer { let _ = try std.sys.Fs.remove_tree(folder) }
+        std.sys.Env.TestControl.set("TMPDIR", folder)
+        std.sys.Env.TestControl.set("HOME", "$folder/nobody")
+        if replay_plugin_call_row(folder, number, rows[number])? is .Some(found) { different.push(found) }
+    }
+    std.r#test.assert_msg(different.is_empty(), std.text.join(different, "\n"))
+}
+
+/// Lua cuts paths of more than 60 characters in its messages, and a TempDir's name alone has 40.
+priv fn short_folder() -> str needs { std.sys.Fs, std.sys.Random } fails { NotFound, std.sys.IoError } {
+    let random = std.sys.Random.bytes(3) catch { std.os.Errno { .. } => fail NotFound {} }
+    // /tmp is a link on a Mac.
+    let folder = "${std.sys.Fs.resolve("/tmp")?}/rd${std.enc.hex_str(random)}"
+    std.sys.Fs.create_dir_mode(folder, 0o700)?
+    move folder
+}
+
+/// Says what differs. Stops at the first step that differs, because later ones depend on it.
+priv fn replay_plugin_call_row(
+    drafts: str, number: u64, row: std.json.Value
+) -> Option<str> needs { PluginCallNeeds } fails {
+    NotFound, Error, red.plugin.Error, red.agent.ToolError, red.text.buffer.Error, std.sys.IoError, std.Malformed
+} {
+    let desk = open_plugin_call_desk(drafts, agent_field(row, 0)?, agent_field(row, 1)?)?
+    defer red.plugin.Runtime.close(move desk.runtime)
+    let .List(steps) = row else { fail NotFound {} }
+    for at in 2..steps.len() {
+        let told = agent_field(steps[at], 0)?
+        let answer = red.system.sorted_json(take_plugin_call_step(mut desk, told)?).encode()
+        let port = without_draft(answer.replace(desk.root, "ROOT").replace(desk.home, "OUTSIDE"), drafts)
+        let recorded = red.system.sorted_json(agent_field(steps[at], 1)?).encode()
+        if port == recorded { continue }
+        return .Some("row $number step ${at - 2} differs at ${told.encode()}\nport: $port\nrust: $recorded")
+    }
+    .None
+}
+
+priv fn open_plugin_call_desk(
+    drafts: str, files: std.json.Value, open: std.json.Value
+) -> PluginCallDesk needs { PluginCallNeeds } fails {
+    NotFound, Error, red.text.buffer.Error, std.sys.IoError, std.Malformed
+} {
+    let home = "$drafts/home"
+    let root = "$home/work"
+    std.sys.Fs.make_dir_all(root)?
+    std.sys.write_text("$home/outside.md", "outside\n")?
+    let .Object { keys, values } = files else { fail NotFound {} }
+    for i in 0..keys.len() { write_call_file("$root/${keys.get(i)}", spelled_out(values.get(i).as_str().get()?))? }
+    let services = save_test_services()
+    let .List(names) = open else { fail NotFound {} }
+    let buffers: Vec<red.text.buffer.Buffer> = []
+    for name in names.view_of() {
+        let path = "$root/${name.as_str().get()?}"
+        buffers.push(red.text.buffer.Buffer.load_or_create(services.buffer_ids, .Some(path))?)
+    }
+    if buffers.is_empty() { buffers.push(red.text.buffer.Buffer.new(services.buffer_ids, .None, "")) }
+    let editor = save_test_editor(services, move buffers)?
+    editor.agents.root = .Some(std.path.OsPath.from_str(root))
+    let runtime = red.plugin.Runtime.new(std.BTreeMap.new(), red.assets.Bundled.open()?)
+    PluginCallDesk { editor, runtime: move runtime, services: move services, root, home }
+}
+
+priv fn write_call_file(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError, NotFound } {
+    std.sys.Fs.make_dir_all(std.path.parent(path)?)?
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(text))?
+}
+
+/// "x*300" stands for 300 times x.
+priv fn spelled_out(text: str) -> str {
+    let .Ok(pair) = try text.split_once("*") else { return text.clone() }
+    let times = (try std.num.parse_u64(pair.after)).ok()
+    if pair.before.len() == 1 && times is .Some(count) { pair.before.repeat(count) } else { text.clone() }
+}
+
+/// The copy has another name each time.
+priv fn without_draft(text: str, drafts: str) -> str {
+    let parts = text.split("$drafts/.tmp")
+    let clean = parts[0].clone()
+    for part in parts.view_of()[1..] {
+        clean.push("DRAFT")
+        clean.push(part[6..])
+    }
+    clean
+}
+
+priv fn take_plugin_call_step(
+    mut desk: PluginCallDesk, step: std.json.Value
+) -> std.json.Value needs { PluginCallNeeds } fails {
+    NotFound, red.plugin.Error, red.agent.ToolError, std.sys.IoError
+} {
+    match agent_text(step, 0)? {
+        "call" => return told_answer(asked_plugin_call(mut desk, agent_field(step, 1)?, .None)?),
+        "reload during" => return told_answer(
+            asked_plugin_call(mut desk, agent_field(step, 2)?, .Some(agent_text(step, 1)?))?
+        ),
+        "load" => load_granted_plugin(mut desk.runtime, agent_text(step, 1)?)?,
+        "grant" => {
+            let .List(grants) = agent_field(step, 1)? else { fail NotFound {} }
+            desk.editor.settings.config.agent.plugin_commands = [grant.as_str().get()? for grant in grants.view_of()]
+        },
+        "allow secrets" => desk.editor.settings.config.agent.allow_sensitive_paths = agent_flag(step, 1)?,
+        "type" => {
+            let path = "${desk.root}/${agent_text(step, 1)?}"
+            let index = desk.editor.documents.buffers.find_index({ buffer => (buffer.file ?? "") == path }).get()?
+            desk.editor.documents.buffers[index].insert_str(0, 0, agent_text(step, 2)?)
+        },
+        "disk" => write_call_file("${desk.root}/${agent_text(step, 1)?}", spelled_out(agent_text(step, 2)?))?,
+        "bytes" => {
+            let .List(bytes) = agent_field(step, 2)? else { fail NotFound {} }
+            let written = [byte.as_u64().get()?.to_u8() for byte in bytes.view_of()]
+            std.sys.Fs.write("${desk.root}/${agent_text(step, 1)?}", written)?
+        },
+        "link" => {
+            let (link, target) = ("${desk.root}/${agent_text(step, 1)?}", agent_text(step, 2)?)
+            if (try std.os.symlink(target, link)).is_err() { fail NotFound {} }
+        },
+        "many files" => {
+            for number in 0..agent_count(step, 2)? {
+                write_call_file("${desk.root}/${agent_text(step, 1)?}/$number.${agent_text(step, 3)?}", "")?
+            }
+        },
+        "empty buffers" => {
+            for _ in 0..agent_count(step, 1)? {
+                desk.editor.documents.buffers.push(red.text.buffer.Buffer.new(desk.services.buffer_ids, .None, ""))
+            }
+        },
+        _ => fail NotFound {},
+    }
+    .Null
+}
+
+priv fn told_answer(result: Result<std.json.Value, str>) -> std.json.Value {
+    match result {
+        .Ok(value) => plugin_object([("ok", value.clone())]),
+        .Err(message) => plugin_object([("error", .Str(message.clone()))]),
+    }
+}
+
+/// As the main loop and a worker do it together. The plugin can be loaded again while the call is on its way.
+priv fn asked_plugin_call(
+    mut desk: PluginCallDesk, told: std.json.Value, reload: Option<str>
+) -> Result<std.json.Value, str> needs { PluginCallNeeds } fails { NotFound, red.plugin.Error, red.agent.ToolError } {
+    let call = red.agent.EditorToolCall.parse(told.get("tool")?.as_str().get()?, call_arguments(told, desk.root)?)?
+    let root = std.path.OsPath.from_str(desk.root)
+    match try prepare_plugin_call(desk.editor, mut desk.runtime, root, call) {
+        .Err(Error { message }) => .Err(move message),
+        .Ok(.Answer(value)) => .Ok(move value),
+        .Ok(.Task(task)) => {
+            if reload is .Some(version) { load_granted_plugin(mut desk.runtime, version)? }
+            plugin_tool_result(desk.runtime, call, plugin_task_result(task))
+        },
+    }
+}
+
+/// Without the tool, and with the long texts and the real folder.
+priv fn call_arguments(told: std.json.Value, root: str) -> std.json.Value fails { NotFound } {
+    let .Object { keys, values } = told else { fail NotFound {} }
+    let fields: Vec<(str, std.json.Value)> = []
+    for i in 0..keys.len() {
+        let value = values.get(i).clone()
+        match keys.get(i) {
+            "tool" => continue,
+            "query" => value = .Str(spelled_out(value.as_str().get()?)),
+            "path" => value = .Str(value.as_str().get()?.replace("ROOT", root)),
+            "args" => {
+                let text = value.get_view("a").and_then({ move given => given.as_str() })
+                if text is .Some(given) { value = plugin_object([("a", .Str(spelled_out(given)))]) }
+            },
+            _ => {},
+        }
+        fields.push((keys.get(i).clone(), move value))
+    }
+    plugin_object(move fields)
+}
+
+priv fn load_granted_plugin(
+    mut runtime: red.plugin.Runtime, version: str
+) needs { red.plugin.PluginHost } fails { red.plugin.Error } {
+    runtime.load_lua_at("p", "p.lua", GRANTED_PLUGIN.replace("VERSION", version))?
+}
+
+/// `loaded` in the recorder.
+priv const GRANTED_PLUGIN: str = r"local red = require('red')
+local function add(name, args, result, run)
+  red.command{name=name, description=name .. ' VERSION', args=args, result=result, agent=true, run=run}
+end
+add('Count', {dirty='boolean?'}, 'integer', function(ctx, args)
+  local count = 0
+  for _, buffer in ipairs(ctx.snapshot.info().buffers) do
+    if not args.dirty or buffer.dirty then count = count + 1 end
+  end
+  return count
+end)
+add('Names', {}, 'string', function(ctx)
+  local names = {}
+  for _, buffer in ipairs(ctx.snapshot.info().buffers) do
+    names[#names + 1] = (buffer.path or 'none') .. ' ' .. buffer.name .. ' ' .. tostring(buffer.active)
+  end
+  return table.concat(names, '\n')
+end)
+add('Version', {}, 'string', function() return 'VERSION' end)
+add('Long', {size='integer'}, 'string', function(ctx, args) return ('x'):rep(args.size) end)
+add('Wrong', {}, 'integer', function() return 'text' end)
+add('Fails', {}, 'integer', function() error('on purpose') end)
+add('Writes', {}, 'integer', function(ctx) ctx.ui.message('hi'); return 1 end)
+red.command{name='Private', run=function() end}
+"

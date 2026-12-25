@@ -14,7 +14,16 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **What happens:** after `kill PID`, a closed session or Ctrl-C from outside, the shell stays in raw mode on the editor's screen. The same goes for `kill -TSTP` while red is paused. `reset` helps.
 - **What gets lost:** what you typed since the last snapshot, also when you close the terminal's window. Type a few words, wait two seconds, close the window: `red --resume` shows the text without them. A plugin's program that ignores its closed input goes on running after `kill`.
 - **Status:** confirmed by the session that audited the port, and the lost words by Port plugins with the installed red.
-- **The port** puts the terminal back, stops its programs and keeps every word. It has five seconds for that.
+- **Fixed in red** with 3e11bc81d (#588) and dcd769fe7 (#593), except for the next entry.
+- **The port** puts the terminal back, stops its programs and keeps every word. It has five seconds for that. After that it gives the terminal back without waiting for anything, as the newer red does.
+
+### red after 0.17.0 (9ca8e4c1d): closing the window can still lose the last words
+
+- **Where:** `watch` in `src/termination.rs`. It takes any second signal for "don't wait any longer". When a window closes, the system and the shell both send a hangup, right after each other. So red ends before it has written its snapshot.
+- **Test:** start red in a zsh, wait six seconds, type a few words and close the window half a second later. The words were in the snapshot in 7 of 15 runs. With the unchanged 0.17.0 it was 0 of 12, with the port 15 of 15. With bash it was 3 of 3 for both.
+- **Always with a paused red in bash:** press `Ctrl-Z`, then close the window. Bash sends a hangup and a `kill` within the same millisecond, and red writes no snapshot at all.
+- **Fix:** don't count a second hangup, and give red a second to save after the first signal in any case. After that, a second `kill` or Ctrl-C can still end the wait.
+- **The port** does it that way. The cases `hangups` and `hangup and kill` of `ended_from_outside` in `tools/check-editor` check it.
 
 ### red 0.17.0: Ctrl-O and Ctrl-I stop working after "Go to definition" without a language server
 
@@ -219,7 +228,8 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **Status:** confirmed with the installed red in an empty home, with a missing folder and with a broken manifest.
 - **Until it's fixed:** `red plugin remove ID` still works. The ID is the folder's name in `~/.config/red/plugins`.
 - **Fix:** at the start, leave out a package that can't be read, and say so in a message that names it. Don't read the manifests of disabled ones there.
-- **The port** still does the same, tried with a build of this branch. Found by Ada in the review `plugins-review-session-data`.
+- **Fixed in red** with 3e11bc81d (#588). Two gaps are left there: if the installation record itself is broken, `red plugin install` fails, although the message says to install the package again. Only `red plugin remove` helps. And `red plugin update --all` skips a damaged package without a word.
+- **The port** does what the newer red does, with recordings from it, also in the two gaps. Found by Ada in the review `plugins-review-session-data`.
 
 ### red 0.17.0: a full disk can cut off the file you save
 
@@ -251,6 +261,20 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 ## red and vimlet
 
 - **The other seven of the 12 problems** are in the same table.
+
+### red 0.17.0: a line number of another file shows below an agent's edit
+
+- **Where:** `paint_agent_preview` in `src/editor/rendering.rs:2288`. If the window has no bar at the top, red makes room for the title and lowers the height by one. Then it clears the area from the old first row with the new height, so it misses the last row.
+- **What happens:** with Follow on, an agent changes a file that's shorter than the window. The last row of the preview still has the line number of the file underneath.
+- **Status:** seen in the recordings of Rust red (`red/editor/fixtures/agent_preview.jsonl`, walk 4).
+- **The port** does the same.
+
+### red 0.17.0: on a Mac, an agent that checks a plugin gets cut-off paths of a folder that's already gone
+
+- **Where:** `plugin_check` in `src/editor/agent_plugins.rs` checks a copy of the plugin in a temporary folder, and then replaces the copy's path in the answer with the plugin's own.
+- **What happens:** Lua shortens the name of a file to 60 characters in its messages. A Mac's temporary folder already has 48, so the message has `...` and the end of the copy's path. The replacement doesn't find the path, and the agent reads about a file that it can't open.
+- **Status:** seen in the recordings of Rust red (`red/editor/fixtures/agent_plugin_calls.jsonl`). With a short temporary folder the paths are right.
+- **The port** does the same.
 
 ### red 0.17.0: the guided tour stops at "press u to undo"
 
@@ -434,8 +458,8 @@ Read in the code by Ada, not tried in red.
 - **What happens:** a plugin deletes a value with `red/StorageDelete`. That's in `preferences.json` at once, but the snapshot is up to five seconds older, or more if nothing on the screen has changed since. If red crashes before the next one, `red --resume` puts the deleted value back, also on disk. Only plugins that are programs of their own can delete values, the ones in Lua have no call for it.
 - **Shortest test:** install red's `examples/rpc-hello-plugin` (its `red_api` has to be raised to `^0.23.0`). Type something, run `:RpcStorage`, type again, and wait seven seconds. Then run `:RpcStorageClear`, `kill -9` red within half a second, and start `red --resume`. `rpc-hello:count` is back in `preferences.json`.
 - **Status:** confirmed with the installed red in an empty home. With seven seconds between deleting and the crash, the value stayed deleted.
-- **Fix:** note in `preferences.json` which values were deleted, and leave those out when a session is restored.
-- **The port** does the same. Found by Ada in the review `plugins-review-session-data`.
+- **Fixed in red** with 9521de7c8 (#589): the snapshot says whether saving the values had failed. If not, and if `preferences.json` can be read, `--resume` leaves the values alone.
+- **The port** does the same as the newer red. Its preferences are saved by a thread of their own, so its snapshot also calls a value unsaved while that's still going on. Found by Ada in the review `plugins-review-session-data`.
 
 ### red 0.17.0: an empty preview can be edited
 
@@ -557,6 +581,7 @@ None of them loses work, and the port does the same unless noted.
 | `src/editor.rs:7874`, `check_bounds` | If `scrolloff` is at least half the window's height, the view jumps up and down with every key, because the upper and the lower margin take turns. It takes a small window, such as a split with 6 rows and `scrolloff = 4`. Vim limits the margin to half the window. With `wrap = true` red does so too, but only in one of two places. |
 | `src/editor.rs:5860`, `horizontal_scroll_settings` | The same happens sideways if `sidescrolloff` is about half the window's width. |
 | `src/editor.rs:22613` | After `0` or `^` in a first line that's partly scrolled out, with a `scrolloff`, an empty row appears on top, until the view moves again. |
+| `src/editor.rs:5546`, `layout_for_window` | In Markdown, the last line of the window can stay empty until the view moves. It happens if the window starts with a table row or picture that `skipcol` hides, for example with `wrap = false` after moving past a picture. red reads as many lines as the window has rows, and the hidden one counts too. The port does the same (`hidden_row_1` in `markdown_motions.jsonl`). |
 | `src/editor/rendering.rs:1670` | If the last line is taller than the window and there's a `scrolloff`, `G` shows it from its start, and the next full paint moves the view up by the margin. |
 | `src/editor.rs`, motions | A movement that goes nowhere, such as `3k` on the first line, takes away the cursor that red draws and shows the terminal's instead, until the next key. |
 | `src/main.rs:319` | If red ends with a panic, the terminal keeps sending mouse and color reports, because the panic hook forgets those two. |
@@ -602,6 +627,11 @@ None of them loses work, and the port does the same unless noted.
 | `src/editor/diagnostic_cache.rs:371,491` | Two editors in one project overwrite each other's kept problems, because each writes the whole file. After a start, some can be missing or old until the server is ready. Suspected by Ada from the code. The port does the same. |
 | `src/copilot.rs:146` | Copilot may see a file that's a link to a file that doesn't exist yet, even if the link leads out of the project or to an excluded name such as `.env`. Links to existing files are checked. So only text that you type into such a new file, before you save it, could reach Copilot. The port does the same, and a recording shows it for a link inside the project. |
 | `src/editor.rs:23490` | Deleting whole lines at the end of a file counts what's seen as one character but cuts by code points. If the last line has no line break and holds an `é` made of two code points, triple-clicking it in Insert mode and deleting leaves the accent behind. The port does the same. Not tested. |
+| `src/lsp/client.rs:870` | If a server puts off an agent's question about problems, for example because it's still loading, the agent only hears that when its time is up, after up to 20 seconds. red asks the server again by itself but doesn't pass that answer on. A recording shows it. The port does the same. |
+| `src/editor/agent_lsp.rs:1140` | An agent hears "not received" about a file that one server has found to be fine, if another server with problems in it has crashed. After a file was closed and opened again, it can also hear "already reported" although the reports are gone. Recordings show both. The port does the same. |
+| `src/editor/agent_lsp.rs:429,467` | A rename by an agent can go into the wrong place of a file with unsaved changes, if the file belongs to another server. red tells the server only about its own files, but takes its edits for every open file of the project. An example is a crate's name in an unsaved `Cargo.toml`. The agent sees the wrong place in the preview, and undo takes it back. Found by reading the code. The port does the same. |
+| `src/editor/agent_lsp.rs:1250` | `lsp_prepare_rename` may crash red if the file is open under a path outside of the project, for example through a linked folder. Suspected from the code. The port answers with an error. |
+| `src/editor/agent_lsp.rs:454` | A server hears twice of each file that you opened after the start, once an agent asks about any file. It then checks the same text again. The port does the same. |
 | `src/editor.rs:26662` | Deleting the lines of a comment at the end of a file keeps the line break before it. `jdgc` on `x` and `//`, with an empty last line, leaves a blank line. The port does the same. |
 | `src/ui/messages.rs:193,380` | If the question about an installation is open while you search the messages, Escape cancels the installation, although the footer says "clear". The port does the same. |
 | `src/command_completion.rs:251` | Tab after `:s!` offers files, although `!` separates the parts of a substitution there. The port does the same. |

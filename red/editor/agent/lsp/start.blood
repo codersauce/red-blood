@@ -1,0 +1,266 @@
+// Starts the calls of an agent that need a language server. From start_agent_lsp in src/editor/agent_lsp.rs:200.
+//
+// Rust red finds the servers of a file at once. Here a worker does that, so a call can wait for it and then starts again.
+// Until then, nothing but the file being open tells that it had started before.
+namespace red.editor
+
+/// For a call that nobody waits for any more. Codex makes one call after the other, so without an answer it would block
+/// the next ones, also those of the next turn.
+priv const CALL_IS_OVER: str = "editor tool dispatcher dropped the response"
+
+/// What becomes of a call that has started.
+priv enum QueryStart {
+    Answer(std.json.Value)
+    Wait { stage: QueryStage, context: Option<QueryContext>, time: u64 }
+}
+
+/// Where the call stands between the checks and the request.
+priv struct ServedFile {
+    priv context: QueryContext
+    priv capabilities: std.json.Value
+}
+
+priv enum FoundServer {
+    Served(ServedFile)
+    /// The agent hears why there's no server.
+    Answer(std.json.Value)
+    Discovering
+}
+
+/// Answers a call for the servers now or later.
+priv fn start_server_query(
+    mut editor: Editor, mut provider: red.providers.AgentProvider, move call: AgentCall, services: Services
+) needs { ActionServices } {
+    if !provider.is_tool_live(call.ticket, call.request) {
+        provider.answer_tool(call.ticket, .Err(CALL_IS_OVER))
+        return
+    }
+    editor.agents.servers.issued += 1
+    let query = ServerQuery {
+        number: editor.agents.servers.issued, call: move call, generation: editor.servers.reports.generation,
+        stage: .Discovering { lookups: 0 },
+        deadline: services.now.monotonic.saturating_add(QUERY_TIME_NS)
+    }
+    if begin_server_query(mut editor, mut provider, move query, services) is .Some(waiting) {
+        editor.agents.servers.queries.push(waiting)
+    }
+}
+
+/// Also goes on with a call whose servers a worker has looked up. None once the call has its answer.
+priv fn begin_server_query(
+    mut editor: Editor, mut provider: red.providers.AgentProvider, move waiting: ServerQuery, services: Services
+) -> Option<ServerQuery> needs { ActionServices } {
+    let query = move waiting
+    let started = try start_query_call(mut editor, provider, query, services)
+    match move started {
+        .Ok(.Wait { stage, context, time }) => {
+            // Once it's asked, the server has all of the time, as in Rust red.
+            if !(stage is .Discovering { .. }) { query.deadline = services.now.monotonic.saturating_add(time) }
+            query.stage = move stage
+            query.context = move context
+            return .Some(move query)
+        },
+        .Ok(.Answer(value)) => provider.answer_tool(query.call.ticket, .Ok(move value)),
+        .Err(Error { message, .. }) => provider.answer_tool(query.call.ticket, .Err(move message)),
+    }
+    .None
+}
+
+priv fn start_query_call(
+    mut editor: Editor, provider: red.providers.AgentProvider, query: ServerQuery, services: Services
+) -> QueryStart needs { ActionServices } fails { Error } {
+    let .Some(known) = editor.agents.root else { fail Error { message: "no agent workspace is active" } }
+    let root = known.clone()
+    if editor.agents.servers.queries.len() >= MAX_SERVER_QUERIES { fail Error { message: "too many pending LSP tools" } }
+    match query.call.request.call {
+        .LspApplyEdit { plan_id } => start_rename_plan(mut editor, provider, query, plan_id, services)?,
+        .LspStatus { path } => start_server_status(mut editor, root, path)?,
+        .LspDiagnostics(asked) => start_problems(mut editor, provider, query, root, asked, services)?,
+        .LspPrepareRename(rename) => start_agent_rename(mut editor, provider, query, root, rename, .None, services)?,
+        .LspPreviewRename { rename, new_name } =>
+            start_agent_rename(mut editor, provider, query, root, rename, .Some(new_name.clone()), services)?,
+        _ => fail Error { message: "not an LSP tool" },
+    }
+}
+
+priv fn looks_for_servers(servers: LanguageServers) -> QueryStart {
+    .Wait { stage: .Discovering { lookups: servers.manager.lookups() }, context: .None, time: 0 }
+}
+
+priv fn start_server_status(
+    mut editor: Editor, root: std.path.OsPath, path: str
+) -> QueryStart needs { std.sys.Fs } fails { Error } {
+    let file = agent_tool_path(editor, root, path)?.to_str_lossy()
+    let .Some(lookup) = editor.servers.manager.look_up(file) else { return .Answer(server_status(editor, root, file, [])) }
+    let ticket = lookup.ticket
+    editor.servers.lookups.push(move lookup)
+    .Wait { stage: .Locating(ticket), context: .None, time: QUERY_TIME_NS }
+}
+
+/// What the servers of the file can do. This starts none. `found` has them if the file isn't open.
+priv fn server_status(
+    editor: Editor, root: std.path.OsPath, file: str, found: [red.lsp.DocumentInfo]
+) -> std.json.Value {
+    let manager: view red.lsp.LspManager<ServerTask> = editor.servers.manager
+    let target: red.lsp.Target = if found.is_empty() { .File(file.clone()) } else { .Found(found.to_vec()) }
+    let known = manager.capabilities(target, .None)
+    let features: Vec<(str, std.json.Value)> = []
+    for (name, provider) in [
+        ("code_actions", "codeActionProvider"), ("definition", "definitionProvider"),
+        ("document_symbols", "documentSymbolProvider"), ("formatting", "documentFormattingProvider"),
+        ("hover", "hoverProvider"),
+    ] { features.push((name.clone(), .Bool(has_feature(known, provider)))) }
+    features.push(("prepare_rename", .Bool(prepares_rename(known))))
+    for (name, provider) in [
+        ("pull_diagnostics", "diagnosticProvider"), ("references", "referencesProvider"), ("rename", "renameProvider"),
+        ("workspace_symbols", "workspaceSymbolProvider"),
+    ] { features.push((name.clone(), .Bool(has_feature(known, provider)))) }
+    let folder: Option<str> = .None
+    if manager.workspace_root(target) is .Some(known) { folder = .Some(known.to_str_lossy()) }
+    let server = manager.server_name_for_file(file)
+    if !found.is_empty() { server = .Some(found[0].server_name.clone()) }
+    plugin_object([
+        ("capabilities", plugin_object(move features)), ("ok", .Bool(true)), ("path", .Str(workspace_name(file, root))),
+        ("server", optional_text(server)), ("status", .Str(manager.server_status(target))),
+        ("workspace_root", optional_text(folder)),
+    ])
+}
+
+/// Servers say `true` or give details.
+priv fn has_feature(capabilities: Option<view std.json.Value>, name: str) -> bool {
+    capabilities is .Some(all) && all.get_view(name) is .Some(.Bool(true) | .Object { .. })
+}
+
+priv fn prepares_rename(capabilities: Option<view std.json.Value>) -> bool {
+    capabilities is .Some(all) && all.get_view("renameProvider") is .Some(rename)
+        && rename.get_view("prepareProvider") is .Some(.Bool(true))
+}
+
+/// The buffer of a file, which red opens for the server without showing it.
+priv fn open_queried_file(
+    mut editor: Editor, path: std.path.OsPath, services: Services
+) -> u64 needs { std.sys.Env, std.sys.Fs } fails { Error } {
+    if file_buffer_index(editor.documents, path) is .Some(index) { return index }
+    let name = path.to_str_lossy()
+    let is_file = (try std.sys.Fs.stat_follow_os(path)) is .Ok(found) && found.kind == .File
+    if !is_file { fail Error { message: "LSP file does not exist: $name" } }
+    let index = load_or_reuse_file_buffer(mut editor.documents, services.buffer_ids, name)?.0
+    index
+}
+
+/// Finds the server that answers `method`, and tells it what's in all of its open documents.
+priv fn find_query_server(
+    mut editor: Editor, provider: red.providers.AgentProvider, query: ServerQuery, index: u64, method: str,
+    services: Services
+) -> FoundServer needs { ActionServices } fails { Error } {
+    let .Some(root) = editor.agents.root.clone() else { fail Error { message: "no agent workspace is active" } }
+    let .Some(uri) = learn_uri(mut editor.servers, editor.documents.buffers[index])? else {
+        fail Error { message: "LSP operation requires a path" }
+    }
+    open_server_document(mut editor.servers, editor.documents.buffers[index], uri) catch {
+        error => fail server_error(error)
+    }
+    let file = server_file(uri)
+    if editor.servers.manager.is_discovering(file) { return .Discovering }
+    let source = editor.servers.manager.request_source_for_file(file, method)
+    // A server that never gets asked for problems still reports them by itself.
+    let route = if method == PULL_DIAGNOSTICS { "textDocument/publishDiagnostics" } else { method }
+    if source.is_none() && route != method { source = editor.servers.manager.request_source_for_file(file, route) }
+    let .Some(server) = source else {
+        let message = "no ready language server supports this operation; inspect lsp_status and retry"
+        return .Answer(query_status(editor.servers.manager.server_status_for_file(file), message))
+    }
+    let capabilities = std.json.Value.Null
+    if editor.servers.manager.capabilities(.Source(server.clone()), .None) is .Some(known) {
+        capabilities = known.to_owned()
+    }
+    if !(capabilities.get_view("positionEncoding") is .None | .Some(.Null | .Str("utf-16"))) {
+        fail Error { message: "language server did not negotiate UTF-16 positions" }
+    }
+    let .Some(server_root) = editor.servers.manager.workspace_root(.Source(server.clone())) else {
+        fail Error { message: "language server has no workspace root" }
+    }
+    if !share_open_documents(mut editor, root, server, route, services)? { return .Discovering }
+    let documents = visible_documents(mut editor, root, server)?
+    let session = query.call.request.session
+    .Served(ServedFile {
+        context: QueryContext {
+            session: session.raw.clone(), root: move root, server_root: move server_root, file: move file, uri: move uri,
+            turn: if provider.turn(session) is .Some(turn) { .Some(turn.id) } else { .None },
+            source: move server, buffer: editor.documents.buffers[index].id(), documents: move documents,
+            allow_sensitive_paths: editor.settings.config.agent.allow_sensitive_paths
+        },
+        capabilities: move capabilities
+    })
+}
+
+/// A server must not answer for texts that the user has changed since. False if a worker still has to find out which
+/// documents are the server's.
+priv fn share_open_documents(
+    mut editor: Editor, root: std.path.OsPath, source: red.lsp.LspRequestSource, route: str, services: Services
+) -> bool needs { ActionServices } fails { Error } {
+    let ready = true
+    let own: Vec<(u64, str)> = []
+    for index in 0..editor.documents.buffers.len() {
+        let buffer: view red.text.buffer.Buffer = editor.documents.buffers[index]
+        if editor.documents.scratch_buffers.contains(buffer.id()) { continue }
+        let .Some(name) = buffer.file else { continue }
+        if (try agent_tool_path(editor, root, name)).is_err() || !editor.servers.manager.may_serve(source, name) { continue }
+        let .Some(uri) = learn_uri(mut editor.servers, buffer)? else { continue }
+        let file = server_file(uri)
+        let knows = editor.servers.manager.request_sources_for_file(file, route).contains(source)
+        let belongs_elsewhere = editor.servers.opened.contains(uri) && !editor.servers.manager.is_discovering(file)
+        if !knows && belongs_elsewhere { continue }
+        if buffer.contents_snapshot().len_bytes() > MAX_QUERY_BYTES {
+            fail Error { message: "open LSP document exceeds byte budget" }
+        }
+        open_server_document(mut editor.servers, buffer, uri) catch { error => fail server_error(error) }
+        ready = ready && !editor.servers.manager.is_discovering(file)
+        own.push((index, move file))
+    }
+    if !ready { return false }
+    for (index, file) in own {
+        let buffer: view red.text.buffer.Buffer = editor.documents.buffers[index]
+        let notified = editor.changes.publication.notified.lookup(buffer.id())
+        if notified == .Some(buffer.revision()) { continue }
+        // Rust red hasn't noted yet that it told of a file that was opened later. So the server hears of it twice.
+        editor.servers.manager.repeat_change(file, buffer) catch { error => fail server_error(error) }
+        editor.changes.publication.notified.insert(buffer.id(), buffer.revision())
+    }
+    true
+}
+
+/// The open documents that the agent may see, with the version that the server knows.
+priv fn visible_documents(
+    mut editor: Editor, root: std.path.OsPath, source: red.lsp.LspRequestSource
+) -> Vec<red.lsp.OpenWorkspaceDocument> needs { std.sys.Fs } fails { Error } {
+    let documents: Vec<red.lsp.OpenWorkspaceDocument> = []
+    let size: u64 = 0
+    for index in 0..editor.documents.buffers.len() {
+        let buffer: view red.text.buffer.Buffer = editor.documents.buffers[index]
+        if editor.documents.scratch_buffers.contains(buffer.id()) { continue }
+        let .Some(name) = buffer.file else { continue }
+        let .Ok(path) = try agent_tool_path(editor, root, name) else { continue }
+        size += buffer.contents_snapshot().len_bytes()
+        if size > MAX_QUERY_BYTES { fail Error { message: "open documents exceed LSP snapshot budget" } }
+        documents.push(red.lsp.OpenWorkspaceDocument {
+            index, buffer: buffer.id(), uri: document_uri(path.to_str_lossy()),
+            contents: buffer.contents_snapshot().to_owned(), revision: buffer.revision(),
+            version: editor.servers.manager.document_version(name, .Some(source.clone())), dirty: buffer.is_dirty()
+        })
+    }
+    move documents
+}
+
+/// Asks the server that was found. Its answer ends up in the query with this number.
+priv fn ask_query_server(
+    mut editor: Editor, query: ServerQuery, move context: QueryContext, method: str, move params: std.json.Value
+) -> QueryStart needs { std.sys.Clock } fails { Error } {
+    let call = red.lsp.Call { method: method.clone(), params: move params }
+    let owner = task_owner(.Agent(query.number))
+    let id = editor.servers.manager.send_request(.Source(context.source.clone()), move call, move owner) catch {
+        error => fail server_error(error)
+    }
+    let .Some(sent) = id else { fail Error { message: "language server is unavailable" } }
+    .Wait { stage: .Asked(sent), context: .Some(move context), time: QUERY_TIME_NS }
+}

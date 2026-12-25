@@ -482,3 +482,102 @@ test "session legacy file and grapheme jumps agree with the recorded scalar dest
         for i in 0..recorded.len() { check_restored_jump(list.entries[i], recorded[i], indices)? }
     }
 }
+
+priv bundle ResumedFilesHost = {
+    std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, std.sys.Clock.Fixed, std.sys.Random.Live,
+    red.assets.Data, red.filetype.Callback.Disabled, red.syntax.Trees.None, red.syntax.highlighter.Queries,
+    red.lsp.grammar.ApprovalStorage, RenameHost, Clipboard.Memory
+}
+
+// What the next snapshot has after a crash: the text as it was loaded, and what's on disk by then.
+priv fn snapshot_again(mut snapshot: red.session.SessionSnapshot, editor: Editor, disk: str) {
+    for i in 0..snapshot.buffers.len() {
+        let buffer: view red.text.buffer.Buffer = editor.documents.buffers[i]
+        let saved = buffer.saved_contents_snapshot()
+        snapshot.buffers[i].contents = buffer.contents()
+        snapshot.buffers[i].saved_contents = if saved is .Some(text) { .Some(text.to_owned()) } else { .None }
+        snapshot.buffers[i].dirty = buffer.is_dirty()
+        snapshot.buffers[i].disk_contents = .Some(disk.clone())
+    }
+}
+
+test "a_file_that_changed_after_a_crash_is_noticed_at_every_resume" {
+    provide { ResumedFilesHost } {
+        let dir = restore_directory()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let clean = dir.join("clean.txt")?
+        let edited = dir.join("edited.txt")?
+        let snapshot = restore_recording("untouched")?
+        snapshot.buffers = [restore_file(0, clean, "old\n"), restore_file(1, edited, "old\n")]
+        snapshot.buffers[1].contents = "mine\n"
+        snapshot.buffers[1].dirty = true
+        std.sys.write_text(clean, "new\n")?
+        std.sys.write_text(edited, "new\n")?
+
+        for resume in 1u64..=2 {
+            let services = restore_test_services()
+            let editor = restore_test_editor(services, snapshot)?
+            let divergences = editor.restore_session_snapshot(services, snapshot)?
+            assert divergences.len() == if resume == 1 { 2u64 } else { 0 }
+            assert editor.documents.buffers[1].has_external_file_conflict()
+            // The next crash comes before the first redraw.
+            snapshot_again(mut snapshot, editor, "new\n")
+
+            let id = editor.documents.buffers[0].id()
+            poll_editor(mut editor, mut services)?
+            assert editor.documents.buffers[0].contents() == "new\n"
+            assert !editor.documents.buffers[0].is_dirty()
+            assert !editor.documents.buffers[0].has_external_file_conflict()
+            assert editor.documents.buffers[1].contents() == "mine\n"
+            assert editor.notifications.notifications.inbox_counts(services.now.monotonic).total == 1
+            if editor.notifications.recovery_issue_buffers.get_view("recovery-files") is .Some(open) {
+                assert !open.contains(id)
+            }
+        }
+    }
+}
+
+test "text_that_a_failed_save_took_from_the_disk_stays_unsaved" {
+    provide { ResumedFilesHost } {
+        let dir = restore_directory()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("a.txt")?
+        let snapshot = restore_recording("untouched")?
+        // The text is the one from before again, but a full disk has cut off the file.
+        snapshot.buffers = [restore_file(0, path, "first\nsecond\n")]
+        snapshot.buffers[0].saved_contents = .None
+        snapshot.buffers[0].dirty = true
+        std.sys.write_text(path, "first\n")?
+
+        for _ in 1u64..=2 {
+            let services = restore_test_services()
+            let editor = restore_test_editor(services, snapshot)?
+            let _ = editor.restore_session_snapshot(services, snapshot)?
+            snapshot_again(mut snapshot, editor, "first\n")
+            poll_editor(mut editor, mut services)?
+            assert editor.documents.buffers[0].contents() == "first\nsecond\n"
+            assert editor.documents.buffers[0].is_dirty()
+            assert (try editor.documents.buffers[0].write(.None, false)).is_err()
+            assert std.sys.Fs.read_text(path)? == "first\n"
+        }
+    }
+}
+
+test "a_pipe_in_place_of_a_file_does_not_stop_the_resume" {
+    provide { ResumedFilesHost, std.sys.SystemProcess } {
+        let dir = restore_directory()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("a.txt")?
+        let snapshot = restore_recording("untouched")?
+        snapshot.buffers = [restore_file(0, path, "old\n")]
+        let command = std.sys.command("mkfifo")
+        command.args = [path.clone()]
+        command.timeout_ns = 5_000_000_000
+        assert std.sys.run_bytes(command, 4096)?.status == .Code(0)
+        let services = restore_test_services()
+        let editor = restore_test_editor(services, snapshot)?
+        assert editor.restore_session_snapshot(services, snapshot)?.len() == 1
+        poll_editor(mut editor, mut services)?
+        assert editor.documents.buffers[0].contents() == "old\n"
+    }
+}

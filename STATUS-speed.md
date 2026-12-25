@@ -4,13 +4,20 @@ For a session that starts fresh. Branch `speed`, worktree `/Users/fcoury/code/re
 
 **Files I'm changing:** `tools/time-red`, `tools/time_red/`, `SPEED.md`, `red/speed-board.json`, `pkg/rope/scan.blood`, `red/session/`, `red/session_writer.blood`, `red/editor/turn.blood`, `red/editor/run_loop.blood`, `red/editor/perf_trace.blood`, `red/editor/prompt/saves.blood`, `red/onboarding/preferences/saving.blood`, `red/editor/markdown/`, and on a branch of its own, `speed-registry`, on top of Port plugins' work: `red/plugin/registry`, `red/plugin/runtime`, `red/plugin/lua`, `red/editor/display_layout/lines.blood`.
 
-**Needs Ada's review and Port core's reading**, because it touches crash safety: everything in `red/session` and `red/session_writer.blood`, and the order of the saves while quitting in `red/editor/prompt/saves.blood`. The questions for the review:
+**Needs Ada's review and Port core's reading**, because it touches crash safety: everything in `red/session` and `red/session_writer.blood`, and the order of the saves while quitting in `red/editor/prompt/saves.blood`. Both have read it twice.
 
-- `verify_claim` checks the session's folder with one lookup of its path and compares the file id with the folder it holds open, instead of opening every folder on the way.
-- While quitting, the new snapshot isn't read back, because nothing trims the journal after it.
-- The last snapshots are checked without building their texts. The SHA-256 is still compared.
-- The preferences are saved once while quitting, after the plugins' `before_exit`. If that save fails, or something changes after it, they're saved again.
-- Open question: could quitting skip the journal's last sync if nothing was added since the one before? I left it in.
+**Repaired after the first review:** a snapshot's bytes are compared before it replaces the last one and before the journal gets shorter. The journal opens only on the snapshot that was checked. A claim ends when the session's folder or the one above becomes a link. The preferences are saved before the plugins' `before_exit`.
+
+**Left as it is after the second review** of 42876950 and 6131d617. Ada would have held the merge for five points, and Port core decided that they stay. The reasons are in `STATUS.md`, under "The faster sessions of Port speed go in". Two of the points are new compared with `main`:
+
+- The journal opens on the snapshot that the writer has just read back, and doesn't read it once more.
+- A rotation trusts the stamp of a newer `previous.json`. Closing that would cost one more read of the whole file for each snapshot.
+
+Tried out for the point about linked folders: the settings folder moved while red was running, and a link took its name. `--resume` brings back everything on `speed`, and on `main` (7f274bb0) it lost what was typed after the move.
+
+**Next, on `speed-memory`:** damage that leaves a snapshot valid is noticed, but then accepted. `main` has the same gap. It's repaired there in 094915ba.
+
+**The journal's last sync when quitting stays.** Both say that it may be skipped if the same open journal has synced up to its end and nothing has happened to it since. That would be a change of its own.
 
 **`speed-memory`, a change of its own on top of `speed`, was reviewed twice.** Changed: `red/session/{snapshot_json,json_text,snapshot,store,checked_generation,generation,write_directory,workspace_session}.blood`, `red/session/journal/{record,trim}.blood`, `red/session_writer.blood`, `red/editor/session/{snapshot,frozen_parts}.blood`, `red/system/save/write.blood` and `Buffer.is_as_saved` in `red/text/buffer/reading.blood`. The questions for the review:
 
