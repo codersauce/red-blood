@@ -24,7 +24,7 @@
     X(17, "red/assets/bundled/author/templates/process.test.lua", 441, "dd8e62757733130599cb42a2c27ec269f2d62945280698614667898da09d5942") \
     X(18, "red/assets/bundled/author/templates/two-buffers.json", 160, "24d44e2d9ba8c2e3ca0926cc5b901e1f4468355b15ba852188298bde759ffa9b") \
     X(19, "red/assets/bundled/author/types.lua", 4852, "4c4989ca480a58ea9d6071d48a861f101ee666cd22029d4218daf1a8c4a6809b") \
-    X(20, "red/assets/bundled/default_config.toml", 28670, "8a4e394588d40f9df221791030cfcdc93c3c0180cb2ac7837acd266e3354ffd3") \
+    X(20, "red/assets/bundled/default_config.toml", 28983, "415b5836efddacbba9208fec8d8cb8c5285984a2d09c0fd056afbc380f317638") \
     X(21, "red/assets/bundled/initialize.json", 6862, "2391da046029feaf4744422e426ae2286dec2dc2e06b6c51834bf11bfd3b29c3") \
     X(22, "red/assets/bundled/plugins/agent.lua", 706, "553bf8732e14ce81e3b2a2d5ab4e6f0108c3a270c9a4d6c3c81ae83202dcb261") \
     X(23, "red/assets/bundled/plugins/agent/activity.lua", 25534, "c9076a0dc2f0a63cd8dd862b9b27e1a1c2fba1a0174ccb7136cf1454258c4ba8") \
