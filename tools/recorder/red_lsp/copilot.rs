@@ -283,3 +283,46 @@ pub fn allowed() -> Result<Vec<Value>> {
     }
     Ok(all)
 }
+
+const EXCLUDED: [&str; 24] = [
+    "a", "b.x", "ab", "a b", "a,b", "{a}", "[a]", "!a", "#a", "a-b", "]", "é", "a\\b", ".x", "C", "a/b.x", "a/ab", "a/b/ab.x", "b/a/b", "b/b.x", "ab/é/a", "a b/a", "b/{a,b}", "a/b/a/b/b.x",
+];
+
+/// Which files the user's patterns leave to Copilot. The first line has the files. The next ones have patterns, and the numbers of
+/// the allowed files. Red shows no file if it can't read a pattern.
+pub fn exclusions() -> Result<Vec<Value>> {
+    const PIECES: [&str; 34] = [
+        "a", "a", "a", "b", "b", "ab", ".x", "é", "*", "*", "*", "**", "**", "?", "/", "/", "/", "/", "**/", "/**", "{", "{", ",", "}", "}", "\\", "[ab]", "[!a]", "[^b-é]", "[a", "]", "-", "!", " ",
+    ];
+    let folder = tempfile::tempdir()?;
+    let written = [
+        "", "/", "!", "//", "\\", "\\/", "*", "**", "***", "/**", "**/", "/*", "a/", "a\\/", "/a", "\\/a", "\\!a", "\\#a", "#a", "!#a", "a\\ ", "a\\  ", " a", "a b", "a\\ b", "[]a]", "[!]a]", "[a-]", "[-a]", "[b-a]",
+        "[a-", "[", "[]", "[!]", "[/]", "a[/]b.x", "a[!b]b.x", "a[^b]ab", "[é]", "??", "?", "{a}", "{a,}", "{,a}", "{}", "{,}", "{a,b", "a,b", "a}", "\\{a}", "\\{a\\}", "{a,b}/ab", "{a,b}/", "{a/,b}", "{/a,b.x}", "/{a,b}",
+        "{a/b.x,ab}", "{**/ab,a}", "{a/**,b}", "a/{**,b}", "a/{**/b.x,ab}", "a/**/b.x", "a/**/**/b.x", "**/**/ab", "a**", "a**/b.x", "**a", "**b.x", "a/**b.x", "a/**", "a/**/", "**/b", "{a,{b,ab}}/**", "*{a,b}*", "*.x", "*/*", "*/",
+        "**/é/**", "a\\\\b", "[a\\]", "[\\]a]", "A", "a\\/b.x", "a\\/**", "**\\/ab", "a/\\**", "a\t", "a\n", "a\nb", "a\r",
+    ];
+    let mut all = vec![json!({"files": EXCLUDED})];
+    let mut ask = |patterns: Vec<String>| {
+        let config = CopilotConfig { excluded_patterns: patterns, ..Default::default() };
+        let allowed: Vec<usize> = (0..EXCLUDED.len()).filter(|&i| config.allows(folder.path(), &folder.path().join(EXCLUDED[i]), 1)).collect();
+        all.push(json!({"patterns": config.excluded_patterns, "allowed": allowed}));
+    };
+    // Those in folders come first, because some of the others are the folders.
+    for file in EXCLUDED.iter().rev() {
+        let path = folder.path().join(file);
+        std::fs::create_dir_all(path.parent().expect("a folder"))?;
+        std::fs::write(path, "x").or_else(|error| if folder.path().join(file).exists() { Ok(()) } else { Err(error) })?;
+    }
+    for pattern in written {
+        ask(vec![pattern.to_string()]);
+        ask(vec!["*".to_string(), format!("!{pattern}")]);
+    }
+    for seed in 0..4000 {
+        let mut random = Random(0x7e57_ab1e ^ (seed + 1) * 0x9e37_79b9);
+        ask((0..1 + random.below(3)).map(|_| {
+            let start = if random.below(4) == 0 { "!" } else { "" };
+            start.to_string() + &(0..1 + random.below(6)).map(|_| PIECES[random.below(PIECES.len())]).collect::<String>()
+        }).collect());
+    }
+    Ok(all)
+}
