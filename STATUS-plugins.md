@@ -2,15 +2,18 @@
 
 On branch `panel-copies` in `~/code/red-port.plugins`, on top of `next-pin`. The first session owns `STATUS.md`, `main` and all merges. Last updated 2026-12-25.
 
-**Being checked, waits for the pin: `panel-copies`**, three rows of `CATCHUP.md`:
+**Ready for the pin: `panel-copies`**, three rows of `CATCHUP.md`:
 
 - **W16, copies:** a copy from a text panel is confirmed in the panel ("Copied 3 lines"), and letting go of a drag copies the text. `clipboard.copy_on_select = false` turns that off.
 - **W17, jumps:** when a question has scrolled out of sight, the top row shows it above its answer. Alt-u goes to the start of the answer, then to the one before, and Alt-d to the latest output. A label on the last row says that there's more below.
 - **W18:** a jump key that you chose wins over the pane's fixed keys, such as Alt-f.
 - **Tests:** all of Rust's for the three changes.
-- **Still open:** the 96 walks of `red/plugin/fixtures/next/panels.jsonl` get recorded again with the branch `next-recorder`, in a commit of their own. The recordings of the default settings, the palette and the messages between a window and its session also change with the new setting, keys and commands.
+- **Checked against `next-pin`** in 12 areas on the second Mac: 171 panel tests, 159 plugin tests and 20 tests of keys pass. The 96 walks of `red/plugin/fixtures/next/panels.jsonl` are recorded again (34 changed).
+- **What the pin has to record again because of this branch:**
+  - the default settings (`copy_on_select`, Alt-u, Alt-d), the palette's two new entries, and the messages between a window and its session;
+  - three conversations in `red/fixtures/plugins/surfaces.jsonl`: `conversation` (step 20) and `narrow_conversation` (step 6) show the question in the top row, and `conversation_text` (step 7) shows "Jump to bottom". I compared the condition for each with Rust's code, not with a recording of the new red.
 
-**On its own branch: `plugin-purge`** (#574 and #614), for `main`. Its status file says how far it is.
+**On their own branches:** `plugin-purge` (#574 and #614, in Port core's `merge-32`) and `blood-mode` (W42, `:blood`). Their status files say how far they are.
 
 **Waits for the pin:** the second part of W9 (179a881b on `symbols-after-pin`). "Document symbols" opens at once, so what you type goes into its filter. It changes the shared recording `lsp_symbols_document`.
 
