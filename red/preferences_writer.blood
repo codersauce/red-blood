@@ -1,67 +1,98 @@
-// History persistence from src/editor.rs and src/preferences.rs. Improvement 4
-// gives the host one ordered writer and reports failures by submission ticket.
+// The thread that writes preferences.json and the filters of pickers, from src/preferences.rs. Improvement 4 gives the
+// host one ordered writer. The editor hears how each job ended.
 namespace red.program
 
-priv linear struct HistorySaves {
+priv linear struct PreferencesSaves {
     priv saver: red.system.save.Saver<red.onboarding.preferences.Change>
-    priv histories: std.BTreeMap<red.system.save.Ticket, red.editor.HistoryKind>
+    priv parts: std.BTreeMap<red.system.save.Ticket, red.editor.PreferencesPart>
+    /// Results of jobs that the worker never got.
+    priv lost: Vec<red.editor.PreferencesResult>
 }
 
 // The worker never takes this mutex. Only the main loop submits requests.
-priv layer HistoryWriter(
+priv layer PreferencesSaver(
     move saver: red.system.save.Saver<red.onboarding.preferences.Change>,
     logger: Option<red.system.logger.Logger>
 ): red.editor.PreferencesWriter needs { std.sys.Fs, std.sys.Clock } {
-    let pending: Mutex<HistorySaves> = history_saves(move saver)
-    defer finish_preferences(move pending, logger)
+    let pending: Mutex<PreferencesSaves> = preferences_saves(move saver)
+    defer close_preferences(move pending, logger)
 
     fn submit(move request: red.editor.PreferencesJob) {
         pending.with { saves =>
-            let history = request.history
+            let part = request.part.clone()
             match (try saves.saver.submit(move request.job)) {
-                .Ok(ticket) => saves.histories.insert(ticket, history),
-                .Err(_) => log_history_error(logger, history, "preferences worker stopped"),
+                .Ok(ticket) => saves.parts.insert(ticket, move part),
+                .Err(_) => saves.lost.push(red.editor.PreferencesResult { part: move part, error: .Some(WORKER_STOPPED) }),
             }
         }
     }
+
+    fn ended(wait: bool) -> Vec<red.editor.PreferencesResult> {
+        pending.with { saves => take_results(mut saves, wait) }
+    }
 }
 
-priv fn history_saves(
+priv const WORKER_STOPPED: str = "preferences worker stopped"
+
+priv fn preferences_saves(
     move saver: red.system.save.Saver<red.onboarding.preferences.Change>
-) -> Mutex<HistorySaves> {
-    Mutex.new(HistorySaves { saver: move saver, histories: std.BTreeMap.new() })
+) -> Mutex<PreferencesSaves> {
+    Mutex.new(PreferencesSaves { saver: move saver, parts: std.BTreeMap.new(), lost: [] })
 }
 
 priv fn write_preferences(
-    worker: red.system.save.Worker<red.onboarding.preferences.Change>
-) needs { red.editor.SessionStorage } {
+    worker: red.system.save.Worker<red.onboarding.preferences.Change>,
+    waker: tty.Waker
+) needs { red.editor.SessionStorage, tty.WakeSys } {
     provide { red.onboarding.preferences.Fs.PrivateRecords } {
-        worker.run()
+        worker.run_and_tell({ => waker.wake() })
     }
 }
 
-/// Leaving the layer closes submissions before run_with_workers joins the task.
-priv fn finish_preferences(
-    move pending: Mutex<HistorySaves>,
+priv fn take_results(mut saves: PreferencesSaves, wait: bool) -> Vec<red.editor.PreferencesResult> {
+    let results: Vec<red.editor.PreferencesResult> = []
+    match (try saves.saver.take_ended(wait)) {
+        .Ok(jobs) => {
+            for job in jobs {
+                let assert .Some(part) = saves.parts.remove(job.ticket)
+                results.push(red.editor.PreferencesResult { part: move part, error: unwritten(job.error) })
+            }
+        },
+        .Err(_) => {
+            while saves.parts.pop_first() is .Some(entry) {
+                let (_, part) = move entry
+                results.push(red.editor.PreferencesResult { part: move part, error: .Some(WORKER_STOPPED) })
+            }
+        },
+    }
+    for lost in move std.mem.take(mut saves.lost) { results.push(move lost) }
+    results
+}
+
+/// None if the file has the job's contents, even if its folder couldn't be synced after that.
+priv fn unwritten(error: Option<red.system.save.Error>) -> Option<str> {
+    let .Some(problem) = error else { return .None }
+    if problem.published() { return .None }
+    .Some(save_error_message(problem))
+}
+
+/// Leaving the layer closes submissions before run_with_workers joins the task. The editor has read all results by then,
+/// unless it ended with an error.
+priv fn close_preferences(
+    move pending: Mutex<PreferencesSaves>,
     logger: Option<red.system.logger.Logger>
 ) needs { std.sys.Fs, std.sys.Clock } {
-    let HistorySaves { saver, histories } = Mutex.into_inner(move pending)
+    let PreferencesSaves { saver, .. } = Mutex.into_inner(move pending)
     let failures = red.system.save.Saver.finish(move saver) catch {
         std.sync.ChannelClosed { .. } => {
-            histories.for_each { _, history =>
-                log_history_error(logger, history, "preferences worker stopped before acknowledgement")
-            }
+            log_save_error(logger, WORKER_STOPPED)
             return
         },
     }
-    for failure in failures {
-        // Only tickets returned by this saver can appear in its failure list.
-        let .Some(history) = histories.get_view(failure.ticket) else { assert false }
-        log_history_error(logger, history, history_error_message(failure.error))
-    }
+    for failure in failures { log_save_error(logger, save_error_message(failure.error)) }
 }
 
-priv fn history_error_message(error: red.system.save.Error) -> str {
+priv fn save_error_message(error: red.system.save.Error) -> str {
     let reason = match error.cause {
         .Io(io) => io.kind.message(),
         .TooLarge { size, limit } => "$size bytes exceeds the $limit byte limit",
@@ -70,15 +101,9 @@ priv fn history_error_message(error: red.system.save.Error) -> str {
     "${error.path.to_str_lossy()}: $reason"
 }
 
-priv fn log_history_error(
+priv fn log_save_error(
     logger: Option<red.system.logger.Logger>,
-    history: red.editor.HistoryKind,
     reason: str
 ) needs { std.sys.Fs, std.sys.Clock } {
-    let .Some(handle) = logger else { return }
-    match history {
-        .Command => handle.log("failed to save command history: $reason"),
-        .Search => handle.log("failed to save search history: $reason"),
-        .Onboarding => handle.log("failed to save tutorial and welcome state: $reason"),
-    }
+    if logger is .Some(handle) { handle.log("failed to save preferences: $reason") }
 }
