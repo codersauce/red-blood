@@ -49,8 +49,8 @@ Found by reading both sides, nothing is played yet. "Missing" means that I saw t
 | N28 | 014e2811c (#606) | Several lines pasted in Insert mode get the line ending of the file, also with several cursors, each that of its own line. To check. | `red/editor/edit/line_endings.blood`, `red/editor/multi_cursor/` | done apart from Ctrl-R (W32), see "Done" |
 | N29 | 4f8333908 (#609) | Text put from a register gets the line ending of the file, unless the file has both kinds. **Missing:** `adopt_line_endings` only covers typed and repeated lines (W13). | `red/editor/edit/line_endings.blood`, `red/editor/file_vim/apply.blood` | done, see "Done" |
 | N30 | bd3d08cbd (#605) | Two signals within 300 ms are one request, as `timeout` sends them. The port already ignores a second hangup and always takes a second to save. Two kills at once now count as one, in 9ab9e312. | `red/program_signals.blood` | done, `ended_from_outside` in `tools/check-editor` is queued on the second Mac |
-| N31 | e38fde0e1 (#574) | `red plugin remove --purge` also removes the plugin's stored values from `preferences.json`. | `red/plugin/package/`, `red/onboarding/preferences/` | Port plugins, on `plugin-purge` |
-| N32 | a9907bfcd (#614) | A stuck plugin worker ends itself when red is gone. Mostly done in `worker-ends` (PR 30). | `red/plugin/author/worker.blood` | Port plugins, on `plugin-purge` |
+| N31 | e38fde0e1 (#574) | `red plugin remove --purge` also removes the plugin's stored values from `preferences.json`. | `red/plugin/package/`, `red/onboarding/preferences/` | Port plugins: ready to merge, `plugin-purge` 4776f9f6. The same result as red 8afb7a307 in 14 of 14 cases of `tools/compare-purge` |
+| N32 | a9907bfcd (#614) | A stuck plugin worker ends itself when red is gone. Mostly done in `worker-ends` (PR 30). | `red/plugin/author/worker.blood` | Port plugins: ready to merge, `plugin-purge` 4776f9f6. The same result as red 8afb7a307 in 14 of 14 cases of `tools/compare-purge` |
 | N33 | 119a2d73e (#616) | The margin check looks for the cursor's own row of a long wrapped line, no longer for any row of the line. That repairs the rest of what W28 left (`BUGS.md`, "what you type at the end of a long paragraph isn't visible"). The port now does the same, instead of following the cursor a second time. | `red/editor/geometry/bounds.blood` | done, with red's test in `red/editor/scroll/wrapped_tests.blood`, which fails with the old rule |
 
 ### Done
@@ -114,8 +114,8 @@ Port syntax starts with W2, W1, W3 and W4, in this order. What changes a shared 
 | W13 | 0479d2da8 (#573), fifth part | `o`, `O`, Enter, counts and dot keep Windows line endings. | `red/editor/edit/`, `file_vim/apply.blood` | done, see "Done" |
 | W14 | 0479d2da8 (#573), sixth part | `"a` to `"z`, `"A`, `"0` to `"9`, `"-`, `"_`, `"+` and `"*` select a register, also for dot. Pasting nothing over a selection with `P` keeps the registers. | new `red/editor/file_vim/registers.blood`, `file_vim.blood`, `input/`, `state/input.blood` | done, see "Done" |
 | W15 | ee5bda74f (#575), fourth part | The Git plugin finds its commit message by the buffer's ID, and a plugin can close only its own scratch buffer. The port already refuses every other buffer, but doesn't ask which plugin opened it. | `red/editor/plugins/previews.blood`, `red/assets/bundled/plugins/git/` | done, see "Done" |
-| W16 | b8d11d27f (#578) | Copying in a panel is confirmed there, and dragging over text copies it. New setting `clipboard.copy_on_select`. | `red/plugin/panel/`, `red/config/schema/`, `red/assets/bundled/default_config.toml` | Port plugins, on `panel-copies` |
-| W17 | c1c2a7954 (#579) | The question stays above its answer. Alt-u goes to the start of the answer, Alt-d to the latest output. | `red/plugin/panel/`, `red/config/action/`, `red/commands/command_palette/`, `default_config.toml` | Port plugins, on `panel-copies` |
+| W16 | b8d11d27f (#578) | Copying in a panel is confirmed there, and dragging over text copies it. New setting `clipboard.copy_on_select`. | `red/plugin/panel/`, `red/config/schema/`, `red/assets/bundled/default_config.toml` | Port plugins: written on `panel-copies` (fa4505fe), not for the pin until it says so |
+| W17 | c1c2a7954 (#579) | The question stays above its answer. Alt-u goes to the start of the answer, Alt-d to the latest output. | `red/plugin/panel/`, `red/config/action/`, `red/commands/command_palette/`, `default_config.toml` | Port plugins: written on `panel-copies` (fa4505fe), not for the pin until it says so |
 | W18 | bf2af3f6a (#581) | A jump key that you chose wins over the pane's fixed keys. | with W17 | Port plugins, on `panel-copies` |
 | W19 | 4821cc381, second part | A session whose history of inline edits has wrong jump targets still opens. | `red/agent/inline_history/` | Port agents. The check of the number is in 3d31afe4 on `phase-10-claude-trust` and doesn't wait for the pin. The correct jump targets wait for it, in 26834718 on `agents-after-pin`. They change at least one recorded change summary, which nobody has compared with the newer red yet |
 | W20 | 5f3015d7f, second part | Setting the same value again counts as a change, so another window's value doesn't win. The lock is named `.preferences.lock`, the port's `.preferences.json.red-lock`. **That matters at the release,** when both share a folder. | `red/onboarding/preferences/` | done, see "Done" |
@@ -211,9 +211,9 @@ Expected from the code, not measured. The real list comes from recording with th
 | `pkg/tty/fixtures/events.jsonl` | N6 |
 | `red/filetype/fixtures/{filetypes,tables}.jsonl` | N5 |
 | `red/editing/fixtures/hunks.jsonl` | R15. The port's six corrected ones should now agree with Rust red. |
-| `red/config/fixtures/{default.json,settings,groups,actions}.jsonl` | R16, and the new setting and actions of W4, W16 and W17 |
-| `red/commands/fixtures/{palette,completion}.jsonl` | W4, W17 |
-| Plugin recordings: calls, panels, the Git and symbols plugins | W6, W9, W10, W12, W15 to W17 |
+| `red/config/fixtures/{default.json,settings,groups,actions}.jsonl` | R16, and the new setting and actions of W4, W16 and W17. From W16 to W18: `clipboard.copy_on_select`, and Alt-u and Alt-d |
+| `red/commands/fixtures/{palette,completion}.jsonl` | W4, W17, two new entries each. One session message also carries `copy_on_select` |
+| Plugin recordings: calls, panels, the Git and symbols plugins | W6, W9, W10, W12, W15 to W17. `red/plugin/fixtures/next/panels.jsonl` is recorded with red 119a2d73e (4b0c11e1 on `panel-copies`). **To look into:** `calls`, `lifecycle` and `rpc.jsonl` changed in the same run, and nobody has checked why |
 | Syntax recordings | Only new ones, for tmux (W3) |
 | `red/ui/fixtures/completions.jsonl` | W32. Only typed characters take a suggestion now, no longer Ctrl or Alt with a letter. Seen in line 3, step 2. |
 | `red/config/fixtures/default.json`, and the lists of keys in `red/commands` | W32, four new keys in Insert mode |

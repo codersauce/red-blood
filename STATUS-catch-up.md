@@ -8,7 +8,7 @@ On the branch `catch-up` in `~/code/red-port.catch-up`. Port core owns `STATUS.m
 
 ## What runs on the second Mac
 
-1. `tools/next-recorder/compare sessions` on `trial-pin-2`: the port with everything for the new pin, against red 119a2d73e. That branch, `trial-pin` before it and the folder `tools/next-recorder` are for trying things and get deleted afterwards. The first run, on `trial-pin`, finished, but another run emptied `.jobs` before I could look at the differences. Since 4c06ef1b, Git ignores that folder.
+1. `tools/next-recorder/compare sessions` on `trial-pin-2`: the port with everything for the new pin, against red 119a2d73e. That branch and the folder `tools/next-recorder` are for trying things and get deleted afterwards. A first run on `trial-pin` (deleted) was useless: the second Mac has no branch checked out, so red's status line showed a commit. `tools/recorder/on-main` repairs that.
 2. The editor's tests, those of `red/ui`, `red/config`, `red/onboarding`, `red/editing` and `vimlet`, and all recordings, on `next-pin` 966b1563. They're done on `insert-keys`. The difference is what W32 changes.
 
 ## Next
