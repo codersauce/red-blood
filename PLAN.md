@@ -843,6 +843,7 @@ From phase 6:
 - A server that broke is gone. Rust red may report a second error of the same server.
 - **`:languages reload`:** servers that go say goodbye in the background, while Rust red waits for each, up to a second. If a server can't be told of an open file, the new settings stay and the error shows. Rust red goes back to the old ones. A save that waits for a formatter gets written without it (improvement 16).
 - When a detached session ends, its language servers are told. Rust red just kills them.
+- **A language server that stops reading** gets given up once more than 512 messages or 16 MiB wait and it has taken nothing for ten seconds: "… stopped reading messages". The editor goes on meanwhile. The pinned Rust red freezes. The newer one freezes for a second and then gives the server up.
 - Each start of a detached session has a recovery folder of its own. In the newer Rust red, all starts share one until it holds unsaved work. The message about `red --resume` is the same. The owner takes 32 connections at once, and any more wait. Rust red has no limit.
 - In Markdown, the message of a problem starts behind the label of an alert (`> [!NOTE]`). Rust red draws it over the label (B23).
 - The log names the server in each line about language servers, and says how each one ended. `:di` writes the problems as JSON, sorted by file, where Rust red prints its own data types in any order.
