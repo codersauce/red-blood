@@ -63,6 +63,16 @@ Before each area I read the same list in `STATUS.md`, `STATUS-syntax.md` and `ST
 - **Comments between the lines:** `red/editor/inline/` (new) and its recordings `red/editor/fixtures/inline_comment*.jsonl`. A few lines each in `red/editor/{state,display_layout,scroll,geometry,markdown,rendering,panes}`, `events/finish`, `input/key_actions`, `edit/anchors`, `edit_history`, `documents/{changes,buffers}`, `multi_cursor/actions`, `motions/move_to`, `mouse/gestures` and `actions/dispatch`. `tools/recorder/red-comments.patch` (new) and its line in `setup`
 - **For inline requests:** `red/providers/shared/agent_files.blood`, `red/program_sessions.blood`, `red/ui/markdown/`, `red/system/utils.blood` (one function). A few lines each in `red/editor/{actions/{files,messages},buffer/actions,documents/{open,buffers},language_servers/documents,save/format,state/children}.blood`. `tools/recorder/editor_agents/requests.rs` (new) and a few lines in `edit-red` and `red_parts/mod.rs`
 
+## Waits for the user: the live test
+
+The last step of the phase (`PLAN.md`: "both real programs finish a task in a live test"). Not started. The plan:
+
+- The finished port in a new Git folder with two small files under `.blood/`, once with Codex and once with Claude Code. red gets settings and a folder for sessions of its own.
+- With each: a task in the agent pane that changes one file while the other has unsaved text, a question about it, and quitting and going on with the conversation. With Codex also an inline request, a crash with `--resume` afterwards, and a commit message. Inline requests need Codex. About ten short prompts in all.
+- **It uses the user's accounts.** Both programs run with the real home folder, because they find their logins there. I neither read nor copy those.
+- **What stays behind in `~/.codex` and `~/.claude`:** the conversations of the test, written by the programs themselves. Both may also record the test folder as trusted, Codex in its settings and Claude Code after its own question. red itself reads Claude Code's file to see whether the folder is trusted.
+- I only stop processes that the test started, by their ID, and keep nothing from the home folder in recordings.
+
 ## The split
 
 **Works without the editor.** In this order:
