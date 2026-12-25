@@ -1,0 +1,245 @@
+// Which transcript rows are in the window, and what covers them. From src/plugin/panel/transcript_navigation.rs (#579).
+// The pinned question and the banner lie over the text, so nothing moves when they come and go. Drawing, clicks,
+// drags, paging and everything that scrolls to a line ask TranscriptWindow.
+namespace red.plugin
+
+// Below these sizes the pinned question would take too much of the text.
+priv const PINNED_MIN_ROWS: u64 = 6
+priv const PINNED_MIN_WIDTH: u64 = 24
+/// Leaves a line for the cursor beside the banner.
+priv const BANNER_MIN_ROWS: u64 = 3
+
+/// The keys that are bound to the jumps, as the overlays and the shortcut help name them.
+@derive(Default, Eq)
+pub struct TranscriptJumpKeys {
+    pub answer: Option<str>
+    pub latest: Option<str>
+}
+
+/// A question that was sent, and the first row of what the agent answered.
+@derive(Copy, Eq)
+priv struct TranscriptTurn {
+    priv block_index: u64
+    priv question: TextPanelRange
+    priv answer: Option<u64>
+}
+
+/// The rows in the window. An overlay gives way if the transcript cursor is on its row.
+@derive(Copy)
+priv struct TranscriptWindow {
+    priv scroll: u64
+    priv rows: u64
+    priv width: u64
+    /// All rows of the transcript.
+    priv total: u64
+    /// A list shown in place of the transcript has no overlays.
+    priv has_overlays: bool
+    /// The question that scrolled out of sight above its answer.
+    priv pinned_turn: Option<TranscriptTurn>
+    priv cursor_row: Option<u64>
+    /// The answer has grown since the live end was last on the screen.
+    priv new_output: bool
+}
+
+/// The label over the last row, in columns of the panel's content.
+priv struct TranscriptBanner {
+    priv screen_row: u64
+    priv column: u64
+    priv width: u64
+    priv text: str
+}
+
+/// What a click on an overlay does.
+@derive(Copy, Eq)
+priv enum OverlayPress {
+    /// Shows the pinned question's answer from this row on.
+    Answer(u64)
+    Latest
+}
+
+/// The turn of one prompt card. Queued messages have no turn yet, so they are neither questions nor answers.
+priv fn transcript_turn(layout: TextPanelLayout, card_index: u64) -> Option<TranscriptTurn> {
+    let cards = layout.prompt_cards.view_of()
+    let card = cards[card_index]
+    if card.queued { return .None }
+    let next = card_index + 1
+    while next < cards.len() && cards[next].queued { next += 1 }
+    let end = if next < cards.len() { cards[next].rows.start } else { layout.rows.len() }
+
+    // Only queued cards can lie between two questions.
+    let answer: Option<u64> = .None
+    let queued = card_index + 1
+    let row = card.rows.end
+    while row < end {
+        if queued < next && row >= cards[queued].rows.start {
+            row = cards[queued].rows.end
+            queued += 1
+        } else if text_layout_line(layout, row).rendered.spans.any({ span => !span.text.is_empty() }) {
+            answer = .Some(row)
+            break
+        } else {
+            row += 1
+        }
+    }
+    .Some(TranscriptTurn { block_index: card.block_index, question: card.rows, answer })
+}
+
+/// The turn at `row`, once its question has scrolled out of sight above it.
+priv fn transcript_turn_above(layout: TextPanelLayout, row: u64) -> Option<TranscriptTurn> {
+    let index = layout.prompt_cards.view_of().partition_point { card => card.rows.start <= row }
+    while index > 0 {
+        index -= 1
+        let .Some(turn) = transcript_turn(layout, index) else { continue }
+        // The card's last row is only its lower edge.
+        return if turn.answer.is_some() && row + 1 >= turn.question.end { .Some(turn) } else { .None }
+    }
+    .None
+}
+
+priv fn transcript_window(panel: TextPanel, geometry: TextPanelGeometry) -> TranscriptWindow {
+    transcript_window_at(panel, geometry, text_panel_visible_offset(panel.current, geometry))
+}
+
+priv fn transcript_window_at(
+    panel: TextPanel,
+    geometry: TextPanelGeometry,
+    scroll: u64
+) -> TranscriptWindow {
+    let layout: view TextPanelLayout = panel.current.layout
+    let scrollback: view TextPanelScrollback = panel.current.scrollback
+    let window = TranscriptWindow {
+        scroll, rows: text_panel_visible_rows(geometry), width: geometry.content.width, total: layout.rows.len(),
+        has_overlays: panel.temporary_context.is_none(), pinned_turn: .None, cursor_row: .None,
+        new_output: transcript_answer_size(layout) > panel.current.seen_answer_size
+    }
+    if transcript_can_pin(window) { window.pinned_turn = transcript_turn_above(layout, scroll) }
+    if scrollback.focused && text_layout_position(layout, scrollback.cursor) is .Some(position) {
+        window.cursor_row = .Some(position.0)
+    }
+    window
+}
+
+/// How much the agent has written. It only has to grow when an answer does.
+priv fn transcript_answer_size(layout: TextPanelLayout) -> u64 {
+    let size: u64 = 0
+    for block in layout.blocks {
+        if block.source.kind == .Agent { size = size.saturating_add(block.source.text.len) }
+    }
+    size
+}
+
+/// The transcript rows that no overlay covers. Anything the user is looking for is scrolled into these.
+priv fn transcript_clear_rows(window: TranscriptWindow) -> TextPanelRange {
+    let above: u64 = if window.pinned_turn.is_some() { 1 } else { 0 }
+    let below: u64 = if transcript_has_banner(window) { 1 } else { 0 }
+    TextPanelRange { start: window.scroll + above, end: window.scroll + window.rows - below }
+}
+
+/// How far a page goes. A row that an overlay covers now must not come to lie under the other one,
+/// so this allows for both, wherever the page ends.
+priv fn transcript_page_rows(window: TranscriptWindow, layout: TextPanelLayout) -> u64 {
+    if !transcript_can_show_banner(window) || window.rows >= window.total { return window.rows }
+    let overlays: u64 = if transcript_can_pin(window) && has_answered_question(layout) { 2 } else { 1 }
+    std.num.max(window.rows - overlays, 1)
+}
+
+priv fn has_answered_question(layout: TextPanelLayout) -> bool {
+    for index in 0..layout.prompt_cards.len() {
+        if transcript_turn(layout, index) is .Some(turn) && turn.answer.is_some() { return true }
+    }
+    false
+}
+
+/// The scroll position that shows an answer from its first row on, below the pinned question
+/// if there is room for one.
+priv fn transcript_answer_scroll(window: TranscriptWindow, answer: u64) -> u64 {
+    if transcript_can_pin(window) { answer - 1 } else { answer }
+}
+
+/// The scroll position that brings `row`, which is in the window, out from under an overlay.
+priv fn transcript_scroll_to_clear(window: TranscriptWindow, row: u64) -> u64 {
+    let clear = transcript_clear_rows(window)
+    if row < clear.start { return window.scroll.saturating_sub(clear.start - row) }
+    window.scroll + (row + 1).saturating_sub(clear.end)
+}
+
+/// The transcript row for a pointer. Under an overlay that is the nearest row beside it.
+priv fn transcript_row_at(
+    window: TranscriptWindow,
+    screen_row: u64,
+    column: u64,
+    keys: TranscriptJumpKeys
+) -> u64 {
+    if screen_row == 0 && transcript_pinned(window).is_some() { return window.scroll + 1 }
+    if transcript_banner(window, keys) is .Some(banner) && transcript_banner_covers(banner, screen_row, column) {
+        return window.scroll + screen_row.saturating_sub(1)
+    }
+    window.scroll + screen_row
+}
+
+priv fn transcript_press_at(
+    window: TranscriptWindow,
+    screen_row: u64,
+    column: u64,
+    keys: TranscriptJumpKeys
+) -> Option<OverlayPress> {
+    if screen_row == 0 && transcript_pinned(window) is .Some(turn) && turn.answer is .Some(answer) {
+        return .Some(.Answer(answer))
+    }
+    let banner = transcript_banner(window, keys)?
+    if transcript_banner_covers(banner, screen_row, column) { .Some(.Latest) } else { .None }
+}
+
+/// The question to pin. It gives way in the rare case that the transcript cursor is on its row,
+/// for example because the text above became shorter.
+priv fn transcript_pinned(window: TranscriptWindow) -> Option<TranscriptTurn> {
+    if window.cursor_row == .Some(window.scroll) { .None } else { window.pinned_turn }
+}
+
+priv fn transcript_can_pin(window: TranscriptWindow) -> bool {
+    window.has_overlays && window.rows >= PINNED_MIN_ROWS && window.width >= PINNED_MIN_WIDTH
+}
+
+priv fn transcript_can_show_banner(window: TranscriptWindow) -> bool {
+    window.has_overlays && window.rows >= BANNER_MIN_ROWS
+}
+
+priv fn transcript_has_banner(window: TranscriptWindow) -> bool {
+    transcript_can_show_banner(window) && window.scroll + window.rows < window.total
+}
+
+priv fn transcript_banner(
+    window: TranscriptWindow,
+    keys: TranscriptJumpKeys
+) -> Option<TranscriptBanner> {
+    if !transcript_has_banner(window) { return .None }
+    let what = if window.new_output { "New output" } else { "Jump to bottom" }
+    let labels: [str; 2] = if keys.latest is .Some(key) {
+        [" $what · $key ↓ ", " ↓ $key "]
+    } else {
+        [" $what ↓ ", " ↓ "]
+    }
+    for text in labels {
+        let width = red.text.unicode_utils.display_width(text)
+        if width + 2 > window.width { continue }
+        let last = window.rows - 1
+        // A click can put the cursor on the last row. Its line has to stay readable.
+        let aside: u64 = if window.cursor_row == .Some(window.scroll + last) { 1 } else { 0 }
+        return .Some(TranscriptBanner {
+            screen_row: last - aside, column: (window.width - width) / 2, width, text: text.clone()
+        })
+    }
+    .None
+}
+
+priv fn transcript_banner_covers(banner: TranscriptBanner, screen_row: u64, column: u64) -> bool {
+    screen_row == banner.screen_row && column >= banner.column && column < banner.column + banner.width
+}
+
+/// Scrolls no further than needed to show `row` beside the overlays, and leaves the text still from then on.
+priv fn text_panel_reveal_transcript_row(mut panel: TextPanel, row: u64, geometry: TextPanelGeometry) {
+    panel.current.viewport.reveal(row, text_panel_visible_rows(geometry))
+    let window = transcript_window_at(panel, geometry, panel.current.viewport.offset())
+    let maximum = text_panel_max_scroll(panel.current.layout, geometry)
+    panel.current.viewport.restore(std.num.min(transcript_scroll_to_clear(window, row), maximum), false)
+}
