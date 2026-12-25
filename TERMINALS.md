@@ -34,13 +34,13 @@ Only `session.rs` and `keys.rs` touch Ghostty, with about 60 functions. Results 
 | Keys | `key_encoder_*` (5), `key_event_*` (8) | We own both. The event borrows its text, so the text has to live until `_encode` |
 | Mouse, focus, paste | `mouse_encoder_*` (5), `mouse_event_*` (7), `focus_encode`, `paste_encode` | We own encoder and event. `paste_encode` changes its input, so it gets a copy |
 
-**Structs:** `Point`, `ScrollViewport`, `GridRef`, `Style`, `Cursor`, `ColorRgb`, `Mode`, `Position`, the mouse sizes, `Buffer` and `Selection`. As `@repr(C)` in Blood. A test compares their sizes and offsets with those of the C compiler, so a wrong one can't go unnoticed. Two need a few lines of C, because Blood has no address of a buffer to put into a struct.
+**Structs:** none of Ghostty's cross over to Blood. The trial declared twelve of them in Blood and compared their sizes. `pkg/ghostty` fills them in about 500 lines of C instead, and only numbers and bytes cross over. So the C compiler checks each field against Ghostty's headers.
 
 **Callbacks:** nine, all during `vt_write` or `resize` and on the same thread: answers to the program, title, progress, "hold the picture", clipboard, version, size, light or dark, and device attributes. They may not write to the same terminal, and their data is gone afterwards.
 
 - **C never calls into Blood.** A small C file of our own puts what happened into a list, and Blood takes it out after each write. Red's Rust crate does the same. So no Blood code can stop in the middle of a C call.
 
-**Ownership in Blood:** one `linear struct` for each kind of handle, so the compiler finds a forgotten or a second free. A terminal stays on the editor's thread.
+**Ownership in Blood:** a single `linear struct Terminal`, so the compiler finds a forgotten or a second free. Behind it is one C struct with all handles, which is what `Engine` holds in Rust red. The table's last column is what that C code has to follow. A terminal stays on the editor's thread.
 
 **Instead of the other Rust packages:** `portable-pty` becomes our own code on `posix_spawn` and a few system calls (`posix_openpt`, `tcgetpgrp`, `tcgetattr`, `killpg`, and `proc_pidinfo` or `/proc`). Blood's own `pty` package can't tell which program is in front. `fragile` isn't needed. The one use of `shlex` is a short function. **No new dependency.**
 
@@ -79,7 +79,7 @@ E, G and I touch files that other sessions use: `run_loop`, `actions/windows`, `
 
 | Check | What it compares | State |
 |---|---|---|
-| **Screens** (new recorder part) | Bytes in, then rows, colors, cursor, title, answers, text with colors, and what each key sends. Fixed cases and random bytes, cut at random places. From Rust red | to build, first |
+| **Screens** (new recorder part) | Bytes in, then rows, colors, cursor, title, answers, text with colors, and what each key sends. Fixed cases and random bytes, cut at random places. From Rust red | **done:** `red/terminal/fixtures/`, 438 cases, 46,800 key encodings, 1,500 colored texts. A wrong recording is noticed for each of the 25 kinds of answers |
 | **Translated tests** | The 4,800 lines of tests, before the code they check | to do |
 | **Recorded sessions with terminals** (new inputs in the recorder) | The whole editor after every key: windows, focus, text, messages, titles | to build |
 | `tools/compare-keys --terminals` | Random keys with terminals open, in both versions | new option |

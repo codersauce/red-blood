@@ -18,7 +18,7 @@ cp -R "$here" "$here/../ptyprobe" "$work/"
 if [ -n "${LIBRARY:-}" ]; then
     rm -rf "$work/ghosttyprobe/lib"; cp -R "$LIBRARY" "$work/ghosttyprobe/lib"
 else
-    "$here/fetch-library" "$work/ghosttyprobe/lib" "$downloads"
+    "$here/../../pkg/ghostty/fetch-library" "$work/ghosttyprobe/lib" "$downloads"
 fi
 
 echo "== Ghostty's library: the same as with red's crate"
