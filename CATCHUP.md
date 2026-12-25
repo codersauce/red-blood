@@ -219,6 +219,7 @@ Expected from the code, not measured. The real list comes from recording with th
 | Plugin recordings: calls, panels, the Git and symbols plugins | W6, W9, W10, W12, W15 to W17. `red/plugin/fixtures/next/panels.jsonl` is recorded with red 119a2d73e (4b0c11e1 on `panel-copies`). **To look into:** `calls`, `lifecycle` and `rpc.jsonl` changed in the same run, and nobody has checked why |
 | Syntax recordings | Only new ones, for tmux (W3) |
 | `red/ui/fixtures/completions.jsonl` | W32. Only typed characters take a suggestion now, no longer Ctrl or Alt with a letter. Seen in line 3, step 2. |
+| `red/fixtures/{completions,dialogs,prompt}.jsonl` | W32. 37, 10 and 2 rows, and 10 of the first 37 already differed for other reasons. Each one now first differs where the old red typed the letter of a Ctrl key in Insert mode (w, u, n or p). Compared on 2026-12-25 between `next-pin` 966b1563 and `insert-keys` bbead037. |
 | `red/config/fixtures/default.json`, and the lists of keys in `red/commands` | W32, four new keys in Insert mode |
 | The lists of actions, commands, palette entries and themes, in `red/config`, `red/commands` and `red/theme` | W42, `:blood` |
 | Sessions with a count and then Escape, in all of `red/fixtures/` | W41, in a commit of their own |

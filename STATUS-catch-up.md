@@ -2,14 +2,14 @@
 
 On the branch `catch-up` in `~/code/red-port.catch-up`. Port core owns `STATUS.md`, `main` and all merges. Last updated 2026-12-25. What each change of red means for the port is in `CATCHUP.md`, and what's done has its evidence there. Older notes are in this file's history.
 
-**Ready to merge into `next-pin`:** nothing new. W30 is merged (1de23d07). `insert-keys` (W32, 9f6ee998) is written and reviewed, but still waits for the comparison of the whole suite. On `catch-up` there are only notes.
+**Ready to merge into `next-pin`:** nothing new. W30 is merged (1de23d07). `insert-keys` (W32, 9f6ee998) is written and reviewed, and its recordings are compared (`CATCHUP.md`, "When the pin moves"). The tests of `red/editor` have never run as a whole with it. Port core's run on `escape-count`, which contains it, covers them, and W32 waits for that. On `catch-up` there are only notes.
 
 **Reviews:** GPT-Ada has read the line endings (N26, N28, N29). Two findings were right and are repaired in 9f6ee998 on `insert-keys`: an arrow key that couldn't move changed where redo puts the cursor, and leftover indentation stayed if no undo step was open. The other two are fine: one follows from improvement 9, and the newer red already repaired the other. So nothing on `catch-up` waits for a review.
 
 ## What runs on the second Mac
 
 1. `tools/next-recorder/compare sessions` on `trial-pin-2`: the port with everything for the new pin, against red 119a2d73e. That branch and the folder `tools/next-recorder` are for trying things and get deleted afterwards. A first run on `trial-pin` (deleted) was useless: the second Mac has no branch checked out, so red's status line showed a commit. `tools/recorder/on-main` repairs that.
-2. The editor's tests, those of `red/ui`, `red/config`, `red/onboarding`, `red/editing` and `vimlet`, and all recordings, on `next-pin` 966b1563. They're done on `insert-keys`. The difference is what W32 changes.
+2. A rehearsal of all recorders for the pin, with red 1fee481a7. Up to now: `record-red lib` doesn't compile, `editing` would lose `command_history_recalls_previous_commands_with_up_and_down`, and pictures are Port syntax's (`pictures-recorder`). Still to run: the rest of `record-red`, `record-colors`, `record-plugins`, `record-author`, `record-languages`, `record-sessions` and everything under `together`. No recorder in the side lane while Port core's tests run.
 
 ## Next
 
