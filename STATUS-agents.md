@@ -68,7 +68,7 @@ Before each area I read the same list in `STATUS.md`, `STATUS-syntax.md` and `ST
 The big runs happen on the second Mac now: `ssh m3pro port/run BRANCH COMMAND`, after `tools/push BRANCH`. On this Mac only `check`, `lint` and the tests of single files.
 
 1. Part 20: all of `check-editor` and `check-sessions` on the second Mac, then a PR to `main`, and tell Port core.
-2. The live test with Claude Code, once the user has answered the question below.
+2. The live test with Claude Code: see the questions below.
 3. Then "Agents" leaves `red/config/later.blood`, in a commit of its own.
 4. Measure keys with drawing in a file with many notes (`ssh m3pro port/run --alone`). For every key red computes the lines of all notes several times, as Rust red does. The walk 61 needs 0.9 seconds of CPU for that, the others 0.1 to 0.4.
 5. From `CATCHUP.md`:
@@ -99,7 +99,7 @@ Not tested: native Codex, which is the default. It asks for trust, and Codex may
 **Claude Code (2.1.358): not finished.** `--agent-check`, the model list and the effort work. The first prompt was refused: "Claude Code has not trusted this workspace. No prompt was sent." That's right as such, but it showed a gap:
 
 - **It was missing in the port, and is part 20 now:** Rust red leaves the terminal to `claude /exit` when a folder isn't trusted yet, so that Claude Code asks its own question (`start_interactive_agent` in `src/editor/agent_trust.rs`). The port had the command, but the editor never ran it.
-- **Waits for the user:** answering that question saves the test folder as trusted in Claude Code's settings.
+- **In this worktree red refuses as well,** although Claude Code itself runs here. Its record isn't read by hand, so this is a guess: Claude may keep the trust of a worktree under the main repository. red looks from the folder up to the first `.git`, which in a worktree is the worktree itself. Rust red has the same rule (`workspace_trusted` in `src/claude/launch.rs`). If the guess is right, Claude never asks in such a worktree, and red refuses anyway, in both versions.
 
 "Agents" stays in `later.blood` until both programs have finished their task.
 
@@ -224,7 +224,8 @@ In the two agent programs:
 
 ## Questions
 
-- **May the live test answer Claude Code's question about trust with yes?** That saves the test folder, `.blood/live-agents/project`, as trusted in the user's Claude Code settings. Asked on 2026-12-25.
+- **Where can the live test with Claude Code run?** Nobody but the user answers Claude's question about trust, also for a test folder (told on 2026-12-25). In this worktree red refuses too, and nothing was sent. It needs a folder that the user has trusted themselves.
+- **One build of red on this Mac?** Showing and cancelling the real question needs a program with part 20. The one here is older.
 
 ## Who wrote what
 
