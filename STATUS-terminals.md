@@ -5,8 +5,15 @@ For a session that starts fresh. Session Port terminals, branch `terminals`, wor
 **Now:** the plan is approved (section 6 of `TERMINALS.md` has the answers and what may happen before the pin).
 
 - **Linux:** the user said tomorrow morning (2026-12-26), before `merge-32`. Port core pushes `terminals-linux` (90867188) then and tells me. Don't change that branch without telling Port core the commit. Afterwards the table in section 7 of `TERMINALS.md` gets filled.
-- **Area C:** done on macOS and read against `session.rs` by this session. The second review by Ada was stopped by OpenAI's security filter, after it had shown five differences with small tests. All five are fixed, with tests in `red/terminal/programs/trouble_tests.blood`: Ctrl-C at the end of a piece of input, a terminal that the system refuses to watch, the end of the input when a window closes, an agent's leftovers after somebody else took the exit status, and a script without `#!`. As the project does it, the job isn't sent again in other words. A separate Claude that doesn't know the authors' reasoning reviews the code instead, as it was at commit b7ab205e.
-- **Next:** go through the findings of that review, and have the five fixes reviewed too, because this session wrote them. Then a run on Linux in the CI, through Port core. It needs glibc 2.34, like Rust red's packages.
+- **Area C:** done on macOS and read against `session.rs` by this session. The second review by Ada was stopped by OpenAI's security filter, after it had shown five differences with small tests. As the project does it, the job isn't sent again in other words. A separate Claude that doesn't know the authors' reasoning reviewed commit b7ab205e instead. It found three of the five again, and more:
+  - On macOS, a stubborn program in a pipeline often survived its closed terminal, because the pipeline's first program had ended but wasn't collected yet.
+  - A closing window dropped what was typed but not yet written.
+  - A terminal whose program red may not end, such as `sudo`, stayed open until red quit.
+  - The message for a shell that isn't executable lacked the system's reason.
+
+  All of it is fixed, with tests in `trouble_tests.blood` and `stopping_tests.blood`.
+- **A difference that stays:** if the wanted folder is missing and `HOME` isn't UTF-8, the program starts in `/`. Rust red takes the home folder from the user list. A missing `HOME` makes no difference, because red sets it at the start.
+- **Next:** a review of these fixes by a Claude that didn't write them (everything since b7ab205e). Then a run on Linux in the CI, through Port core. It needs glibc 2.34, like Rust red's packages.
 
 | Area | State |
 |---|---|

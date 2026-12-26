@@ -6,12 +6,16 @@ pub bundle Worker = { red.system.children.Host, std.sys.Fs, Pty, LaunchSystem }
 
 /// Check ending groups, missing exit watches and delayed reaps every 10 ms.
 priv const PROBE_NS: u64 = 10_000_000
+/// How often to look for programs that red couldn't end.
+priv const UNREAPED_NS: u64 = 1_000_000_000
 
 priv struct Driver {
     priv poller: std.sys.Poller
     priv ready: Vec<std.sys.PollEvent>
     priv processes: Vec<Process>
     priv ending: Vec<Ending>
+    // Programs that red couldn't end, such as sudo. Their terminal is closed, and they still get collected.
+    priv unreaped: Vec<i32> = []
     priv first: u64
 }
 
@@ -32,7 +36,8 @@ priv struct Process {
     priv flush_at: Option<u64> = .None
     priv suffix: std.bytes.Bytes = std.bytes.Bytes.new()
     priv read_end: bool = false
-    priv escalated: bool = false
+    // When SIGKILL was tried.
+    priv killed_at: Option<u64> = .None
     priv eof: Option<u8>
     priv eof_sent: u64
 }
@@ -72,7 +77,8 @@ priv fn turn(service: Service, mut driver: Driver) -> bool needs { Worker } {
 
     let _ = kill_the_rest(mut driver, now)
     if pending(service) is .Some(id) { start_program(service, mut driver, id) }
-    retire(service, mut driver)
+    retire(service, mut driver, now)
+    driver.unreaped.retain { pid => (try child_exit(pid, 0)) is .Ok(.None) }
     collect_windows(service, mut driver)
 
     service.state.with { state =>
@@ -102,6 +108,7 @@ priv fn poll_programs(service: Service, mut driver: Driver, limit: Option<u64>)
         if process.flush_at is .Some(deadline) { at = std.num.min(at, deadline) }
         update_interest(mut driver.poller, mut process, interest)
         if process.unwatched && !process.read_end { at = std.num.min(at, now + PROBE_NS) }
+        if process.killed_at is .Some(tried) && now < tried + REAP_NS { at = std.num.min(at, tried + REAP_NS) }
         if needs_probe(process) { at = std.num.min(at, process.probe_at) }
         if drain_ready(service, process) { at = 0 }
     }
@@ -109,6 +116,7 @@ priv fn poll_programs(service: Service, mut driver: Driver, limit: Option<u64>)
         let deadline = std.num.min(now + PROBE_NS, item.since + HANGUP_GRACE_NS)
         at = std.num.min(at, deadline)
     }
+    if !driver.unreaped.is_empty() { at = std.num.min(at, now + UNREAPED_NS) }
     let timeout: Option<u64> = if at == std.u64.MAX { .None } else { .Some(at.saturating_sub(std.sys.Clock.now())) }
     let _ = std.sys.Poll.wait(mut driver.poller, mut driver.ready, timeout) catch {
         error => fail Error { message: "$error" }
@@ -274,8 +282,9 @@ priv fn desired(service: Service, process: Process) -> std.sys.Interest {
         let run: view Mailbox = state.runs[run_index(state, id)]
         let interest = std.sys.Interest.empty()
         if process.revoked || process.read_end { return interest }
-        if run.discarded || run.drained { return std.sys.Interest.of(.Readable) }
-        if run.output.len() < QUEUED_CHUNKS || needs_drain(process) { interest = interest.with(.Readable) }
+        if run.discarded || run.drained || run.output.len() < QUEUED_CHUNKS || needs_drain(process) {
+            interest = interest.with(.Readable)
+        }
         if !run.input.is_empty() || (run.input.is_finished() && process.eof_sent < 2) {
             interest = interest.with(.Writable)
         }
@@ -312,7 +321,7 @@ priv fn update_interest(
 // the kernel buffer. After escalation allow one in-flight read, just as
 // Rust's reader can hold a chunk while waiting for room in the channel.
 priv fn needs_drain(process: Process) -> bool {
-    std.os.macos() && process.escalated && process.leader.is_some() &&
+    std.os.macos() && process.killed_at.is_some() && process.leader.is_some() &&
         !process.revoked && !process.read_end && process.suffix.len() < READ_CHUNK
 }
 

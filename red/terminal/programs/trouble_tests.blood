@@ -104,3 +104,98 @@ test "a script without a first line that names its program runs in sh" {
         assert report.code == 5
     }
 }
+
+// The first program of the pipeline dies at the hangup, and its shell may not have noticed yet.
+priv const PIPELINE: str = r#"sleep 40 | sh -c 'trap "" HUP; echo back $$; echo go; while test -f keep; do sleep 0.2; done'"#
+
+test "a stubborn program in a pipeline doesn't survive its terminal" {
+    provide { LiveTests } {
+        let survivors = with_background { folder =>
+            with_driver { service, driver, _ =>
+                let survivors: u64 = 0
+                for _ in 0..8 {
+                    let window = service.terminal()?
+                    let spec = options(.None, false)
+                    spec.cwd = std.path.OsPath.from_str(folder)
+                    let id = service.run(window, spec, 100, 30)?
+                    idle_prompt(service, mut driver, id)?
+                    let pid = enter(service, mut driver, id, PIPELINE, "back")?
+                    service.release(window)
+                    let until = std.sys.Clock.now() + 1_500_000_000
+                    while alive(pid) && std.sys.Clock.now() < until { tick(service, mut driver, until + PATIENCE)? }
+                    if alive(pid) { survivors += 1 }
+                }
+                survivors
+            }?
+        }?
+        assert survivors == 0
+    }
+}
+
+test "closing a window first hands over what was typed" {
+    provide { LiveTests } {
+        let folder = red.system.file_io.test_directory("terminal-typed")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let _ = with_driver { service, driver, window =>
+            let spec = options(.Some("trap '' HUP; stty -echo; echo go; cat > typed"), false)
+            spec.cwd = std.path.OsPath.from_str(folder.path())
+            let id = service.run(window, spec, 40, 5)?
+            let _ = wait_text(service, mut driver, id, "go")?
+            for _ in 0..200 { service.send(id, b"some words\n".to_vec()) }
+            service.release(window)
+        }?
+        let typed = std.sys.Fs.read_text(folder.join("typed")?)?
+        assert typed.lines().len() >= 200
+        assert typed.starts_with("some words\nsome words\n")
+    }
+}
+
+// As sudo, which runs as root: no signal of red reaches it. The system's own hangup does, once red lets go.
+test "red lets go of the terminal of a program that it may not end" {
+    provide { LiveTests } {
+        let left = with_driver { service, driver, window =>
+            let id = start(service, window, r"trap '' HUP; echo pid $$; echo go; while echo more; do sleep 0.05; done")?
+            let pid = number_after(wait_text(service, mut driver, id, "go\r\n")?, "pid")?
+            service.release(window)
+            let _ = turn(service, mut driver)
+            // What kill_the_rest leaves behind when the system refuses.
+            driver.ending.clear()
+            driver.processes[0].killed_at = .Some(std.sys.Clock.now())
+            let until = deadline()
+            while alive(pid) { tick(service, mut driver, until)? }
+            let _ = turn(service, mut driver)
+            driver.processes.len() + driver.unreaped.len()
+        }?
+        assert left == 0
+    }
+}
+
+test "a window that closes during the start leaves nothing behind" {
+    provide { LiveTests } {
+        let left = with_driver { service, driver, window =>
+            let id = start(service, window, "exec sleep 40")?
+            start_program(service, mut driver, id)
+            let pid = driver.processes[0].session
+            service.release(window)
+            let until = deadline()
+            while !driver.processes.is_empty() || alive(pid) { tick(service, mut driver, until)? }
+            service.state.with { state => state.runs.len() + state.windows.len() }
+        }?
+        assert left == 0
+    }
+}
+
+test "a shell that isn't executable says why" {
+    provide { LiveTests } {
+        let result = with_driver { service, driver, window =>
+            let spec = options(.None, false)
+            spec.shell = "/etc/passwd"
+            let id = service.run(window, spec, 40, 5)?
+            let until = deadline()
+            while service.launch(id) is .Pending { tick(service, mut driver, until)? }
+            service.launch(id)
+        }?
+        let expected = "Could not start /etc/passwd: Unable to spawn /etc/passwd because it is not executable (EACCES: Permission denied)"
+        assert result == .Failed(Error { message: expected })
+    }
+}
