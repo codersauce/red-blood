@@ -2,7 +2,7 @@
 
 On branch `agent-terminals` in `~/code/red-port.agents`, on top of `main` bc493d0c (red 881ac191). The first session owns `STATUS.md`, `main` and all merges. Last updated 2026-12-26.
 
-**Ready to merge:** nothing yet. The beta's part is in `main` (PR 35). The provider side of the terminals is written and passes its tests, and a review without my reasons is running. See "Terminals (W26)".
+**Ready to merge:** nothing yet. The beta's part is in `main` (PR 35). The provider side of the terminals is written, reviewed and passes its tests. The editor's tests of `red/editor/agent` still have to run. See "Terminals (W26)".
 
 - **W19 is finished** and in `pin-final`. The jump targets of the inline history match the new recordings: all 64 tests of `red/agent` pass on 12-26, with the three changed rows of `change_summaries`.
 - **W25 and W33 (`agent-conversation-pictures`):** finished: written, with their recordings, read by Port core, tested, and tried with the real agent programs. In PR 35. See "Pictures" and "The live test" below. `agent-pictures` (8bdb2082) is W25 without the last fixes, only for reading.
@@ -18,12 +18,13 @@ Agreed with Port terminals: they write `red/terminal/`, `red/emulator/`, `pkg/gh
 | The commands that agents run themselves, with their output, as events for Follow | done (8645d794), equal to the recordings in 202 steps |
 | Recorder and recordings | done (05521a2b, 11a3baa5). W26 explains every difference: 19 error texts that list the tools, one new row of definitions, one instruction text, two new files, and 202 steps whose commands are among the events now |
 | The five tools, how they read, their titles and definitions | done (8d65e167) |
-| Who decides about a command: the user's rules and Codex's settings, or the user, once for each command of Claude | done (8d65e167), in review |
-| Codex runs commands in its sandbox: output, keys, size, end | done (8d65e167), in review |
+| Who decides about a command: the user's rules and Codex's settings, or the user, once for each command of Claude | done (8d65e167), reviewed |
+| Codex runs commands in its sandbox: output, keys, size, end | done (8d65e167), reviewed |
+| What red reads in the output for the agent: questions, addresses, long results, the line below a finished command | done (3241b71b) |
 | G: the editor runs the five calls in its terminals | waits for Port terminals' part E |
 
 - **Switched off:** `terminals: bool = false` in `CodexLaunch` and `ClaudeLaunch`. Until G, the editor also refuses the five calls.
-- **Checks on 12-26:** `blood check` of the whole workspace, lint without findings for the branch's files in `red/`, and 176 tests of `red/agent` and `red/providers`.
+- **Checks on 12-26:** `blood check` of the whole workspace, lint without findings for the branch's files in `red/`, and 199 tests of `red/agent`, `red/providers` and `red/terminal/approval`. The four mistakes that the review said no test would notice each fail one now: I tried them.
 - **Never done yet:** a try with the real Codex and Claude. The approved live test is used up, so I'd ask the user first.
 
 ## Pictures (W25 and W33)
@@ -341,7 +342,8 @@ Parts 6 and 7 run on the program service, against scripted stand-ins with a home
 | A panel finds the files behind its pictures before it lays out its text, once per changed block | Rust asks for the home folder while it lays out. Here the layout stays a calculation without any services. | 18b7ab6f |
 | One gate for the commands of both providers. A command is held in the runner, and only its question can get out before a yes | Improvement 25. In Rust each provider has its own. | 8d65e167 |
 | After a yes, the command goes to the editor under a new ticket | A second answer to the same question can't reach it. | 8d65e167 |
-| A worker checks the user's rules, and a stopped turn cancels that at once | It can take 30 seconds. Rust uses a task. | 8d65e167 |
+| A worker of its own checks the user's rules, one command after the other, and a stopped turn ends that at once | It can take 30 seconds. Rust uses a task per check, so there two can run side by side. | 8d65e167, then the review's fixes |
+| `Lost` waits until the editor has taken what Codex's programs printed | In Rust the output is already in the screens' channels. | the review's fixes |
 | Output for all screens is in one queue. With 64 entries waiting, red stops reading from Codex | In Rust each screen has a channel of its own, and a full one holds up the same loop. | 8d65e167 |
 | Rust's test for a plugin's text above a picture uses an overlay | `BufferText` is left out of the port (PLAN.md) | 18b7ab6f |
 
@@ -410,4 +412,4 @@ The first four areas overlap: I worked on them side by side.
 | 20. Claude Code's own question about trust | 110 | 12-25, afternoon | me | None in the port. That it never asked: the live test. The new check took red's lookup of the models for a conversation: the second Mac |
 | 21. Pictures in drafts (W25) | about 700 without tests | 12-25, evening | me | A changed file was only noticed while a Markdown file was open: a new test. Pasted paths kept some white space: the review by another Claude model. The tests themselves had no home folder and sent nothing to the terminal, so they had never proved anything before |
 | 22. Pictures in the conversation (W33) | about 450 without tests | 12-25, evening | me | Three found by the review: a damaged picture made the text jump and was read over and over, a picker in front made red load the pictures again, and every frame looked at every file. The version in `host_api.json` and the new field in `types.lua` were missing: the existing tests |
-| 23. The agent's side of the terminals (W26), without the editor | about 900 without tests | 12-26, 03:50 to 04:30 | me | A stopped call still moved one step on when the rules answered at that moment, without reaching the editor: a new test. The review is running |
+| 23. The agent's side of the terminals (W26), without the editor | about 900 without tests | 12-26, 03:50 to 04:30 | me | A stopped call still moved one step on when the rules answered at that moment, without reaching the editor: a new test. Three found by the review of another Claude model, none of them a way around the decision: Codex's rows never showed how a command ended, a hanging check of the rules held up an agent's reads, and the last output got lost if Codex died. Four important mistakes would have passed my tests. The first review, by Codex, didn't happen: its safety filter stopped it |
