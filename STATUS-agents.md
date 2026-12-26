@@ -23,6 +23,10 @@ On branch `agent-runs`, in the worktree `.jobs/g` of `~/code/red-port.agents`, w
 - **W25 and W33 (`agent-conversation-pictures`):** finished: written, with their recordings, read by Port core, tested, and tried with the real agent programs. In PR 35. See "Pictures" and "The live test" below. `agent-pictures` (8bdb2082) is W25 without the last fixes, only for reading.
 - The trust of worktrees (red #622) is in `next-pin` (de9aa1df). For `main`, 815be8c5 is in Port core's `merge-32`. PR 32 has part 20, Claude Code's own question about trust, W19's check, and "agents" no longer missing. Parts 1 to 19 are on `main` (PR 30).
 
+## Before I record again
+
+Run `tools/recorder/setup` once, after merging `main` (9284ad1e or later). It replaces `.rust/red`. Checked on 12-26: nothing of mine is only there. The copy in `.jobs/g` has only what `red.patch` and the copy scripts put in, and the one in the main folder is the same as 1bde618f.
+
 ## My files on the second Mac
 
 Seen on 2026-12-26 at 09:45. Nothing is deleted: the user decides. I have no folder of my own directly in `~/port`, only these in the shared checkout `~/port/big/.jobs`, and I need none of them any more:
