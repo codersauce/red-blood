@@ -9,6 +9,7 @@ mod editing;
 mod everyday;
 mod explore;
 mod guide;
+mod guide_voice;
 mod ipc;
 pub(crate) mod lsp;
 mod main_attach;
@@ -36,7 +37,7 @@ use std::path::Path;
 /// RED_ONLY=agent-servers about language servers for agents, RED_ONLY=providers about Codex and Claude Code,
 /// RED_ONLY=pictures about pictures and formulas in Markdown, RED_ONLY=ipc about detached sessions, and
 /// RED_ONLY=onboarding about lessons and release notes, RED_ONLY=everyday about comments, reflow, selections and project paths,
-/// RED_ONLY=flare about the parts of Flare.
+/// RED_ONLY=flare about the parts of Flare, and RED_ONLY=flare-voice about its talks with Claude Code and Codex.
 pub fn run(root: &Path) -> anyhow::Result<()> {
     // Some questions end red, which is an answer too.
     if std::env::var_os("RED_SHOW_PANICS").is_none() {
@@ -79,6 +80,9 @@ fn parts(root: &Path) -> anyhow::Result<()> {
         guide::run(root)?;
         return crate::editor::recorder::flare::run(root);
     }
+    if std::env::var("RED_ONLY").is_ok_and(|part| part == "flare-voice") {
+        return guide_voice::run(root);
+    }
     if std::env::var("RED_ONLY").is_ok_and(|part| part == "onboarding") {
         return onboarding::run(root);
     }
@@ -120,6 +124,7 @@ fn parts(root: &Path) -> anyhow::Result<()> {
         rendered::run(root)?;
         everyday::run(root)?;
         guide::run(root)?;
+        guide_voice::run(root)?;
         crate::editor::recorder::flare::run(root)?;
         agents::run(root)?;
         crate::editor::recorder::agents::run(&root.join("red/editor/fixtures"))?;
