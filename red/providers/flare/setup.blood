@@ -1,0 +1,137 @@
+// The tool-free Codex handshake and model choice from src/guide/voice.rs.
+// Each matching reply resumes the next step of open_codex_thread.
+namespace red.providers
+
+@derive(Copy)
+priv enum GuideSetup { Greeting, Config, Requirements, Models, Thread }
+
+priv struct GuideCodex {
+    priv setup: Option<GuideSetup> = .None
+    priv setup_end: u64 = 0
+    priv reply_end: u64 = 0
+    priv briefing: str = ""
+    priv servers: Vec<str> = []
+    priv chosen: Option<str> = .None
+    priv effort: Option<str> = .None
+    priv thread: str = ""
+    priv next_id: u64 = 0
+    priv id: Option<str> = .None
+    priv answer: Option<str> = .None
+    priv answered: bool = false
+    priv stop_when_named: bool = false
+}
+
+priv fn open_guide_thread(mut session: GuideSession, version: str, briefing: str, now: u64) {
+    session.codex.briefing = briefing.clone()
+    session.codex.setup_end = now + SETUP_TIMEOUT_NS
+    session.codex.reply_end = session.codex.setup_end
+    guide_request(mut session, .Greeting, "initialize", json_object([
+        ("clientInfo", json_object([
+            ("name", json_text("red")), ("title", json_text("Red Editor")), ("version", json_text(version))
+        ])),
+        ("capabilities", json_object([("experimentalApi", .Bool(true))]))
+    ]))
+}
+
+priv fn guide_setup_id(stage: GuideSetup) -> str {
+    match stage {
+        .Greeting => GREETING_ID.clone(),
+        .Config => "red-config",
+        .Requirements => "red-requirements",
+        .Models => "red-models",
+        .Thread => "red-thread",
+    }
+}
+
+priv fn guide_request(mut session: GuideSession, stage: GuideSetup, method: str, params: std.json.Value) {
+    session.codex.setup = .Some(stage)
+    session.outgoing.push_back(rpc_request(guide_setup_id(stage), method, params))
+}
+
+priv fn guide_setup_answer(
+    mut session: GuideSession, frame: std.json.Value, mut heard: std.VecDeque<GuideHeard>
+) fails { GuideModelError } {
+    let .Some(stage) = session.codex.setup else { return }
+    if text_at(frame, "id") != .Some(guide_setup_id(stage)) { return }
+    if frame.get_view("error") is .Some(error) {
+        fail guide_error(text_at(error, "message") ?? "Codex setup request failed")
+    }
+    match stage {
+        .Greeting => {
+            session.outgoing.push_back(json_object([("method", json_text("initialized")), ("params", json_object([]))]))
+            let params = config_params(std.path.OsPath.from_str(session.folder))
+            guide_request(mut session, .Config, "config/read", params)
+        },
+        .Config => {
+            let .Some(.Object { keys, .. }) = json_at(frame, "result/config/mcp_servers") else {
+                fail guide_error("Codex could not restrict configured tools")
+            }
+            session.codex.servers = keys.view_of().to_vec()
+            guide_request(mut session, .Requirements, "configRequirements/read", .Null)
+        },
+        .Requirements => {
+            if required_hooks(frame, CodexPolicy {}) != .Some(false) {
+                fail guide_error("Your organization's Codex rules require hooks or extensions, which Flare runs without")
+            }
+            guide_request(mut session, .Models, "model/list", json_object([
+                ("limit", std.json.Value.from_u64(100)), ("cursor", .Null), ("includeHidden", .Bool(false))
+            ]))
+        },
+        .Models => start_guide_thread(mut session, frame)?,
+        .Thread => {
+            session.codex.thread = text_at(frame, "result/thread/id") ?? fail guide_error("Codex did not open a conversation")
+            let model = text_at(frame, "result/model") ?? session.codex.chosen.take() ?? ""
+            if session.codex.effort is .Some(effort) { model.push(" ($effort)") }
+            heard.push_back(.Ready(move model))
+            session.codex.setup = .None
+        },
+    }
+}
+
+priv fn start_guide_thread(mut session: GuideSession, frame: std.json.Value) fails { GuideModelError } {
+    let models = items_at(frame, "result/data") ?? []
+    let or_default = session.config.flare_model.is_none()
+    if guide_codex_model(models, session.model, or_default) is .Some(index) {
+        session.codex.chosen = .Some(text_at(models[index], "model") ?? "")
+        session.codex.effort = guide_effort(models[index])
+    } else if !or_default {
+        fail guide_error(about_guide_model(session.config, "Codex offers no such model"))
+    }
+    let params = std.json.object()
+    params.push("cwd", json_text(session.folder))
+    params.push("ephemeral", .Bool(true))
+    params.push("approvalPolicy", json_text("never"))
+    params.push("sandbox", json_text("read-only"))
+    params.push("environments", json_list([]))
+    params.push("dynamicTools", json_list([]))
+    params.push("config", thread_config(CodexPolicy {}, session.codex.servers, false, session.codex.effort))
+    params.push("baseInstructions", .Str(std.mem.take(mut session.codex.briefing)))
+    params.push("serviceName", json_text("red-guide"))
+    if session.codex.chosen is .Some(model) { params.push("model", json_text(model)) }
+    guide_request(mut session, .Thread, "thread/start", params.finish())
+}
+
+/// Exact name, first of the family, then an optional default. Codex lists current models first.
+priv fn guide_codex_model(models: [std.json.Value], wanted: str, or_default: bool) -> Option<u64> {
+    let family: Option<u64> = .None
+    let default_model: Option<u64> = .None
+    for i in 0..models.len() {
+        if flag_at(models[i], "hidden") == .Some(true) { continue }
+        let name = text_at(models[i], "model") ?? ""
+        if name == wanted { return .Some(i) }
+        if family.is_none() && name.split("-").contains(wanted) { family = .Some(i) }
+        if or_default && default_model.is_none() && flag_at(models[i], "isDefault") == .Some(true) {
+            default_model = .Some(i)
+        }
+    }
+    if family.is_some() { family } else { default_model }
+}
+
+priv fn guide_effort(model: std.json.Value) -> Option<str> {
+    for level in ["none", "minimal", "low", "medium", "high"] {
+        for effort in items_at(model, "supportedReasoningEfforts") ?? [] {
+            if text_at(effort, "reasoningEffort") == .Some(level.clone()) { return .Some(level.clone()) }
+        }
+    }
+    .None
+}
