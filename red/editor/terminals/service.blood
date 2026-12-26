@@ -23,6 +23,9 @@ priv fn service_terminals(mut editor: Editor, services: Services) needs { Action
     pump_terminals(mut editor, focused, services)?
     settle_exited_terminals(mut editor, services)?
 
+    if agent_titles_changed(editor, now) || editor.terminals.sharing.shared.is_typing() {
+        editor.terminals.frame_owed = true
+    }
     if !editor.terminals.frame_owed { return }
     if editor.terminals.last_frame is .Some(at) {
         if now.saturating_sub(at) < FRAME_INTERVAL_NS { return }
@@ -34,14 +37,37 @@ priv fn service_terminals(mut editor: Editor, services: Services) needs { Action
 
 /// When terminals need a round although no program says anything. A worker wakes red for new output.
 priv fn terminals_deadline(editor: Editor, now: u64) -> u64 {
+    // The agent hears at once that the user took a terminal back.
+    if !editor.terminals.sharing.answers.is_empty() { return now }
     let next = std.u64.MAX
     if editor.terminals.frame_owed {
         next = if editor.terminals.last_frame is .Some(at) { at.saturating_add(FRAME_INTERVAL_NS) } else { now }
     }
     for pane in editor.terminals.panes.list {
+        // The agent's round comes after the one that reads the terminals.
+        if pane.session.has_news() { return now }
         if pane.session.next_pump(now) is .Some(at) { next = std.num.min(next, at) }
     }
-    next
+    for i in 0..editor.terminals.panes.watch.commands.len() {
+        // The agent's commands run in the preview too.
+        if editor.terminals.panes.watch.commands[i].screen is .Some(screen) && screen.next_pump(now) is .Some(at) {
+            next = std.num.min(next, at)
+        }
+    }
+    if editor.terminals.sharing.shared.is_typing() { next = std.num.min(next, now.saturating_add(FRAME_INTERVAL_NS)) }
+    // A silent command says nothing by itself, but its call can be due, or it may have a question.
+    let runs_silently = !editor.terminals.sharing.calls.is_empty() || editor.terminals.sharing.shared.has_running_commands()
+        || editor.terminals.agents.terminals.has_running_commands()
+    if runs_silently {
+        next = std.num.min(next, now.saturating_add(TITLE_INTERVAL_NS))
+    }
+    std.num.min(next, agent_titles_deadline(editor, now))
+}
+
+/// Forgets a terminal, which also ends its program. Its buffer and windows are the caller's business.
+priv fn close_terminal_session(mut terminals: Terminals, id: red.text.buffer.BufferId) needs { red.terminal.Terminals } {
+    if terminals.panes.find(id) is .Some(at) { terminals.agents.terminals.close_program(mut terminals.panes.list[at]) }
+    terminals.panes.close(id)
 }
 
 /// Removes a terminal, its buffer and the splits that show it.
@@ -53,7 +79,7 @@ priv fn close_terminal(
 ) needs { ActionServices } fails { Error } {
     let was_active = current_buffer(editor.documents).id() == id
     let active = editor.screen.window_manager.active_stable_window_id()
-    editor.terminals.panes.close(id)
+    close_terminal_session(mut editor.terminals, id)
     if take_covered_terminal(mut editor.terminals.panes, id) is .Some(hidden)
         && editor.terminals.panes.find(hidden).is_some() && terminal_window(editor.screen, hidden).is_none()
         && buffer_index(editor.documents, hidden).is_some() && terminal_window(editor.screen, id) is .Some(at) {
@@ -106,14 +132,16 @@ priv fn terminal_is_busy(editor: Editor, id: red.text.buffer.BufferId) -> bool n
 priv fn reconcile_terminals(mut editor: Editor) needs { ActionServices } {
     let i: u64 = 0
     while i < editor.terminals.panes.list.len() {
-        if editor.terminals.panes.list[i].owned { return todo.port("src/editor/terminal_windows.rs:1549 reconcile_terminals") }
+        let pane: view red.terminal.windows.Pane = editor.terminals.panes.list[i]
+        // The agent can still use it for the next command.
+        let is_kept = pane.owned && pane.agent is .Some(key) && editor.terminals.agents.terminals.find(key).is_some()
         let id = editor.terminals.panes.list[i].buffer_id
-        if editor.terminals.panes.list[i].exit is .Some(exit) && exit.announced && terminal_window(editor.screen, id).is_none()
-            && !guide_can_bring_back(editor, id) {
+        if editor.terminals.panes.list[i].exit is .Some(exit) && exit.announced && !is_kept
+            && terminal_window(editor.screen, id).is_none() && !guide_can_bring_back(editor, id) {
             drop_hidden_buffer(mut editor, id)
         }
         if buffer_index(editor.documents, id).is_none() {
-            editor.terminals.panes.close(id)
+            close_terminal_session(mut editor.terminals, id)
         } else {
             i += 1
         }
@@ -129,21 +157,30 @@ priv fn pump_terminals(
     let names: Vec<red.text.buffer.BufferId> = []
     let failures: Vec<(red.text.buffer.BufferId, str)> = []
     let problems: Vec<str> = []
+    // Someone who went elsewhere by themselves needs no way back. Frozen output is still the same place.
+    let here: Option<red.text.buffer.BufferId> =
+        if current_focus_target(editor.screen) is .Some(.Window(_)) { .Some(current_buffer(editor.documents).id()) } else { .None }
+    let still = editor.settings.config.agent.reduced_motion
     for i in 0..editor.terminals.panes.list.len() {
         let id = editor.terminals.panes.list[i].buffer_id
-        let pumped = pump_terminal(mut editor.terminals.panes.list[i], focused == .Some(id), services.now.monotonic)
+        if here != .Some(id) { editor.terminals.panes.list[i].answering = false }
+        let pumped = pump_terminal(mut editor.terminals.panes.list[i], focused == .Some(id), still, services.now.monotonic)
         problems.append_move(editor.terminals.panes.list[i].session.take_problems())
         if pumped.failed.take() is .Some(message) {
             failures.push((id, move message))
             continue
         }
-        if pumped.title_changed { names.push(id) }
+        if pumped.title_changed || pumped.exited.is_some() && editor.terminals.panes.list[i].owned { names.push(id) }
         if pumped.changed && !editor.terminals.panes.list[i].is_frozen() && terminal_window(editor.screen, id).is_some() {
             editor.terminals.frame_owed = true
         }
-        if pumped.clipboard.is_some() { clipboard = pumped.clipboard.take() }
+        // The user's clipboard is not the agent's to write.
+        if pumped.clipboard.is_some() && editor.terminals.sharing.shared.may_copy(editor.terminals.panes.list[i]) {
+            clipboard = pumped.clipboard.take()
+        }
     }
     if !problems.is_empty() { write_log_lines(editor.settings, services.now, problems) }
+    find_terminal_errors(mut editor.terminals.panes, services.now.monotonic, still)
     if clipboard is .Some(text) { write_system_clipboard(editor.settings, mut editor.registers, mut editor.screen, text) }
     for id in names {
         name_terminal(mut editor, id)
@@ -159,19 +196,43 @@ priv fn pump_terminals(
 priv fn pump_terminal(
     mut pane: red.terminal.windows.Pane,
     focused: bool,
+    still: bool,
     now: u64
 ) -> red.terminal.Pumped needs { red.terminal.Terminals } {
-    if pane.owned { return todo.port("src/editor/terminal_windows.rs:1448 service_terminals") }
     let receives_keys = focused && !pane.is_frozen()
     pane.session.set_focused(receives_keys)
+    // What the user types is no news to them.
+    let shines = pane.owned && !still && !pane.is_frozen() && !pane.user_has_control()
+    let before = if shines { pane.session.position().cursor.0 } else { 0 }
     let pumped = pane.session.pump()
     if pane.agent.is_some() { pumped.clipboard = .None }
-    if pumped.changed { pane.last_output = .Some(now) }
+    if pumped.changed {
+        pane.last_output = .Some(now)
+        if shines {
+            pane.ink.wet(before, pane.session.position().cursor, pane.session.size().1.to_u64(), now)
+        } else {
+            pane.ink.clear()
+        }
+    }
     if pumped.exited is .Some(status) {
         let failed_start = status.code != 0 && now.saturating_sub(pane.started) < FAILED_START_NS
         pane.exit = .Some(red.terminal.windows.Exit { status, keep: pane.command.is_some() || failed_start })
     }
     pumped
+}
+
+/// Rows of the errors in the output of commands that failed.
+priv fn find_terminal_errors(mut panes: red.terminal.windows.Panes, now: u64, still: bool)
+    needs { red.terminal.Emulator } {
+    for i in 0..panes.list.len() {
+        let pane: view red.terminal.windows.Pane = panes.list[i]
+        if !pane.owned || pane.errors.is_some() { continue }
+        let .Some(key) = pane.agent else { continue }
+        if panes.watch.ending(key, now, still) is .Some(ending) && ending.failed {
+            let rows: Option<Vec<u64>> = try pane.session.rows_where({ line => red.terminal.watch.is_error_line(line) })
+            panes.list[i].errors = .Some(rows ?? [])
+        }
+    }
 }
 
 priv fn settle_exited_terminals(mut editor: Editor, services: Services) needs { ActionServices } fails { Error } {
@@ -213,7 +274,6 @@ priv fn keep_finished_output(
     services: Services
 ) needs { ActionServices } {
     let .Some(at) = editor.terminals.panes.find(id) else { return }
-    if editor.terminals.panes.list[at].owned { return todo.port("src/editor/terminal_windows.rs:1598 keep_finished_output") }
     if editor.terminals.panes.list[at].exit is .Some(exit) {
         editor.terminals.panes.list[at].exit = .Some(red.terminal.windows.Exit { announced: true, ..exit })
     }
@@ -221,7 +281,8 @@ priv fn keep_finished_output(
         let label: view str = editor.terminals.panes.list[at].label
         if status.code == 0 { "$label finished" } else { "$label exited with code ${status.code}" }
     }
-    if !frozen {
+    // Another command may follow in the agent's terminals, so those stay live.
+    if !frozen && !editor.terminals.panes.list[at].owned {
         match try editor.terminals.panes.list[at].session.transcript() {
             .Ok(transcript) => show_transcript(mut editor, id, transcript),
             .Err(error) => write_log_lines(editor.settings, services.now, ["could not keep terminal output: ${error.message}"]),
@@ -297,7 +358,7 @@ priv fn take_back_failed_start(
     let origin = if was_active && !has_focused_panel(editor) { editor.terminals.return_to.take() }
         else { current_focus_target(editor.screen) }
     let _ = set_active_window(mut editor.documents, mut editor.screen, at)
-    editor.terminals.panes.close(id)
+    close_terminal_session(mut editor.terminals, id)
     let _ = take_covered_terminal(mut editor.terminals.panes, id)
     let saved = editor.terminals.panes.replaced
     editor.terminals.panes.replaced = replaced
