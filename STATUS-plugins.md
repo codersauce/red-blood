@@ -1,16 +1,23 @@
 # The third port session: phase 7, "Plugins"
 
-On branch `first-use` in `~/code/red-port.plugins`, on top of `next-pr` 2085e95a. The first session owns `STATUS.md`, `main` and all merges. Last updated 2026-12-26.
+On branch `small-fixes-2` in `~/code/red-port.plugins`, on top of `small-fixes` da8188d3. The first session owns `STATUS.md`, `main` and all merges. Last updated 2026-12-26.
 
 **In PR 35:** `blood-moments` (red #630, #635 and #636) and `tmux-title` (M7).
 
-**Ready to merge: de7c2569 (`long-socket`).** A detached session whose socket path is too long gets a message with the path and the limit, before anything starts. Rust red only says "run red --self-check". `install/README.md` has a line about downloads with a browser. Tried with a release build at 103, 104 and more bytes.
+**Ready to merge: 61069e89 (`small-fixes-2`),** for the beta. The merge of `small-fixes` after it only changes `BUGS.md`.
+
+- `:qa`, `:wqa` and `:xa` close every read-only preview and quit, as in Rust red. Unsaved text still stops `:qa`, but not `:qa!`.
+- `u`, `U` and `~` after a mouse selection from Insert mode leave the cursor where Rust red has it, also after a triple click or if nothing changes.
+- 99 new recordings in `red/fixtures/next/mouse_insert.jsonl`. `gv` after `r` isn't among them, because the port differs there on purpose (`PLAN.md`).
+- Passed: 59 editor tests on this Mac, 43 small ones and the linter on the second Mac.
+
+**In `small-fixes`: de7c2569 (`long-socket`).** A detached session whose socket path is too long gets a message with the path and the limit, before anything starts. Rust red only says "run red --self-check". `install/README.md` has a line about downloads with a browser. Tried with a release build at 103, 104 and more bytes.
 
 **For after the beta: 7b4567b6 (`self-check-terminals`, on top of `terminals`).** W37: `red --self-check` runs a command in a real terminal and says whether that works, and Ghostty's six licenses come along. It stays off `main` until red may depend on Ghostty's library.
 
-**Reviewed: the terminal windows (area E, e5672ca3).** Eight differences from Rust red, found by reading and not run. Port terminals has them all. Three should be fixed before the windows get connected: the main loop has no deadline for terminals, `:qa` in a terminal only closes its window, and the agent's context includes terminal output (Port agents' files).
+**Reviewed: the terminal windows (area E, e5672ca3).** Eight differences from Rust red, found by reading and not run. Port terminals has fixed theirs in f8bd1fb5, which I've read. The one in Port agents' files, terminal output in the agent's context, is fixed on `agent-terminals`, which I haven't read.
 
-**Next:** looking at the fixes for that review, then the editor's half of the agents' terminals, once Port agents names the commit.
+**Next:** a review of `red/editor/agent/shared_terminals/` once Port syntax says that `shared-jobs` is ready, then the editor's half of the agents' terminals, once Port agents names the commit.
 
 **Measured for Port agents:** `edit_decision_tests` needs 46.1 GiB on this Mac, on `main` as well as on their branch, and each half of it 27.9. In the CI it passed under 20 GB in PR 36's run.
 
