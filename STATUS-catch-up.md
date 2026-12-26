@@ -70,6 +70,21 @@ On `flare`, none of it for `main` before the beta:
 
 - **Trying Flare with the real Claude Code and Codex** needs your yes, because it uses your accounts.
 - **Rows in `later.tsv`** for the ten sessions of Flare that differ. Nine of them go away with the terminals. The tenth is `lsp_code_action`, where I'd keep the port's way: Flare's window stays at the bottom.
-- **Deleting my leftovers on the second Mac:** `~/port/big/.rust/on-main`, `~/port/side/.rust/on-main` and what my runs left in `.jobs` there.
+- **Deleting my leftovers on the second Mac:** the list is below. `~/port/side/.rust/on-main` isn't one of them, as I first wrote: Port speed measures with the Rust red in it.
 
 - **`YankCurrentLine` copies like `yy` in the port,** so it also fills register `0`. Rust red only fills the unnamed one. That follows from improvement 9, and no default key uses the action. My recommendation: keep it.
+
+## My folders on the second Mac
+
+Measured on 2026-12-26 at about 09:45, under `~/port`. Nothing gets deleted before the user says so.
+
+| Folder | Size | Needed? |
+|---|---|---|
+| `big/.rust/on-main` | 11 GB | Not by me. My run for the pin made it. `tools/recorder/on-main` makes it again when somebody records in the big lane, so ask the others first. |
+| `big/.jobs/red-flare` | 86 MB | no |
+| `big/.jobs/pin-all` | 42 MB | no |
+| `big/.jobs/trial-room` | 5.8 MB | no |
+| `big/.jobs/flare` | 1.7 MB | no |
+| `side/.rust/on-main` | 13 GB | **Keep.** I made it, but Port speed measures with `.rust/red-plain` in it (2.2 GB), and others have recorded there since. The biggest part is `.rust/red/target` (8.9 GB), which only saves time at the next recording. |
+
+`big/.jobs/red` and `big/.jobs/m3.sh` get written by every run. The biggest folder is `big/.blood` with 76 GB, Blood's store and cache for all sessions.
