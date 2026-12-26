@@ -234,6 +234,22 @@ Expected from the code, not measured. The real list comes from recording with th
 
 **Smaller patches for the recorder:** `tools/recorder/next.patch` holds them. `vimlet-lines.patch` isn't needed any more. `red-lines.patch` is a lot shorter: the newer red ends a line only at a line feed too, but it still drops a lone `\r` at the end of a file, which the port keeps (improvement 32). `red-panels-next.patch` is `red-panels.patch` (improvement 24) for ee5bda74f. The newer red measures clicks above the row of shortcuts and the focus width itself, so those parts are shorter or gone. W17 moves two more places.
 
+## Libraries that changed with the pin
+
+By Port syntax, on 2026-12-26, from `Cargo.lock` at the old pin (a9af0d1f) and at 881ac1915. Only libraries whose work the port does itself. The random keys of `compare-keys --more` found the first row.
+
+| Library | From | To | What changes | Port |
+|---|---|---|---|---|
+| unicode-width | 0.2.1 | 0.2.3 | Unicode 18. 1,226 characters have another width: the half-width marks in `ｶﾞ` and `ﾊﾟ`, new scripts and new emoji. Lam and alef join again with two selectors between them. | done on `half-width` |
+| unicode-segmentation | 1.13.3 | 1.14.0 | Unicode 18. A joiner before a character such as Ⓜ, both letter and pictograph, no longer hides that it's a letter. Used for the changed words in a plugin's diff. For graphemes, Blood's answers are the same as in 1.14.0. | done on `half-width` |
+| trash | 5.2.6 | 5.4.0 | Only on Linux. If the trash of another drive can't be written, the file goes to the one in the home folder. Restoring reads the info files more carefully (`=` in names, encoded slashes, broken files). On macOS only the text of an error changes. | Restoring is done on `trash-5.4`, with the crate's own test. The copy to the home folder isn't followed: `pkg/trash` refuses every move to another file system, because it can lose changes (`BUGS.md`). **A question for the user.** |
+| vimlet | 0.2.1 | 0.2.2 | | done, N1 |
+| arrayvec, base64, memchr, serde, smallvec, thiserror, sha2 | | | Rust's own needs. The port uses Blood's standard library. | nothing |
+| mmdflux, now merman | | | Mermaid, which the first release leaves out. | nothing |
+| ghostty-vt, portable-pty | | new | Terminals inside of red (W26). | Port terminals |
+
+The libraries for searching, colors, Lua, Markdown, signatures, JSON and wrapping have the same versions as before.
+
 ## When the pin moves
 
 - **The port against red 119a2d73e, all shared sessions that the recorder can play,** on 2026-12-25 (`trial-pin-2`, c294da05). What differs, by reason:

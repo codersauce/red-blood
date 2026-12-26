@@ -548,7 +548,7 @@ Everything under "Libraries to create", plus the two that red already keeps apar
   - `red.search` has no index. In red's source it's about as fast as Rust with one, but misses the 20% in 7,800 files with 60 MB: a rare word takes two to three times as long, and a frequent one 11 to 13 instead of 2 to 3 ms. Question 3 in `QUESTIONS.md` is about that.
   - `red.search` can't look into folders whose names aren't valid UTF-8, because Blood's file system calls can't list them. It says so in its result. Rust red can.
   - `red.filetype` has the same limit when it looks for Hare sources (`.ha`) in the folders around a file.
-  - `clipboard` uses helper programs on Linux, such as `wl-copy`, where Rust red talks to the desktop itself. `trash` refuses to move something to another file system, where Rust can lose changes. An invalid search pattern gets another error message.
+  - `clipboard` uses helper programs on Linux, such as `wl-copy`, where Rust red talks to the desktop itself. `trash` refuses to move something to another file system, where Rust can lose changes. So on Linux it can't delete to the trash on a drive where the user may not create a trash folder. Rust red with `trash` 5.4.0 copies the file to the trash in the home folder then. An invalid search pattern gets another error message.
   - `red.filetype` takes 7 to 8 µs for a known extension, and Rust 5. When it depends on the text, it's faster: 19 to 25 µs, and Rust 35 to 41.
 - **If we stop here,** each library is useful to other Blood programs.
 
@@ -878,6 +878,9 @@ From phase 7:
 - **A killed red and its plugins:** the worker of `red plugin check`, `test` and `try` ends after 20 seconds by itself, as in Rust red (#614). A companion ends when its input does, in both. One that never reads again goes on in both, and so does a program that a plugin started. If red was the terminal's first program, without a shell, Rust red's go down with the terminal, but the port's have process groups of their own and stay.
 - **Wrong text patterns** in `string.find`, `match`, `gmatch` and `gsub` of a plugin get Lua's own message, with the line in front. Rust red leaves the line out.
 - **Companions:** what a companion says without being asked isn't taken as the next answer, and one that closed its output starts again (`BUGS.md`). A companion ends with its plugin, also when the plugin loads again, and `$cancel` ends a running call at once, both as in Rust red.
+- **The first start names what has to be installed again:** if Rust red has plugin packages or language packs, a message says so until it's dismissed, and `:messages` has the commands for up to three of each kind. Rust red has no such start.
+- **The file name above the text** stays after a lesson of Learn Red (`BUGS.md`).
+- **Commands in messages** start with `red-blood` until the release, for example `red-blood --resume` after a crash. `red` starts Rust red, which looks in its own folder and doesn't find the unsaved work.
 - **Blood mode is newer than the pin** (red #630, #635 and #636, up to 519f91520): deleted text, new errors and saved files bleed while it's on, `calm_blood = true` makes all of it calmer, and the first `.blood` file bleeds once by itself. The pinned red only has the spill and the way back, and no setting `calm_blood`.
 
 From phase 10, language servers for agents:
