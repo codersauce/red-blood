@@ -1,14 +1,13 @@
 # Questions for the next stop
 
-As of the afternoon of 2026-12-26. Five are open, and the first one is about lost text. Everything else is below as "I'd do it like this unless you object".
+As of the afternoon of 2026-12-26. Four are open, and none is urgent. Everything else is below as "I'd do it like this unless you object".
 
 ## Please decide
 
-1. **May a file that you delete while it's open count as unsaved, so that `:bd` asks first?** Today it closes without a word, and the text is gone, in Rust red too. The fix is written (41f2220e). It makes the port differ from Rust red in the recording `changes_of_open_files`. I'd say yes.
-2. **May one recording get another stand-in for a formatter?** In `a_program_returns_other_bytes` it prints something and ends without reading the text. If it ends too early, red can't write to it any more and reports another error, in Rust red too (`src/syntax/formatter.rs`). So the test sometimes fails in the CI by chance, as in the first run of PR 41. It would read its input first, in `tools/recorder/record-servers`, and gets recorded again with Rust red. What red is expected to do stays the same.
-3. **Should red take keys while it writes its first recovery copy?** On hold: you lean towards yes and wanted a simpler explanation first. Measured since: in 35 of 35 starts, seven of red's own plugins had already asked for something, and then early keys aren't safe. So with the default settings it would save nothing. My advice is to drop it, together with the idea about syncing the session's folder. The first key stays slower than in Rust red then, 107 against 63 ms.
-4. **May Port agents try the agents' terminals with your real Codex and Claude Code?** At most six messages, once the terminals are connected in `main`. The plan is `tasks/agents-terminals-try.md` on `agents-try`. Please also say it in Port agents' own tab.
-5. **May two ideas make the first picture come sooner?** (`IDEAS.md`) Today it's there after 73 ms in the port and 58 in Rust red. Getting the plugins ready on several threads saves about 5 ms and touches nothing that saves your work. Syncing the session's folder beside other work saves up to 4.5 ms, touches crash safety, and would come together with taking keys earlier, which you've approved. I recommend yes to both, after the terminals and Flare.
+1. **May one recording get another stand-in for a formatter?** In `a_program_returns_other_bytes` it prints something and ends without reading the text. If it ends too early, red can't write to it any more and reports another error, in Rust red too (`src/syntax/formatter.rs`). So the test sometimes fails in the CI by chance, as in the first run of PR 41. It would read its input first, in `tools/recorder/record-servers`, and gets recorded again with Rust red. What red is expected to do stays the same.
+2. **Should red take keys while it writes its first recovery copy?** On hold: you lean towards yes and wanted a simpler explanation first. Measured since: in 35 of 35 starts, seven of red's own plugins had already asked for something, and then early keys aren't safe. So with the default settings it would save nothing. My advice is to drop it, together with the idea about syncing the session's folder. The first key stays slower than in Rust red then, 107 against 63 ms.
+3. **May Port agents try the agents' terminals with your real Codex and Claude Code?** At most six messages, once the terminals are connected in `main`. The plan is `tasks/agents-terminals-try.md` on `agents-try`. Please also say it in Port agents' own tab.
+4. **May two ideas make the first picture come sooner?** (`IDEAS.md`) Today it's there after 73 ms in the port and 58 in Rust red. Getting the plugins ready on several threads saves about 5 ms and touches nothing that saves your work. Syncing the session's folder beside other work saves up to 4.5 ms, touches crash safety, and would come together with taking keys earlier, which you've approved. I recommend yes to both, after the terminals and Flare.
 
 ## I'd do it like this unless you object
 
@@ -37,6 +36,7 @@ As of the afternoon of 2026-12-26. Five are open, and the first one is about los
 
 On 2026-12-26:
 
+- **A file that you delete while it's open counts as unsaved: yes,** as in Rust red now (#642). The port follows red's fix, and the recording `changes_of_open_files` was made again with it.
 - **A snapshot has an unchanged file's text only once: yes** (in the afternoon, through your other Claude session: "Let's apply the idea, it's cool."). Port speed builds it now on a branch of its own, and it goes into `main` after the beta, between Flare and the terminals. Your conditions are in `IMPROVEMENTS.md`, number 35.
 - **All the open questions of the morning: yes** (about 13:30, through your other Claude session).
   - **The beta is only for you for now.** Signing, a public download and the public repo can wait.
