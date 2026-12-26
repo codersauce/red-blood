@@ -10,7 +10,7 @@ use super::*;
 use crate::agent_backend::ids::TurnId;
 use crate::agent_backend::testing::{open_scripted, Script};
 use crate::editor::recorder::plugins::{begin, clock, passed, wait};
-use crate::editor::recorder::terminals::{act, asked, enable, Program};
+use crate::editor::recorder::terminals::{act, asked as terminals_asked, enable, Program};
 use crate::recorder::{lines, Random};
 
 mod scenes;
@@ -222,6 +222,10 @@ struct Walk {
     question: bool,
 }
 
+fn resizes(asked: &[(usize, Value)]) -> Vec<Value> {
+    asked.iter().filter_map(|(number, what)| Some(json!([number, what.get("resize")?[0], what["resize"][1]]))).collect()
+}
+
 /// How a scene differs from the usual one.
 #[derive(Clone)]
 struct Setting {
@@ -414,6 +418,9 @@ impl Walk {
             }
         }
         let said = self.editor.last_error.take();
+        // A new size counts as output, so it matters whether it comes before or after red reads.
+        let mut asked = terminals_asked();
+        let before = resizes(&asked);
         self.editor.service_terminals(&mut self.screen).await?;
         // Whether a program that ended keeps its window is the business of others.
         self.editor.last_error = None;
@@ -422,7 +429,16 @@ impl Walk {
         if said.is_some() || followed.is_some() {
             step["messages"] = json!([said, followed]);
         }
-        Ok(self.note(step))
+        let later = terminals_asked();
+        let resized = [before, resizes(&later)];
+        if resized.iter().any(|all| !all.is_empty()) {
+            step["resized"] = json!(resized);
+        }
+        asked.extend(later);
+        if let Some(run) = asked.iter().find_map(|(_, what)| what.get("run")) {
+            step["size"] = run["size"].clone();
+        }
+        Ok(self.note(step, asked))
     }
 
     fn type_text(&mut self, handle: &str, text: &str) {
@@ -457,8 +473,7 @@ impl Walk {
     }
 
     /// Notes what came out of a step, and returns what red typed.
-    fn note(&mut self, mut step: Value) -> Vec<(usize, String)> {
-        let asked = asked();
+    fn note(&mut self, mut step: Value, asked: Vec<(usize, Value)>) -> Vec<(usize, String)> {
         let inputs = asked.iter().filter_map(|(number, what)| Some((*number, what["input"].as_str()?.to_string())));
         let inputs = inputs.collect();
         let told: Vec<_> = asked.iter().filter(|(_, what)| what.get("run").is_none() && what.get("resize").is_none()).collect();
