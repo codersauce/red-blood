@@ -4,7 +4,11 @@ On branch `first-use` in `~/code/red-port.plugins`, on top of `next-pr` 2085e95a
 
 **In PR 35:** `blood-moments` (red #630, #635 and #636) and `tmux-title` (M7).
 
-**Ready to merge: 3e6f9d65 (`first-use`),** checked with its 130 tests and tried as a release program. It's what a first user of the beta would stumble over in panels, plugins, onboarding and `:blood`. I walked through both editors side by side, each with an empty home of its own: first start, tour, Learn Red, help, tree, Git screen, pickers, agent pane, language packs, blood mode, small windows, mouse, and the commands in the shell.
+**Nothing to merge.** `first-use` is in `main` with PR 36.
+
+**The beta package of 5dffc412,** installed as a user would and tried next to Rust red on 2026-12-26: `kill -9`, a crash of red itself, detached sessions with a killed window and a killed owner, a full disk (a small image), files that can't be saved, and the whole first walk again. Nothing lost work. Open: macOS blocks the program if the archive was downloaded in a browser, because it isn't notarized. Not tried: Linux, real agents, and terminals other than tmux.
+
+**What `first-use` was:** what a first user of the beta would stumble over in panels, plugins, onboarding and `:blood`. I walked through both editors side by side, each with an empty home of its own: first start, tour, Learn Red, help, tree, Git screen, pickers, agent pane, language packs, blood mode, small windows, mouse, and the commands in the shell.
 
 - **The file name above the text was gone after the tour.** Fixed. After a lesson of Learn Red, Rust red loses it too (`BUGS.md`).
 - **A click on "Follow" in the agent's header did nothing,** and "new", "clear" and "sessions" left the preview of an edit open. Fixed. `Alt-f` always worked.
