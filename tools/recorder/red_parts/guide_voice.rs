@@ -28,7 +28,6 @@ said = open(home + "/said", "a", buffering=1)
 def listen():
     for line in sys.stdin:
         said.write(line)
-    said.write('"end"\n')
 threading.Thread(target=listen, daemon=True).start()
 with open(home + "/says") as says:
     began = time.time()
@@ -44,17 +43,29 @@ with open(home + "/says") as says:
             sys.stdout.flush()
 "#;
 const BRIEFING: &str = "The briefing,\nwith \"quotes\" and é😀.\n";
-/// Both sides are done when neither has said anything for this long.
-const QUIET: Duration = Duration::from_millis(80);
+/// Both sides are done when neither has said anything for this long. On a busy Mac, 80 ms weren't enough.
+const QUIET: Duration = Duration::from_millis(300);
+/// The scenes mostly wait, and each has its own folder and program.
+const AT_ONCE: usize = 8;
 
 pub fn run(root: &Path) -> anyhow::Result<()> {
-    let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
-    let _inside = runtime.enter();
-    let mut rows = Vec::new();
-    for scene in scenes() {
-        rows.push(play(&scene)?);
-    }
-    std::fs::write(root.join("red/providers/fixtures/guide_voices.jsonl"), lines(rows))?;
+    let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build()?;
+    let scenes = scenes();
+    let (scenes, handle) = (&scenes, runtime.handle());
+    let parts: Vec<anyhow::Result<Vec<(usize, Value)>>> = std::thread::scope(|scope| {
+        let players: Vec<_> = (0..AT_ONCE)
+            .map(|first| {
+                scope.spawn(move || {
+                    let _inside = handle.enter();
+                    scenes.iter().enumerate().skip(first).step_by(AT_ONCE).map(|(at, scene)| Ok((at, play(scene)?))).collect()
+                })
+            })
+            .collect();
+        players.into_iter().map(|player| player.join().expect("a scene failed")).collect()
+    });
+    let mut rows = parts.into_iter().collect::<anyhow::Result<Vec<_>>>()?.concat();
+    rows.sort_by_key(|(at, _)| *at);
+    std::fs::write(root.join("red/providers/fixtures/guide_voices.jsonl"), lines(rows.into_iter().map(|(_, row)| row)))?;
     Ok(())
 }
 
