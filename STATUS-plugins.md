@@ -1,17 +1,21 @@
 # The third port session: phase 7, "Plugins"
 
-On branch `blood-moments` in `~/code/red-port.plugins`, from `pin-ready`. The first session owns `STATUS.md`, `main` and all merges. Last updated 2026-12-26.
+On branch `blood-moments` in `~/code/red-port.plugins`. The first session owns `STATUS.md`, `main` and all merges. Last updated 2026-12-26.
 
-**In progress: `blood-moments`** (M5, M10 and M11 in `CATCHUP.md`, red #630, #635 and #636, up to 519f91520). It isn't for the beta, and it isn't checked yet:
+**Handed over: `blood-moments` and `tmux-title`,** both in `next-pr` (45a85003), which Port core makes into one PR.
+
+`blood-moments` is M5, M10 and M11 in `CATCHUP.md` on `second-move` (red #630, #635 and #636, up to 519f91520):
 
 - **Deleted text, new errors and saved files bleed** while blood mode is on, `calm_blood = true` makes all of it calmer, and the first `.blood` file bleeds once by itself.
-- **`spills.jsonl` is recorded again** from 519f91520, in a commit of its own, with calm blood and all four kinds of moments. In a first run, the port matched every sample of it.
+- **Tests at 4af87c3f:** 26 in the editor and 41 for the settings pass. The 28 of `red/blood_mode` pass at 75ecf800, and for Port core at 45a85003.
+- **`spills.jsonl` is recorded again** from 519f91520, in a commit of its own, with calm blood and all four kinds of moments. Every sample matches. Calm moments end when the last place is dry, which depends on rounding by then, so their end is compared from red's last recorded state.
 - **The one difference in the settings:** the pinned red doesn't know `calm_blood`. `red/config/recordings_tests.blood` names it, until the next pin.
 - **Not ported:** what only Revide needs (the liquid, and telling a window what bleeds).
+- **Not run yet:** the check `blood_moments` in `tools/check-editor`, with a real build in a real terminal.
 
-**After that: M7,** no questions about pictures inside tmux, on a branch of its own.
+`tmux-title` (d8373a24) is M7: inside tmux, red doesn't ask about pictures, because tmux took a question for the pane's title. `blood check red.editor` passes. Its two test files run in the CI. The case with a real tmux passed for Port core.
 
-**Already in `pin-ready`:** `panel-copies` (W16 to W18), `blood-mode`, `blood-pictures`, `symbols-after-pin` and `plugin-purge`.
+**In `main` with the pin:** `panel-copies` (W16 to W18), `blood-mode`, `blood-pictures`, `symbols-after-pin` and `plugin-purge`.
 
 **The view differences 1344 and 3324** stay, and are in `PLAN.md`: in 3324 Rust red puts the cursor on a wrong row (`BUGS.md`), and in 1344 it moves another window after an edit that changes nothing. 2102 and 2312 match.
 
