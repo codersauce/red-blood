@@ -1,0 +1,146 @@
+#!/usr/bin/env python3
+"""Runs the bodies of tests as a normal program. It does NOT replace the tests: only `blood test` and the CI do that.
+
+    tools/run-bodies FILE_tests.blood ... [-k TEXT] [--gb 32] [--seconds 120]
+
+It's for finding mistakes when the real tests of a file need more memory than this Mac has. The bodies of the 31 tests about
+agents' terminals build with 18 GB as a program, and as tests with more than 56 GB. What passes here still has to pass there.
+
+All files have to belong to one package. The program is written from them each time, in a copy of the project in
+`.jobs/bodies`, so nobody keeps a second version of a test. Each test runs in a process of its own, and a failed check ends
+it. Not the same as in a real run: the seeds, the search for memory that isn't freed, and the attributes of a test.
+"""
+import argparse
+import os
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+COPY = ROOT / ".jobs/bodies"
+ENTRY = "red_run_bodies"
+# A test ends with the first brace at the start of a line.
+TEST = re.compile(r'^(?:///[^\n]*\n|@[^\n]*\n)*test "((?:[^"\\\n]|\\.)*)" \{(?:([^\n]*)\}\n|\n((?:(?!\})[^\n]*\n)*)\}\n)', re.M)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("files", nargs="+", type=Path)
+    parser.add_argument("-k", dest="text", default="", help="only tests with this in their name")
+    parser.add_argument("--gb", type=int, default=32, help="the most memory for the build")
+    parser.add_argument("--seconds", type=int, default=120, help="the limit of one test")
+    args = parser.parse_args()
+    files = [file.resolve().relative_to(ROOT) for file in args.files]
+    packages = {package_of(file) for file in files}
+    if len(packages) != 1:
+        parser.error("the files belong to more than one package")
+    package = packages.pop()
+    copy_project()
+    tests = [test for file in files for test in tests_in(file) if args.text in test[0]]
+    if not tests:
+        sys.exit("no such test")
+    turn_tests_into_code(package)
+    name = write_entry(package, files, [body for _, body in tests])
+    program = build(name, args.gb)
+    failed = sum(not passes(program, number, title, args.seconds) for number, (title, _) in enumerate(tests))
+    print(f"{len(tests) - failed} of {len(tests)} bodies pass as a program. This was no test run.")
+    sys.exit(1 if failed else 0)
+
+
+def package_of(file):
+    return next(folder for folder in file.parents if (ROOT / folder / "package.blood").is_file())
+
+
+def copy_project():
+    """As it is on the disk now. The copy keeps its own store, so the next build is faster."""
+    COPY.mkdir(parents=True, exist_ok=True)
+    left_out = [f"--exclude={name}" for name in ("/.git", "/.jobs", "/.blood", "/.rust", "__pycache__")]
+    subprocess.run(["rsync", "-a", "--delete", *left_out, f"{ROOT}/", f"{COPY}/"], check=True)
+
+
+def tests_in(file):
+    """The name and the body of each test."""
+    text = (COPY / file).read_text()
+    found = [(match[1], match[2] or match[3] or "") for match in TEST.finditer(text)]
+    if len(found) != len(re.findall(r"^test\b", text, re.M)):
+        sys.exit(f"{file}: a test is written in a way that this script doesn't know")
+    for title, body in found:
+        if re.search(r"\breturn\b", body):
+            sys.exit(f'{file}: "{title}" returns early, which only works in a real test')
+    return found
+
+
+def as_code(file):
+    return file.with_name(file.name.replace("_tests.blood", "_bodies.blood"))
+
+
+def turn_tests_into_code(package):
+    """`blood build` ignores files with tests, so what they share with each other needs other names."""
+    for file in sorted((COPY / package).rglob("*_tests.blood")):
+        as_code(file).write_text(TEST.sub("", file.read_text()))
+        file.unlink()
+
+
+def write_entry(package, files, bodies):
+    """The wanted files and the entry become one file, because some helpers can only be used in their own."""
+    manifest = COPY / package / "package.blood"
+    text = manifest.read_text()
+    name = re.search(r'name: "([^"]+)"', text)[1]
+    if "symbols: [" in text:
+        text = text.replace("symbols: [", f'symbols: ["{ENTRY}", ', 1)
+    else:
+        text = text.replace(f'name: "{name}"', f'name: "{name}"\n    ffi: Ffi {{ symbols: ["{ENTRY}"] }}', 1)
+    manifest.write_text(text)
+    arms = "".join(f"        {number} => {{\n{body}        }},\n" for number, body in enumerate(bodies))
+    helpers = ""
+    for file in files:
+        code = COPY / as_code(file)
+        helpers += re.split(r"(?m)^namespace .*\n", code.read_text(), maxsplit=1)[1]
+        code.unlink()
+    (COPY / package / "bodies_program.blood").write_text(f"""// Written by tools/run-bodies.
+namespace {name}
+{helpers}
+@export("{ENTRY}")
+pub fn run_bodies() -> u8 {{
+    let wanted: Option<u64> = provide {{ std.sys.Host }} {{ try std.num.parse_u64(std.os.args()[0]) }}
+    let done: Option<()> = provide {{ std.r#test.RecordAsserts }} {{ try {{ match wanted ?? {len(bodies)} {{
+{arms}        _ => std.r#test.assert_msg(false, "no such test"),
+    }} }} }}
+    if done.is_some() {{ 0 }} else {{ 1 }}
+}}
+""")
+    return f"{name}.run_bodies"
+
+
+def build(entry, gb):
+    """Other files that use test code from another package can't be built, so they go."""
+    program = COPY / ".jobs/bodies"
+    program.parent.mkdir(exist_ok=True)
+    env = {"BLOOD_JOBS": "2", "BLOOD_PKG_CACHE": str(ROOT / "third_party/blood-packages"), **os.environ}
+    blood = shutil.which("blood") or Path.home() / ".blood/bin/blood"
+    command = ["nice", "-n", "10", ROOT / "tools/limited", "--gb", str(gb), "--seconds", "1200", "--",
+               blood, "build", entry, "--dev", "--all-errors", "-o", program]
+    while True:
+        done = subprocess.run(command, cwd=COPY, env=env, capture_output=True, text=True)
+        if not done.returncode:
+            return program
+        said = done.stdout + done.stderr
+        broken = {Path(name) for name in re.findall(r"rejected unbound_name.*?\((\S+_bodies\.blood)\)", said)}
+        if not broken:
+            sys.exit(f"the program doesn't build:\n{said[-4000:]}")
+        for file in sorted(broken):
+            print(f"left out, it uses names from a test file that can't be built here: {file}")
+            (COPY / file).unlink()
+
+
+def passes(program, number, title, seconds):
+    command = [ROOT / "tools/limited", "--gb", "4", "--seconds", str(seconds), "--", program, str(number)]
+    done = subprocess.run(command, cwd=COPY, stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace")
+    if done.returncode:
+        print(f"FAILED ({done.returncode}): {title}\n{(done.stdout + done.stderr)[-2000:]}")
+    return not done.returncode
+
+
+main()
