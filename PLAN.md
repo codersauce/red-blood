@@ -390,7 +390,7 @@ The reviews also found these. `probes/redproblems/run.py` shows the first eight 
 
 ## Libraries to create
 
-Each is a package in `pkg/`, with its own tests and README. `fields` is for improvement 10. Ported code keeps its original licence notice. It's all MIT or Apache 2.0, plus Unicode's licence for the tables.
+Each is a package in `pkg/`, with its own tests and README. `fields` is for improvement 10. Ported code keeps its original licence notice. It's all MIT or Apache 2.0, plus Unicode's licence for the tables. Ghostty's finished library also contains parts under BSD licences and LLVM's, listed in `pkg/ghostty/README.md`.
 
 | Library | Replaces | How | Compared with | Model |
 |---|---|---|---|---|
