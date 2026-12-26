@@ -352,7 +352,7 @@ def check(crash, at_once, keep):
                 print(f"failed: {name}: {error[:600]}", flush=True)
                 continue
             on_disk, keys, shown = result
-            print(f"ok: {name}. On disk: {on_disk}. Keys taken there: {keys}. --resume: {shown[:60]!r}", flush=True)
+            print(f"ok: {name}. On disk: {on_disk}. Keys taken there: {keys}. --resume: {repr(shown)[:60]}", flush=True)
             if name.startswith("killed"):
                 reached.add(on_disk)
                 taken = max(taken, keys)
