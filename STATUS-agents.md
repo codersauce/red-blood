@@ -2,7 +2,7 @@
 
 On branch `agent-runs`, in the worktree `.jobs/g` of `~/code/red-port.agents`, with `main` 4f1e8cae (PR 38) and `terminals` 009cc521 merged in. The first session owns `STATUS.md`, `main` and all merges. Last updated 2026-12-26.
 
-**Ready to merge:** nothing yet. The agents' own terminals are written, and their 31 editor tests pass as real tests at ee08187c. Left before the merge: `detached/input_tests`, and `main` once `terminals` is in it. See "Terminals (W26)". What the runs say on 12-26. Everything in the last column has passed at least once since 991c37ff:
+**Ready to merge:** nothing yet. The agents' own terminals are written, and their 31 editor tests pass as real tests at ee08187c. Left before the merge: only `main`, once `terminals` is in it. `tools/check-loops` finds no wrongly compiled loop at 9a001a52 (Port syntax, macOS arm64). See "Terminals (W26)". What the runs say on 12-26. Everything in the last column has passed at least once since 991c37ff:
 
 | Tests | As real tests | As a program (`tools/run-bodies`) |
 |---|---|---|
@@ -14,7 +14,7 @@ On branch `agent-runs`, in the worktree `.jobs/g` of `~/code/red-port.agents`, w
 | a command that red runs for Claude, 1, in `agent_terminals/claude_tests.blood`, new | **1 of 1** at 8a2ee89b, 18.3 GB. Both `calls_tests` passed again there too, 18.7 GB | passes |
 | `red/editor/terminals`, 62, by Port terminals | **62 of 62** at 1d402df7, in one run with 3 other tests, 22.6 GB | 62 of 62, with one test repaired by Port terminals (0096080b) |
 | the other agent tests in the editor, 23 files | **all pass** at 1d402df7, in three runs of 65, 44 and 36 tests with some others among them: 20.5, 17.4 and 22.4 GB | all pass |
-| `red/editor/detached/input_tests`, 8, about closing red, which this branch touches through `terminals` | **open**: stops at 32 GB, also with `--release`. One test alone takes 19.7 GB, and a part of the CI has 20. Port syntax tries them one by one | not run |
+| `red/editor/detached/input_tests`, 8, about closing red, which this branch touches through `terminals` | **8 of 8** at 9a001a52 on Linux (arm64 container, by Port syntax), at most 18.4 GB without `--release`, on `main` 14.2. Keep the file in a run of its own: the CI has 20 GB. On a Mac it stops at 32 GB, also with `--release` | not run |
 
 **Memory:** a real test run of these files needs 31 GB or more without `--release`, and about half with it (found by Port syntax). Add a test file from another folder, or run at most 7 tests of `red/editor/agent`: otherwise Blood compiles the neighbors too.
 
