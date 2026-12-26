@@ -35,4 +35,17 @@ Questions:
 - Can `is_open_elsewhere` get in the way of another red that's just starting?
 - Do `read_short_tests.blood`, `newer_sessions_tests.blood` and the new test in `red/startup_tests.blood` prove what their names say?
 
+What has been tried so far:
+
+| What | Commit | Result |
+|---|---|---|
+| All tests in `red/session`, debug build | 2cda28ac | 188 of 192 pass, the other 4 hit their limit of 30 s |
+| The files of those 4, optimized build | 2cda28ac | 24 of 24 pass, in 59 s, and in 57 s without this change |
+| `newer_sessions_tests.blood` with the old order of sessions | 2cda28ac | fails, as it should |
+| The five test files around choosing a session, after `find-text` changed that code (d46f60eb) | the merge 478544ba | 50 of 50 pass |
+| `red/startup_tests.blood`, optimized build | 3516e409 | 19 of 19 pass |
+| `blood check red` | the code of 3516e409 | passes |
+| All tests again, the editor's session tests and `compare-sessions` | - | not yet, they wait for the bundle's last commit |
+| Finished programs: a session with an unknown number beside others, sessions of the real beta, Rust red | - | not yet, after the tests |
+
 A small test that shows a finding helps. Use only temporary folders for it, and run single test files, not all tests. Reply with the findings, the most serious first, each with the file and line, what a user would notice, and the repair. Say which ones you only read in the code. If there are none, say so. Leave out matters of taste, and don't change any files.
