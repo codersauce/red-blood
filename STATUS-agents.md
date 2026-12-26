@@ -25,7 +25,6 @@ On branches `agent-pictures` and `agent-conversation-pictures` in `~/code/red-po
 
 - **`red/images`** has decoding, scaling and `prepare_uploads`, because the providers need them too. `pictures-next` is merged.
 - **Older than the pin, not from pictures:** three author tests of `red/plugin` (`lsp_symbols` has grown) and the command palette (three commands more since be971dfb, W17 and W18). The new recordings settle both.
-- **Not from me:** `rows_are_reserved_before_the_picture_is_ready` in `red/editor/markdown/images/editor_tests.blood` fails on `pictures-next` too (row 6 instead of 2). Port syntax knows.
 - **Memory:** compiling the tests of one file of `red/editor` takes 35 GB and more on this Mac, and my two files more than 42. So here they need `tools/limited --gb 60`, one at a time.
 - **For the merge:** W33 raises the plugin API to 0.25.0 and takes the bundled agent of red 0.18. New recordings of `red plugin` need W33, and W33 needs them: until then 10 groups of registry walks fail on the version in one message, and four tests of `red plugin` stop at a version, `lsp_symbols` or a list of calls.
 - **Recordings that change with the pin** (all on Port catch-up's list): four walks of `codex_sessions` (each restored message lists its pictures), `composers` F1 and `rare` step 4 (one more entry in the help), three rows of `change_summaries`, `claude_starts` 0 to 8, and panel snapshots with `"images": {"files": []}`.
