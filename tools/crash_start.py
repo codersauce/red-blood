@@ -19,6 +19,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 TYPED = ["i", "h", "e", "y", " ", "\x1b[27u"]
 OLDER = "older "
+FRAME = 60  # The bytes that each record of the journal has around its content.
 LONGEST = 1.0  # Seconds that red may take keys without a journal.
 STARTED = "journal is open"  # The last step.
 
@@ -86,8 +87,12 @@ class Starts:
         if older:
             window = self.opened(home, str(file))
             window.type(f"i{OLDER}\x1b[27u")
-            assert window.wait_for(OLDER.strip().encode()), "the older session never got its text"
-            window.read(0.3)
+            journal, = (config / "sessions").glob("*/journal")
+            length, end = 0, time.time() + 10
+            while length < FRAME * len(OLDER) or journal.stat().st_size != length:  # It has a record for each key.
+                assert time.time() < end, "the older session never got its text"
+                length = journal.stat().st_size
+                window.read(0.2)
             window.end()
         return home, config, file
 
