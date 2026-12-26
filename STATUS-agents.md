@@ -2,7 +2,7 @@
 
 On branch `agent-terminals` in `~/code/red-port.agents`, with `main` 5dffc412 merged in (PR 36, red 881ac191). The first session owns `STATUS.md`, `main` and all merges. Last updated 2026-12-26.
 
-**Ready to merge:** nothing yet. The beta's part is in `main` (PR 35). The provider side of the terminals is written, reviewed and passes its tests. 44 of the 101 tests of `red/editor/agent` still have to run. See "Terminals (W26)".
+**Ready to merge:** nothing yet. The beta's part is in `main` (PR 35). The provider side of the terminals is written, reviewed and passes its tests. 89 of the 101 tests of `red/editor/agent` still have to run on the merge with PR 36. See "Terminals (W26)".
 
 - **W19 is finished** and in `pin-final`. The jump targets of the inline history match the new recordings: all 64 tests of `red/agent` pass on 12-26, with the three changed rows of `change_summaries`.
 - **W25 and W33 (`agent-conversation-pictures`):** finished: written, with their recordings, read by Port core, tested, and tried with the real agent programs. In PR 35. See "Pictures" and "The live test" below. `agent-pictures` (8bdb2082) is W25 without the last fixes, only for reading.
@@ -14,7 +14,7 @@ Agreed with Port terminals: they write `red/terminal/`, `red/emulator/`, `pkg/gh
 
 | Part | State |
 |---|---|
-| `command` and `lasting` in an approval, `$ command`, the button "Allow" | done (b62eaf26). Its 13 tests in `red/ui/confirmation` pass. Those of `edit_decision_tests` haven't run yet: in two parts, their half went over 42 GB on the second Mac |
+| `command` and `lasting` in an approval, `$ command`, the button "Allow" | done (b62eaf26). Its 13 tests in `red/ui/confirmation` pass. So do the 12 of `edit_decision_tests` (8cc20c69) |
 | The commands that agents run themselves, with their output, as events for Follow | done (8645d794), equal to the recordings in 202 steps |
 | Recorder and recordings | done (05521a2b, 11a3baa5). W26 explains every difference: 19 error texts that list the tools, one new row of definitions, one instruction text, two new files, and 202 steps whose commands are among the events now |
 | The five tools, how they read, their titles and definitions | done (8d65e167) |
@@ -25,7 +25,8 @@ Agreed with Port terminals: they write `red/terminal/`, `red/emulator/`, `pkg/gh
 
 - **Switched off:** `terminals: bool = false` in `CodexLaunch` and `ClaudeLaunch`. Until G, the editor also refuses the five calls.
 - **Checks on 12-26:** `blood check` of the whole workspace, lint without findings for the branch's files in `red/`, and 199 tests of `red/agent`, `red/providers` and `red/terminal/approval`. The four mistakes that the review said no test would notice each fail one now: I tried them.
-- **`red/editor/agent` on the second Mac, on 8d65e167:** 57 of 57 in the first half. The other 44, with `edit_decision_tests`, stopped at the memory limit while compiling. All run again in four parts, on the merge with PR 36.
+- **`red/editor/agent` on the second Mac, on 8d65e167:** 57 of 57 in the first half. The other 44, with `edit_decision_tests`, stopped at the memory limit while compiling. On the merge with PR 36 (8cc20c69), the other 89 run there in four parts, with at most 38 GB.
+- **`edit_decision_tests` on this Mac, 12-26, on 8cc20c69:** 12 of 12 in 271 s, peak 49.4 GB. It's too big for the second Mac. Ten of its tests share one set of stand-ins, so two files may need as much each: measure before splitting.
 - **Never done yet:** a try with the real Codex and Claude. The approved live test is used up, so I'd ask the user first.
 
 ## Pictures (W25 and W33)
