@@ -6,7 +6,9 @@ Port core owns `STATUS.md`, `main` and all merges. Last updated 2026-12-26. What
 
 **`macro-quit` is in `main`** (PR 38). A macro and `.` could end the port after a plugin's command or a suspend.
 
-## Ready to merge: 7149e8d8 on `changed-rules`
+## With Port core: 7149e8d8 on `changed-rules`
+
+Port core has read it and merged it into `next-repairs`, together with the repair for `red --resume`. All editor tests run there on the second Mac. The branch stays as it is.
 
 A small repair for `main`. If new rules for wrapping or tabs apply, plugins hear `viewport:changed` also if a frame comes first. Its test fails without the repair. All recordings come out as before.
 
@@ -28,7 +30,7 @@ A small repair for `main`. If new rules for wrapping or tabs apply, plugins hear
 
 **On the branch `flare-one-player` (8a9d2635),** two commits on top of 67f182b5 that change only tests. Port core can merge it into the PR once Port syntax has measured the groups in the container. The limit in the CI is 24 GB per group.
 
-- **What Flare costs:** about 1.2 GB in the same main-loop test (`frames_tests.blood`, this Mac, `--release`, three runs each): 15.6 to 15.8 GB on `main` 888d003b, 16.9 to 17.0 with Flare. Its steps are only 0.2 GB of that. Where the rest comes from isn't known. Port syntax's lead is the notes that Blood keeps about every type a function can reach.
+- **What Flare costs:** about 1.2 GB in the same main-loop test (`frames_tests.blood`, this Mac, `--release`, three runs each): 15.6 to 15.8 GB on `main` 888d003b, 16.9 to 17.0 with Flare. Its steps are only 0.2 GB of that. On Linux it's the same: 15.7 to 15.8 GB on `main` 0e4edb64 and 16.9 to 17.0 with Flare, without `--release` (Port syntax, `main`'s light run). Where the rest comes from isn't known. Port syntax's lead is the notes that Blood keeps about every type a function can reach.
 - **What the tests cost on top:** Blood compiles the whole main loop once per different set of stand-ins, and Flare's tests had more sets than they needed.
 - **a372b2ca:** recordings with plugins and with Flare share one set. Flare's 256 sessions and the 454 with plugins come out as before.
 - **8a9d2635:** Flare's 11 main-loop tests share one set. In a run of their own they take 19.9 GB in the Linux container (Port syntax). Together with the main loop's other tests it would be 24.6, so the split keeps them apart.
