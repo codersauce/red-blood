@@ -54,7 +54,7 @@ def pairs(name, editors, folder, rounds, timed):
 
 
 def once(scenario, binary, folder, environment):
-    used, first, settled, output, memory = counters.Counters(), [], [], 0, 0
+    used, first, done, output, memory = counters.Counters(), [], [], 0, 0
     for _ in range(scenario.runs):
         editor = Editor(binary, folder, environment)
         try:
@@ -66,12 +66,12 @@ def once(scenario, binary, folder, environment):
         output += editor.output
         memory = max(memory, editor.memory)
         first.append(editor.first)
-        settled.append(editor.settled)
-    keys = [statistics.median(key) for key in zip(*first)]
+        done.append(editor.done)
+    keys = [statistics.median(key) for key in zip(*done)]
     return {"instructions": used.instructions / scenario.runs, "processor_ms": used.processor_ms / scenario.runs,
             "children_ms": used.children_ms / scenario.runs, "output": output / scenario.runs, "memory_mb": memory,
             "keys": keys, "time_ms": sum(keys),
-            "settled_ms": sum(statistics.median(key) for key in zip(*settled))}
+            "first_ms": sum(statistics.median(key) for key in zip(*first))}
 
 
 def summary(each, loads, timed):

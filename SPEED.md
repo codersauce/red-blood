@@ -12,7 +12,8 @@ How fast the Blood port is next to Rust red, step by step. **The goal is twice a
 
 - **Above 1.00, the port is faster.** Every number is the middle of the pairs, with the least and the most in brackets.
 - **Instructions** count everything the editor's process does, in all threads. They hardly depend on what else runs on this Mac, so they lead while it's busy.
-- **Time** is what someone waits for: from the key until the editor has drawn its answer. Every key waits for the last one, so both editors draw equally often. A gain only counts as final once the time agrees on a quiet Mac.
+- **Time** is what someone waits for: from the key until the editor has drawn its last picture for it. Each key waits until the one before is answered. A gain only counts as final once the time agrees on a quiet Mac.
+- **Why the last picture:** until the evening of 2026-12-25 the clock stopped at the first one. But for keys that belong together, such as `dd` or `:%s/a/b/g`, Rust red already draws one for the first key, and the port only the finished answer. So the macro looked nine times slower than in Rust red, though it's done sooner. No time from before is in the table.
 - **No language server runs**, and nothing gets sent over the network or to the clipboard.
 - **What neither editor controls** isn't in the instructions: the terminal, macOS starting a program, and Git, which runs as a program of its own.
 - A few scenarios are kept aside (`--spare`). They show now and then whether a gain also holds where nobody looked.
