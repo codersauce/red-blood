@@ -1,6 +1,6 @@
 # The third port session: phase 7, "Plugins"
 
-On branch `find-text` in `~/code/red-port.plugins`, on top of `main` ccfbb260. The first session owns `STATUS.md`, `main` and all merges. Last updated 2026-12-26.
+On branch `find-text` in `~/code/red-port.plugins`, on top of `main` 0e4edb64. The first session owns `STATUS.md`, `main` and all merges. Last updated 2026-12-26.
 
 **Files I'm changing on `find-text`:** `red/session/kept_texts.blood`, a few lines in `red/session/old_sessions.blood`, `red/session/workspace_session.blood` and `red/startup.blood`, and the check `kept_notes` in `tools/check-editor`. Two ways in which `--resume` could lose sight of a text or delete one, both in Rust red too (`BUGS.md`). Next, on a branch of its own: saving (sync, a file replaced by another program, own keys that save and quit, `:w other` after a broken `:w! other`).
 
