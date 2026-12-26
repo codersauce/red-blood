@@ -65,3 +65,77 @@ priv fn queue_jobs(queue: AgentFileQueue, root: str) -> (AgentJobId, AgentJobId)
 priv fn take_project(queue: AgentFileQueue, id: AgentJobId) -> Option<AgentAnswer> {
     provide { AgentFiles.Queue(queue) } { AgentFiles.take(id) }
 }
+
+/// A Codex that hangs until its task is cancelled.
+priv layer HangingPrograms(started: std.sync.Channel<bool>): red.system.children.Programs needs { std.tasks.Tasks } {
+    fn run(
+        move _spec: red.system.children.Spec, _input: [u8], _deliver: (red.system.children.Stream, [u8]) -> bool
+    ) -> red.system.children.Completion fails { red.system.children.Error } {
+        let _ = started.try_send(true)
+        while !std.tasks.scope_cancelled() { let _ = try std.tasks.sleep(std.time.millis(5)) }
+        fail .Cancelled
+    }
+}
+
+test "a hanging check of the rules holds up no other job, and ends when nobody waits for it" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let folder = std.r#test.TempDir.with_prefix("red-rules")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let root = std.sys.Fs.resolve(folder.path())?
+        make_work_folders(root)?
+        std.sys.Fs.make_dir_all("$root/home/rules")?
+        std.sys.write_text("$root/home/rules/default.rules", "prefix_rule(pattern=[\"ls\"], decision=\"allow\")")?
+        hang_and_search(root)
+    }
+}
+
+priv fn hang_and_search(root: str) needs {
+    std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Env, std.tasks.Tasks, std.r#test.Asserts
+} {
+    let queue = AgentFileQueue.new()
+    defer AgentFileQueue.close(move queue)
+    let wake = std.sync.Channel.new<bool>(4)
+    defer std.sync.Channel.release(move wake)
+    let started = std.sync.Channel.new<bool>(4)
+    defer std.sync.Channel.release(move started)
+    let engine = red.search.WorkspaceSearch.from_env()
+    let checks = [queue_check(queue, root), queue_check(queue, root)]
+    let hung = [false, false]
+    let found: Option<AgentAnswer> = .None
+    scope {
+        let reading = fork {
+            provide { std.sys.Env.Empty, MissingPrograms } { serve_project(queue, engine, wake) }
+        }
+        defer std.tasks.Task.join_ok(move reading)
+        let checking = fork { provide { std.sys.Env.Empty, HangingPrograms(started) } { queue.serve_rules({ => {} }) } }
+        defer std.tasks.Task.join_ok(move checking)
+        defer queue.shutdown()
+
+        hung[0] = started.recv_timeout(WAIT_NS).is_ok()
+        let (_, wanted) = queue_jobs(queue, std.path.join(root, "w"))
+        let _ = wake.recv_timeout(WAIT_NS)
+        found = take_project(queue, wanted)
+        // The second check only starts after the first one ended. The end of the queue cancels it.
+        cancel_check(queue, checks[0])
+        hung[1] = started.recv_timeout(WAIT_NS).is_ok()
+    }
+    assert hung == [true, true]
+    assert found is .Some(.Tool(.Ok(_)))
+    for id in checks { assert take_project(queue, id).is_none() }
+}
+
+priv fn queue_check(queue: AgentFileQueue, root: str) -> AgentJobId {
+    let home = std.sys.EnvEntryBytes {
+        key: std.bytes.Bytes.from_vec(std.bytes.of_str("CODEX_HOME"))
+        value: std.bytes.Bytes.from_vec(std.bytes.of_str("$root/home"))
+    }
+    let checker = red.terminal.approval.RuleChecker.new(
+        std.path.OsPath.from_str("codex"), [home], std.path.OsPath.from_str(std.path.join(root, "w"))
+    )
+    checker.system = std.path.OsPath.from_str(std.path.join(root, "etc"))
+    provide { AgentFiles.Queue(queue) } { AgentFiles.start(.Rules(RuleJob { checker: move checker, command: "ls" })) }
+}
+
+priv fn cancel_check(queue: AgentFileQueue, id: AgentJobId) {
+    provide { AgentFiles.Queue(queue) } { AgentFiles.cancel(id) }
+}
