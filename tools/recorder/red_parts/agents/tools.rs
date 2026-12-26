@@ -6,14 +6,14 @@ use serde_json::{json, Value};
 use super::super::Random;
 use crate::{
     agent_backend::types::ToolStatus,
-    agent_tools::{apply_text_edits, dispatch, presentation, tool_error, EditorPosition, EditorTextEdit, EditorToolCall},
+    agent_tools::{apply_text_edits, dispatch, presentation, terminal, tool_error, EditorPosition, EditorTextEdit, EditorToolCall},
     inline_assist::{self, InlineAssistResult},
     inline_context::{self, InlineContextCall},
 };
 
-/// The tools of the pane, those that submit an inline result, and those an inline request may read with.
+/// The tools of the pane, those that submit an inline result, those an inline request may read with, and those for terminals.
 pub fn definitions() -> Vec<Value> {
-    vec![dispatch::tool_definitions(), inline_assist::tool_definitions(), Value::Array(inline_context::tool_definitions())]
+    vec![dispatch::tool_definitions(), inline_assist::tool_definitions(), Value::Array(inline_context::tool_definitions()), Value::Array(terminal::definitions())]
 }
 
 fn position(line: u64, character: u64) -> Value { json!({"line": line, "character": character}) }
@@ -47,6 +47,18 @@ fn valid_calls() -> Vec<(&'static str, Value)> {
         ("apply_edits", json!({"path": "p", "expected_revision": 1, "edits": [edit.clone(), edit]})),
         ("run_editor_action", json!({"action": "next_overlapping_annotation"})),
         ("quit", json!({"path": "p"})),
+    ]
+}
+
+/// The tools for terminals, which only some conversations have.
+fn valid_terminal_calls() -> Vec<(&'static str, Value)> {
+    vec![
+        ("run_in_terminal", json!({"command": "cargo test", "terminal": "tests", "directory": "src", "wait_seconds": 5})),
+        ("read_terminal", json!({"terminal": "tests", "wait_seconds": 5, "lines": 10})),
+        ("stop_terminal", json!({"terminal": "tests"})),
+        ("list_terminals", json!({})),
+        ("request_terminal", json!({"terminal": "@shell", "access": "run"})),
+        ("request_terminal", json!({"terminal": "@shell", "access": "read"})),
     ]
 }
 
@@ -125,6 +137,45 @@ pub fn calls() -> Vec<Value> {
                 Err(error) => json!(error.to_string()),
             };
             rows.push(json!(["inline", name, arguments, result]));
+        }
+    }
+    rows
+}
+
+/// `[tool, arguments, result]` for the tools for terminals, with a result as in `calls`.
+pub fn terminal_calls() -> Vec<Value> {
+    let mut rows = Vec::new();
+    for (name, valid) in valid_terminal_calls() {
+        for arguments in variations(&valid) {
+            let result = match EditorToolCall::parse(name, arguments.clone()) {
+                Ok(call) => json!([call, call.activity_title(), call.is_edit(), call.may_wait_for_user(), call.is_lsp(), call.is_terminal()]),
+                Err(error) => json!(error.to_string()),
+            };
+            rows.push(json!([name, arguments, result]));
+        }
+    }
+    rows
+}
+
+/// `[tool, arguments, answer, activity when it starts, activity afterwards]` for the tools for terminals.
+pub fn terminal_activities() -> Vec<Value> {
+    let mut answers = vec![json!({}), json!({"declined": true, "status": "exited", "exit_code": 0}), json!({"declined": false}), json!({"status": 3})];
+    for status in ["exited", "running", "stopped", "waiting_for_input"] {
+        for code in [json!(null), json!(0), json!(2), json!(-1), json!("2")] { answers.push(json!({"status": status, "exit_code": code})) }
+    }
+    let mut calls = valid_terminal_calls();
+    for command in ["", "make\n\ttest \u{1b}[2K", &"é".repeat(1100), &"cargo test ".repeat(8)] {
+        calls.push(("run_in_terminal", json!({"command": command})));
+    }
+    calls.extend([("run_in_terminal", json!({})), ("read_terminal", json!({})), ("request_terminal", json!({}))]);
+    let mut rows = Vec::new();
+    for (tool, arguments) in calls {
+        for answer in &answers {
+            let mut activity = presentation::started("1", tool, &arguments, Path::new("/w"));
+            let before = json!(activity);
+            activity.status = ToolStatus::Completed;
+            presentation::terminal_outcome(&mut activity, answer);
+            rows.push(json!([tool, arguments, answer, before, activity]));
         }
     }
     rows

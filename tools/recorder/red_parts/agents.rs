@@ -14,6 +14,8 @@ pub fn run(root: &Path) -> anyhow::Result<()> {
     std::fs::write(folder.join("ledger.jsonl"), super::lines(ledger::sessions()?))?;
     std::fs::write(folder.join("definitions.jsonl"), super::lines(tools::definitions()))?;
     std::fs::write(folder.join("calls.jsonl"), super::lines(tools::calls()))?;
+    std::fs::write(folder.join("terminal_calls.jsonl"), super::lines(tools::terminal_calls()))?;
+    std::fs::write(folder.join("terminal_activities.jsonl"), super::lines(tools::terminal_activities()))?;
     std::fs::write(folder.join("inline_results.jsonl"), super::lines(tools::inline_results()))?;
     std::fs::write(folder.join("edits.jsonl"), super::lines(tools::edits()))?;
     std::fs::write(folder.join("activities.jsonl"), super::lines(tools::activities()))?;

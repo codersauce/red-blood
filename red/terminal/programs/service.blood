@@ -1,0 +1,219 @@
+// Local Process and TerminalSession from src/embedded_terminal/session.rs.
+// Improvement 3 puts the three threads behind one poll worker. The screen owns two opaque IDs.
+namespace red.terminal.programs
+
+/// Authority needed once, on the editor thread, to take the raw environment snapshot.
+pub bundle Setup = { std.sys.Poll, std.sys.Env, std.sys.Process }
+
+/// A window, including agent groups left by earlier commands. Unique across services.
+@derive(Copy, Eq, Hash, Show)
+pub struct Terminal { priv number: u64 }
+
+/// One run. Neither a PID nor a slot index. Never reused, even in the same window.
+@derive(Copy, Eq, Hash, Show)
+pub struct Id { priv number: u64 }
+
+/// A failure ready for display, including Rust's context and underlying cause.
+@derive(Eq, Show)
+pub struct Error {
+    /// The complete diagnostic, including the cause when available.
+    pub message: str
+}
+
+/// Launch outcome, independent of output credit. Remains available until begin or release.
+@derive(Eq, Show)
+pub enum Launch {
+    /// Queued or in native setup.
+    Pending
+    /// Exec succeeded. The child may already have exited.
+    Started
+    /// Launch failed, or the run is no longer attached to a window.
+    Failed(Error)
+}
+
+/// Borrowed by one scoped worker. Its wake handle requires explicit close after join.
+pub struct Service {
+    priv state: Mutex<State>
+    priv wake: std.sys.Waker
+    priv environment: Vec<std.sys.EnvEntryBytes>
+    priv version: str
+}
+
+priv struct State {
+    priv poller: Option<std.sys.Poller>
+    priv windows: Vec<Window>
+    priv runs: Vec<Mailbox>
+    priv quitting: bool
+}
+
+priv struct Window {
+    priv terminal: Terminal
+    priv current: Option<Id>
+    priv leftovers: Vec<i32>
+    priv closed: bool
+}
+
+priv struct Mailbox {
+    priv terminal: Terminal
+    priv id: Id
+    priv request: Option<red.terminal.SpawnOptions>
+    priv launch: Launch
+    priv size: (u16, u16)
+    priv input: red.terminal.InputQueue
+    priv output: Vec<Vec<u8>>
+    priv drained: bool
+    priv status: Option<red.terminal.ExitStatus>
+    // Borrowed numbers only. Invalidate under the mutex before closing or reaping.
+    priv live: Option<Live>
+    priv interrupts: Vec<(i32, i32)> = []
+    priv stop: bool
+    priv discarded: bool
+    priv owned: bool = false
+    priv notify: bool
+}
+
+/// Open one poller and waker. Require native spawn and exclusive wait ownership.
+/// Programs see red's version in TERM_PROGRAM_VERSION.
+pub fn Service.open(version: str) -> Service needs { Setup } fails { Error } {
+    if !std.sys.allows_native_spawn() { fail Error { message: "Native spawn unavailable" } }
+    let environment = std.sys.Env.vars_bytes()
+    let poller = std.sys.Poll.open() catch { error => fail Error { message: "$error" } }
+    let wake = poller.waker(std.sys.Token { raw: 0 }) catch { error => {
+        std.sys.Poll.close(mut poller) catch { cause => fail Error { message: "$cause" } }
+        fail Error { message: "$error" }
+    } }
+    let state = State { poller: .Some(move poller), windows: [], runs: [], quitting: false }
+    Service { state: Mutex.new(move state), wake: move wake, environment: move environment, version: version.clone() }
+}
+
+/// Reserve an empty terminal. Release it even if no command starts.
+pub fn Service.terminal(service: Service) -> Terminal fails { Error } {
+    service.state.with { state =>
+        if state.quitting { fail detached() }
+        let terminal = Terminal { number: std.sync.next_unique_id() }
+        state.windows.push(Window { terminal, current: .None, leftovers: [], closed: false })
+        terminal
+    }
+}
+
+/// Runs a program on this screen, at its current size. After another one, call begin first.
+/// Reserve and wake without waiting for exec. Reject occupied or closed windows.
+/// Input and size changes can arrive before launch completes.
+pub fn Service.run(
+    service: Service,
+    terminal: Terminal,
+    options: red.terminal.SpawnOptions,
+    cols: u16,
+    rows: u16
+) -> Id fails { Error } {
+    let id = Id { number: std.sync.next_unique_id() }
+    let request = Option.Some(options.clone())
+    service.state.with { state =>
+        let index = window_index(state, terminal)?
+        if state.windows[index].current.is_some() { fail Error { message: "Terminal already occupied" } }
+        state.windows[index].current = .Some(id)
+        state.runs.push(Mailbox {
+            terminal, id, request: request.take(), launch: .Pending, size: dimensions(cols, rows),
+            input: red.terminal.InputQueue.new(), output: [], drained: false, status: .None,
+            live: .None, stop: false, discarded: false, notify: false
+        })
+    }
+    service.wake.wake()
+    id
+}
+
+/// Poll the start result. A failed launch has disconnected output and no child status.
+pub fn Service.launch(service: Service, id: Id) -> Launch {
+    service.state.with { state =>
+        let .Some(i) = attached(state, id) else { return Launch.Failed(detached()) }
+        state.runs[i].launch.clone()
+    }
+}
+
+/// Detach a finished run. Keep agent leftovers and unfinished cleanup with the worker.
+pub fn Service.begin(service: Service, terminal: Terminal) fails { Error } {
+    service.state.with { state =>
+        let index = window_index(state, terminal)?
+        let .Some(id) = state.windows[index].current else { return }
+        let i = run_index(state, id)
+        if state.runs[i].status.is_none() && !(state.runs[i].launch is .Failed(_)) {
+            fail Error { message: "Terminal is still running" }
+        }
+        state.runs[i].discarded = true
+        state.windows[index].current = .None
+    }
+    service.wake.wake()
+}
+
+/// Ends the program. Its last output and exit still arrive.
+pub fn Service.stop(service: Service, id: Id) {
+    let changed = service.state.with { state =>
+        let .Some(i) = attached(state, id) else { return false }
+        if state.runs[i].stop || state.runs[i].status.is_some() { return false }
+        state.runs[i].stop = true
+        true
+    }
+    if changed { service.wake.wake() }
+}
+
+/// Close the window once. A concurrent launch still belongs to the worker.
+pub fn Service.release(service: Service, terminal: Terminal) {
+    service.state.with { state =>
+        if (try window_index(state, terminal)) is .Ok(i) { close_window_record(mut state, i) }
+    }
+    service.wake.wake()
+}
+
+/// Seal admissions and request release of every window. Join serve to complete shutdown.
+pub fn Service.end_programs(service: Service) {
+    service.state.with { state =>
+        state.quitting = true
+        for i in 0..state.windows.len() { close_window_record(mut state, i) }
+    }
+    service.wake.wake()
+}
+
+/// Consume the endpoint after joining serve, or before serving an unused service.
+pub fn Service.close(move service: Service) needs { std.sys.Poll } fails { Error } {
+    let Service { state, wake, .. } = move service
+    defer std.sys.Waker.release(move wake)
+    let state = Mutex.into_inner(move state)
+    if state.poller.take() is .Some(queue) {
+        let queue = move queue
+        std.sys.Poll.close(mut queue) catch { error => fail Error { message: "$error" } }
+    }
+}
+
+priv fn detached() -> Error { Error { message: "Terminal is closed" } }
+
+priv fn dimensions(cols: u16, rows: u16) -> (u16, u16) {
+    (std.num.max(cols, 1), std.num.max(rows, 1))
+}
+
+priv fn window_index(state: State, terminal: Terminal) -> u64 fails { Error } {
+    if state.quitting { fail detached() }
+    for i in 0..state.windows.len() {
+        if state.windows[i].terminal == terminal && !state.windows[i].closed { return i }
+    }
+    fail detached()
+}
+
+priv fn attached(state: State, id: Id) -> Option<u64> {
+    state.runs.find_index { run => run.id == id && !run.discarded }
+}
+
+// The worker alone removes mailboxes, after relinquishing descriptors and leader.
+priv fn run_index(state: State, id: Id) -> u64 {
+    state.runs.find_index({ run => run.id == id }) ?? state.runs.len()
+}
+
+priv fn close_window_record(mut state: State, index: u64) {
+    state.windows[index].closed = true
+    if state.windows[index].current.take() is .Some(id) {
+        let i = run_index(state, id)
+        state.runs[i].discarded = true
+        // What waits still gets written, and then the end of the input, so that a program can finish by itself.
+        state.runs[i].input.close()
+        if state.runs[i].status.is_none() { state.runs[i].stop = true }
+    }
+}

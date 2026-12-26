@@ -1,0 +1,149 @@
+// Commands that an agent wants to run in red's terminals. None gets to the editor before the user's rules, or the user,
+// allow it. From src/codex/terminal.rs:370 and src/claude/terminal.rs:43, whose two gates are one here
+// (improvement 25).
+//
+// red/terminal/approval decides, and the runner makes sure that the decision comes first: until then a command is held,
+// and only its question can get to the editor.
+namespace red.providers
+
+/// What decides about a command.
+pub enum CommandRules {
+    /// The user's rules for Codex, and the settings that Codex reports for the conversation.
+    Codex { checker: red.terminal.approval.RuleChecker, settings: red.terminal.approval.Settings }
+    /// The user, once for each command.
+    Claude
+}
+
+/// A command that waits for a decision.
+pub struct HeldCommand {
+    request: red.agent.EditorToolRequest
+    /// Until a worker has checked the rules.
+    settings: Option<red.terminal.approval.Settings>
+    /// A yes counts for the whole conversation.
+    lasting: bool
+}
+
+/// First an approval, then the command, each with its own time.
+priv const TERMINAL_CALL_TIMEOUT_NS: u64 =
+    DECISION_TIMEOUT_NS + 2 * red.agent.TERMINAL_MAX_WAIT_SECONDS * 1_000_000_000
+
+/// How long the editor may take for a question about a command, or for a call about a terminal.
+pub fn answer_timeout(call: red.agent.EditorToolCall) -> u64 {
+    if call.may_wait_for_user() { return DECISION_TIMEOUT_NS }
+    red.agent.TERMINAL_MAX_WAIT_SECONDS * 1_000_000_000 + TOOL_TIMEOUT_NS
+}
+
+/// A call about a terminal. All of them have to come through here, and a command only gets on after a decision.
+pub fn ToolRunner.start_terminal_call<T>(
+    mut runner: ToolRunner<T>, caller: ToolCaller, tool: str, arguments: std.json.Value, rules: CommandRules, now: u64,
+    move origin: T
+) needs { AgentFiles } {
+    let held: Option<HeldCommand> = .None
+    let stage = first_stage(runner.approved, caller, tool, arguments, rules, mut held)
+    let ticket = runner.new_ticket()
+    runner.running.insert(ticket, RunningTool {
+        origin: move origin, permit: caller.permit, started: now,
+        deadline: now.saturating_add(TERMINAL_CALL_TIMEOUT_NS), stage: move stage, expected_revision: .None,
+        held: move held
+    })
+}
+
+priv fn first_stage(
+    approved: red.terminal.approval.Approved, caller: ToolCaller, tool: str, arguments: std.json.Value,
+    rules: CommandRules, mut held: Option<HeldCommand>
+) -> ToolStage needs { AgentFiles } {
+    let call = red.agent.EditorToolCall.parse(tool, arguments) catch {
+        red.agent.ToolError { message } => return .Done(.Err(message.clone()))
+    }
+    let request = tool_request(caller, move call)
+    let .RunInTerminal { command, terminal, directory, .. } = request.call else { return .Queued(move request) }
+    match rules {
+        .Codex { checker, settings } => {
+            red.terminal.approval.check_command(command) catch {
+                red.terminal.approval.Refused { message } => return .Done(.Err(message.clone()))
+            }
+            // Codex anchors the sandbox and the project's rules in the folder that it was started in.
+            if checker.root != caller.root {
+                return .Done(.Err("This conversation has another workspace root. ${red.terminal.approval.OWN_SHELL}"))
+            }
+            let job = AgentFiles.start(.Rules(RuleJob { checker: checker.clone(), command: command.clone() }))
+            held = .Some(HeldCommand { request: request.clone(), settings: .Some(settings.clone()), lasting: false })
+            .Rules(job)
+        },
+        .Claude => match (try approved.next_step(command, terminal, directory)) {
+            .Err(red.terminal.approval.Refused { message }) => .Done(.Err(message.clone())),
+            .Ok(.Run) => .Queued(request.clone()),
+            .Ok(.Ask { question, lasting }) => {
+                held = .Some(HeldCommand { request: request.clone(), settings: .None, lasting })
+                .Queued(held_question(request, command, question.clone(), lasting))
+            },
+        },
+    }
+}
+
+priv fn held_question(
+    request: red.agent.EditorToolRequest, command: str, move message: str, lasting: bool
+) -> red.agent.EditorToolRequest {
+    red.agent.EditorToolRequest {
+        session: request.session.clone(), turn: request.turn,
+        call: .ApproveNative { message: move message, command: .Some(command.clone()), lasting }
+    }
+}
+
+/// Goes on once the worker has checked the rules.
+pub fn RunningTool.decide<T>(mut running: RunningTool<T>, mut notes: Vec<str>) needs { AgentFiles } {
+    let .Rules(job) = running.stage else { return }
+    let .Some(.Rules(verdict, doubts)) = AgentFiles.take(job) else { return }
+    for line in doubts { notes.push(line.clone()) }
+    let .Some(command) = std.mem.take(mut running.held) else { return }
+    let .RunInTerminal { command: script, terminal, directory, .. } = command.request.call else { return }
+    // Without settings nobody knows what the conversation may do.
+    let .Some(settings) = command.settings else {
+        running.stage = .Done(.Err(red.terminal.approval.OWN_SHELL.clone()))
+        return
+    }
+    match settings.decide(script, verdict) {
+        .Run => running.stage = .Queued(command.request.clone()),
+        .Refuse(reason) => running.stage = .Done(.Err(reason.clone())),
+        .Ask(reason) => {
+            let own: Option<str> = .None
+            if terminal is .Some(name) && !name.is_empty() && name.byte(0) == red.terminal.approval.OWN {
+                own = .Some(name.clone())
+            }
+            let question = red.terminal.approval.codex_question(settings, reason, own, directory)
+            running.stage = .Queued(held_question(command.request, script, move question, false))
+            running.held = .Some(HeldCommand { request: command.request.clone(), settings: .None, lasting: false })
+        },
+    }
+}
+
+/// Whether the editor took too long for a question or a call about a terminal.
+pub fn RunningTool.is_unanswered<T>(running: RunningTool<T>, now: u64) -> bool {
+    running.stage is .AtEditor && running.answer_deadline is .Some(end) && now >= end
+}
+
+/// The user's answer about a held command. After a yes, the command goes to the editor under a ticket of its own.
+pub fn ToolRunner.answer_held<T>(
+    mut runner: ToolRunner<T>, ticket: ToolTicket, move asked: RunningTool<T>, move command: HeldCommand,
+    move result: Result<std.json.Value, str>
+) {
+    let running = move asked
+    running.answer_deadline = .None
+    if result is .Err(reason) {
+        running.stage = .Done(.Err(reason.clone()))
+        runner.running.insert(ticket, move running)
+        return
+    }
+    if !is_approval(result) || !runner.permits.is_valid(running.permit) {
+        running.stage = .Done(.Ok(red.terminal.approval.declined()))
+        runner.running.insert(ticket, move running)
+        return
+    }
+    if command.lasting && command.request.call is .RunInTerminal { command: script, directory, .. } {
+        runner.approved.remember(script, directory)
+    }
+    let HeldCommand { request, .. } = move command
+    running.stage = .Queued(move request)
+    let next = runner.new_ticket()
+    runner.running.insert(next, move running)
+}
