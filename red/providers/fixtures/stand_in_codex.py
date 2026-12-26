@@ -115,10 +115,15 @@ def answer(message):
             tool(1, "read_file", path="text")
 
 
-signal.alarm(60)
-log(str(os.getpid()))
-for line in sys.stdin:
-    said = json.loads(line)
-    log(said.get("method", "answer"))
-    answer(said)
-log("end")
+def listen(answers):
+    log(str(os.getpid()))
+    for line in sys.stdin:
+        said = json.loads(line)
+        log(said.get("method", "answer"))
+        answers(said)
+    log("end")
+
+
+if __name__ == "__main__":
+    signal.alarm(60)
+    listen(answer)
