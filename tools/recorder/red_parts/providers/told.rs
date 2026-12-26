@@ -76,6 +76,26 @@ fn inline(progress: &InlineEvent) -> Value {
     }
 }
 
+/// Red's question whether the agent may do something. `command` and `lasting` are only there if they say something, which
+/// they do for commands in red's terminals. The port gets those with W26 in CATCHUP.md.
+pub fn approval(message: &str, command: &Option<String>, lasting: bool) -> Value {
+    let mut told = json!({"approve": message});
+    if command.is_some() { told["command"] = json!(command) }
+    if lasting { told["lasting"] = json!(true) }
+    told
+}
+
+/// Takes what Follow's terminal shows of commands out of the events. A step lists it as `commands`, which the port's tests
+/// don't read before W26. Commands that end together do so in the order of a hash map, so each run of them is sorted.
+pub fn take_commands(events: &mut Vec<Value>) -> Vec<Value> {
+    let (mut commands, others): (Vec<Value>, Vec<Value>) =
+        std::mem::take(events).into_iter().partition(|event| event[0] == "turn" && event[3] == "command");
+    *events = others;
+    let ended = |event: &Value| event[4][0] == "finished";
+    commands.chunk_by_mut(|a, b| ended(a) && ended(b)).for_each(|run| run.sort_by_key(Value::to_string));
+    commands
+}
+
 /// What Follow's terminal shows of a command that the agent runs outside red.
 fn command(event: &CommandEvent) -> Value {
     match event {
@@ -94,6 +114,8 @@ fn history(past: &RestoredHistory) -> Value {
 
 fn item(item: &RestoredItem) -> Value {
     match item {
+        // Without a picture as before red 627a57d87 (W25 in CATCHUP.md).
+        RestoredItem::User { id, text, images } if images.is_empty() => json!(["user", id, text]),
         RestoredItem::User { id, text, images } => json!(["user", id, text, images]),
         RestoredItem::Agent { id, text } => json!(["agent", id, text]),
         RestoredItem::Annotations(AnnotationChange::Dismissed { ids }) => json!(["dismissed", ids]),

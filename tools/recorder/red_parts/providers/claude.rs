@@ -1,6 +1,6 @@
 //! Random conversations between an editor, red's Claude backend and a stand-in for Claude Code, step by step.
 //!
-//! Each line of `claude_sessions.jsonl` is `{"sensitive": …, "model": …, "steps": [{"do": …, "frames": …, "events": …, "asks": …, "stale": …}]}`.
+//! Each line of `claude_sessions.jsonl` is `{"sensitive": …, "model": …, "steps": [{"do": …, "frames": …, "events": …, "commands": …, "asks": …, "stale": …}]}`.
 //! `do` is `["command", …]`, `["message", …]` from Claude, or `["answer", number, …]` to an editor tool. The rest is what red
 //! did about it, as in the recordings of Codex. `WORK` stands for the folder that `folders` makes, `SESSION` for the
 //! conversation's id, and red's own requests are `red-1`, `red-2` and so on.
@@ -236,7 +236,7 @@ impl Session {
         while let Ok(call) = self.requests.try_recv() {
             self.asked += 1;
             let asked = match &call.request.call {
-                EditorToolCall::ApproveNative { message, command, lasting } => json!({"approve": message, "command": command, "lasting": lasting}),
+                EditorToolCall::ApproveNative { message, command, lasting } => told::approval(message, command, *lasting),
                 call => json!(call),
             };
             let turn = call.request.turn;
@@ -305,11 +305,12 @@ impl Session {
     /// Notes what red did about a step.
     pub async fn note(&mut self, step: Value) -> anyhow::Result<Value> {
         let mut seen = self.settle().await?;
+        let commands = told::take_commands(&mut seen.events);
         in_one_order(&mut seen.events);
         let mut stale: Vec<u64> = self.held.iter().filter(|held| held.call.response.is_expired()).map(|held| held.number).collect();
         stale.sort_unstable();
         let mut noted = json!({"do": self.shown(step)});
-        for (name, list) in [("frames", json!(seen.frames)), ("events", json!(seen.events)), ("asks", json!(seen.asks)), ("stale", json!(stale))] {
+        for (name, list) in [("frames", json!(seen.frames)), ("events", json!(seen.events)), ("commands", json!(commands)), ("asks", json!(seen.asks)), ("stale", json!(stale))] {
             if list != json!([]) { noted[name] = list }
         }
         Ok(noted)
