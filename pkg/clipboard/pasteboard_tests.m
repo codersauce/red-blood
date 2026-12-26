@@ -1,5 +1,6 @@
 // Test fixtures for arboard's osx.rs. No connection to the general pasteboard.
 #import <AppKit/AppKit.h>
+#include <stdatomic.h>
 
 // A headless host has no pasteboard server. Exercise the same bridge with
 // local AppKit items, including the conversion from NSString to an item.
@@ -36,6 +37,31 @@
     return YES;
 }
 @end
+
+// Another program that takes three seconds to deliver its picture.
+@interface RedSlowBoard : RedLocalBoard
+@end
+
+static atomic_int slow_reads;
+
+@implementation RedSlowBoard
+- (NSData *)dataForType:(NSPasteboardType)type {
+    [NSThread sleepForTimeInterval:3];
+    NSData *data = [super dataForType:type];
+    atomic_fetch_add(&slow_reads, 1);
+    return data;
+}
+@end
+
+uintptr_t red_pasteboard_slow(void) {
+    @autoreleasepool {
+        RedSlowBoard *board = [RedSlowBoard new];
+        [board clearContents];
+        return (uintptr_t)CFBridgingRetain(board);
+    }
+}
+
+int red_pasteboard_slow_reads(void) { return atomic_load(&slow_reads); }
 
 uintptr_t red_pasteboard_local(void) {
     @autoreleasepool {

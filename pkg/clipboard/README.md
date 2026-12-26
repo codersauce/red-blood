@@ -34,7 +34,8 @@ No text item gives `.None`. A missing pasteboard or failed read gives
 `board.get_picture()?` gives the picture on the clipboard, or `.None` if it
 holds something else. macOS delivers pixels with 8 bits per channel. On
 Linux it is a PNG file as another program made it, so check it like any
-file from outside. `xsel` can't deliver pictures. A picture has ten seconds.
+file from outside. `xsel` can't deliver pictures. A picture has ten
+seconds, and cancelling the `CancelSource` you pass ends the wait at once.
 
 On Linux, `open` checks display variables and executable paths. With
 `WAYLAND_DISPLAY` set it prefers the pair `wl-copy` and `wl-paste`. If the
