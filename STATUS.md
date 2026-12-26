@@ -40,11 +40,9 @@ The user decided on 2026-12-25 how the port gets finished: first a beta without 
 | One complete run on Linux arm64 | Port core | the packages |
 | Where the releases come from, who signs them, and the second push to the public repository | the user | only once somebody else gets the beta |
 
-**Before every package:** check that Blood 0.0.22 compiled no loop wrongly (its PR #4872, fixed in 0.0.23). Done for de4e223b on all three platforms, with none found. The script is `tools/check-loops` (PR 38).
+**Before every package:** check that Blood 0.0.22 compiled no loop wrongly (its PR #4872, fixed in 0.0.23). Done for 4f1e8cae on all three platforms, with none found. The script is `tools/check-loops` (PR 38).
 
-**PR 38 is in `main` since 2026-12-26, 9:46:** keys that quit red from a macro, faster typing in text, and `tools/check-loops`. Port syntax builds the package of it. Until then:
-
-**The version to try is de4e223b,** with the small fixes of PR 37. Its macOS package is in `~/code/red-port.syntax/.jobs/packages/.jobs/release-de4e223b`. `tools/check-editor`, `tools/check-sessions` and the 18 recorded situations with splits pass with that package.
+**The version to try is 4f1e8cae,** with PR 38: keys that quit red from a macro, and faster typing in text. Its macOS package is in `~/code/red-port.syntax/.jobs/packages/.jobs/release-4f1e8cae`. `tools/check-loops` found nothing on all three platforms, and `tools/check-editor`, `tools/check-sessions` and the 18 recorded situations with splits pass with that package. The package of de4e223b stays beside it.
 
 **Done for 5dffc412, the version before it:** 1,457 runs of random keys are compared with the new pin, and the one difference that was the port's is fixed. `tools/crash-red` lost no text in 2,336 crashes. Port plugins and Port catch-up walked through the finished macOS package, and `install/NOTES.md` was tried with it.
 
