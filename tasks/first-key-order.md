@@ -121,7 +121,7 @@ A to C stay as they are.
 - **The same steps held up,** then `:w`, `:q`, `:q!`, a crash, a signal, a closed terminal or Ctrl-Z. No key may be missing, and none is taken after the second.
 - **The same for `--resume` itself,** which has to come back with the same text as today.
 - **A session folder that refuses the snapshot,** with keys typed meanwhile.
-- **With the change:** a failing write in step M, a key of every kind that has to end the phase, and a list that fails the test if an action is added without a decision.
+- **With the change:** the run fails if the port takes no key in the phase. Today it only prints how many, and all of the checks would also pass with a phase that never works. Also a failing write in step M, a key of every kind that has to end the phase, and a list that fails the test if an action is added without a decision.
 
 ## For the release notes
 
