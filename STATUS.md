@@ -40,11 +40,16 @@ The user decided on 2026-12-25 how the port gets finished: first a beta without 
 | One complete run on Linux arm64 | Port core | the packages |
 | Where the releases come from, who signs them, and the second push to the public repository | the user | only once somebody else gets the beta |
 
-**Before every package:** check that Blood 0.0.22 compiled no loop wrongly (its PR #4872, fixed in 0.0.23). Done for de4e223b on all three platforms, with none found. The script is `tools/check-loops` (PR 38).
+**Before every package:** check that Blood 0.0.22 compiled no loop wrongly (its PR #4872, fixed in 0.0.23). Done for 4f1e8cae on all three platforms, with none found. The script is `tools/check-loops` (PR 38).
 
-**PR 38 is in `main` since 2026-12-26, 10:00:** keys that quit red from a macro, faster typing in text, and `tools/check-loops`. Port syntax builds the package of it. Until then:
+**The version to try is 4f1e8cae,** with PR 38: keys that quit red from a macro, and faster typing in text. Its macOS package is in `~/code/red-port.syntax/.jobs/packages/.jobs/release-4f1e8cae`. `tools/check-loops` found nothing on all three platforms, and `tools/check-editor`, `tools/check-sessions` and the 18 recorded situations with splits pass with that package. The package of de4e223b stays beside it. `main` has moved on since, with PR 39: faster selecting, and nothing else that one notices. PR 40 brought the terminals' code (2026-12-26, 13:55), not connected yet: `:terminal` says that this version doesn't have them.
 
-**The version to try is de4e223b,** with the small fixes of PR 37. Its macOS package is in `~/code/red-port.syntax/.jobs/packages/.jobs/release-de4e223b`. `tools/check-editor`, `tools/check-sessions` and the 18 recorded situations with splits pass with that package.
+**Trying the beta on a Blood project, such as this one:** `blood lsp` needs the project's Blood packages, or every lookup says "No definition found". Without them it can't load the project ("discover failed: package.lock: …"). It's the same in Rust red, and red 0.18.1 gets a clearer message. Two ways, both in the project's folder:
+
+- **Once and for all:** `blood pkg fetch`. It downloads 25 MB into `~/.cache/blood/pkgs`, where Blood looks by itself, and takes about 20 seconds. After that it works without a variable, in Rust red too. Run it again when `package.lock` changes. Tried with an empty home on 2026-12-26: the first lookup worked after 8 seconds, and `package.lock` stayed as it was. With a test home of its own, red looks for the packages there, so it has to be fetched with the same `HOME`.
+- **Without touching the home:** start red with `env BLOOD_PKG_CACHE=$PWD/third_party/blood-packages` in front. That uses the copy in this repository, so it only works for this project.
+
+Paths in `provide` aren't highlighted yet, in both editors. The rule comes with red 0.18.1 and a later pin.
 
 **Done for 5dffc412, the version before it:** 1,457 runs of random keys are compared with the new pin, and the one difference that was the port's is fixed. `tools/crash-red` lost no text in 2,336 crashes. Port plugins and Port catch-up walked through the finished macOS package, and `install/NOTES.md` was tried with it.
 

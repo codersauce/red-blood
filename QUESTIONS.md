@@ -1,22 +1,10 @@
 # Questions for the next stop
 
-As of the morning of 2026-12-26. Six need your answer, the ones for the beta first. Everything else is below as "I'd do it like this unless you object".
+As of the morning of 2026-12-26. One needs your answer, and it isn't urgent. Everything else is below as "I'd do it like this unless you object".
 
 ## Please decide
 
-For the beta:
-
-1. **Is the beta only for you for now?** Then these can wait: where releases come from, who signs them, the second push to the public repo, and where people report problems. A new version gets installed by hand until then, because `:update` needs an address and a key. I recommend yes.
-2. **May the build of the Linux packages run once in the private repo?** It's `packages.yml`, for x86-64 and arm64. It publishes nothing and stops after 30 minutes each. I recommend yes, otherwise the beta stays on macOS, whose package is there already.
-3. **May the beta for Linux x86-64 need a processor with AVX2?** Rust red doesn't. I recommend yes, and before the release we measure what it costs to go without.
-
-For later:
-
-4. **May Port catch-up try Flare with your real Claude Code and Codex?** That's a few short questions about a test file, with your accounts. So far only a stand-in answered. I recommend yes, because nothing else shows whether Flare really works.
-5. **May the port take keys while it writes its first recovery copy?** With a 60 MB file, the first key is answered 170 ms later than in Rust red, because the port saves that copy first. Rust red does it about five seconds later. A crash in that short moment could then lose what was just typed. I recommend yes, after the beta, with a review by Ada and `tools/crash-red`.
-6. **Two things in the jail:**
-    - **May I look at which credentials the Codex workers can see there?** Only at the names, never the values. Codex warns: "This command will run with unmasked credentials." I recommend yes, before the next big round of jobs. Any change there stays with you.
-    - **May I delete the leftover folder `worktrees/red-port.plugins-registry-rpc`?** A stopped job left it behind. I recommend yes, after a look inside.
+1. **May two ideas make the first picture come sooner?** (`IDEAS.md`) Today it's there after 73 ms in the port and 58 in Rust red. Getting the plugins ready on several threads saves about 5 ms and touches nothing that saves your work. Syncing the session's folder beside other work saves up to 4.5 ms, touches crash safety, and would come together with taking keys earlier, which you've approved. I recommend yes to both, after the terminals and Flare.
 
 ## I'd do it like this unless you object
 
@@ -34,6 +22,7 @@ For later:
 - **Terminals, not in the beta:** if red closes a terminal whose program it may not end, such as `sudo`, text that the program hasn't read yet is lost. Rust red still delivers it. That's rare, and waiting would hold up closing.
 
 **After the beta**
+- **The licences of Ghostty's library go into the package** when the terminals get connected. By our reading, all of them only ask that their text comes along. One thing for you to know before a public release: the library contains a list of 297 characters that Ghostty took from a file of kitty's documentation, and kitty is under GPL 3. The file says it's an excerpt of Unicode's own data, whose licence is included. I see no problem in it, but that's a judgement, not legal advice. Rust red uses the same library, so it's the same question there.
 - **Blood stays at 0.0.22 for the beta.** 0.0.21 and 0.0.22 can compile one kind of nested loop wrongly (Blood's PR #4872, fixed in 0.0.23). Port syntax searched all the code of the beta de4e223b for all three platforms, and no loop in it is compiled that way. The same check runs before every package. The move to 0.0.23 comes afterwards as work of its own, because it has other breaking changes.
 - The terminals come next. They're the largest part still missing, and only a try by hand shows what recordings can't.
 - The port fixes a bug that both have: in Markdown, text below a code block can get the color of code after scrolling up (`G` and three times Ctrl-U in a window of 80x24).
@@ -44,6 +33,16 @@ For later:
 
 On 2026-12-26:
 
+- **All the open questions of the morning: yes** (about 13:30, through your other Claude session).
+  - **The beta is only for you for now.** Signing, a public download and the public repo can wait.
+  - **The Linux packages get built once** in the private repo, up to 30 minutes each. Nothing gets published.
+  - **The beta for Linux x86-64 may need AVX2.**
+  - **Flare may be tried with the real Claude Code and Codex:** a few short questions about a test file, in a scratch folder. No other settings or logins get touched. If Claude Code's trust question appears, we stop.
+  - **The jail:** a look at the names of the credentials, never the values, and no change. The folder `worktrees/red-port.plugins-registry-rpc` could go if all of it is in Git. It was, and it's deleted.
+  - **The second Mac:** the listed folders in `~/port` go while nothing runs there. Later, `big/.blood/store-main` alone whenever less than 150 GB is free. Nothing outside of `~/port`, and each path gets checked right before.
+  - **Eleven recordings may go into `later.tsv`.** The ten that count commands come off again when terminals and Flare are both in `main`.
+- **The port may take keys while it writes its first recovery copy: yes, after the beta.** You know the price: a crash in that short moment can lose what was just typed. With a small file, the first key should then work after about 79 ms instead of 107 (an estimate, Rust red needs 63), and with 60 MB after about 100 instead of 293. The conditions: a review by somebody other than the author, crash tests in `tools/crash-red` that hit exactly this moment, nothing that was on disk before gets lost or damaged, a later crash recovers as today, and the release notes say what changes.
+- **With the terminals, one test run in the CI may use up to 24 GB** instead of 20, decided by the user's other Claude session, which had set the rule before it ("smaller groups instead of a higher limit"). The groups are as small as is sensible, and the machines have 64 GB. On the Macs the limits stay. Runs at the same time have to fit together, so at most two. If a group goes above 24 GB, its cause comes first, not a higher limit.
 - **What the port answers differently with the new pin** (red 881ac1915, commit 89680d16), yes to all five:
   - 15 sessions wait for Flare and terminals, because the palette counts 122 commands in red and 119 in the port. The tests name the three missing commands and the three missing settings.
   - Six new sessions with Helix mode are left out.
