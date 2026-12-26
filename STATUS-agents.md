@@ -5,7 +5,7 @@ On branches `agent-pictures` and `agent-conversation-pictures` in `~/code/red-po
 **Ready to merge:** nothing yet.
 
 - **W19, second half (`agents-next`, 8cb83c9c):** the jump targets of the inline history. Port core has read it and merged it into `pin-trial`. All tests of `red/agent` and `red/editing` pass except one recorded answer, `change_summaries`, where three rows change with the pin. It waits for the new recordings.
-- **W25 and the providers' half of W33 (`agent-pictures`, 43462d50):** written, and `check` and `lint` pass. The editor's tests wait for the second Mac. See "Pictures" below.
+- **W25 and the providers' half of W33 (`agent-pictures`, 507ce561):** written, and `check`, `lint` and the 12 tests of the drafts pass. The whole editor's tests wait for the second Mac. See "Pictures" below.
 - **The other half of W33 (`agent-conversation-pictures`, on top of W25):** the same state.
 - The trust of worktrees (red #622) is in `next-pin` (de9aa1df). For `main`, 815be8c5 is in Port core's `merge-32`. PR 32 has part 20, Claude Code's own question about trust, W19's check, and "agents" no longer missing. Parts 1 to 19 are on `main` (PR 30).
 
@@ -19,12 +19,14 @@ On branches `agent-pictures` and `agent-conversation-pictures` in `~/code/red-po
 | The text field and the first prompt | done |
 | Reading a picture from the clipboard (macOS and Linux) | done in `pkg/clipboard` |
 | The draft in the text panel, on top of `panel-copies` | done |
-| Ctrl-V in the editor, pasted paths, waiting input, small pictures above the draft | written, tests on the second Mac next |
-| Pictures in the conversation (W33) | written, the editor's tests on the second Mac next. Those of `red/ui` and the bundled agent pass |
+| Ctrl-V in the editor, pasted paths, waiting input, small pictures above the draft | its 12 tests pass on this Mac, the whole editor next |
+| Pictures in the conversation (W33) | its 11 tests pass on this Mac, and those of `red/ui` and the bundled agent. The whole editor next |
 | What floats above a picture stays readable: plugin overlays, the workspace, both lesson cards | written, with W33 |
 
 - **`red/images`** has decoding, scaling and `prepare_uploads`, because the providers need them too. `pictures-next` is merged.
 - **Older than the pin, not from pictures:** three author tests of `red/plugin` (`lsp_symbols` has grown) and the command palette (three commands more since be971dfb, W17 and W18). The new recordings settle both.
+- **Not from me:** `rows_are_reserved_before_the_picture_is_ready` in `red/editor/markdown/images/editor_tests.blood` fails on `pictures-next` too (row 6 instead of 2). Port syntax knows.
+- **Memory:** compiling the tests of one file of `red/editor` takes 35 GB and more on this Mac, and my two files more than 42. So here they need `tools/limited --gb 60`, one at a time.
 - **For the merge:** W33 raises the plugin API to 0.25.0 and takes the bundled agent of red 0.18. New recordings of `red plugin` need W33, and W33 needs them: until then 10 groups of registry walks fail on the version in one message, and four tests of `red plugin` stop at a version, `lsp_symbols` or a list of calls.
 - **Recordings that change with the pin** (all on Port catch-up's list): four walks of `codex_sessions` (each restored message lists its pictures), `composers` F1 and `rare` step 4 (one more entry in the help), three rows of `change_summaries`, `claude_starts` 0 to 8, and panel snapshots with `"images": {"files": []}`.
 
@@ -314,3 +316,5 @@ The first four areas overlap: I worked on them side by side.
 | 18. Inline requests in the editor | 5,400 with some tests | 12-25, 07:00 to 10:30 | me | The first run of the 90 walks showed 36 differences: the selection after a request, a missing line in a popup, the popup's place under a dialog, and the length of a last line. The check of the whole project found a worker without the user's environment. The review of another Claude model found one: undoing from the popup could bring back notes of an older turn |
 | 19. The history of inline requests in a saved session | 60, with the 230 of the copied checks gone | 12-25, 11:40 to 12:55 | me | No bug. A damaged history could have kept unsaved text out of a snapshot, and four tests were too weak: the review by another Claude model |
 | 20. Claude Code's own question about trust | 110 | 12-25, afternoon | me | None in the port. That it never asked: the live test. The new check took red's lookup of the models for a conversation: the second Mac |
+| 21. Pictures in drafts (W25) | about 700 without tests | 12-25, evening | me | A changed file was only noticed while a Markdown file was open: a new test. Pasted paths kept some white space: the review by another Claude model. The tests themselves had no home folder and sent nothing to the terminal, so they had never proved anything before |
+| 22. Pictures in the conversation (W33) | about 450 without tests | 12-25, evening | me | Three found by the review: a damaged picture made the text jump and was read over and over, a picker in front made red load the pictures again, and every frame looked at every file. The version in `host_api.json` and the new field in `types.lua` were missing: the existing tests |
