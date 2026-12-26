@@ -272,6 +272,34 @@ Expected from the code, not measured. The real list comes from recording with th
     - **Only the pictures, 23 rows,** which stay as they were: `api list`, `api events`, `api search`, `api describe events`, `api describe unknown`, `new names`, `check calls`, `check sources`, `check traces`, `check declarations`, `check packages`, `check many tests`, `run command`, `run picker`, `run edit`, `run debounce`, `run process`, `run model`, `run agent`, `run a fixture`, `run arguments`, `run mistakes`, `sdk`.
     - **The pictures and newer Git or symbol plugins, 12 rows,** which change now and once more with W33: `api describe 0`, `api describe 40`, `api describe 80`, `api describe 120`, `api describe 160`, `api describe 200`, `api describe 240`, `api describe 280`, `api describe 320`, `check bundled`, `run bundled`, `example modules`.
     - **With W33,** the recording from the unchanged pin comes in, and the script and the option go.
+- **`together` with the pin,** recorded on 2026-12-25 and played by `pin-rehearsal`. All files pass completely except:
+
+| Where | How many | Reason | What happens |
+|---|---|---|---|
+| `dialogs` | 10 | The palette's count, as above: `palette_0`, `_1`, `_2`, each with its `_takes`, and `palette_random_1`, `_2`, `_7`, `_8` | One question to the user for all 15 |
+| `pictures` | 53 | W24, W27 and W35. All 146 pass with `pictures-next` (tried on `pictures-trial` ae811543). The old answers hold for only 13 of the 53. | Goes with `pictures-next`, a group of its own until that's decided |
+| `packages`, `install_fails` | 1 | Plugin API 0.25.0 (W33). The old answer holds. | Keeps the old answer |
+| `rare`, `composer` | 1 | `F1 +3`, a key for attaching a picture (W25). The old answer holds. | Keeps the old answer |
+| `lookups`, `*_broken_off` | 3 | The recorder forgot a time that #623 added | Recorded again with 093e77c9 |
+| `copilot` | 18 | Still the old recording: the recorder broke on U+2028 | Recorded again with 16482f22 |
+| `markdown` `random_10`, `bundled` `indent_guides_dashboard_lua`, `found` step 9 of `undo_and_change_case_of_a_block_that_is_gone` | 3 | Known, see the first table | The user decides |
+
+- **The recordings of single packages,** compared row by row:
+
+| File | Rows | Reason |
+|---|---|---|
+| `red/editing`: `hunks` 13, `follow_edits` 118, `long_edits` 27 | 15 | Red counts positions in a diff from the lengths (7bb682f0b, R15). **Done** on `diff-ranges`. |
+| `red/config`: `groups` 7, `files` 25 | 2 | A mistake in a key group keeps the valid keys (397b1b807, R16). **Done** on `key-groups`. |
+| `red/plugin`: `calls` 44 and 127 | 2 | The plugin's name in the calls for scratch buffers (W15). **Done** on `plugin-rows`. |
+| `red/plugin`: `lifecycle` 6, 28, 40, 76, 117 | 5 | The line of a Lua wrapper in red's source. **Done** on `plugin-rows`. |
+| `red/plugin`: `lifecycle` 2, 4, 5, 10, 11, 15, 18, 19, 26, 38, 41, 43, 59, 79, 92, 94, 108, 115 | 18 | Plugin API 0.25.0 (W33). Recorded with `record-parts --without-pictures`, so they stay as they are. |
+| `red/plugin`: `calls` 131 | 1 | `images` in the panels' snapshot (W33). Keeps the old answer. |
+| `red/providers`: `claude_history`, four new rows, and `claude_starts` 2 and 4 | 6 | Messages with pictures (W25) |
+| `red/providers`: `claude_sessions` | 187 | `lasting` and `command` for terminals (W26), and 60 new sessions |
+| `red/providers`: `codex_sessions` | 83 | 61 W26, 14 W25, 8 both, and 60 new sessions |
+| `red/agent`: `calls` | 19 | The list of tools has the five for terminals (W26) |
+| `red/commands`: completion after `:w` | 1 | The recorder listed files of its own folder. Recorded again with 4b701ff7. |
+
 - **Recording:** `tools/recorder/on-main tools/recorder/record-all apart` in the side lane of the second Mac, and the same with `together` in its big lane, both on `next-recorder`. They run all recorders, say what each one changes, and keep the changed files in `.rust/on-main/.rust/recorded`.
     - `on-main` is needed because the second Mac has no branch checked out, and red shows the branch in its status line.
     - The recorders under `together` create the same folders in `/private/tmp/red` as the port's tests, so they can't run beside them.
