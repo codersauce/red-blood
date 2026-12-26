@@ -42,6 +42,7 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **Status:** confirmed with the recorder's copy of 881ac1915 and an empty home, with `kill -HUP` in place of closing the window.
 - **Fix:** offer sessions first whose unsaved work isn't also in the workspace's file.
 - **The port** does that. Found while looking for ways to lose text.
+- **Still open in the port:** a text without a name that you delete on purpose stays in the old sessions of all windows that had it. Each of them then offers it again, one `--resume` after another, before an older crashed file. Every time it gets one step further, so nothing is lost.
 
 ### red: quitting after `red --resume` deletes a text without a name
 

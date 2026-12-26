@@ -788,6 +788,7 @@ Each phase adds what it finds.
 - `red --resume` brings back edits made after the last snapshot. Rust red loses those.
 - `red --resume` first offers sessions with unsaved work that's nowhere else. In Rust red, a text without a name that `:q` kept for the next start can hide a crashed file for good (`BUGS.md`). An older version of a kept text counts as kept, too, if undo in the newer one leads back to exactly that step. Each text needs a kept one of its own. This only changes which session comes first, and clean-ups don't look at it.
 - When a window from `red --resume` quits, the folder's saved workspace keeps its texts without a name, unless the window has the same text or went on with it. Rust red overwrites them (`BUGS.md`). If the workspace can't be read, red says so and doesn't write to it.
+- Only one window per folder can write the saved workspace. A second one with a text without a name can't quit then, not even with `:q!`, as in Rust red. The port's message says how it can: `:w NAME` or `:bd!`. The same goes for a workspace that can't be read.
 - If only the panes in a session file are damaged, `red --resume` leaves them out and still brings back the text. Rust red takes the snapshot before that.
 - Downloads need `curl`.
 - At most 64 shell commands run at the same time. The next one shows "shell command queue is full" (B3 in the audit).
