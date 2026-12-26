@@ -353,6 +353,14 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 
 - **The other seven of the 12 problems** are in the same table.
 
+### red after 0.18 (881ac1915): after your first message to the agent, the focus jumps back to the pane while you type in the file
+
+- **Where:** `commit_sent_prompt` in the bundled agent plugin's `pane.lua:67`. After the first message in a new pane, it focuses the message field once the message has reached the agent, even if you have left the pane by then.
+- **What happens:** open the pane, send a message, and go back to the file to type while the agent still starts. As soon as it has started, the rest of your words lands in the message field, and Enter would send them to the agent. The file stays in Insert mode, so the next command you type there becomes text, such as "O". Nothing is deleted, but the word in the file is cut off.
+- **Shortest test:** a stand-in for Codex, a new pane, "go on", yes to the question about trust, and typing in the file right away. "user-0-end" becomes "user-0" in the file and "-end" in the message field.
+- **Status:** confirmed in the real programs with `tools/crash-agents` before it waited for the agent (3d8f753e): in 16 of 80 runs with the port, and in Rust red with the same seeds.
+- **The port** does the same, because it's the same plugin.
+
 ### red 0.18 (881ac191): after `--resume`, the pictures that the agent looked at are missing
 
 - **Where:** `shows_session` in the bundled agent plugin's `recovery.lua`
