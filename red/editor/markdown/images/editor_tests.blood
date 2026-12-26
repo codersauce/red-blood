@@ -128,6 +128,166 @@ test "markdown picture keymap_popup_covers_halfblocks_and_the_image_returns" {
     }
 }
 
+test "markdown picture images_that_are_off_are_not_downloaded" {
+    provide { InputTestHost } {
+        let services = input_services()
+        for (mode, downloads) in [(red.config.MarkdownImagesMode.Off, false), (.Halfblocks, true)] {
+            let editor = markdown_test_editor(services, "hello\n![alt](http://127.0.0.1:1/a.png)\n", 80, 12)?
+            editor.settings.config.markdown_images = mode
+            let painted = PaintedPictures.open(editor, services)
+            painted.paint(mut editor, services)
+            assert screen_text(editor).contains("[image: alt (http://127.0.0.1:1/a.png)]") == !downloads
+            let waiting = editor.markdown.images is .Some(images) && ImageStore.has_news(images.view().store)
+            assert waiting == downloads
+        }
+    }
+}
+
+test "markdown picture moving_in_one_split_keeps_the_pictures_of_the_other" {
+    provide { InputTestHost } {
+        let services = input_services()
+        let editor = markdown_test_editor(services, "before\n![red](/swatch.png)\nafter\n", 80, 20)?
+        install_swatch(mut editor, .Kitty)
+        let _ = editor.execute(.Windows(.SplitVertical), services)?
+        let painted = PaintedPictures.open(editor, services)
+        painted.paint(mut editor, services)
+        assert finish_loading_pictures(mut editor)
+        painted.paint(mut editor, services)
+        let both = shown_origins(editor)
+        assert both.len() == 2
+        let _ = editor.execute(.Motions(.MoveRight), services)?
+        for damage in [Damage.Cursor, .Layout] {
+            note_change(mut editor.changes, damage)
+            painted.paint(mut editor, services)
+            assert shown_origins(editor) == both
+        }
+    }
+}
+
+test "markdown picture rows_are_reserved_before_the_picture_is_ready" {
+    provide { InputTestHost } {
+        let services = input_services()
+        let editor = markdown_test_editor(services, "before\n![red](/swatch.png)\nafter\n", 80, 20)?
+        install_swatch(mut editor, .Kitty)
+        // The swatch is a single row high by itself.
+        current_buffer_mut(mut editor.documents) { buffer => buffer.set(1, "<img src=\"/swatch.png\" alt=\"red\" width=\"100\">\n") }
+        let painted = PaintedPictures.open(editor, services)
+        painted.paint(mut editor, services)
+        let after = row_of(editor, "after")?
+        assert after > 2 && !screen_text(editor).contains("[image:") && shown_origins(editor).is_empty()
+
+        assert finish_loading_pictures(mut editor)
+        painted.paint(mut editor, services)
+        // Nothing jumps.
+        assert row_of(editor, "after")? == after && shown_origins(editor).len() == 1
+
+        // The owner of a detached session can't draw it, so it says what it is.
+        show_pictures_as_text(mut editor)
+        painted.paint(mut editor, services)
+        assert screen_text(editor).contains("[image: red (/swatch.png)]") && row_of(editor, "after")? == 2
+    }
+}
+
+// Writing every cell again would also send all the other pictures again.
+test "markdown picture a picture that arrives is drawn without a full redraw" {
+    provide { InputTestHost } {
+        let host = ImageHost.open()
+        defer ImageHost.close(move host)
+        defer ImageHost.shutdown(host)
+        let services = input_services()
+        services.images = .Some(host)
+        let editor = markdown_test_editor(services, "before\n![red](/swatch.png)\nafter\n", 80, 20)?
+        install_swatch(mut editor, .Kitty)
+        let painted = PaintedPictures.open(editor, services)
+        painted.paint(mut editor, services)
+        editor.service_background(services)?
+        let assert .Ok(job) = host.decodes.try_recv()
+        let reply = ImageReply {
+            job: job.job, source: job.source.clone(), encoded: .None, result: try load_image(job.source, .None)
+        }
+        let _ = release_image_job(move job)
+        assert host.replies.try_send(move reply).is_ok()
+
+        editor.screen.force_full_redraw = false
+        editor.changes.pending = .None
+        editor.service_background(services)?
+        assert !editor.screen.force_full_redraw && editor.changes.pending == .Everything
+        painted.paint(mut editor, services)
+        assert shown_origins(editor).len() == 1
+    }
+}
+
+test "markdown picture a redraw without pictures frees the terminal's memory" {
+    provide { InputTestHost } {
+        let services = input_services()
+        let editor = markdown_test_editor(services, "only text\n", 80, 20)?
+        editor.screen.force_full_redraw = false
+        let images = picture_runtime()
+        let raster = ImageRaster { content: 1, width: 8, height: 8, protocol: .Kitty, in_text: .None }
+        images.shown.resident.insert(raster, ResidentImage { id: 7, pixels: .Sent, last_used: 0 })
+        images.cleanup_armed = true
+        editor.markdown.images = .Some(Box.new(move images))
+        assert !picture_surface(editor)
+        editor.screen.force_full_redraw = true
+        assert picture_surface(editor)
+
+        // When red leaves the terminal, a crash has nothing to delete any more.
+        assert forget_sent_pictures(mut editor.markdown).contains("a=d,d=I,i=7")
+        assert !picture_surface(editor)
+        assert editor.markdown.images is .Some(rest) && !rest.view().cleanup_armed
+    }
+}
+
+/// Paints one frame after another like the editor does, without a terminal.
+priv struct PaintedPictures {
+    priv frame: Frame
+    priv painter: Painter
+}
+
+priv fn PaintedPictures.open(editor: Editor, services: Services) -> PaintedPictures {
+    let (width, height) = editor.screen.size
+    PaintedPictures { frame: Frame.new(services.now), painter: Painter.new(width.to_u64(), height.to_u64()) }
+}
+
+priv fn PaintedPictures.paint(mut painted: PaintedPictures, mut editor: Editor, services: Services) needs { ActionServices } {
+    editor.prepare_frame(mut painted.frame, services.now)
+    editor.paint_headless(painted.frame, mut painted.painter)
+}
+
+priv fn screen_text(editor: Editor) -> str {
+    if editor.screen() is .Some(grid) { markdown_painted_text(grid.cells) } else { "" }
+}
+
+priv fn row_of(editor: Editor, needle: str) -> u64 fails { NotFound } {
+    let .Some(grid) = editor.screen() else { fail NotFound {} }
+    for row in 0..grid.height {
+        if markdown_painted_text(grid.cells[row * grid.width..(row + 1) * grid.width]).contains(needle) { return row }
+    }
+    fail NotFound {}
+}
+
+// An owner is one from the start. A change on the way forgets the layouts, as in Rust's test.
+priv fn show_pictures_as_text(mut editor: Editor) {
+    let assert .Some(boxed) = editor.markdown.images.take()
+    let images = boxed.take()
+    images.terminal.detached = true
+    images.changes += 1
+    boxed.set(move images)
+    editor.markdown.images = .Some(move boxed)
+    editor.layout.layout_cache.clear()
+    note_change(mut editor.changes, .Everything)
+}
+
+/// Where the pictures of the last frame begin.
+priv fn shown_origins(editor: Editor) -> Vec<(u16, u16)> {
+    let origins: Vec<(u16, u16)> = []
+    if editor.markdown.images is .Some(images) {
+        for draw in images.view().shown.pending { origins.push((draw.placement.x, draw.placement.y)) }
+    }
+    origins.sort()
+    origins
+}
+
 @derive(Copy, Eq)
 priv enum Swatch { Checker, Kitty, Tall }
 
@@ -176,6 +336,7 @@ priv fn picture_popup(mut editor: Editor) {
 priv fn picture_test_frame(mut editor: Editor, services: Services) -> red.ui.RenderBuffer needs { ActionServices } {
     let frame = Frame.new(services.now)
     editor.prepare_frame(mut frame, services.now)
+    if finish_loading_pictures(mut editor) { editor.prepare_frame(mut frame, services.now) }
     let grid = red.ui.RenderBuffer.new(0, 0, red.theme.Style.default())
     let _ = editor.render(frame, mut grid)
     grid
