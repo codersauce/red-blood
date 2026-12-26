@@ -27,16 +27,7 @@ On branch `small-fixes-2` in `~/code/red-port.plugins`, on top of `small-fixes` 
 
 **Next:** a review of Flare's last commit, once Port catch-up names it. Then `terminals` after its merge of `main`, if Port terminals asks. After the beta, `self-check-terminals` goes in together with the terminal windows.
 
-**My files on the second Mac,** looked up on 2026-12-26 at 09:45. The user has approved the cleanup, and Port core does it. I don't need any of them any more:
-
-| In `~/port` | Size | What it is |
-|---|---|---|
-| `big/.jobs/red-purge` | 41 MB | a build of `plugin-purge` |
-| `big/.jobs/red-blood` | 41 MB | a build of `blood-mode` |
-| `big/.jobs/purge` | 272 KB | the test homes of `tools/compare-purge` |
-| `side/.jobs/mouse.log` | 20 KB | the log of a recording |
-
-I still need nothing there that's only mine. I use two shared folders: `.blood/store-main` in both lanes, and `side/.rust/on-main` for recordings.
+**On the second Mac** I have no files of my own any more: Port core has cleaned up there on 2026-12-26. The shared copy for recordings, `side/.rust/on-main`, is still there, with the pinned Rust red. The one in the big lane is gone, so `tools/recorder/on-main tools/recorder/setup` has to run before anyone records there.
 
 **Measured for Port agents:** `edit_decision_tests` needs 46.1 GiB on this Mac, on `main` as well as on their branch, and each half of it 27.9. In the CI it passed under 20 GB in PR 36's run.
 
