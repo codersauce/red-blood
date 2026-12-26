@@ -263,8 +263,8 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **Where:** `list` in `src/freedesktop.rs:140` of the crate `trash` 5.2.6. It expects a `=` in every line of an info file but the first, and panics if there's none. red calls it on the editor's thread (`restore_paths` in `src/plugin/filesystem.rs:300`).
 - **What happens:** if any info file in any of your trash folders has such a line, even an empty one at the end, undoing a deletion in the file tree ends red. The file in question doesn't have to be the damaged one.
 - **Shortest test:** on Linux, an info file with an empty line at its end, then `trash::os_limited::list()`.
-- **Status:** read in the code, not run, because the function doesn't exist on macOS. Macs aren't affected.
-- **The port** skips damaged info files. Found by Astra in the job `trash`.
+- **Status:** read in the code, not run, because the function doesn't exist on macOS. Macs aren't affected. Fixed in `trash` 5.4.0, which red uses since the pin 881ac1915: lines without a `=` don't matter, and a damaged file is skipped.
+- **The port** does the same. Found by Astra in the job `trash`.
 
 ### red 0.17.0: a misspelled action in a key group stops red from starting
 
@@ -417,6 +417,13 @@ Read in the code by Ada, not tried in red.
 - **A file that waits for its formatter** isn't written if you start a lesson before the answer comes. The lesson refuses every action except its own, also the one that saves the file. The port asks you to start the lesson after the save.
 - **A language server that wants to change files** never gets an answer during a lesson. The port says no at once.
 - **A plugin's preview** can disappear during a lesson, and its window comes back without a buffer. The port keeps the preview.
+
+### red 0.17.0: after a lesson of Learn Red, the file name above the text is gone
+
+- **Where:** `notify_editor_event_changes` in `src/editor.rs:7840` closes the bars of your own windows when the lesson opens its window. Afterwards they come back with the same IDs, and `plugins/barbecue.lua` thinks that they still have their bars.
+- **What happens:** `:learn`, Enter, `:learn quit`. The line with the file name is missing until the window shows another file.
+- **Status:** confirmed in Rust red 881ac1915 on 2026-12-26. `:tutorial` isn't affected, because it gives your windows new IDs.
+- **The port** keeps the bars.
 
 ### red 0.17.0: quitting the editor inside an attached session ends with an error
 
@@ -599,6 +606,8 @@ None of them loses work, and the port does the same unless noted.
 | `src/main.rs:496` | `red plugin update --all` ends with status 0 even if an update failed. If a package can't be read, the message says `Failed to update registry` and doesn't name the package. |
 | `src/plugin/package.rs`, `set_enabled`, `remove` | Before the first installation, `red plugin disable NAME` says that it can't claim the packages folder, not that NAME isn't installed. |
 | `src/tutorial.rs`, the tutorial's practice text | The practice file shows `println!(\"Total: {}\", …)` with the backslashes, because a raw string in the Rust escapes its quotes. The port shows the same. |
+| `src/tutorial.rs` | The tour's first step says "Press Insert: Ctrl-c to return to Normal mode", because Ctrl-c sorts before Esc since #591. The port does the same. |
+| `src/editor.rs:4254`, `start_tutorial` | The card with the first step only shows after the next key that changes something. The port shows it at once. |
 | `src/cli.rs:327` | `red plugin install OWNER/REPO --catalog-url URL` ignores the URL without a word, although the option needs `--catalog`. |
 | `src/main.rs` | A start that fails because there's no terminal still writes a complete session. The next `red --resume` then opens the file of that start. The port leaves nothing. |
 | `src/config.rs:2723` | Saving the layout of the status line deletes the comments above `[statusline]`, also those at the top of the file if it's the first table. The port only loses the ones directly above it. |
@@ -749,9 +758,9 @@ None of them loses work, and the port does the same unless noted.
 | `src/editor/multi_cursor.rs:118` | With several cursors in one split, a change in another file on the screen can hide them, because red compares the wrong file's version. Read in the code, not tested. The port does the same. |
 | `src/editor.rs:16335` | A binding with the action `Substitute` whose last line comes before the first replaces up to the end of the file, because the number of lines wraps around. `:s` checks its range first. The port does the same. |
 | `src/editor.rs:30634` | The Git status for plugins calls a file with status `AD` a conflict. That status only means that a new file was staged and then deleted. Read in the code, not tested. The port does the same. |
-| `src/editor/file_vim/apply.rs:189` | `q` and `@` get lost right after a `gc` or `gq` over a selection. After `vgcqax`, red is in Insert mode and has typed an `x`, where Neovim records a macro. Confirmed with `tools/compare-keys --keys "v g c q a x"`. The port records it. After `gJ` over a selection, `yy` also moves the cursor to the start of the line, seen with `V g J y y`. |
-| `src/editor.rs`, marks of a selection | After `Vrf`, the range `'<,'>` covers one line too many. `Vrf` and then `:'<,'>s/x*/Z/` change two lines, in Neovim one. Confirmed. The port changes one. |
-| `src/editor.rs`, `join_line_range` | After `gJ` over a selection, `gv` selects what was selected before that, or says "last visual selection is not set". Joining forgets the selection before Visual mode ends. After `J`, which goes through vimlet, `gv` works, as in Neovim. The port keeps the selection after both. |
+| `src/editor/file_vim/apply.rs:189` | `q` and `@` get lost right after a `gc` or `gq` over a selection. After `vgcqax`, red is in Insert mode and has typed an `x`, where Neovim records a macro. Confirmed with `tools/compare-keys --keys "v g c q a x"`. The port records it. The same happens after `gJ` over a selection, and with 881ac1915 also some keys later (`V j g c Esc y l 4 0 w q`). After `gJ`, `yy` also moves the cursor to the start of the line, seen with `V g J y y`. |
+| `src/editor.rs`, marks of a selection | After `Vrf` or `V~`, the range `'<,'>` covers one line too many. `Vrf` and then `:'<,'>s/x*/Z/` change two lines, in Neovim one, and so with `V~`. Confirmed. The port changes one. |
+| `src/editor.rs`, `join_line_range` | After `gJ` over a selection, `gv` selects what was selected before that, or says "last visual selection is not set". Joining forgets the selection before Visual mode ends. After `J`, which goes through vimlet, `gv` works, as in Neovim. The port keeps the selection after both, so `:'<,'>` after `gJ` changes other lines, too. |
 | `src/editor.rs`, `join_line_range` | `:join` over an empty line leaves a space at the end, as after `:2,4j` with two empty lines. If the first line is empty, there's a space at the start. Neovim leaves none, and neither does red's own `J`. The port leaves none. |
 | vimlet's `engine/put.rs`, join | `J` in Visual mode with only one line selected does nothing. Neovim joins at least two lines (`:help v_J`), and so does red's own `gJ`. The port does the same as red for both. |
 | vimlet's `parser.rs`, Enter | In Normal mode, Enter isn't a motion. `d Enter`, `y Enter` and `c Enter` do nothing, where Neovim takes two lines. Confirmed with `tools/compare-keys --keys "j d Enter"`. The port does the same. Right after a `gc` over a selection it does work in red, because vimlet then still thinks that it's in Visual mode (see the entry about `q` and `@`). There the port does nothing. |
@@ -942,8 +951,8 @@ None of them loses work, and the port does the same unless noted.
 - **Where:** `src/tables.rs:93`, `set_emoji_presentation`, and the same mistake in `set_text_presentation` (121) and `set_vs1_2` (145). Rust reads `a | b & !c` as `a | (b & !c)`, so an earlier selector isn't cleared.
 - **What happens:** lam, U+FE01, U+FE0E, alef has a width of 2. It should be 1, as with one selector or none.
 - **Shortest test:** `"\u{644}\u{FE01}\u{FE0E}\u{627}".width()`. The two selectors the other way round give 2 as well.
-- **Status:** confirmed in 0.2.1 (red's version) and 0.2.2. Fixed in 0.2.3.
-- **The port** keeps it, because its widths have to match red's. Found by Ada and Astra in the job `unicode-width`.
+- **Status:** confirmed in 0.2.1 and 0.2.2. Fixed in 0.2.3, which red has used since 1c0e87252 (#585).
+- **The port** has the fix since it moved to 0.2.3's tables. Found by Ada and Astra in the job `unicode-width`.
 
 ### fuzzy-matcher 0.3.7: a score can depend on the rows before it
 
@@ -988,8 +997,8 @@ None of them loses work, and the port does the same unless noted.
 - **Where:** `move_items_no_replace` in `src/freedesktop.rs:560` of the crate, on Linux only. When a rename isn't possible, it copies and then deletes the original.
 - **What happens:** what another program writes to a folder between the copy and the deletion is gone. For a link it copies the file behind it, so the link itself is lost.
 - **When:** rarely, because red picks a trash on the same mounted folder. It can still happen with btrfs subvolumes and in Docker.
-- **Status:** suspected, from the code.
-- **The port** refuses such a move and leaves the file where it is. Found by Astra in the job `trash`.
+- **Status:** suspected, from the code. In 5.4.0, a link inside a folder stays a link, but the rest is the same. It also happens more often there: if you may not create a trash folder at the top of another drive, the file now goes to the trash in your home folder, so it gets copied.
+- **The port** refuses such a move and leaves the file where it is. So on such a drive it can't delete to the trash, and says "Permission denied". Found by Astra in the job `trash`.
 
 ### trash 5.2.6: a failed move leaves an empty file behind
 
@@ -1002,8 +1011,8 @@ None of them loses work, and the port does the same unless noted.
 
 - **Where:** `list` in `src/freedesktop.rs:136`, on Linux only. It splits the line at every `=` and takes the second part.
 - **What happens:** the crate writes `=` as `%3D`, so its own files are fine. A file that another program put into the trash as `Path=/a=b.txt` shows up as `/a`, and red can't undo that deletion.
-- **Status:** suspected, from the code.
-- **The port** keeps it.
+- **Status:** suspected, from the code. Fixed in 5.4.0.
+- **The port** has the fix since it follows 5.4.0.
 
 ### ignore 0.4.26: a global ignore file with a space in its path is overlooked
 
@@ -1088,12 +1097,11 @@ Found in 0.0.19. Issues #917, #717 and #1610 are still open in 0.0.22, and #917 
 - **Status:** confirmed. Details in `RESEARCH.md`, "Status and risks".
 - **The port** works around it: Linux programs are built on Linux, and Intel Macs stay on Rust red.
 
-### Broken Devanagari text can join two characters
+### Not a bug: broken Devanagari text can join two characters
 
 - **Where:** the grapheme rules in `std.text`
-- **What happens:** a virama without a consonant before it joins the consonant after it. The Rust crate `unicode-segmentation` 1.13.3 keeps them apart. The Unicode rule needs a consonant before the virama, so Rust is right.
-- **Status:** confirmed, once in 200,000 random mixtures. No real text we tried is affected.
-- **The port** keeps it.
+- **What happens:** a virama without a consonant before it joins the consonant after it. The Rust crate `unicode-segmentation` 1.13.3 keeps them apart, as the rules did until Unicode 17.
+- **Status:** Unicode 18 has changed the rule, so Blood is right. `unicode-segmentation` 1.14.0, which red 881ac1915 uses, joins them too.
 
 ### The type checker can refuse a pattern because of an earlier line
 
