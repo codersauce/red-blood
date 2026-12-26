@@ -132,6 +132,13 @@ pub(super) fn scenes() -> Vec<Scene> {
             vec![typed("false\n"), hand_over(), run("echo one")], done(), vec![run("false")], done(), vec![run("read Name: ")], done(),
             vec![Do::Wait(2000), read(), back(), read(), typed("x\n")], done(), vec![read()],
         ])),
+        ("another_program_right_after_the_end", of(MARKS), scene(vec![
+            vec![hand_over(), run("ask")], done(), vec![Do::Act(1, Program::Returns), Do::Act(1, Program::Prints("n\r\n\x1b]133;D;0\x07\x1b]133;A\x07$ ".into())),
+                Do::Act(1, Program::Starts), Do::Wait(100), run("ls"), Do::Act(1, Program::Returns), Do::Wait(10), run("ls")], done(),
+        ])),
+        ("a_question_that_looks_like_the_prompt", of(MARKS), scene(vec![
+            vec![hand_over(), run("read")], done(), vec![Do::Act(1, Program::Prints("$ ".into())), Do::Wait(1000), run("echo sneaky"), back(), typed("x\n")], done(),
+        ])),
         ("another_program_never_gets_the_line", usual(), scene(vec![vec![typed("exec cat\n"), hand_over(), run("echo agent"), read()]])),
         ("a_command_is_no_shell", usual(), vec![
             Do::Open(Some("npm run dev")), Do::HandOver("npm"), Do::Call(SESSION, "run_in_terminal", json!({"command": "ls", "terminal": "@npm"})),

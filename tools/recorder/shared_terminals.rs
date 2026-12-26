@@ -28,14 +28,14 @@ pub(super) fn note_question(message: &str) {
     QUESTION.set(Some(message.to_string()));
 }
 
-pub fn run(file: &Path) -> anyhow::Result<()> {
+pub fn run(file: &Path, seeds: std::ops::Range<u64>) -> anyhow::Result<()> {
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     let walks = runtime.block_on(async {
         let mut all = Vec::new();
         for scene in scenes::scenes() {
             all.push(Walk::play(scene.0, scene.1, scene.2).await?);
         }
-        for seed in 0..120 {
+        for seed in seeds {
             all.push(Walk::random(seed).await?);
         }
         anyhow::Ok(all)
