@@ -9,6 +9,7 @@ On the branch `catch-up` in `~/code/red-port.catch-up`. Port core owns `STATUS.m
 | `key-groups` a5e5727e | A mistake in a key group keeps the valid keys (red 397b1b807). | 25 tests, `groups` and `files` of the pin |
 | `diff-ranges` b2d2661c | Positions in a diff are counted from the lengths (red 7bb682f0b). Read by Port core. | 19 tests, `hunks`, `follow_edits` and `long_edits` of the pin |
 | `plugin-rows` 21b8b866 | Seven rows of `calls` and `lifecycle`, with their recordings. | 29 tests |
+| `follow-message` 443a6937 | Alt-f says "Following the agent" (red #587). Read by Port core. | `check` and `lint`; `agent_preview` with the pin's rows is queued |
 | `careful-questions` b0babffe | W45: questions ignore keys that come too early, and scroll. | `red/ui/confirmation`, 12 of 12 with the pin's `confirmations.jsonl` |
 
 `flare-traces`, `reload-answers`, `bars-and-cursor`, `insert-keys`, `block-columns` and `control-cells` are in Port core's `pin-trial`. On `catch-up` there are only notes.
@@ -18,7 +19,7 @@ On the branch `catch-up` in `~/code/red-port.catch-up`. Port core owns `STATUS.m
 ## What runs on the second Mac
 
 1. **`apart` and `together` are recorded** with the pin 881ac1915. No recording is gone.
-2. **Three are recorded again** because of mistakes in the recorder: `record-copilot`, `record-parts` and `record-servers`. Then `lifecycle` without the pictures' plugin part, and `record-as-keys` last.
+2. **Recorded again** because of mistakes in the recorder: Copilot and the packages are done, and the packages gave the same answers a second time. The servers, and the packages with the last repairs, are queued. `record-as-keys` comes last.
 3. **`pin-rehearsal`** is the trial with everything in it. The tests of the packages run there, and red/editor's own fixtures come next, in the big lane.
 
 **What changed and why** is in the tables of `CATCHUP.md`, "When the pin moves". The commits go on `next-recorder`, one per group, once the last recordings are in.

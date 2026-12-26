@@ -260,7 +260,7 @@ Expected from the code, not measured. The real list comes from recording with th
 
 | Where | How many | Reason | What happens |
 |---|---|---|---|
-| `lib`, `editing` | 32 | New sessions with Helix, which the port leaves out | `later.tsv`, "never" |
+| `lib`, `editing` | 6 | New sessions with Helix that the tests select. The draft had 32, but the tests don't play the others. | `later.tsv`, "never", if the user says yes |
 | `editing`, `lib` | 5 | They show how many commands the palette has. Flare and two for terminals are missing. | `later.tsv`, "flare" |
 | `lib` | 1 | A diagram (Mermaid) | `later.tsv`, step 8 |
 | `lib`, `a_line_copied_at_the_end_of_a_file_is_pasted_whole` | 4 | Improvement 9: the action `YankCurrentLine` does what `yy` does. | `as-keys.tsv` |
@@ -281,7 +281,7 @@ Expected from the code, not measured. The real list comes from recording with th
 | `packages`, `install_fails` | 1 | Plugin API 0.25.0 (W33). The old answer holds. | Keeps the old answer |
 | `rare`, `composer` | 1 | `F1 +3`, a key for attaching a picture (W25). The old answer holds. | Keeps the old answer |
 | `lookups`, `*_broken_off` | 3 | The recorder forgot a time that #623 added | Recorded again with 093e77c9 |
-| `copilot` | 18 | Still the old recording: the recorder broke on U+2028 | Recorded again with 16482f22 |
+| `copilot` | 3 | Recorded again, and 131 of 134 pass. `a_choice_that_is_not_saved`, `a_hint` and `saving_the_choice` have `"guide_greeted": false` in `preferences.json`, which the port never writes. The user agreed to that. | `later.tsv` with step flare, if the user says yes |
 | `markdown` `random_10`, `bundled` `indent_guides_dashboard_lua`, `found` step 9 of `undo_and_change_case_of_a_block_that_is_gone` | 3 | Known, see the first table | The user decides |
 
 - **The recordings of single packages,** compared row by row:
@@ -299,7 +299,7 @@ Expected from the code, not measured. The real list comes from recording with th
 | `red/config`, the defaults | 3 | `agent.flare_model`, `Alt-g` for `Guide`, `Ctrl-w t` for `ToggleTerminal` (W34, W26). In one line for the user, with the palette's count. |
 | `red/editor`: `agent_calls` | 72 | Nothing but the process's own numbers for buffers and windows, which the test leaves out. The old file stays. |
 | `red/editor`: `agent_context` | 45 | The recorder set a selection without the place where it began, which a block needs since 3d23e0d85 (#572). Recorded again. |
-| `red/editor`: `agent_preview` | 18 | Partly the new title, "Following the agent" (W26). The rest isn't sorted yet. |
+| `red/editor`: `agent_preview` | 18 | All have the new message "Following the agent" (#587), which red shows without terminals too. **Done** on `follow-message` 443a6937. Seven also have a lower pane (10, 17, 24, 31, 32, 38, 45): panes leave seven rows to the text (W12), which the port has. The test is still to run. |
 | `red/editor`: `agent_servers`, `inline_comments`, `inline_requests`, and `questions` for Markdown | 31, 62, 8, 831 | Not sorted yet, their tests need the big lane |
 | `red/agent`: `calls` | 19 | The list of tools has the five for terminals (W26). Keep their old answers, in the same line for the user. |
 | `red/commands`: completion after `:w` | 1 | The recorder listed files of its own folder. Recorded again with 4b701ff7. |
@@ -309,7 +309,11 @@ Expected from the code, not measured. The real list comes from recording with th
     - The recorders under `together` create the same folders in `/private/tmp/red` as the port's tests, so they can't run beside them.
     - If a recording would go missing, its recorder names it, keeps the old file and fails (607aa778). `RED_DROP=yes` allows it, but only after a look at the reason.
     - `record-as-keys` comes last, because it changes recordings that are there. `record-damaged-packages` and `record-damaged-language-packs` go away with the pin.
-- **Commits:** the ordinary changes, the 33 rows of `sessions.jsonl` (W38), Escape after a count (W41) and the lists with `:blood` (W42) get a commit each. The user approves changes to shared recordings first.
+- **Commits,** one for each group: vimlet, #573, Ctrl keys in Insert mode, Escape, windows and pictures, language servers, lists. The user has approved them.
+    - 850 shared sessions change in more than their config, and each has a reason: windows 366, servers 228, one question with choices (W45, a commit of its own with `confirmations`), Ctrl keys 57, pictures 53, `as-keys` 46, lists 44, #573 28, vimlet 24, and 3 keep their old answers.
+    - 385 sessions are new. Each has the commit of red that added its test. **Escape** has only new ones, 115 from #621. No old session changes because of it.
+    - The first difference decides the group. For the pictures it's what the port can't play without `pictures-next`, because the notice for a missing command (W10) often comes first.
+    - `copilot` `random_26` and `random_7`: an arrow key that can't move leaves the insertion running (N26). The port gives the new answers since c234e78f and 9f6ee998, found by playing both sessions before and after these commits.
 - **Merge:** `catch-up`, `syntax-after-pin` (b8b1c0c6), `pin-config` (2e29f802) and `symbols-after-pin` (179a881b).
 - **Wire numbers** in `red/config/action` move up by one from 303 on, because of `:LspRestart`.
 - **Record again,** besides the shared recordings: `red/editor/fixtures/agent_servers.jsonl` (30 of its 278 rows differ after W4, unchecked behind the first difference), `lsp_symbols_document` in `red/fixtures/plugins/servers.jsonl`, and the `api describe`, `check` and `example` commands in `author.jsonl` that name `lsp_symbols.lua`. `tools/recorder/record-author --newer` does the last.
