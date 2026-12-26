@@ -26,6 +26,8 @@ priv struct Process {
     priv probe_at: u64 = 0
     priv stopping: bool
     priv interest: std.sys.Interest
+    // The system refused to watch this terminal, so the worker looks every PROBE_NS.
+    priv unwatched: bool = false
     priv revoked: bool = false
     priv flush_at: Option<u64> = .None
     priv suffix: std.bytes.Bytes = std.bytes.Bytes.new()
@@ -43,7 +45,7 @@ pub fn Service.serve(service: Service, notify: () -> ()) needs { Worker } fails 
     defer finish_driver(service, move driver)?
     loop {
         if std.tasks.scope_cancelled() { fail Error { message: "Terminal worker cancelled" } }
-        if turn(service, mut driver)? { notify() }
+        if turn(service, mut driver) { notify() }
         if service.state.with({ state => state.quitting }) { break }
         poll_programs(service, mut driver, .None)?
     }
@@ -58,7 +60,7 @@ priv fn open_driver(service: Service) -> Driver needs { Worker } fails { Error }
 
 /// Process controls and deadlines, rotate through ready runs and launch at most
 /// one queued command outside the lock. Return whether the editor needs waking.
-priv fn turn(service: Service, mut driver: Driver) -> bool needs { Worker } fails { Error } {
+priv fn turn(service: Service, mut driver: Driver) -> bool needs { Worker } {
     let now = std.sys.Clock.now()
     let count = driver.processes.len()
     for n in 0..count {
@@ -68,7 +70,7 @@ priv fn turn(service: Service, mut driver: Driver) -> bool needs { Worker } fail
     if count > 0 { driver.first = (driver.first + 1) % count }
     driver.ready.clear()
 
-    let _ = kill_the_rest(mut driver, now)?
+    let _ = kill_the_rest(mut driver, now)
     if pending(service) is .Some(id) { start_program(service, mut driver, id) }
     retire(service, mut driver)
     collect_windows(service, mut driver)
@@ -98,7 +100,8 @@ priv fn poll_programs(service: Service, mut driver: Driver, limit: Option<u64>)
             interest = desired(service, process)
         }
         if process.flush_at is .Some(deadline) { at = std.num.min(at, deadline) }
-        update_interest(mut driver.poller, mut process, interest)?
+        update_interest(mut driver.poller, mut process, interest)
+        if process.unwatched && !process.read_end { at = std.num.min(at, now + PROBE_NS) }
         if needs_probe(process) { at = std.num.min(at, process.probe_at) }
         if drain_ready(service, process) { at = 0 }
     }
@@ -129,12 +132,12 @@ priv fn start_program(service: Service, mut driver: Driver, id: Id) needs { Work
         return
     } }
     if std.os.target() is .Linux { close_descriptor(process.pair.slave.take()) }
-    let registered = try update_interest(mut driver.poller, mut process, std.sys.Interest.of(.Readable))
+    update_interest(mut driver.poller, mut process, std.sys.Interest.of(.Readable))
     watch_leader(mut driver.poller, mut process)
     service.state.with { state =>
         let i = run_index(state, id)
         state.runs[i].owned = true
-        publish_launch(mut state.runs[i], process, size, registered)
+        publish_launch(mut state.runs[i], process, size)
     }
     driver.processes.push(move process)
     let index = driver.processes.len() - 1
@@ -173,28 +176,39 @@ priv fn launch_process(
     size: (u16, u16),
     options: red.terminal.SpawnOptions
 ) -> Process needs { Worker } fails { Error } {
+    // The first try hangs up its terminal, so a script that doesn't name its program needs a new one.
+    for script in [false, true] {
+        if move launch_once(service, size, options, script)? is .Some(owned) {
+            let (pair, leader) = move owned
+            let session = leader.pid
+            return Process {
+                id, for_agent: options.for_agent, pair: move pair, session, leader: .Some(move leader),
+                watch_token: std.sync.next_unique_id(), watch: .None,
+                stopping: false, interest: std.sys.Interest.empty(), eof: .None, eof_sent: 0
+            }
+        }
+    }
+    fail Error { message: "Could not start ${options.shell}: ${system_error(std.os.Errno { code: ENOEXEC }).message}" }
+}
+
+priv fn launch_once(service: Service, size: (u16, u16), options: red.terminal.SpawnOptions, script: bool)
+    -> Option<(Pair, Leader)> needs { Worker } fails { Error } {
     let pair = open_pty(size) catch { error => fail Error { message: "Could not open a terminal: ${error.message}" } }
     errdefer close_pair(move pair)
     let leader = try {
         let spec = command(service, options)?
+        if script { run_with_shell(mut spec) }
         spawn_command(pair, spec)?
     } catch { error => fail Error { message: "Could not start ${options.shell}: ${error.message}" } }
-    let session = leader.pid
-    Process {
-        id, for_agent: options.for_agent, pair: move pair, session, leader: .Some(move leader),
-        watch_token: std.sync.next_unique_id(), watch: .None,
-        stopping: false, interest: std.sys.Interest.empty(), eof: .None, eof_sent: 0
+    let .Some(token) = move leader else {
+        close_pair(move pair)
+        return .None
     }
+    .Some((move pair, move token))
 }
 
-priv fn publish_launch(
-    mut run: Mailbox,
-    process: Process,
-    size: (u16, u16),
-    registered: Result<(), Error>
-) needs { Worker } {
+priv fn publish_launch(mut run: Mailbox, process: Process, size: (u16, u16)) needs { Worker } {
     if run.discarded { return }
-    if registered is .Err(error) { return launch_failed(mut run, error) }
     let master = process.pair.master.raw
     if run.size != size {
         let result = try resize_pty(master, run.size)
@@ -216,8 +230,8 @@ priv fn launch_failed(mut run: Mailbox, error: Error) {
 
 priv fn advance(service: Service, mut driver: Driver, i: u64, now: u64) needs { Worker } {
     let id = driver.processes[i].id
-    let readable = false
-    let writable = false
+    let readable = driver.processes[i].unwatched
+    let writable = readable
     for event in driver.ready {
         if event.token.raw == driver.processes[i].watch_token {
             unwatch(mut driver.poller, mut driver.processes[i])
@@ -273,20 +287,25 @@ priv fn update_interest(
     mut poller: std.sys.Poller,
     mut process: Process,
     interest: std.sys.Interest
-) needs { Worker } fails { Error } {
-    if interest == process.interest { return }
+) needs { Worker } {
+    if interest == process.interest || process.unwatched { return }
     let token = std.sys.Token { raw: process.id.number }
     let fd = process.pair.master.raw
+    let before = process.interest
+    process.interest = interest
     try {
         if interest == std.sys.Interest.empty() {
             std.sys.Poll.deregister(mut poller, fd)?
-        } else if process.interest == std.sys.Interest.empty() {
+        } else if before == std.sys.Interest.empty() {
             std.sys.Poll.register(mut poller, fd, token, interest)?
         } else {
             std.sys.Poll.modify(mut poller, fd, token, interest)?
         }
-    } catch { error => fail Error { message: "$error" } }
-    process.interest = interest
+    } catch { std.sys.IoError { .. } => {
+        // Whatever is still registered must not wake the worker again and again.
+        deregister_closing(mut poller, fd)
+        process.unwatched = true
+    } }
 }
 
 // A Darwin session leader cannot complete exit until ttywait has emptied

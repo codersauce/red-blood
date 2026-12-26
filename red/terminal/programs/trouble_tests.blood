@@ -1,0 +1,106 @@
+// Rare trouble that a review found: what the system refuses, what somebody else took away, and programs that stop reading
+// at an awkward moment. Rust red gets through all of it.
+namespace red.terminal.programs
+
+test "Ctrl-C reaches a program that never reads, wherever the input stopped" {
+    provide { LiveTests } {
+        // The kernel takes a certain number of bytes. In pieces of one byte, the last one it takes ends a piece.
+        let ended = with_driver { service, driver, window =>
+            let id = start(service, window, "stty raw isig; echo ready; exec sleep 40")?
+            let _ = wait_text(service, mut driver, id, "ready")?
+            for _ in 0..6000 { service.send(id, ['x']) }
+            let until = deadline()
+            while !stuck(service, id) { tick(service, mut driver, until)? }
+            service.send(id, [3])
+            wait_status(service, mut driver, id)?
+        }?
+        assert ended == 1
+    }
+}
+
+priv layer RejectOne(move number: u64): std.sys.Poll needs { std.sys.Poll } {
+    fn register(mut poller: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest)
+        fails { std.sys.IoError } {
+        if token.raw == number { fail std.sys.IoError { kind: .Invalid, path: "" } }
+        std.sys.Poll.register(mut poller, fd, token, interest)?
+    }
+    ..
+}
+
+test "a terminal that the system refuses to watch still works, and so do the others" {
+    provide { LiveTests } {
+        let (odd, others) = with_driver { service, driver, window =>
+            let good = start(service, window, "echo go; read line; exit 7")?
+            let _ = wait_text(service, mut driver, good, "go")?
+            let bad = start(service, service.terminal()?, "echo fine; exit 5")?
+            provide { RejectOne(bad.number) } {
+                let odd = finish(service, mut driver, bad)?
+                service.send(good, b"\n".to_vec())
+                (odd, wait_status(service, mut driver, good)?)
+            }
+        }?
+        assert odd.text == "fine\n"
+        assert odd.code == 5
+        assert others == 7
+    }
+}
+
+test "closing a window ends the input, so a program can finish its work" {
+    provide { LiveTests } {
+        let folder = red.system.file_io.test_directory("terminal-end")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let _ = with_driver { service, driver, window =>
+            let script = "trap '' HUP; echo go; cat > /dev/null; echo ok > finished"
+            let spec = options(.Some(script), false)
+            spec.cwd = std.path.OsPath.from_str(folder.path())
+            let id = service.run(window, spec, 40, 5)?
+            let _ = wait_text(service, mut driver, id, "go")?
+            service.release(window)
+        }?
+        assert std.sys.Fs.exists(folder.join("finished")?)?
+    }
+}
+
+test "an agent's leftovers end even if somebody else took the exit status" {
+    provide { LiveTests } {
+        let stays = with_background { folder =>
+            let child = with_driver { service, driver, window =>
+                let spec = options(.Some("$BACKGROUND; read line"), true)
+                spec.cwd = std.path.OsPath.from_str(folder)
+                let id = service.run(window, spec, 20, 4)?
+                let child = number_after(wait_text(service, mut driver, id, "go")?, "pid")?
+                steal(driver.processes[0].session)?
+                service.release(window)
+                child
+            }?
+            // It goes on as long as the folder has its file, which is until this block ends.
+            wait_gone(child)?
+            alive(child)
+        }?
+        assert !stays
+    }
+}
+
+priv fn make_runnable(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move file)
+    std.sys.set_file_mode(file, 0o755)?
+}
+
+test "a script without a first line that names its program runs in sh" {
+    provide { LiveTests } {
+        let folder = red.system.file_io.test_directory("terminal-script")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let path = folder.join("shell")?
+        std.sys.write_text(path, "echo \"plain [$$1] [$$2]\"; exit 5\n")?
+        make_runnable(path)?
+        let report = with_driver { service, driver, window =>
+            let spec = options(.Some("some words"), false)
+            spec.shell = path.clone()
+            let id = service.run(window, spec, 40, 5)?
+            finish(service, mut driver, id)?
+        }?
+        assert report.text == "plain [-c] [some words]\n"
+        assert report.code == 5
+    }
+}
