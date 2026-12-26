@@ -1,0 +1,178 @@
+// An agent's calls about the user's terminals, and the round that follows its commands there. From
+// src/editor/shared_terminals.rs.
+namespace red.shared_terminals
+
+priv const STOP_WAIT_SECONDS: u64 = 5
+
+/// What became of a call.
+pub enum Taken {
+    Answered(Answer)
+    /// `follow` answers it.
+    Waits
+    /// Only the user can decide it. `answer_request` carries out what they say.
+    AsksTheUser
+}
+
+/// Whether a call is about a terminal of the user's, or asks for one.
+pub fn is_about_own_terminal(call: red.agent.EditorToolCall) -> bool {
+    match call {
+        .ListTerminals | .RequestTerminal { .. } => true,
+        .ReadTerminal { terminal, .. } | .StopTerminal { terminal } | .RunInTerminal { terminal: .Some(terminal), .. } =>
+            terminal.starts_with(red.agent.OWN_TERMINAL),
+        _ => false,
+    }
+}
+
+/// How long a call waits, and what it wants to read.
+priv struct Reading {
+    priv id: red.text.buffer.BufferId
+    priv wait_seconds: u64
+    priv lines: u64 = red.agent.TERMINAL_READ_LINES
+    priv first: bool = false
+}
+
+/// Takes a call that `is_about_own_terminal`. `yours` are the terminals of the conversation's own, for `list_terminals`.
+/// `answers` gets what other calls hear because of this one.
+pub fn SharedTerminals.take_call(
+    mut shared: SharedTerminals, mut panes: red.terminal.windows.Panes, session: str, asked: red.agent.EditorToolCall,
+    call: u64, move yours: std.json.Value, setting: Setting, mut answers: Vec<Answer>
+) -> Taken needs { red.terminal.Emulator, red.terminal.TerminalPrograms } {
+    if asked is .ListTerminals {
+        let list = shared.list_terminals(panes, session, move yours, setting)
+        return .Answered(Answer { call, result: .Ok(move list) })
+    }
+    if asked is .RequestTerminal { terminal, access } {
+        return match try shared.request(panes, session, terminal, access, setting) {
+            .Ok(.Some(answer)) => .Answered(Answer { call, result: .Ok(answer.clone()) }),
+            .Ok(.None) => .AsksTheUser,
+            .Err(error) => .Answered(Answer { call, result: .Err(error.message.clone()) }),
+        }
+    }
+    match try shared.start(mut panes, session, asked, setting, mut answers) {
+        .Ok(reading) => shared.answer_or_wait(panes, reading, call, setting),
+        .Err(error) => .Answered(Answer { call, result: .Err(error.message.clone()) }),
+    }
+}
+
+priv fn SharedTerminals.answer_or_wait(
+    mut shared: SharedTerminals, panes: red.terminal.windows.Panes, reading: Reading, call: u64, setting: Setting
+) -> Taken needs { red.terminal.Emulator, red.terminal.TerminalPrograms } {
+    let (id, lines, first) = (reading.id, reading.lines, reading.first)
+    if shared.find(id) is .Some(at) && shared.has_running_job(at) {
+        let until = setting.now + reading.wait_seconds * 1_000_000_000
+        shared.waiters.push(Waiter { id, call, until, lines, first })
+        return .Waits
+    }
+    let at = panes.find(id) ?? 0
+    .Answered(Answer { call, result: shared.reported(panes.list[at], lines, first, setting) })
+}
+
+pub fn SharedTerminals.reported(
+    shared: SharedTerminals, pane: red.terminal.windows.Pane, lines: u64, first: bool, setting: Setting
+) -> Result<std.json.Value, str> needs { red.terminal.Emulator, red.terminal.TerminalPrograms } {
+    match try shared.report(pane, lines, first, setting) {
+        .Ok(fields) => .Ok(report_of(move fields)),
+        .Err(error) => .Err(error.message.clone()),
+    }
+}
+
+/// Does what a call asks for, and says what to read then.
+priv fn SharedTerminals.start(
+    mut shared: SharedTerminals, mut panes: red.terminal.windows.Panes, session: str, asked: red.agent.EditorToolCall,
+    setting: Setting, mut answers: Vec<Answer>
+) -> Reading needs { red.terminal.Emulator, red.terminal.TerminalPrograms } fails { red.terminal.Error } {
+    match asked {
+        .RunInTerminal { command, terminal, directory, wait_seconds } => {
+            let name = if terminal is .Some(given) { given.clone() } else { "" }
+            let id = shared.run_command(mut panes, session, name, command, directory.is_some(), setting.now)?
+            let wait = red.agent.terminal_wait_seconds(wait_seconds, red.agent.TERMINAL_RUN_WAIT_SECONDS)
+            Reading { id, wait_seconds: wait, first: true }
+        },
+        .ReadTerminal { terminal, wait_seconds, lines } => {
+            let at = shared.shared_terminal(panes, session, terminal, .Read)?
+            Reading {
+                id: panes.list[at].buffer_id, wait_seconds: red.agent.terminal_wait_seconds(wait_seconds, 0)
+                lines: std.num.clamp(lines ?? red.agent.TERMINAL_READ_LINES, 1, red.agent.TERMINAL_MAX_READ_LINES)
+            }
+        },
+        .StopTerminal { terminal } => {
+            let id = shared.stop_command(mut panes, session, terminal, mut answers)?
+            Reading { id, wait_seconds: STOP_WAIT_SECONDS }
+        },
+        _ => fail red.terminal.Error { message: "this call is not about a terminal of the user's" },
+    }
+}
+
+priv fn find_own(panes: red.terminal.windows.Panes, name: str) -> u64 fails { red.terminal.Error } {
+    own_terminal(panes, name) ?? fail red.terminal.Error {
+        message: "the user has no terminal ${std.json.encode(name)}; list_terminals names them"
+    }
+}
+
+/// Position of a terminal in which the conversation may do what it needs.
+priv fn SharedTerminals.shared_terminal(
+    shared: SharedTerminals, panes: red.terminal.windows.Panes, session: str, name: str, needed: red.agent.TerminalAccess
+) -> u64 fails { red.terminal.Error } {
+    let at = find_own(panes, name)?
+    if shared.access(panes.list[at].buffer_id, session) is .Some(access) && access >= needed { return at }
+    fail red.terminal.Error {
+        message: "the user has not agreed to this; ask with request_terminal, and only if they mean this terminal"
+    }
+}
+
+priv fn SharedTerminals.run_command(
+    mut shared: SharedTerminals, mut panes: red.terminal.windows.Panes, session: str, name: str, command: str,
+    names_directory: bool, now: u64
+) -> red.text.buffer.BufferId needs { red.terminal.Emulator, red.terminal.TerminalPrograms } fails { red.terminal.Error } {
+    let at = shared.shared_terminal(panes, session, name, .Run)?
+    let line = red.text.unicode_utils.trim_text(command).to_owned()
+    if (try red.terminal.approval.check_typed_command(line)) is .Err(refused) {
+        fail red.terminal.Error { message: refused.message.clone() }
+    }
+    if names_directory {
+        fail red.terminal.Error {
+            message: "a command in the user's shell runs in the folder the shell is in; leave out directory"
+        }
+    }
+    if !shared.is_idle(panes.list[at]) {
+        fail red.terminal.Error { message: "$name is busy; wait for it with read_terminal" }
+    }
+    let id = panes.list[at].buffer_id
+    let job = begin_job(mut panes.list[at].session, line, now)
+    let place = shared.place(id)
+    shared.list[place].job = .Some(move job)
+    id
+}
+
+priv fn SharedTerminals.stop_command(
+    mut shared: SharedTerminals, mut panes: red.terminal.windows.Panes, session: str, name: str, mut answers: Vec<Answer>
+) -> red.text.buffer.BufferId needs { red.terminal.Emulator, red.terminal.TerminalPrograms } fails { red.terminal.Error } {
+    let at = shared.shared_terminal(panes, session, name, .Run)?
+    let id = panes.list[at].buffer_id
+    let place = shared.place(id)
+    if !shared.has_running_job(place) {
+        fail red.terminal.Error { message: "you have no command running in $name" }
+    }
+    if shared.list[place].job is .Some(job) && job.has_started() {
+        panes.list[at].session.interrupt()
+    } else {
+        shared.drop_waiting_job(mut panes.list[at], "the command was stopped before it ran", mut answers)
+    }
+    id
+}
+
+/// The answer to a request, or none if the user has to decide.
+priv fn SharedTerminals.request(
+    shared: SharedTerminals, panes: red.terminal.windows.Panes, session: str, terminal: str,
+    wanted: red.agent.TerminalAccess, setting: Setting
+) -> Option<std.json.Value> needs { red.terminal.Emulator, red.terminal.TerminalPrograms } fails { red.terminal.Error } {
+    let at = find_own(panes, terminal)?
+    let id = panes.list[at].buffer_id
+    if shared.access(id, session) is .Some(access) {
+        if access >= wanted { return .Some(shared.access_report(panes.list[at], setting)) }
+    } else if shared.find(id) is .Some(place) && shared.list[place].share.is_some() {
+        fail red.terminal.Error { message: "another conversation uses this terminal" }
+    }
+    if shared.has_declined(session, id) { return .Some(declined_terminal()) }
+    .None
+}

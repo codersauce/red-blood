@@ -1,0 +1,204 @@
+// The user's own terminals, shared with an agent. From src/editor/shared_terminals.rs.
+//
+// An agent sees nothing of them until the user mentions one, as in `@shell`, or agrees when it asks. Reading and running
+// commands are separate. Taking the terminal back is one key.
+//
+// Red keeps this in the terminal's pane. Here it lies beside the panes, together with the calls that wait. So `follow`
+// notices by itself when a terminal is gone, and its calls get an answer however it was closed.
+namespace red.shared_terminals
+
+priv const TAKEN_BACK: str = "the user took the terminal back before the command ran"
+
+/// What is known about the user's terminals. The editor numbers the calls, and knows whom to answer.
+pub struct SharedTerminals {
+    priv list: Vec<SharedTerminal> = []
+    priv waiters: Vec<Waiter> = []
+    /// Mentioned in a prompt that is not on its way yet.
+    priv mentioned: Vec<red.text.buffer.BufferId> = []
+    /// Terminals that a conversation may not ask for again before the user's next message.
+    priv declined: Vec<(str, red.text.buffer.BufferId)> = []
+}
+
+priv struct SharedTerminal {
+    priv id: red.text.buffer.BufferId
+    priv share: Option<Share> = .None
+    /// The latest command an agent ran there.
+    priv job: Option<Job> = .None
+    /// A command of an agent's was the last one, so what still prints may be its own.
+    priv agent_ran: bool = false
+}
+
+/// The conversation that may use a terminal.
+priv struct Share {
+    priv session: str
+    priv access: red.agent.TerminalAccess
+}
+
+/// One waiting call. It waits for the job in its terminal, which runs one at a time.
+pub struct Waiter {
+    priv id: red.text.buffer.BufferId
+    priv call: u64
+    /// When it's answered at the latest, even if the command still runs.
+    priv until: u64
+    priv lines: u64
+    /// It started the command, so it gets that command's output alone.
+    priv first: bool
+}
+
+/// What to tell the agent. The text of an error goes to it as it is.
+pub struct Answer {
+    pub call: u64
+    pub result: Result<std.json.Value, str>
+}
+
+/// What the editor knows and this needs.
+pub struct Setting {
+    pub now: u64
+    /// The user wants no motion.
+    pub still: bool = false
+    /// Such as Codex.
+    pub agent: str
+    /// The key before a command for terminals, such as Ctrl-w.
+    pub prefix: str
+    pub home: Option<str> = .None
+}
+
+pub fn SharedTerminals.find(shared: SharedTerminals, id: red.text.buffer.BufferId) -> Option<u64> {
+    shared.list.find_index { terminal => terminal.id == id }
+}
+
+/// The place of a terminal in the list, where it gets one if it has none.
+pub fn SharedTerminals.place(mut shared: SharedTerminals, id: red.text.buffer.BufferId) -> u64 {
+    if shared.find(id) is .Some(at) { return at }
+    shared.list.push(SharedTerminal { id })
+    shared.list.len() - 1
+}
+
+/// Position of an open terminal of the user's, by its name with or without the `@`.
+priv fn own_terminal(panes: red.terminal.windows.Panes, name: str) -> Option<u64> {
+    let handle: view str = name
+    while handle.starts_with(red.agent.OWN_TERMINAL) { handle = handle[red.agent.OWN_TERMINAL.len()..] }
+    panes.list.find_index { pane => is_own(pane) && std.text.eq_ignore_ascii_case(pane.handle, handle) }
+}
+
+priv fn is_own(pane: red.terminal.windows.Pane) -> bool { pane.agent.is_none() && pane.exit.is_none() }
+
+/// What a conversation may do in a terminal.
+pub fn SharedTerminals.access(shared: SharedTerminals, id: red.text.buffer.BufferId, session: str)
+    -> Option<red.agent.TerminalAccess> {
+    if shared.list[shared.find(id)?].share is .Some(share) && share.session == session { return .Some(share.access) }
+    .None
+}
+
+/// Whether an agent may run commands there. The user's keys stay out then.
+pub fn SharedTerminals.is_handed_over(shared: SharedTerminals, id: red.text.buffer.BufferId) -> bool {
+    shared.find(id) is .Some(at) && shared.list[at].share is .Some(share) && share.access == .Run
+}
+
+/// Whether what a program prints there may write the user's clipboard. After an agent's command it may not, even once
+/// the user has the terminal back, because something the command left in the background can still print.
+pub fn SharedTerminals.may_copy(shared: SharedTerminals, pane: red.terminal.windows.Pane) -> bool {
+    if pane.agent.is_some() || shared.is_handed_over(pane.buffer_id) { return false }
+    !(shared.find(pane.buffer_id) is .Some(at) && shared.list[at].agent_ran)
+}
+
+/// Called before the user's Enter. At the prompt it starts a command of their own, and anywhere else it may only answer
+/// the agent's. When in doubt it is the agent's: a command counts as running until the shell was seen at its prompt again.
+pub fn SharedTerminals.note_enter(mut shared: SharedTerminals, pane: red.terminal.windows.Pane)
+    needs { red.terminal.TerminalPrograms } {
+    let .Some(at) = shared.find(pane.buffer_id) else { return }
+    if !shared.has_running_job(at) && !pane.session.is_busy() && !pane.session.is_in_command() {
+        shared.list[at].agent_ran = false
+    }
+}
+
+pub fn SharedTerminals.has_running_job(shared: SharedTerminals, at: u64) -> bool {
+    shared.list[at].job is .Some(job) && job.is_running()
+}
+
+/// Whether the shell waits at its prompt for the next command.
+pub fn SharedTerminals.is_idle(shared: SharedTerminals, pane: red.terminal.windows.Pane) -> bool
+    needs { red.terminal.TerminalPrograms } {
+    if pane.exit.is_some() || pane.command.is_some() { return false }
+    if pane.session.is_busy() || pane.session.is_in_command() { return false }
+    !(shared.find(pane.buffer_id) is .Some(at) && shared.has_running_job(at))
+}
+
+/// Lets a conversation use a terminal. It never loses access it already has.
+pub fn SharedTerminals.share(
+    mut shared: SharedTerminals, mut pane: red.terminal.windows.Pane, session: str, access: red.agent.TerminalAccess
+) fails { red.terminal.Error } {
+    let at = shared.place(pane.buffer_id)
+    if shared.list[at].share is .Some(share) {
+        if share.session != session { fail red.terminal.Error { message: "another conversation uses this terminal" } }
+        if share.access >= access { return }
+    }
+    shared.list[at].share = .Some(Share { session: session.clone(), access })
+    if access == .Run { pane.session.set_read_only(true) }
+}
+
+/// Takes one step back: from running commands to reading, and from reading to none. Returns what to tell the user.
+pub fn SharedTerminals.take_back(
+    mut shared: SharedTerminals, mut pane: red.terminal.windows.Pane, setting: Setting, mut answers: Vec<Answer>
+) -> Option<str> needs { red.terminal.TerminalPrograms } {
+    let at = shared.find(pane.buffer_id)?
+    let session = if shared.list[at].share is .Some(share) { share.session.clone() } else { return .None }
+    let agent = setting.agent
+    if !shared.is_handed_over(pane.buffer_id) {
+        shared.end_share(mut pane, mut answers)
+        return .Some("$agent can no longer read ${pane.name()}")
+    }
+    shared.list[at].share = .Some(Share { session, access: .Read })
+    shared.drop_waiting_job(mut pane, TAKEN_BACK, mut answers)
+    pane.session.set_read_only(false)
+    .Some("${pane.name()} is yours again · $agent can still read it · ${setting.prefix} Enter stops that")
+}
+
+pub fn SharedTerminals.end_share(
+    mut shared: SharedTerminals, mut pane: red.terminal.windows.Pane, mut answers: Vec<Answer>
+) needs { red.terminal.TerminalPrograms } {
+    let .Some(at) = shared.find(pane.buffer_id) else { return }
+    shared.drop_waiting_job(mut pane, TAKEN_BACK, mut answers)
+    shared.list[at].share = .None
+    pane.session.set_read_only(false)
+    // What still runs is followed to its end, so that an answer the user types is not taken for a command of their own.
+    shared.refuse(pane.buffer_id, "the user took the terminal back", mut answers)
+    if !shared.has_running_job(at) { shared.list[at].job = .None }
+}
+
+/// Drops a command that is not running yet, and its text at the prompt.
+pub fn SharedTerminals.drop_waiting_job(
+    mut shared: SharedTerminals, mut pane: red.terminal.windows.Pane, reason: str, mut answers: Vec<Answer>
+) needs { red.terminal.TerminalPrograms } {
+    let .Some(at) = shared.find(pane.buffer_id) else { return }
+    let .Some(job) = shared.list[at].job else { return }
+    if job.has_started() { return }
+    if job.step is .Typed { .. } { pane.session.interrupt() }
+    shared.fail_job(at, reason, mut answers)
+}
+
+pub fn SharedTerminals.fail_job(mut shared: SharedTerminals, at: u64, reason: str, mut answers: Vec<Answer>) {
+    let id = shared.list[at].id
+    shared.refuse(id, reason, mut answers)
+    shared.list[at].job = .None
+}
+
+/// Tells every call that waits in a terminal why it gets nothing.
+pub fn SharedTerminals.refuse(
+    mut shared: SharedTerminals, id: red.text.buffer.BufferId, reason: str, mut answers: Vec<Answer>
+) {
+    for waiter in move shared.take_waiters({ waiter => waiter.id == id }) {
+        answers.push(Answer { call: waiter.call, result: .Err(reason.clone()) })
+    }
+}
+
+/// Takes the waiting calls that satisfy `is_due`, and leaves the rest in their order.
+pub fn SharedTerminals.take_waiters(mut shared: SharedTerminals, is_due: (Waiter) -> bool) -> Vec<Waiter> {
+    let due: Vec<Waiter> = []
+    let rest: Vec<Waiter> = []
+    for waiter in move std.mem.take(mut shared.waiters) {
+        if is_due(waiter) { due.push(move waiter) } else { rest.push(move waiter) }
+    }
+    shared.waiters = move rest
+    due
+}
