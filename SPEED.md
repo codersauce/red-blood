@@ -112,6 +112,24 @@ How fast the Blood port is next to Rust red, step by step. **The goal is twice a
 
 **Sessions** (`tools/time-sessions`, medians, the same night), Rust red → port: a letter 4.5 → 5.4 ms, the wheel 8.4 → 7.7, a whole redraw 9.6 → 9.0, a paste of 1.5 MB 187 → 183, coming back 68 → 66. An hour before, the wheel was at 1.5 → 1.6 and the redraw at 15.0 → 15.4, so only the difference between the two says something. The paste is settled: in both runs of this night the port was slightly faster.
 
+## Terminals inside of red
+
+The port gets its terminals after the beta, so there's nothing to compare yet. `tools/time-red --terminals RUST PORT` has five scenarios ready for that. Both programs need a build with terminals: for Rust red, `cargo build --release --features terminal` at the pin. The normal board stays without them.
+
+**Rust red's numbers** (881ac191 with terminals, M3 Max, alone, 2026-12-26, medians of five runs, load 1 to 2):
+
+| Scenario | Time | Processor | Instructions | Most memory |
+|---|---|---|---|---|
+| Open a terminal with a short command (`printf`), until its output shows | 41 ms (28 to 48) | 9 ms | 116 million | 18 MB |
+| Print 20 MB, until the end shows | 11.2 s (11.1 to 11.7) | 1.2 s | 3.1 billion | 32 MB |
+| Type beside a program that prints | 2.6 ms per letter, p95 4.8 | 625 ms in 4 s | 1.5 billion | 31 MB |
+| Scroll with `j` beside it | 4.2 ms per line, p95 4.9 | 696 ms in 4 s | 1.7 billion | 31 MB |
+| Four seconds without a key beside 10,000 lines | - | 44 ms | 46 million | 32 MB |
+
+- **How the time is measured there:** a program that keeps printing has no last picture. So each key brings something to the screen that nothing else can show, a letter that's typed or a new line's first letter, and the clock stops at the end of the first picture with it.
+- **The program** (`tools/time_red/printer.py`) prints 3,000 colored lines a second. That's less than half of what Rust red can take in, so both editors get the same amount in the same four seconds.
+- **It works:** the same program twice came out at 0.98 to 1.03 in time. With a millisecond of work added to each write, typing fell to 0.71, scrolling to 0.82 and opening to 0.89. Printing only fell to 0.96, because it's mostly waiting. Its instructions fell to 0.62.
+
 ## What was tried
 
 | Step | Expected | Measured | Kept |
