@@ -1,0 +1,135 @@
+// Questions that a server breaks off with "content modified". From the tests in src/editor.rs.
+namespace red.editor
+
+priv fn count_heard(session: RestartStage, method: str) -> u64 {
+    let count: u64 = 0
+    for line in session.heard { if line.starts_with("0 $method ") { count += 1 } }
+    count
+}
+
+priv fn is_quiet(session: RestartStage) -> bool {
+    session.stage.editor.notifications.last_error.is_none()
+        && session.stage.editor.notifications.notifications.records().is_empty()
+}
+
+test "a_broken_off_hover_is_asked_again_until_the_user_moves_on" {
+    provide { LateHost } {
+        provide { LateRoom } {
+            for moves_on in [false, true] {
+                let dir = save_test_directory()?
+                defer std.r#test.TempDir.close_quiet(move dir)
+                let script = Mutex.new(StandIns {})
+                defer { let _ = Mutex.into_inner(move script) }
+                let session = started_stage(dir.path(), script, [ALPHA], [("a.restart", "one two\n")])?
+                session.breaks_off = 2
+                run(mut session.stage, .Language(.Hover))?
+                // Red asks, and hears that the server has broken the question off.
+                for _ in 0..2 { let _ = serve_round(mut session, script)? }
+                assert session.stage.editor.servers.manager.broken_off_questions().len() == 1
+
+                if moves_on { run(mut session.stage, .Motions(.MoveRight))? }
+                serve(mut session, script)?
+                let shown = session.stage.editor.dialogs.current_dialog.is_some()
+                assert count_heard(session, "textDocument/hover") == if moves_on { 1 } else { 3 }
+                assert shown == !moves_on && session.stage.editor.lookups.hover.is_none()
+                assert session.stage.editor.servers.manager.broken_off_questions().is_empty()
+                assert is_quiet(session)
+            }
+        }
+    }
+}
+
+test "jump_back_works_after_a_definition_request_ends_with_an_error" {
+    provide { LateHost } {
+        provide { LateRoom } {
+            let dir = save_test_directory()?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let script = Mutex.new(StandIns {})
+            defer { let _ = Mutex.into_inner(move script) }
+            let session = started_stage(dir.path(), script, [ALPHA], [("a.restart", "one two\n")])?
+            session.breaks_off = 1
+            run(mut session.stage, .Language(.GoToDefinition))?
+            for _ in 0..2 { let _ = serve_round(mut session, script)? }
+            assert session.stage.editor.servers.manager.broken_off_questions().len() == 1
+
+            // The newer one replaces it. Its server fails in earnest.
+            run(mut session.stage, .Language(.GoToDefinition))?
+            run(mut session.stage, .Motions(.JumpBack))?
+            assert session.stage.editor.lookups.jumps.len() == 1
+            serve(mut session, script)?
+            assert count_heard(session, "textDocument/definition") == 2
+            assert session.stage.editor.servers.manager.matching({ _, task => task is .Definition(_) }).len() == 1
+            let failure = json_of(r#"{"jsonrpc":"2.0","error":{"code":-32603,"message":"it failed"}}"#)
+            server_writes(script, 0, with_id(failure, session.asked))
+            serve(mut session, script)?
+            assert session.stage.editor.lookups.jumps.is_empty() && !waits_for_definition(session.stage.editor.servers)
+        }
+    }
+}
+
+test "a replaced definition isn't asked again after the newer one has its answer" {
+    provide { LateHost } {
+        provide { LateRoom } {
+            let dir = save_test_directory()?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let script = Mutex.new(StandIns {})
+            defer { let _ = Mutex.into_inner(move script) }
+            let session = started_stage(dir.path(), script, [ALPHA], [("a.restart", "one two\n")])?
+            session.breaks_off = 1
+            run(mut session.stage, .Language(.GoToDefinition))?
+            run(mut session.stage, .Language(.GoToDefinition))?
+            run(mut session.stage, .Motions(.JumpBack))?
+            // Red reads the refusal of the first and the answer to the second in one round.
+            let _ = serve_round(mut session, script)?
+            assert count_heard(session, "textDocument/definition") == 2
+            server_writes(script, 0, with_id(json_of(r#"{"jsonrpc":"2.0","result":[]}"#), session.asked))
+            serve(mut session, script)?
+            assert count_heard(session, "textDocument/definition") == 2
+            assert session.stage.editor.lookups.jumps.is_empty() && !waits_for_definition(session.stage.editor.servers)
+        }
+    }
+}
+
+test "a replaced completion isn't asked again" {
+    provide { LateHost } {
+        provide { LateRoom } {
+            let dir = save_test_directory()?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let script = Mutex.new(StandIns {})
+            defer { let _ = Mutex.into_inner(move script) }
+            let session = started_stage(dir.path(), script, [ALPHA], [("a.restart", "one two\n")])?
+            run(mut session.stage, .App(.EnterMode(.Insert)))?
+            session.breaks_off = 1
+            run(mut session.stage, .Completion(.RequestCompletion))?
+            for _ in 0..2 { let _ = serve_round(mut session, script)? }
+            assert count_heard(session, "textDocument/completion") == 1
+            assert session.stage.editor.servers.manager.broken_off_questions().len() == 1
+            run(mut session.stage, .Completion(.RequestCompletion))?
+            serve(mut session, script)?
+            assert count_heard(session, "textDocument/completion") == 2
+        }
+    }
+}
+
+test "an_outdated_question_ends_quietly_but_a_failed_edit_does_not" {
+    provide { LateHost } {
+        provide { LateRoom } {
+            for (method, quiet) in [
+                ("textDocument/definition", true), ("textDocument/completion", true), ("textDocument/rename", false)
+            ] {
+                let dir = save_test_directory()?
+                defer std.r#test.TempDir.close_quiet(move dir)
+                let session = restart_stage(dir.path(), [ALPHA], [("a.restart", "one\n")])?
+                let request = red.lsp.Request.new(1, method, std.json.object().finish(), 0)
+                let error = red.lsp.ResponseError {
+                    id: .Some(1), code: -32801, message: "content modified", data: .None, request: .None
+                }
+                let now = session.stage.services.now
+                report_request_failure(
+                    mut session.stage.editor, .Some(request), .Error(.Remote(error)), "content modified", now
+                )
+                assert is_quiet(session) == quiet
+            }
+        }
+    }
+}

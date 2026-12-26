@@ -32,7 +32,7 @@ pub fn begin(stands_still: bool) {
     CLOCK.set(stands_still.then(|| (Instant::now(), Duration::ZERO)));
 }
 
-pub(super) fn wait(milliseconds: u64) {
+pub fn wait(milliseconds: u64) {
     let (start, passed) = CLOCK.get().unwrap_or_else(|| (Instant::now(), Duration::ZERO));
     CLOCK.set(Some((start, passed + Duration::from_millis(milliseconds))));
 }

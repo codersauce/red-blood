@@ -1,13 +1,17 @@
 # The third port session: phase 7, "Plugins"
 
-On branch `worker-ends` in `~/code/red-port.plugins`, on top of `main` d5decc15. The first session owns `STATUS.md`, `main` and all merges. Last updated 2026-12-25.
+On branch `blood-mode` in `~/code/red-port.plugins`, from `next-pin`. The first session owns `STATUS.md`, `main` and all merges. Last updated 2026-12-25.
 
-**Ready to merge: `worker-ends`, for PR 30.** Port core has read it.
+**Ready to merge: `:blood`, branch `blood-mode`** (W42, red #619, 98d2961a6):
 
-- **The worker of `red plugin check`, `test` and `try` ends by itself** when its red was killed, after 20 seconds at the latest. Rust red leaves it running (`BUGS.md`). A companion already ended with its input. The new check `killed_red` in `tools/check-editor` kills both parents with SIGKILL. It fails with the port before this and with Rust red.
-- **Nothing stays after a stopped run:** `tools/check-editor`, `record-author`, `red_command.py` (three recorders) and `compare-packs` run red under `tools/limited`, which ends everything that red started. A `timeout` of Python only ended the first process. `tools/crash-red` could wait forever for a killed editor whose output nobody read.
-- **Checked here:** `blood check`, lint, 74 tests of `red/plugin/author`, `red/cli` and `red/editor/agent`, `record-author --check`, and the recorders `record-plugins`, `record-languages` and `record-damaged-packages`, which changed no recording.
-- **All 36 checks of `tools/check-editor` passed before the merge with PR 29,** in two parts, because the first run stopped at a memory limit of 16 GB that was too low for the checks that compile. It's 40 now. After the merge: `killed_red` and `one_last_snapshot`, check, lint and the tests of `red/plugin/author` and `red/cli`. Port core runs all checks once on PR 30.
+- **The spill** is in a package of its own, `red/blood_mode`. All 20,481 recorded cells have Rust's text and colors. The recording has a sample every 23 steps, and each sample starts from Rust's own state, because Blood and Rust round `exp`, `sin` and `pow` differently in the last bit.
+- **The command,** its palette entry, the theme and the drawing are connected. Rust's tests are ported, also pictures in Kitty inside tmux.
+- **Checked at f6b0dbcf on the second Mac:** all 41 checks of `tools/check-editor`, with `blood_mode` as a new one (39 frames a second, ends by itself, gives every cell back). 13 test areas fail only where `next-pin` does, apart from the lists below.
+- **With `pictures-next`:** adapted on `blood-pictures`, one line in `red/editor/blood_mode.blood` and the picture test. It goes in together with the pictures.
+- **Left out:** the line in `guide/undo.rs`, which belongs to Flare.
+- **To record again:** the lists of themes (135 instead of 134, in `colors`, `dialogs`, `lib` and `rare`), actions, commands and palette entries. Without `blood.json`, the theme tests pass to the end, and `rare` differs in the same three sessions as `next-pin`.
+
+**On their own branches:** `plugin-purge` (merged into `merge-32`), and `panel-copies` (W16 to W18, ready for the pin).
 
 **Waits for the pin:** the second part of W9 (179a881b on `symbols-after-pin`). "Document symbols" opens at once, so what you type goes into its filter. It changes the shared recording `lsp_symbols_document`.
 
@@ -50,7 +54,7 @@ Before that:
 
 Before each area I read the same list at the top of `STATUS.md` and `STATUS-syntax.md`.
 
-- **`worker-ends`:** `red/plugin/author/worker.blood` and its tests, `red/plugin/package.blood`, one line each in `red/cli/plugins.blood` and `red/editor/agent/plugin_tool_work.blood`, `tools/{check-editor,crash-red,compare-packs}`, `tools/recorder/{record-author,red_command.py}`
+- **`blood-mode`:** `red/blood_mode/`, `red/editor/{blood_mode,turn,service_background}.blood`, a few lines in `red/editor/rendering/{frame,cells}.blood`, `red/editor/state/{screen,settings}.blood`, `red/editor/actions/app.blood` and `red/editor/prompt/ex_commands.blood`, the numbers in `red/config/action/`, `red/commands/{colon.blood,command_palette/builtin/editing.blood}`, `red/theme/{color,style}.blood`, `red/assets/`
 
 The fourth session, `phase-10` in `/Users/fcoury/code/red-port.agents`, writes `red/agent` and `red/providers`. I read its list in `STATUS-agents.md` too. Agents' calls and events are its area.
 

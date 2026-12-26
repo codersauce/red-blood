@@ -115,6 +115,11 @@ The other sessions may keep working in `red/editor`. I resolve the conflicts whe
 
 ## Decided overnight
 
+- **Exclude lists and Git are checked more strictly than in Rust red** (f47b5bf4): the real place of a folder counts too, and an exclude list is only read from the path that was checked.
+  As in Rust, red doesn't check what the user or a plugin chooses: `GIT_DIR` in the environment, Git's own arguments from a plugin, the user's ignore file for all repositories, and links inside a `.git` folder.
+  Following Rust would copy two gaps in a safety rule, see `BUGS.md`.
+- **A question to a language server also counts as outdated if the text changed while the server was still starting** (`content-modified`, #623). Rust red forgets such a change, and asks again about a place that has moved. Everywhere else both do the same: a question that a server breaks off with "content modified" is asked again, unless the text has changed or the user has moved on.
+- **A question that a server broke off ends earlier than in Rust red if nobody needs it any more** (`content-modified`, #623, found by Ada's review). Rust red ends it after the pause when the text has changed, and still asks again when the document was closed or when a newer definition already has its answer, so a late answer could jump to a place that nobody waits for. The port ends it at once, without a message. What's asked again otherwise, and when, is the same.
 On 2026-12-24 the user let me decide some things alone until morning. Each one is listed here with its reason and commit.
 
 - **After `O` or Enter below a partly scrolled line, the port shows the first line from its start.** Rust red keeps the old offset and starts the first line in its middle (`BUGS.md`). Following it would copy a drawing bug. Text and cursor are the same. The port has done this since 3b, so there is no commit of its own.
