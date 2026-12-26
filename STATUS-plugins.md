@@ -8,7 +8,9 @@ On branch `first-use` in `~/code/red-port.plugins`, on top of `next-pr` 2085e95a
 
 **For after the beta: 7b4567b6 (`self-check-terminals`, on top of `terminals`).** W37: `red --self-check` runs a command in a real terminal and says whether that works, and Ghostty's six licenses come along. It stays off `main` until red may depend on Ghostty's library.
 
-**Next:** a review of the terminal windows (area E) for Port terminals, once they name the commit.
+**Reviewed: the terminal windows (area E, e5672ca3).** Eight differences from Rust red, found by reading and not run. Port terminals has them all. Three should be fixed before the windows get connected: the main loop has no deadline for terminals, `:qa` in a terminal only closes its window, and the agent's context includes terminal output (Port agents' files).
+
+**Next:** looking at the fixes for that review, then the editor's half of the agents' terminals, once Port agents names the commit.
 
 **Measured for Port agents:** `edit_decision_tests` needs 46.1 GiB on this Mac, on `main` as well as on their branch, and each half of it 27.9. In the CI it passed under 20 GB in PR 36's run.
 
