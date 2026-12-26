@@ -2,7 +2,7 @@
 
 On branch `agents-try`, in the worktree `.jobs/t` of `~/code/red-port.agents`, with `main` 4f1e8cae (PR 38) and `terminals` 009cc521 merged in. The first session owns `STATUS.md`, `main` and all merges. Last updated 2026-12-26.
 
-**In a PR:** `agent-runs` e474864b, with the agents' side of the terminals, is in PR 42.
+**In `main`:** `agent-runs`, with the agents' side of the terminals (PR 42, 888d003b). All 1,521 tests passed in the CI, and `turns_tests` alone took 18.4 GB.
 
 **Ready to merge into `terminals-connect`:** branch `agents-try`. It adds the check `agent_terminals` to `tools/check-editor`: a stand-in for Codex runs commands in the finished red's terminals, and none of them outlives red, whether it quits, gets a `kill`, loses its window or gets killed with `kill -9`. Passed 4 of 4 times on the second Mac with the program of 7a399715. With an older program without terminals it fails, as it should. The plan for the try with the real programs is in `tasks/agents-terminals-try.md`. It waits for the user's yes. See "Terminals (W26)". What the runs say on 12-26. Everything in the last column has passed at least once since 991c37ff:
 
