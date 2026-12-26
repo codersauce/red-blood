@@ -1,6 +1,6 @@
 # Questions for the next stop
 
-As of the morning of 2026-12-26. Six need your answer, the ones for the beta first. Everything else is below as "I'd do it like this unless you object".
+As of the morning of 2026-12-26. Seven need your answer, the ones for the beta first. Everything else is below as "I'd do it like this unless you object".
 
 ## Please decide
 
@@ -17,6 +17,10 @@ For later:
 6. **Two things in the jail:**
     - **May I look at which credentials the Codex workers can see there?** Only at the names, never the values. Codex warns: "This command will run with unmasked credentials." I recommend yes, before the next big round of jobs. Any change there stays with you.
     - **May I delete the leftover folder `worktrees/red-port.plugins-registry-rpc`?** A stopped job left it behind. I recommend yes, after a look inside.
+7. **May I clean up the port's folder on the second Mac?** 240 GB were free there at 9:51, and about 90 GB of ours can go. Everything in the list can be built again, and all of it is in `~/port`. I recommend yes to both:
+    - **Now, about 90 GB:** Blood's build store `big/.blood/store-main` (75 GB), Rust red for recording in `big/.rust/on-main` (11 GB), an old build in `big/.rust/red-plain/target` (2 GB), and about 1.3 GB of logs and old builds that the six sessions listed in their status files. The first test runs after that take 2 to 6 minutes longer.
+    - **Later, the store alone,** whenever fewer than 150 GB are free. It grew by 75 GB in under eight hours, and Blood never makes it smaller by itself.
+    - I'd only do it while nothing runs there. Blood's own command, `blood cache prune`, is no better: it leaves out 19 GB, and it also deletes from `~/.cache/blood`, which isn't ours.
 
 ## I'd do it like this unless you object
 
@@ -30,11 +34,11 @@ For later:
 - **Suggestions that arrive while the window changes its size** appear right below the cursor. Rust red leaves the list three rows away.
 - **`]f` after an edit in code with syntax errors** can go to a slightly different place. The port updates one syntax tree per file (improvement 15), and Rust red parses the whole file again for each jump. In a file that was just opened, both agree. You accepted the same for colors and indents.
 - **Linux: a file on another drive where you may not create a trash folder** stays, with "Permission denied". Rust red now copies it to the trash in your home folder, and a change made meanwhile can get lost.
-- **Flare, not in the beta:** after a code action without a language server, its window stays at the bottom. Rust red's jumps to the top.
+- **Flare, not in the beta:** if you ask Flare for a code action and no language server is running, Flare's window stays at the bottom in the port. In Rust red it jumps to the top. The recording `lsp_code_action` shows it, and it gets a row in `later.tsv`.
 - **Terminals, not in the beta:** if red closes a terminal whose program it may not end, such as `sudo`, text that the program hasn't read yet is lost. Rust red still delivers it. That's rare, and waiting would hold up closing.
 
 **After the beta**
-- **Blood stays at 0.0.22 for the beta.** 0.0.21 and 0.0.22 can compile one kind of nested loop wrongly (Blood's PR #4872, fixed in 0.0.23). Port syntax searched all the code of the beta de4e223b on macOS, and no loop in it is compiled that way. The same check runs before every package. The move to 0.0.23 comes afterwards as work of its own, because it has other breaking changes.
+- **Blood stays at 0.0.22 for the beta.** 0.0.21 and 0.0.22 can compile one kind of nested loop wrongly (Blood's PR #4872, fixed in 0.0.23). Port syntax searched all the code of the beta de4e223b for all three platforms, and no loop in it is compiled that way. The same check runs before every package. The move to 0.0.23 comes afterwards as work of its own, because it has other breaking changes.
 - The terminals come next. They're the largest part still missing, and only a try by hand shows what recordings can't.
 - The port fixes a bug that both have: in Markdown, text below a code block can get the color of code after scrolling up (`G` and three times Ctrl-U in a window of 80x24).
 - The port gets repaired where a plugin's program can't be started. If a key of yours runs such a command and then does more, Rust red does the rest and the port drops it. Nothing quits or gets lost.

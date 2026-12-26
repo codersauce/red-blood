@@ -34,16 +34,15 @@ The user decided on 2026-12-25 how the port gets finished: first a beta without 
 
 | What | Who | Waits for |
 |---|---|---|
-| **A key of your own with two commands of the same plugin and then `Quit`** behaves differently since 9b566ea9 (W10). In a macro with everything saved, the port quits where it should refuse. With unsaved text it doesn't quit, also without a macro. A key with `Suspend` and then `Quit` ends the port from a macro, also with unsaved text (older than W10). No text is lost in either case: `--resume` brings it back, tried with the package of de4e223b. Branch `macro-quit` | Port catch-up, read by Port plugins and Port core | – |
 | Trying it by hand: a picture to the real Claude Code and Codex, Ctrl-V with a copied picture, the real clipboard, and pictures in Ghostty, Kitty or iTerm | the user | – |
 | Packages for Linux x86-64 and Linux arm64. The one for macOS arm64 is built and tried: `tools/package` took under 3 minutes on the second Mac, and `install/install.sh` puts it into an empty home, where it starts, says what's missing, saves a file and quits | Port syntax | the user's yes to packages, then `.github/workflows/packages.yml` |
 | Does the port need AVX2 on Linux x86-64, as Rust red doesn't? For the beta yes, and the installer says so. `BLOOD_CPU=generic` builds without it, but Blood's guide only mentions that for arm64. Before the release, measure what it costs | Port syntax, then the user | the beta |
 | One complete run on Linux arm64 | Port core | the packages |
 | Where the releases come from, who signs them, and the second push to the public repository | the user | only once somebody else gets the beta |
 
-**Before every package:** check that Blood 0.0.22 compiled no loop wrongly (its PR #4872, fixed in 0.0.23). Done for de4e223b on macOS arm64. Port syntax makes it a script.
+**Before every package:** check that Blood 0.0.22 compiled no loop wrongly (its PR #4872, fixed in 0.0.23). Done for 4f1e8cae on all three platforms, with none found. The script is `tools/check-loops` (PR 38).
 
-**The version to try is de4e223b,** with the small fixes of PR 37. Its macOS package is in `~/code/red-port.syntax/.jobs/packages/.jobs/release-de4e223b`. `tools/check-editor`, `tools/check-sessions` and the 18 recorded situations with splits pass with that package.
+**The version to try is 4f1e8cae,** with PR 38: keys that quit red from a macro, and faster typing in text. Its macOS package is in `~/code/red-port.syntax/.jobs/packages/.jobs/release-4f1e8cae`. `tools/check-loops` found nothing on all three platforms, and `tools/check-editor`, `tools/check-sessions` and the 18 recorded situations with splits pass with that package. The package of de4e223b stays beside it. `main` has moved on since, with PR 39: faster selecting, and nothing else that one notices.
 
 **Done for 5dffc412, the version before it:** 1,457 runs of random keys are compared with the new pin, and the one difference that was the port's is fixed. `tools/crash-red` lost no text in 2,336 crashes. Port plugins and Port catch-up walked through the finished macOS package, and `install/NOTES.md` was tried with it.
 

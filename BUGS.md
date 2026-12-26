@@ -83,6 +83,14 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **Status:** confirmed with the installed red in an empty home. `red --resume` brought the text back.
 - **The port** shows the message and stays open.
 
+### red 0.17.0: a macro or `.` that quits ends the editor with an error
+
+- **Where:** `drain_macro_replay` and `replay_semantic_change` in `src/editor.rs`. They answer a quit with an error ("macro attempted to quit the editor"). The main loop only catches the errors of language servers, so this one ends red, though the words sound like a refusal.
+- **What happens:** you play a macro with `:q`, or with `:q!` and unsaved text. red ends with exit code 1 and `Error: macro attempted to quit the editor`. With `:q` and unsaved text, it stays open and says so. A key of your own that changes text and then quits does the same with `.`.
+- **Shortest test:** `:register a :q<CR>`, then `@a`.
+- **Status:** confirmed with the installed red in an empty home. `red --resume` brought the unsaved text back, as after a plain `:q!`. At 881ac1915 only read in the code.
+- **The port** shows the message after a macro and stays open. After `.` it ends as red does. `quits_by_key` in `tools/check-editor` tries it.
+
 ### red 0.17.0: text from the shell disappears after a refused `:w` and an undo
 
 - **Where:** `Buffer::write` and `read_disk_contents` in `src/buffer.rs`, and `service_open_file_changes` in `src/editor/file_watch.rs`. After a refused save, red compares the file with what it loaded. What came through `/dev/fd/N` or `/dev/stdin` can be read only once, so this time it's empty, and red calls that a change on disk.
@@ -1142,6 +1150,14 @@ Found in 0.0.19. Issues #917, #717 and #1610 are still open in 0.0.22, and #917 
 - **Shortest test:** a test that calls a function with `std.os.exit(0)` in it and then says `assert false`. It passes.
 - **Status:** confirmed. The issue is closed, and the version after 0.0.22 brings the fix.
 - **The port** works around it: the check also compares how many tests ran (`PLAN.md`, "Risks").
+
+### A loop over pairs can calculate with wrong values (Blood's PR #4872)
+
+- **Where:** the compiler of 0.0.21 and 0.0.22, in debug and release builds
+- **What happens:** in `while i < n { let j = i + 1; while j < n { … } }`, `i` carries on while a third loop around both raises `n`. The compiler ends the loop over `i` one step early, so the last index runs again in the next round. Nothing says so.
+- **Shortest test:** `EXAMPLE` in `tools/check-loops`. `s[0]` is 10 in 0.0.20 and 30 in 0.0.22.
+- **Status:** confirmed, and fixed in 0.0.23. There's nothing to report.
+- **The port** isn't affected: `tools/check-loops` found no such loop in `main` de4e223b, on macOS arm64. It runs before every package until the port is on 0.0.23 or newer.
 
 ### Programs for Intel Macs don't build, and neither do Linux programs on a Mac
 

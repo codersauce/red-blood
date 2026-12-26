@@ -13,8 +13,17 @@ sets: half of red/editor/agent needed over 20 GB. With --share 1/2, only the fir
 machine does 2/2. The parts of all shares have to add up to every test that Blood lists, and this share has to run all of
 its own.
 
-On a Mac with 16 processors a part takes up to 38 GB, with a new store as well as with an old one, and with fewer jobs.
-One run may use 38 GB on the second Mac, so start it there with `--at-once 1 --gb 38` and more bundles if a run needs more.
+red/terminal_recordings plays recordings through the whole editor, so building it takes as long as a part of red/editor. It
+comes along with red/editor, in a run of its own, and tools/linux/check leaves it to this script.
+
+Blood 0.0.22 locks the store while it tests (k2-test.lock), so runs that share one mostly wait for each other. More of them
+at once hardly need more memory, but don't save much time either.
+
+On a Mac, the tests are built with --release, or one run would take up to 38 GB: for each function, Blood 0.0.22 keeps the
+layout of every type that the function can reach, and whoever gets the Editor reaches nearly all of them. With --release it
+keeps a fingerprint. Linux needs much less, so nothing changes there. Failed asserts, overflows, indexes out of range and
+unexpected errors end a test in both. 62 tests in one run took 14.6 GB and 6 minutes: `--at-once 1 --bundles 20`, with
+BLOOD_JOBS=2.
 """
 import argparse
 import re
@@ -27,6 +36,9 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 SECONDS = 600  # the limit of one part
+MODE = ["--release"] if sys.platform == "darwin" else []
+# Not in a run with others: it's another package, so Blood would build the editor for it once more anyway.
+ALONE = "red/terminal_recordings"
 MOST_STAND_INS = 6  # An agent part with 11 sets needed over 20 GB (PR 37).
 
 
@@ -44,16 +56,21 @@ def main():
     # Blood leaves out code that doesn't compile and runs the other tests, so a check comes first.
     if blood("check").returncode:
         sys.exit("blood check fails, so the tests wouldn't tell much")
-    listed = selected(blood("test", args.folder, "--list").stdout)
+    alone = {}
+    if args.folder == "red/editor" and (ROOT / ALONE).is_dir():
+        alone[ALONE] = sum(count_tests(ROOT / ALONE).values())
+    listed = selected(blood("test", args.folder, *alone, "--list").stdout)
     parts = count_tests(ROOT / args.folder)
-    if sum(parts.values()) != listed:
-        sys.exit(f"the parts have {sum(parts.values())} tests, but Blood lists {listed}")
+    counted = sum(parts.values()) + sum(alone.values())
+    if counted != listed:
+        sys.exit(f"the parts have {counted} tests, but Blood lists {listed}")
     share, shares = map(int, args.share.split("/"))
     if not 1 <= share <= shares:
         parser.error("--share is one of 1/N to N/N")
     if args.bundles:
-        parts = divide(parts, listed // args.bundles)
-    runs = bundle(parts, args.bundles or len(parts))[share - 1::shares]
+        parts = divide(parts, sum(parts.values()) // args.bundles)
+    runs = [[name] for name in alone] + bundle(parts, args.bundles or len(parts))
+    runs, parts = runs[share - 1::shares], parts | alone
     expected = sum(parts[name] for names in runs for name in names)
     began = time.monotonic()
     with ThreadPoolExecutor(args.at_once) as pool:
@@ -108,7 +125,32 @@ def bundle(parts, count):
     runs = [[] for _ in range(min(count, len(parts)))]
     for name in sorted(parts, key=lambda name: (-work([name], parts), name)):
         min(runs, key=lambda names: work([*names, name], parts)).append(name)
+    return mix(runs, parts)
+
+
+def mix(runs, parts):
+    """If 8 or more tests of a run all lie in one folder of the package, Blood 0.0.22 also builds up to 128 others from there
+    (K2_COHORT_WIDEN_MIN in its source), which can double the time and the memory. One part from another folder prevents it."""
+    for names in runs:
+        if len(folders(names)) > 1:
+            continue
+        spare = [(work([name], parts), name, other) for other in runs for name in other
+                 if folders([name]) != folders(names) and len(folders([each for each in other if each != name])) > 1]
+        if spare:
+            _, name, other = min(spare, key=lambda each: each[:2])
+            other.remove(name)
+            names.append(name)
     return runs
+
+
+def folders(names):
+    """The folders right below the package that these parts lie in. The package's own files count as one."""
+    found = set()
+    for path in (ROOT / each for name in names for each in name.split()):
+        package = next(above for above in path.parents if (above / "package.blood").is_file())
+        inner = path.relative_to(package).parts
+        found.add(inner[0] if len(inner) > 1 or path.is_dir() else ".")
+    return found
 
 
 def stand_ins(name):
@@ -131,15 +173,16 @@ def selected(output):
 def run(names, logs, gb):
     more = f"_and_{len(names) - 1}_more" if len(names) > 1 else ""
     log, began = logs / f"{names[0].split()[0].replace('/', '-')}{more}.log", time.monotonic()
-    command = ["nice", "-n", "10", "tools/limited", "--gb", str(gb), "--seconds", str(SECONDS), "--", "blood", "test", *" ".join(names).split(), "--timeout", "120"]
+    command = ["nice", "-n", "10", "tools/limited", "--gb", str(gb), "--seconds", str(SECONDS), "--report", "--", "blood", "test", *MODE, *" ".join(names).split(), "--timeout", "120"]
     with open(log, "w") as file:
         status = subprocess.run(command, cwd=ROOT, stdout=file, stderr=subprocess.STDOUT).returncode
     text = log.read_text()
     passed = [int(count) for count in re.findall(r"passed=(\d+)", text)][-1:] or [0]
-    last = (text.strip().splitlines() or ["no output"])[-1]
+    most = re.findall(r"^limited: at most ([\d.]+) GB$", text, re.M)[-1:] or ["?"]
+    last = ([line for line in text.strip().splitlines() if not line.startswith("limited: at most")] or ["no output"])[-1]
     if "passed=" not in text:
         last = f"CUT OFF, some of its tests never ran: {last}"
-    print(f"{'ok    ' if status == 0 else 'FAILED'} {time.monotonic() - began:4.0f} s  {' '.join(names)}" + ("" if status == 0 else f"  {last[:160]}"), flush=True)
+    print(f"{'ok    ' if status == 0 else 'FAILED'} {time.monotonic() - began:4.0f} s  {most[0]:>4} GB  {' '.join(names)}" + ("" if status == 0 else f"  {last[:160]}"), flush=True)
     return selected(text), passed[0], status == 0
 
 

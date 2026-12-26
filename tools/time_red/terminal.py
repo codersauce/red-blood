@@ -154,6 +154,13 @@ class Editor:
         self.first.append(took)
         self.done.append(took)
 
+    def leave(self):
+        """Ends the editor with `:q` and keeps its home, so that the next `open` starts where a user would."""
+        self.quit(":q\r")
+        os.close(self.terminal)
+        os.waitpid(self.process, 0)
+        self.process = None
+
     # --- Counting ---
 
     def measure(self):
