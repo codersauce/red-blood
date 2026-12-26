@@ -1,0 +1,107 @@
+// Window release and worker shutdown from src/embedded_terminal/session.rs.
+// The worker retains wait ownership after a screen discards its run.
+namespace red.terminal.programs
+
+// A closed window lets go of a program that red may not end, 100 ms after trying. Then the system hangs up, which needs
+// no permission.
+priv fn retire(service: Service, mut driver: Driver, now: u64) needs { Worker } {
+    let i = driver.processes.len()
+    while i > 0 {
+        i -= 1
+        let id = driver.processes[i].id
+        let (discarded, drained, waits) = service.state.with { state =>
+            let index = run_index(state, id)
+            let waits = awaits_hangup(state.runs[index], driver.processes[i])
+            (state.runs[index].discarded, state.runs[index].drained, waits)
+        }
+        if waits { continue }
+        let running = driver.processes[i].leader.is_some()
+        let given_up = driver.processes[i].killed_at is .Some(tried) && now >= tried + REAP_NS
+        if running && !(discarded && given_up) { continue }
+        if running { driver.unreaped.push(driver.processes[i].session) }
+        if (discarded || drained) && driver.processes.try_remove(i) is .Some(process) {
+            dispose(service, mut driver.poller, move process)
+        }
+    }
+}
+
+priv fn collect_windows(service: Service, mut driver: Driver) needs { Worker } {
+    let groups = service.state.with { state =>
+        state.runs.retain { run => !run.discarded || run.owned }
+        let groups: Vec<i32> = []
+        let i = state.windows.len()
+        while i > 0 {
+            i -= 1
+            if !state.windows[i].closed { continue }
+            groups.append_move(std.mem.take(mut state.windows[i].leftovers))
+            let terminal = state.windows[i].terminal
+            if state.runs.find_index({ run => run.terminal == terminal }).is_none() {
+                let _ = state.windows.try_remove(i)
+            }
+        }
+        groups
+    }
+    for group in groups { end_group(mut driver, group, .Leftover) }
+}
+
+priv fn unwatch(mut poller: std.sys.Poller, mut process: Process) needs { Worker } {
+    if process.watch.take() is .Some(watch) {
+        deregister_closing(mut poller, watch.raw)
+        close_descriptor(.Some(move watch))
+    }
+}
+
+priv fn dispose(service: Service, mut poller: std.sys.Poller, move active: Process) needs { Worker } {
+    let process = move active
+    let id = process.id
+    write_rest(service, process)
+    service.state.with { state =>
+        let i = run_index(state, id)
+        state.runs[i].live = .None
+        state.runs[i].owned = false
+        state.runs[i].input.fail_writing()
+    }
+    write_eof(mut process)
+    if process.interest != std.sys.Interest.empty() { deregister_closing(mut poller, process.pair.master.raw) }
+    unwatch(mut poller, mut process)
+    let Process { pair, leader, watch, .. } = move process
+    close_descriptor(move watch)
+    close_pair(move pair)
+    relinquish(move leader)
+}
+
+// After the final kill give the kernel at most 100 ms to return child statuses.
+priv const REAP_NS: u64 = 100_000_000
+
+// With a broken poller, drain and probe directly until the same deadlines.
+priv fn shutdown(service: Service, mut driver: Driver) needs { Worker } fails { Error } {
+    let until = std.u64.MAX
+    let broken: Option<Error> = .None
+    loop {
+        if broken.is_some() {
+            for process in mut driver.processes {
+                unwatch(mut driver.poller, mut process)
+                if !process.read_end { read_output(service, mut process) }
+            }
+        }
+        let _ = turn(service, mut driver)
+        let now = std.sys.Clock.now()
+        if driver.ending.is_empty() {
+            if driver.processes.is_empty() { break }
+            until = std.num.min(until, now + REAP_NS)
+        }
+        if now >= until { break }
+        let wait = std.num.min(PROBE_NS, until - now)
+        if broken.is_some() {
+            std.sys.Clock.sleep(std.time.Duration { ns: wait.to_i64() })
+        } else if (try poll_programs(service, mut driver, .Some(wait))) is .Err(error) {
+            broken = .Some(error.clone())
+        }
+    }
+    if broken is .Some(error) { fail error.clone() }
+}
+
+// Closing the descriptor removes its kernel registration even after poll failure.
+priv fn deregister_closing(mut poller: std.sys.Poller, raw: i32) needs { std.sys.Poll } {
+    std.sys.Poll.deregister(mut poller, raw) catch { std.sys.IoError { .. } => return }
+}

@@ -1,0 +1,156 @@
+// Screen-free harness for session_tests.rs and tools/recorder/terminals/src/programs.rs.
+// Drive the same poll turns by hand so tests can stop between HUP and escalation.
+namespace red.terminal.programs
+
+priv bundle LiveTests = {
+    std.sys.Host, std.os.Libc, std.sys.ProcSys, std.os.KqueueSys,
+    red.system.children.Native, Pty, LaunchSystem, ProcessInfo, std.tasks.PoolTasks
+}
+
+priv bundle TestHost = { Worker, std.sys.Env, ProcessInfo }
+
+/// Bound every wait and every accumulated transcript, even for a runaway script.
+priv const PATIENCE: u64 = 10_000_000_000
+priv const TRANSCRIPT_BYTES: u64 = 2 * 1024 * 1024
+priv const TEST_TICK: u64 = 1_000_000
+
+priv struct Report {
+    priv text: str
+    priv code: u32
+}
+
+// The recorder has no PAGER of its own. Seed the three variables the child must lose.
+priv layer RecordingEnvironment: std.sys.Env needs { std.sys.Env } {
+    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> {
+        let entries = std.sys.Env.vars_bytes()
+        entries.retain { entry => !entry.key.view_of().eq(b"PAGER") }
+        for name in ["LINES", "COLUMNS", "TERMCAP"] {
+            entries.push(std.sys.EnvEntryBytes {
+                key: std.bytes.Bytes.from_vec(std.bytes.of_str(name)),
+                value: std.bytes.Bytes.from_vec(std.bytes.of_str("outer"))
+            })
+        }
+        entries
+    }
+    ..
+}
+
+priv fn test_service() -> Service needs { Setup } fails { Error } {
+    provide { RecordingEnvironment } {
+        Service.open("0.17.0")?
+    }
+}
+
+/// Use failures inside the harness. Assertions run after cleanup, since traps skip defer.
+@inline
+priv fn with_driver<T>(
+    body: (Service, mut Driver, Terminal) -> T fails E
+) -> T needs { TestHost } fails { E, Error } {
+    let service = test_service()?
+    defer Service.close(move service)?
+    let driver = open_driver(service)?
+    defer finish_driver(service, move driver)?
+    defer service.end_programs()
+    let window = service.terminal()?
+    body(service, mut driver, window)?
+}
+
+priv fn options(line: Option<str>, agent: bool) -> red.terminal.SpawnOptions {
+    red.terminal.SpawnOptions {
+        shell: "/bin/sh", command: line.clone(), cwd: std.path.OsPath.from_str("/usr"),
+        for_agent: agent, screen: red.terminal.ScreenOptions {
+            cols: 100, rows: 30, scrollback_lines: 1000, colors: red.terminal.TerminalColors {}
+        }
+    }
+}
+
+priv fn start(service: Service, window: Terminal, script: str) -> Id fails { Error } {
+    service.run(window, options(.Some(script.clone()), false), 100, 30)?
+}
+
+priv fn recorded(name: str) -> std.json.Value
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad, NotFound } {
+    let file = std.sys.Fs.read_text("red/terminal/fixtures/programs.jsonl")?
+    for line in file.lines() {
+        let row = std.json.Value.parse(line)?
+        if row.get("name")?.as_str().get()? == name { return row.get("found")? }
+    }
+    fail NotFound {}
+}
+
+priv fn deadline() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() + PATIENCE
+}
+
+priv fn check_time(until: u64) needs { std.sys.Clock } fails { Error } {
+    if std.sys.Clock.now() >= until { fail Error { message: "terminal test timed out" } }
+}
+
+priv fn tick(service: Service, mut driver: Driver, until: u64) needs { Worker } fails { Error } {
+    check_time(until)?
+    poll_programs(service, mut driver, .Some(TEST_TICK))?
+    let _ = turn(service, mut driver)
+}
+
+priv fn collect(service: Service, id: Id, mut text: std.bytes.Bytes) -> bool fails { Error } {
+    if service.launch(id) is .Failed(error) { fail error.clone() }
+    for _ in 0..QUEUED_CHUNKS {
+        match service.try_recv(id) {
+            .Chunk(bytes) => {
+                if bytes.len() > READ_CHUNK || text.len() + bytes.len() > TRANSCRIPT_BYTES {
+                    fail Error { message: "terminal test output limit exceeded" }
+                }
+                text.push_bytes(bytes)
+            },
+            .Empty => return false,
+            .Disconnected => return true,
+        }
+    }
+    false
+}
+
+priv fn wait_text(
+    service: Service,
+    mut driver: Driver,
+    id: Id,
+    wanted: str
+) -> str needs { Worker } fails { Error } {
+    let until = deadline()
+    let text = std.bytes.Bytes.new()
+    loop {
+        let ended = collect(service, id, mut text)?
+        let seen = std.text.from_utf8_lossy(text.view_of())
+        if seen.contains(wanted) { return seen }
+        if ended { fail Error { message: "missing $wanted in $seen" } }
+        tick(service, mut driver, until)?
+    }
+}
+
+priv fn finish(service: Service, mut driver: Driver, id: Id) -> Report needs { Worker } fails { Error } {
+    let until = deadline()
+    let text = std.bytes.Bytes.new()
+    loop {
+        let ended = collect(service, id, mut text)?
+        if service.exit(id) is .Some(status) && ended {
+            let output = text.to_str() catch { std.Malformed { .. } => fail Error { message: "invalid output" } }
+            return Report { text: output.replace("\r\n", "\n"), code: status.code }
+        }
+        tick(service, mut driver, until)?
+    }
+}
+
+priv fn wait_status(service: Service, mut driver: Driver, id: Id) -> u32 needs { Worker } fails { Error } {
+    let until = deadline()
+    loop {
+        if service.launch(id) is .Failed(error) { fail error.clone() }
+        if service.exit(id) is .Some(status) { return status.code }
+        tick(service, mut driver, until)?
+    }
+}
+
+priv fn run_script(script: str) -> Report needs { TestHost } fails { Error } {
+    with_driver { service, driver, window =>
+        let id = start(service, window, script)?
+        finish(service, mut driver, id)?
+    }?
+}

@@ -1,0 +1,273 @@
+// Sessions with real programs behind Ghostty's screen, from src/embedded_terminal/session_tests.rs. What a screen does
+// without a program of red's own is in screens_tests.blood.
+namespace red.emulator
+
+priv bundle Programs = {
+    std.sys.Host, std.os.Libc, std.sys.ProcSys, std.os.KqueueSys, std.tasks.PoolTasks, ghostty.Runtime,
+    red.system.children.Native, red.terminal.programs.Pty, red.terminal.programs.LaunchSystem,
+    red.terminal.programs.ProcessInfo
+}
+
+priv bundle Playground = { red.terminal.Terminals, std.sys.Fs }
+
+/// For every wait.
+priv const PATIENCE_NS: u64 = 10_000_000_000
+
+priv fn wrong(message: str) -> red.terminal.Error { red.terminal.Error { message: message.clone() } }
+
+priv fn options(shell: str, command: Option<str>, cols: u16, rows: u16) -> red.terminal.SpawnOptions {
+    red.terminal.SpawnOptions {
+        shell: shell.clone(), command: command.clone(), cwd: std.path.OsPath.from_str("/usr"), for_agent: false
+        screen: red.terminal.ScreenOptions {
+            cols, rows, scrollback_lines: 2_000, colors: red.terminal.TerminalColors {}
+        }
+    }
+}
+
+priv fn spawn(command: str, cols: u16, rows: u16) -> red.terminal.Session
+    needs { Playground } fails { red.terminal.Error } {
+    red.terminal.Session.spawn(options("/bin/sh", .Some(command.clone()), cols, rows))?
+}
+
+priv fn rows_of(mut session: red.terminal.Session) -> Vec<str> needs { Playground } {
+    let rows: Vec<str> = []
+    for _ in 0..session.size().1 { rows.push("") }
+    for run in session.draw().runs {
+        let width = red.text.unicode_utils.display_width(rows[run.y])
+        rows[run.y].push(" ".repeat(run.x.saturating_sub(width)))
+        rows[run.y].push(run.text)
+    }
+    [row.trim_end().clone() for row in rows]
+}
+
+// Returns the exit, if there was one until then.
+priv fn wait(mut session: red.terminal.Session, what: str, done: (red.terminal.Session, [str]) -> bool)
+    -> Option<red.terminal.ExitStatus> needs { Playground } fails { red.terminal.Error } {
+    let until = std.sys.Clock.now() + PATIENCE_NS
+    let exited: Option<red.terminal.ExitStatus> = .None
+    while std.sys.Clock.now() < until {
+        let pumped = session.pump()
+        if pumped.failed is .Some(message) { fail wrong(message) }
+        if pumped.exited is .Some(status) { exited = .Some(status) }
+        if done(session, rows_of(mut session)) { return exited }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    fail wrong("no $what: ${std.text.join(rows_of(mut session), "|")}")
+}
+
+priv fn wait_exit(mut session: red.terminal.Session) -> u32 needs { Playground } fails { red.terminal.Error } {
+    let until = std.sys.Clock.now() + PATIENCE_NS
+    while std.sys.Clock.now() < until {
+        let pumped = session.pump()
+        if pumped.failed is .Some(message) { fail wrong(message) }
+        if pumped.exited is .Some(status) { return status.code }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    fail wrong("no exit: ${std.text.join(rows_of(mut session), "|")}")
+}
+
+priv fn expect(is_right: bool, what: str) fails { red.terminal.Error } { if !is_right { fail wrong(what) } }
+
+priv fn runs_a_command() needs { Playground } fails { red.terminal.Error } {
+    let session = spawn("test -t 0 && stty size; exit 3", 33, 7)?
+    defer session.close()
+    expect(wait_exit(mut session)? == 3, "exit 3")?
+    let rows = rows_of(mut session)
+    expect(rows[0] == "7 33", "size: ${rows[0]}")?
+    expect(!session.is_busy(), "still busy")?
+}
+
+priv fn answers_questions() needs { Playground } fails { red.terminal.Error } {
+    // Raw mode, ask for the cursor position, then print the reply without its ESC.
+    let ask = "stty raw -echo; printf '\\033[6n'; r=$$(dd bs=1 count=6 2>/dev/null); stty sane; "
+    let session = spawn("${ask}printf '%s' \"$$r\" | tr -d '\\033'", 40, 5)?
+    defer session.close()
+    let _ = wait(mut session, "answer", { _, rows => rows.any({ row => row.contains("[1;1R") }) })?
+}
+
+priv fn typing_returns_to_the_prompt() needs { Playground } fails { red.terminal.Error } {
+    let session = spawn("seq 1 100; cat", 20, 5)?
+    defer session.close()
+    let _ = wait(mut session, "numbers", { _, rows => rows.any({ row => row == "100" }) })?
+    session.wheel(-40)
+    expect(!rows_of(mut session).any({ row => row == "100" }), "the wheel does nothing")?
+    session.send_key(tty.KeyEvent { code: .Char(std.text.Char('x')) })
+    expect(rows_of(mut session).any({ row => row == "100" }), "typing doesn't scroll down")?
+}
+
+priv fn knows_an_idle_shell() needs { Playground } fails { red.terminal.Error } {
+    let session = red.terminal.Session.spawn(options("/bin/sh", .None, 40, 5))?
+    defer session.close()
+    let _ = wait(mut session, "prompt", { session, rows =>
+        !session.is_busy() && rows.any({ row => !row.is_empty() })
+    })?
+    for c in "sleep 60".chars() { session.send_key(tty.KeyEvent { code: .Char(c) }) }
+    session.send_key(tty.KeyEvent { code: .Enter })
+    let _ = wait(mut session, "sleep", { session, _ => session.is_busy() })?
+    session.interrupt()
+    let _ = wait(mut session, "prompt after Ctrl-C", { session, _ => !session.is_busy() })?
+}
+
+/// Runs a command to its end on a screen that others used before, and returns its output.
+priv fn run_next(mut session: red.terminal.Session, command: str) -> str
+    needs { Playground } fails { red.terminal.Error } {
+    session.begin()?
+    let agents = options("/bin/sh", .Some(command.clone()), 1, 1)
+    agents.for_agent = true
+    session.run(agents)?
+    let _ = wait_exit(mut session)?
+    let output = session.output()?.trim_end().clone()
+    session.close_chapter("-- end --")?
+    output
+}
+
+priv fn commands_share_a_screen() needs { Playground } fails { red.terminal.Error } {
+    let session = red.terminal.Session.screen(options("", .None, 30, 6).screen)?
+    defer session.close()
+    let one = run_next(mut session, "echo one; pwd >/dev/null")?
+    let first = std.text.join(rows_of(mut session), "|")
+    let two = run_next(mut session, "echo two; exit 3")?
+    let second = std.text.join(rows_of(mut session), "|")
+    expect(one == "one" && first == "one|-- end --||||", "$one: $first")?
+    // It starts on a clean page, and the last one is in the history.
+    expect(two == "two" && second == "two|-- end --||||", "$two: $second")?
+    let all = session.transcript()?.text.trim_end().clone()
+    expect(all == "one\n-- end --\ntwo\n-- end --", all)?
+    let long = run_next(mut session, "seq 1 50")?
+    expect(long.starts_with("1\n2\n") && long.ends_with("49\n50"), long)?
+    let cleared = run_next(mut session, "echo gone; printf '\\033[H\\033[2Jnew\\n'")?
+    expect(cleared == "new", cleared)?
+}
+
+priv fn cleans_up_after_a_crash() needs { Playground } fails { red.terminal.Error } {
+    let messes = [
+        // A full-screen program, with everything it turns on.
+        "\\033[?1049h\\033[?25l\\033[?1000h\\033[?1006h\\033[?2004h\\033[?1004h\\033[>1u\\033[31;44mTUI",
+        "\\033[2;4r\\033[?6h\\033[4h\\033[?5h\\033[?7l\\033(0qqq",
+        // The cursor is above text, and an escape sequence or a title is unfinished.
+        "a\\nb\\nc\\033[H\\033]0;half a title",
+        "\\033[38;5",
+        "\\033P half a string",
+        "\\033[?2026h\\033[5mblink",
+    ]
+    for mess in messes {
+        let session = red.terminal.Session.screen(options("", .None, 30, 6).screen)?
+        defer session.close()
+        let _ = run_next(mut session, "printf '$mess'; kill -9 $$$$")?
+        let output = run_next(mut session, "echo clean")?
+        let drawing = session.draw()
+        let rows = rows_of(mut session)
+        expect(output == "clean" && rows[0] == "clean" && rows[1] == "-- end --", "$mess: $output")?
+        expect(drawing.cursor.is_some(), "$mess: no cursor")?
+        expect(!session.brackets_pastes() && session.title().is_empty(), "$mess: modes or title")?
+        for run in drawing.runs {
+            let is_plain = run.style.fg.is_none() && run.style.bg.is_none()
+            expect(run.y > 0 || is_plain, "$mess: colors")?
+        }
+    }
+}
+
+priv fn is_there(path: str) -> bool needs { Playground } { std.sys.Fs.exists(path) ?? false }
+
+/// Starts a shell away from the user's own configuration and history.
+priv fn write_starter(home: str, program: str) needs { Playground } fails { red.terminal.Error } {
+    let lines = [
+        "#!/bin/sh", "export HOME='$home' ZDOTDIR='$home'", "unset XDG_CONFIG_HOME XDG_DATA_HOME HISTFILE",
+        "exec '$program'", ""
+    ]
+    std.sys.Fs.write("$home/.zshrc", b"") catch { error => fail wrong("$error") }
+    std.sys.Fs.write("$home/run", std.bytes.of_str(std.text.join(lines.to_vec(), "\n"))) catch { error => fail wrong("$error") }
+    let file = std.sys.Fs.open("$home/run", .Read) catch { error => fail wrong("$error") }
+    defer std.sys.Fs.close_quiet(move file)
+    std.sys.set_file_mode(file, 0o700) catch { error => fail wrong("$error") }
+}
+
+priv fn runs_what_red_types_for_the_user(home: str, shell: str) needs { Playground } fails { red.terminal.Error } {
+    let places = [
+        "$place/$shell" for place in ["/bin", "/usr/bin", "/opt/homebrew/bin", "/usr/local/bin"]
+        if is_there("$place/$shell")
+    ]
+    if places.is_empty() { return }
+    write_starter(home, places[0])?
+    let session = red.terminal.Session.spawn(options("$home/run", .None, 60, 12))?
+    defer session.close()
+    let _ = wait(mut session, "prompt of $shell", { session, _ => !session.is_busy() && session.position().cursor.1 > 0 })?
+    std.sys.Clock.sleep(std.time.millis(300))
+    let _ = session.pump()
+    expect(session.directory() == .Some(std.path.OsPath.from_str("/usr")), "$shell: another folder")?
+    session.set_read_only(true)
+    session.send_key(tty.KeyEvent { code: .Char(std.text.Char('x')) })
+
+    let sum = if shell == "fish" { "\"it's \"(math 40 + 2)" } else { "\"it's $$((40 + 2))\"" }
+    let line = "echo $sum && printf '%s\\n' \"a  b\""
+    let from = session.position().cursor
+    session.enter_command(line)
+    let _ = wait(mut session, "command of $shell", { session, _ => (session.text_since(from) ?? "") == line })?
+    session.submit_command()?
+    let _ = wait(mut session, "output of $shell", { session, _ => (session.output() ?? "").contains("\na  b") })?
+    let output = session.output()?
+    expect(output.contains("it's 42\na  b"), "$shell: $output")?
+}
+
+priv fn takes_what_was_typed_ahead(shell: str) needs { Playground } fails { red.terminal.Error } {
+    if !is_there(shell) { return }
+    let session = red.terminal.Session.spawn(options(shell, .None, 40, 6))?
+    defer session.close()
+    session.paste("echo early\n")
+    // The prompt can come before or after the line that was typed.
+    let _ = wait(mut session, "early line", { session, _ =>
+        (session.output() ?? "").split("early").len() > 2 && !session.is_busy()
+    })?
+    // Only a shell that edits its line can be told apart after typing ahead.
+    if !session.edits_line() { return }
+    session.paste("exec cat\n")
+    let _ = wait(mut session, "cat", { session, _ => session.is_busy() && !session.edits_line() })?
+}
+
+priv fn says_why_nothing_starts() needs { Playground } fails { red.terminal.Error } {
+    let session = red.terminal.Session.spawn(options("/usr/no-such-shell", .None, 40, 6))?
+    defer session.close()
+    let failed = try wait_exit(mut session)
+    expect(failed is .Err(error) && error.message.contains("/usr/no-such-shell"), "it started")?
+    expect(!session.is_busy(), "busy without a program")?
+}
+
+priv fn note(mut problems: Vec<str>, name: str, result: Result<(), red.terminal.Error>) {
+    if result is .Err(error) { problems.push("$name: ${error.message}") }
+}
+
+priv fn check_all(home: str) -> Vec<str> needs { Playground } {
+    let problems: Vec<str> = []
+    note(mut problems, "a command", try runs_a_command())
+    note(mut problems, "questions", try answers_questions())
+    note(mut problems, "typing", try typing_returns_to_the_prompt())
+    note(mut problems, "an idle shell", try knows_an_idle_shell())
+    note(mut problems, "commands on one screen", try commands_share_a_screen())
+    note(mut problems, "a crash", try cleans_up_after_a_crash())
+    for shell in ["sh", "bash", "zsh", "fish"] {
+        note(mut problems, "typed for the user", try runs_what_red_types_for_the_user(home, shell))
+    }
+    for shell in ["/bin/sh", "/bin/dash"] { note(mut problems, "typed ahead", try takes_what_was_typed_ahead(shell)) }
+    note(mut problems, "no shell", try says_why_nothing_starts())
+    problems
+}
+
+test "programs run on a screen as in Rust red" {
+    provide { Programs } {
+        let (problems, left_open) = std.r#test.with_temp_dir("red-terminal", { home =>
+            let service = red.terminal.programs.Service.open("0.17.0")?
+            let screens = Screens.new("red 0.17.0")
+            let problems = scope {
+                let worker = fork { try service.serve({ => () }) }
+                defer { let _ = std.tasks.Task.join_ok(move worker) }
+                defer service.end_programs()
+                provide { Ghostty(screens), red.terminal.LivePrograms(service) } { check_all(home) }
+            }
+            let left_open = screens.close()
+            red.terminal.programs.Service.close(move service)?
+            (move problems, left_open)
+        })?
+        assert problems == []
+        assert left_open == 0
+    }
+}

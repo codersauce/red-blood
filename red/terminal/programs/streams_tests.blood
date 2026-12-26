@@ -1,0 +1,142 @@
+// Output, replies, stuck input and window sizes from session_tests.rs and programs.jsonl.
+namespace red.terminal.programs
+
+// A final read synchronizes the last measurement with the last resize even on a slow host.
+priv const PRINTING: str = r#"stty -echo; trap 'stty size; echo seen' WINCH; i=0; while [ $i -lt 20000 ]; do echo line $i; i=$((i+1)); done; while ! read done; do :; done; echo; echo last $(stty size); exit 3"#
+priv const QUERY: str = r#"stty raw -echo; printf '\033[6n'; r=$(dd bs=1 count=6 2>/dev/null); stty sane; printf '%s' "$r" | tr -d '\033'"#
+
+test "a resize while a program prints" {
+    provide { LiveTests } {
+        let expected = recorded("a resize while a program prints")?
+        let (report, changed, size) = with_driver { service, driver, window =>
+            let id = start(service, window, PRINTING)?
+            let _ = wait_text(service, mut driver, id, "line 10")?
+            let during = std.bytes.Bytes.new()
+            let until = deadline()
+            for step in 0u16..200 {
+                service.resize(id, 20 + step * 7 % 90, 3 + step * 5 % 40)?
+                tick(service, mut driver, until)?
+                let _ = collect(service, id, mut during)?
+            }
+            service.resize(id, 77, 21)?
+            let size = service.state.with { state => state.runs[0].size }
+            service.send(id, b"done\n".to_vec())
+            (finish(service, mut driver, id)?, !during.is_empty(), size)
+        }?
+        let lines = report.text.lines()
+        assert report.code.to_u64() == expected.get("exit")?.as_u64().get()?
+        assert lines[lines.len() - 1] == expected.get("last")?.as_str().get()?
+        assert size.0.to_u64() == expected.get("size")?.at(0)?.as_u64().get()?
+        assert size.1.to_u64() == expected.get("size")?.at(1)?.as_u64().get()?
+        // The screen half draws. Here it must have received bytes during resizing.
+        assert changed == expected.get("drawn")?.as_bool().get()?
+    }
+}
+
+test "queries are answered so programs do not wait" {
+    provide { LiveTests } {
+        let report = with_driver { service, driver, window =>
+            let id = service.run(window, options(.Some(QUERY), false), 40, 5)?
+            let _ = wait_text(service, mut driver, id, "\x1b[6n")?
+            service.answer(id, b"\x1b[1;1R".to_vec())
+            finish(service, mut driver, id)?
+        }?
+        assert report.text.contains("[1;1R")
+    }
+}
+
+priv fn stuck(service: Service, id: Id) -> bool needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    service.state.with { state =>
+        let .Some(i) = state.runs.find_index({ run => run.id == id }) else { return false }
+        state.runs[i].input.is_stuck(now)
+    }
+}
+
+test "Ctrl-C for a program that never reads" {
+    provide { LiveTests } {
+        let expected = recorded("Ctrl-C for a program that never reads")?.get("exit")?
+        let code = with_driver { service, driver, window =>
+            let id = start(service, window, "stty raw isig; echo ready; exec sleep 100")?
+            let _ = wait_text(service, mut driver, id, "ready")?
+            service.send(id, Vec.filled(200_000, 'x'))
+            let until = deadline()
+            while !stuck(service, id) { tick(service, mut driver, until)? }
+            service.send(id, [3])
+            finish(service, mut driver, id)?.code
+        }?
+        assert code.to_u64() == expected.as_u64().get()?
+    }
+}
+
+test "Ctrl-C reaches a program that asks forever and never reads the replies" {
+    provide { LiveTests } {
+        let exited = with_driver { service, driver, window =>
+            let script = r"stty -icanon -echo; while :; do printf '\033[6n'; done"
+            let id = service.run(window, options(.Some(script), false), 20, 4)?
+            let until = deadline()
+            while !stuck(service, id) {
+                tick(service, mut driver, until)?
+                if service.try_recv(id) is .Chunk(bytes) {
+                    // This script prints nothing but queries. A final 'n' completes
+                    // one even when its ESC arrived in the preceding chunk.
+                    for byte in bytes {
+                        if byte == 'n' { service.answer(id, b"\x1b[1;1R".to_vec()) }
+                    }
+                }
+            }
+            service.send(id, [3])
+            let _ = wait_status(service, mut driver, id)?
+            service.exit(id).is_some()
+        }?
+        assert exited
+    }
+}
+
+// Exercise the actual write-result boundary with the partial piece and failed
+// queue from input_tests.blood. Kernel buffer sizes cannot force a repeatable short write.
+test "a short write preserves the suffix and its original stuck clock" {
+    let queue = red.terminal.InputQueue.new()
+    queue.push(Vec.filled(600, 'a'), MAX_INPUT)
+    let _ = queue.next_piece(TEST_TICK)
+    wrote(mut queue, .Ok(500))
+    wrote(mut queue, .Err(std.os.Errno { code: std.os.EAGAIN }))
+    wrote(mut queue, .Err(std.os.Errno { code: std.os.EINTR }))
+    assert queue.next_piece(41 * TEST_TICK).len() == 12
+    assert queue.is_stuck(51 * TEST_TICK)
+    queue.clear()
+    wrote(mut queue, .Ok(12))
+    assert queue.is_empty()
+}
+
+test "a failed write seals input and leaves no writable piece" {
+    let queue = red.terminal.InputQueue.new()
+    queue.push(b"lost".to_vec(), MAX_INPUT)
+    let _ = queue.next_piece(TEST_TICK)
+    wrote(mut queue, .Err(std.os.Errno { code: std.os.EIO }))
+    queue.push(b"more".to_vec(), MAX_ANSWERS)
+    assert queue.is_empty()
+    assert queue.is_finished()
+    assert !queue.is_stuck(101 * TEST_TICK)
+}
+
+// The editor only starts to read once the program has ended. The worker reads all the time, as macOS lets no program end
+// before somebody has taken its output. In four parts, which run side by side.
+priv fn ends_immediately() -> u64 needs { TestHost } fails { Error } {
+    with_driver { service, driver, window =>
+        let complete: u64 = 0
+        for _ in 0u64..500 {
+            let id = start(service, window, "echo done")?
+            let code = wait_status(service, mut driver, id)?
+            let report = finish(service, mut driver, id)?
+            if report.text == "done\n" && report.code == 0 && code == 0 { complete += 1 }
+            service.begin(window)?
+        }
+        complete
+    }?
+}
+
+test "a program that ends immediately loses no output, part 1" { provide { LiveTests } { assert ends_immediately()? == 500 } }
+test "a program that ends immediately loses no output, part 2" { provide { LiveTests } { assert ends_immediately()? == 500 } }
+test "a program that ends immediately loses no output, part 3" { provide { LiveTests } { assert ends_immediately()? == 500 } }
+test "a program that ends immediately loses no output, part 4" { provide { LiveTests } { assert ends_immediately()? == 500 } }

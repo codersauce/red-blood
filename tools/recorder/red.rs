@@ -21,6 +21,7 @@ pub mod diagnostic_cache;
 pub mod graphics;
 pub mod plugins;
 pub mod rpc;
+pub mod terminals;
 pub mod viewport;
 
 /// Recordings stay small enough to read. Tests with more than this measure speed.
@@ -86,6 +87,9 @@ pub struct Step {
     /// What went to the terminal for the pictures on the screen, in the modes that send any. See `graphics.rs`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub graphics: Vec<String>,
+    /// What red did with the programs in its terminals. Each comes with the program's number, in the order they started.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub terminals: Vec<(usize, Value)>,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -111,6 +115,8 @@ pub enum Input {
         to: Option<usize>,
         message: Value,
     },
+    /// The program with this number in a terminal does something, and a round of background work follows. 0 is the last one.
+    Terminal { program: usize, does: terminals::Program },
     /// The connection to a server breaks, and a round of background work follows.
     ServerFails { server: usize, reason: String },
     /// The clock goes on by this many milliseconds, in the editor and for its servers and plugins, and a round of
@@ -218,6 +224,7 @@ impl Editor {
                 files: BTreeMap::new(),
                 sent: Vec::new(),
                 graphics: Vec::new(),
+                terminals: Vec::new(),
             });
         }
         true
@@ -252,6 +259,7 @@ impl Editor {
             files: BTreeMap::new(),
             sent: Vec::new(),
             graphics: Vec::new(),
+            terminals: Vec::new(),
         });
         self.record_step(None);
     }
@@ -294,6 +302,7 @@ impl Editor {
             step.files = changed_files;
             step.sent = scripted::sent();
             step.graphics = graphics;
+            step.terminals = terminals::asked();
         }
     }
 
@@ -397,6 +406,10 @@ impl Editor {
         let storage: BTreeMap<_, _> = self.preferences.plugin_storage_snapshot().into_iter().collect();
         if !storage.is_empty() {
             state["storage"] = json!(storage);
+        }
+        let terminals = self.recorded_terminals();
+        if !terminals.is_null() {
+            state["terminals"] = terminals;
         }
         state
     }
@@ -546,6 +559,10 @@ impl Editor {
                 scripted::say(server, message, to).await;
                 self.background_after(input).await
             }
+            Input::Terminal { program, does } => {
+                terminals::act(program, does)?;
+                self.background_after(input).await
+            }
             Input::ServerFails { server, reason } => {
                 scripted::fail(server, reason).await;
                 self.background_after(input).await
@@ -596,6 +613,10 @@ fn changed_state(before: &Value, now: &Value) -> Value {
     let removed: Vec<String> = stored(before).into_iter().map(|(name, _)| name).filter(|name| !left.contains_key(name)).collect();
     if !removed.is_empty() {
         changed["storage_removed"] = json!(removed);
+    }
+    // Without terminals, the state doesn't name them at all.
+    if !before["terminals"].is_null() && now["terminals"].is_null() {
+        changed["terminals"] = Value::Null;
     }
     changed
 }

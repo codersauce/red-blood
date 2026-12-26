@@ -1,0 +1,168 @@
+// From src/codex/terminal_tests.rs as in red 73ff1788a: the rules of a user, with a stand-in for `codex execpolicy check`.
+namespace red.terminal.approval
+
+priv bundle TestHost = {
+    std.sys.Host, std.os.Libc, std.sys.ProcSys, std.os.KqueueSys, red.system.children.Native
+}
+
+priv const FORBID_CURL: str = r#"case "$*" in *curl*) echo '{"decision":"forbidden"}';; *) echo '{"matchedRules":[]}';; esac"#
+// Fails for any other command.
+priv const SOME_FAIL: str = r#"case "$*" in
+    *"-- curl "*) echo '{"decision":"forbidden"}';;
+    *"-- git "*) echo '{"decision":"prompt"}';;
+    *"-- make "*) echo oops;;
+    *"-- hang "*) exec sleep 60;;
+    *) exit 1;;
+esac"#
+priv const BLOCKING: str = r#"prefix_rule(pattern=["curl"], decision="forbidden")"#
+priv const ALLOWING: str = r#"prefix_rule(pattern=["cargo"], decision="allow")"#
+
+// Writes down what it was asked, and then gives the answer.
+priv fn checker(root: str, answer: str, rules: str) -> RuleChecker needs { std.sys.Fs } fails { std.sys.IoError } {
+    let codex = "$root/codex"
+    std.sys.write_text(codex, "#!/bin/sh\necho \"$$*\" >> '$root/asked'\n$answer\n")?
+    let file = std.sys.Fs.open(codex, .Read)?
+    defer std.sys.Fs.close_quiet(move file)
+    std.sys.set_file_mode(file, 0o755)?
+    std.sys.Fs.make_dir_all("$root/home/rules")?
+    if !rules.is_empty() { std.sys.write_text("$root/home/rules/default.rules", rules)? }
+    let entry = std.sys.EnvEntryBytes {
+        key: std.bytes.Bytes.from_vec(std.bytes.of_str("CODEX_HOME"))
+        value: std.bytes.Bytes.from_vec(std.bytes.of_str("$root/home"))
+    }
+    RuleChecker {
+        command: std.path.OsPath.from_str(codex), environment: [entry], root: std.path.OsPath.from_str(root)
+        system: std.path.OsPath.from_str("$root/etc")
+    }
+}
+
+priv fn verdict_alone(service: red.system.children.Service, checker: RuleChecker, script: str) -> Verdict
+    needs { TestHost } {
+    let notes: Vec<str> = []
+    provide { red.system.children.Programs.Alone(service) } { checker.check(script, mut notes) }
+}
+
+test "rules are checked for every command, and doubt is reported" {
+    provide { TestHost } {
+        let cases: Vec<(str, str, str, Verdict)> = [
+            ("exit 1", "", "curl x", .Clear)
+            (FORBID_CURL, BLOCKING, "cargo test && curl x", .Forbidden)
+            (FORBID_CURL, BLOCKING, "cargo test", .Clear)
+            // Only a shell knows what these run.
+            (FORBID_CURL, BLOCKING, "cargo $$(x)", .Unknown)
+            (FORBID_CURL, BLOCKING, "if true; then cargo x; fi", .Unknown)
+            (FORBID_CURL, ALLOWING, "cargo $$(x)", .Clear)
+            ("exit 1", ALLOWING, "cargo test", .Unknown)
+            ("echo oops", ALLOWING, "cargo test", .Unknown)
+            (r#"echo '{"decision":"later"}'"#, ALLOWING, "cargo test", .Unknown)
+            (r#"echo '{"decision":"prompt"}'"#, ALLOWING, "cargo test", .Prompt)
+            // A failed check never hides what the rules say about another command.
+            (SOME_FAIL, BLOCKING, "curl x && cargo test", .Forbidden)
+            (SOME_FAIL, BLOCKING, "cargo test && curl x", .Forbidden)
+            (SOME_FAIL, BLOCKING, "make x; curl x", .Forbidden)
+            (SOME_FAIL, BLOCKING, "git push && cargo test", .Prompt)
+            (SOME_FAIL, BLOCKING, "cargo test | git push", .Prompt)
+            (SOME_FAIL, BLOCKING, "git push && curl x", .Forbidden)
+            // The following aren't in the Rust tests.
+            (r#"echo '{"decision":null}'"#, ALLOWING, "cargo test", .Unknown)
+            (r#"echo '{"decision":["allow"]}'"#, ALLOWING, "cargo test", .Unknown)
+            (r#"echo '{"decision":"allow"} more'"#, ALLOWING, "cargo test", .Unknown)
+            (r#"echo '{"decision":"allow"}'; exit 1"#, ALLOWING, "cargo test", .Unknown)
+            ("yes", ALLOWING, "cargo test", .Unknown)
+        ]
+        let service = red.system.children.Service.open()?
+        defer { let _ = try red.system.children.Service.close(move service) }
+        for (answer, rules, script, expected) in cases {
+            let dir = std.r#test.TempDir.new()?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let asked = checker(dir.path(), answer, rules)?
+            std.r#test.assert_msg(verdict_alone(service, asked, script) == expected, "$script, $answer")
+        }
+    }
+}
+
+test "the rules of a project count too, and Codex gets the words of the command" {
+    provide { TestHost } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        std.sys.Fs.make_dir_all("$root/.codex/rules")?
+        std.sys.write_text("$root/.codex/rules/team.rules", BLOCKING)?
+        std.sys.write_text("$root/.codex/rules/notes.txt", "not a rule")?
+        let asking = checker(root, FORBID_CURL, "")?
+        let service = red.system.children.Service.open()?
+        defer { let _ = try red.system.children.Service.close(move service) }
+        assert verdict_alone(service, asking, "curl x") == .Forbidden
+        let asked = std.sys.Fs.read_text("$root/asked")?
+        assert asked.starts_with("execpolicy check --resolve-host-executables --rules ")
+        assert asked.contains("team.rules -- curl x")
+        assert !asked.contains("notes.txt")
+        // After a refusal, nothing else is asked.
+        assert verdict_alone(service, asking, "curl x && cargo test") == .Forbidden
+        assert !std.sys.Fs.read_text("$root/asked")?.contains("cargo")
+    }
+}
+
+test "rules count from every parent folder, from Codex's own and from the system, each file once" {
+    provide { TestHost } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        for folder in ["a/.codex", "a/b/.codex", "home", "etc"] {
+            std.sys.Fs.make_dir_all("$root/$folder/rules/folder.rules")?
+            std.sys.write_text("$root/$folder/rules/x.rules", BLOCKING)?
+        }
+        let asking = checker(root, "", "")?
+        asking.root = std.path.OsPath.from_str("$root/a/b")
+        let expected: Vec<str> = [
+            "$root/a/.codex/rules/x.rules", "$root/a/b/.codex/rules/x.rules", "$root/etc/rules/x.rules"
+            "$root/home/rules/x.rules"
+        ]
+        assert [path.to_str_lossy() for path in asking.files()?] == expected
+        // The project can be in the folder that Codex calls its home.
+        asking.environment[0].value = std.bytes.Bytes.from_vec(std.bytes.of_str("$root/a/.codex"))
+        assert asking.files()?.len() == 3
+    }
+}
+
+// The verdict on a line, and what Codex was asked.
+priv fn with_limits(answer: str, script: str, command_ns: u64, line_ns: u64) -> (Verdict, str)
+    needs { TestHost } fails { std.sys.IoError, red.system.children.Error } {
+    let dir = std.r#test.TempDir.new()?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let root = dir.path()
+    let asking = checker(root, answer, BLOCKING)?
+    asking.command_timeout_ns = command_ns
+    asking.line_timeout_ns = line_ns
+    let service = red.system.children.Service.open()?
+    defer { let _ = try red.system.children.Service.close(move service) }
+    let verdict = verdict_alone(service, asking, script)
+    (verdict, std.sys.Fs.read_text("$root/asked") ?? "")
+}
+
+priv const LIMIT: u64 = 5_000_000_000
+
+test "a hanging check hides nothing about the next command" {
+    provide { TestHost } {
+        let (verdict, _) = with_limits(SOME_FAIL, "hang x && curl x", LIMIT, LINE_CHECK_TIMEOUT_NS)?
+        assert verdict == .Forbidden
+    }
+}
+
+test "a hanging check ends when the time for the whole line is up" {
+    provide { TestHost } {
+        let started = std.sys.Clock.now()
+        let (verdict, asked) = with_limits(SOME_FAIL, "git push && hang x && curl x", LIMIT * 100, LIMIT)?
+        assert verdict == .Prompt
+        assert !asked.contains("curl")
+        assert std.sys.Clock.now() - started < LIMIT * 5
+    }
+}
+
+test "what nobody had time to check is a doubt" {
+    provide { TestHost } {
+        let (verdict, asked) = with_limits(FORBID_CURL, "cargo test", LIMIT, 0)?
+        assert verdict == .Unknown
+        assert asked.is_empty()
+    }
+}
