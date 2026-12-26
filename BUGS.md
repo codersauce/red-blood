@@ -42,7 +42,7 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **Not lost:** with `:q` or `:qa`. They don't ask either, but the workspace keeps a text without a name, and `red` in the same folder shows it again. If something was changed before the removal, `:bd` asks. After `T` instead of `d`, the file should still be in the trash (not tried).
 - **Status:** confirmed with the recorder's copy of 881ac1915 and an empty home. The code for the removal is the same in v0.17.0, 519f91520 and bbf225723. Those weren't tried.
 - **Fix:** forget the saved text in `detach_backing_file` and set `dirty`, so that undo doesn't make it count as saved again.
-- **The port** does that. `:q` still doesn't ask there, as in red.
+- **The port** still does the same. The fix is written (41f2220e), but the recording `changes_of_open_files` expects such a file to count as saved, so it waits for the user's yes.
 
 ### red 0.17.0: closing the window or `kill` loses the last words and leaves the terminal broken
 
