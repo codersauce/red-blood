@@ -42,8 +42,12 @@ pub struct ToolCaller {
 /// `T` is what the provider needs to answer the call.
 pub struct ToolRunner<T> {
     pub permits: Permits
+    /// What the user agreed to for the whole conversation. Only Claude has questions like that.
+    priv approved: red.terminal.approval.Approved
     priv source: ToolSource
     priv rules: ToolRules
+    /// Lines for red's log.
+    pub notes: Vec<str> = []
     priv issued: u64
     priv running: std.BTreeMap<ToolTicket, RunningTool<T>>
 }
@@ -56,7 +60,7 @@ pub struct FinishedTool<T> {
     pub revoked: bool
 }
 
-priv struct RunningTool<T> {
+pub struct RunningTool<T> {
     origin: T
     permit: Permit
     started: u64
@@ -64,18 +68,26 @@ priv struct RunningTool<T> {
     stage: ToolStage
     /// Checked against the editor's answer to a read.
     expected_revision: Option<u64>
+    /// Runs only after a yes to what the call asks now.
+    held: Option<HeldCommand> = .None
+    /// It's about a terminal and at the editor, so no other call waits for it.
+    detached: bool = false
+    /// When a call about a terminal has to have an answer of the editor.
+    answer_deadline: Option<u64> = .None
 }
 
-priv enum ToolStage {
+pub enum ToolStage {
     Project(AgentJobId)
+    /// A worker asks the user's rules about a command.
+    Rules(AgentJobId)
     Queued(red.agent.EditorToolRequest)
     AtEditor
     Done(Result<std.json.Value, str>)
 }
 
-priv const TOOL_TIMEOUT_NS: u64 = 30_000_000_000
+pub const TOOL_TIMEOUT_NS: u64 = 30_000_000_000
 /// An edit can wait for the user to decide about unsaved changes, and a question always waits for them.
-priv const DECISION_TIMEOUT_NS: u64 = 600_000_000_000
+pub const DECISION_TIMEOUT_NS: u64 = 600_000_000_000
 
 pub fn Permits.issue(mut permits: Permits) -> Permit {
     permits.issued += 1
@@ -89,7 +101,10 @@ pub fn Permits.revoke(mut permits: Permits, permit: Permit) { let _ = permits.va
 pub fn Permits.is_valid(permits: Permits, permit: Permit) -> bool { permits.valid.contains(permit) }
 
 pub fn ToolRunner.new<T>(source: ToolSource, move rules: ToolRules) -> ToolRunner<T> {
-    ToolRunner { source, permits: Permits {}, rules: move rules, issued: 0, running: std.BTreeMap.new() }
+    ToolRunner {
+        source, permits: Permits {}, approved: red.terminal.approval.Approved.new(), rules: move rules, issued: 0,
+        running: std.BTreeMap.new()
+    }
 }
 
 /// A call from a model. One that can't be read is over at once, with the reason.
@@ -120,14 +135,19 @@ pub fn ToolRunner.start_editor_call<T>(
 }
 
 /// The next call for the editor, in the order they came in.
-pub fn ToolRunner.next_request<T>(mut runner: ToolRunner<T>) -> Option<(ToolTicket, red.agent.EditorToolRequest)> {
+pub fn ToolRunner.next_request<T>(
+    mut runner: ToolRunner<T>, now: u64
+) -> Option<(ToolTicket, red.agent.EditorToolRequest)> {
     retire_revoked(mut runner)
     let ticket = next_queued(runner)?
     let running = runner.running.remove(ticket)?
     let running = move running
-    let stage = std.mem.replace(mut running.stage, .AtEditor)
+    let .Queued(request) = std.mem.replace(mut running.stage, .AtEditor) else { return .None }
+    running.detached = request.call.is_terminal()
+    if running.detached || running.held.is_some() {
+        running.answer_deadline = .Some(now.saturating_add(answer_timeout(request.call)))
+    }
     runner.running.insert(ticket, move running)
-    let .Queued(request) = move stage else { return .None }
     .Some((ticket, move request))
 }
 
@@ -144,6 +164,9 @@ pub fn ToolRunner.answer<T>(mut runner: ToolRunner<T>, ticket: ToolTicket, move 
     if !(runner.running.get_view(ticket) is .Some(known) && known.stage is .AtEditor) { return }
     let .Some(running) = runner.running.remove(ticket) else { return }
     let running = move running
+    if std.mem.take(mut running.held) is .Some(command) {
+        return runner.answer_held(ticket, move running, move command, move result)
+    }
     running.stage = .Done(checked_page(move result, running.expected_revision))
     runner.running.insert(ticket, move running)
 }
@@ -155,7 +178,10 @@ pub fn ToolRunner.drop_request<T>(mut runner: ToolRunner<T>, ticket: ToolTicket)
 
 /// Forgets every call without a result, as when the program that made them is gone.
 pub fn ToolRunner.abandon<T>(mut runner: ToolRunner<T>) needs { AgentFiles } {
-    runner.running.for_each { _, running => if running.stage is .Project(job) { AgentFiles.cancel(job) } }
+    runner.running.for_each { _, running =>
+        if running.stage is .Project(job) { AgentFiles.cancel(job) }
+        if running.stage is .Rules(job) { AgentFiles.cancel(job) }
+    }
     runner.running.clear()
 }
 
@@ -173,6 +199,9 @@ pub fn ToolRunner.forget<T>(mut runner: ToolRunner<T>, is_unwanted: (T) -> bool)
     for ticket in unwanted { let _ = runner.running.remove(ticket) }
 }
 
+/// Counts the starts of the agent program.
+pub fn ToolRunner.run<T>(runner: ToolRunner<T>) -> u64 { runner.source.run }
+
 pub fn ToolRunner.len<T>(runner: ToolRunner<T>) -> u64 { runner.running.len() }
 
 /// One call that's over, by its result, its deadline or its permit.
@@ -184,6 +213,8 @@ pub fn ToolRunner.next_finished<T>(
         let .Some(running) = runner.running.remove(ticket) else { continue }
         let running = move running
         let revoked = !runner.permits.is_valid(running.permit)
+        if !revoked { running.decide(mut runner.notes) }
+        if running.is_unanswered(now) { running.stage = .Done(.Err("editor tool request timed out")) }
         running.stage = advance(move running.stage, revoked, now >= running.deadline, runner.rules.timeout_message)
         if running.stage is .Done(_) {
             let RunningTool { origin, started, stage, .. } = move running
@@ -201,24 +232,31 @@ pub fn ToolRunner.next_finished<T>(
 pub fn ToolRunner.deadline<T>(runner: ToolRunner<T>) -> Option<u64> {
     let first: Option<u64> = .None
     runner.running.for_each { _, running =>
-        let due = if running.stage is .Done(_) { 0 } else { running.deadline }
+        let due = if running.stage is .Done(_) { 0 } else {
+            std.num.min(running.deadline, running.answer_deadline ?? running.deadline)
+        }
         first = .Some(std.num.min(first ?? due, due))
     }
     first
 }
 
-priv fn ToolRunner.admit<T>(
+pub fn ToolRunner.admit<T>(
     mut runner: ToolRunner<T>, permit: Permit, move stage: ToolStage, now: u64, timeout: u64,
     expected_revision: Option<u64>, move origin: T
 ) {
-    runner.issued += 1
-    runner.running.insert(ToolTicket { source: runner.source, number: runner.issued }, RunningTool {
+    let ticket = runner.new_ticket()
+    runner.running.insert(ticket, RunningTool {
         origin: move origin, permit, started: now, deadline: now.saturating_add(timeout), stage: move stage,
         expected_revision
     })
 }
 
-priv fn tool_request(caller: ToolCaller, move call: red.agent.EditorToolCall) -> red.agent.EditorToolRequest {
+pub fn ToolRunner.new_ticket<T>(mut runner: ToolRunner<T>) -> ToolTicket {
+    runner.issued += 1
+    ToolTicket { source: runner.source, number: runner.issued }
+}
+
+pub fn tool_request(caller: ToolCaller, move call: red.agent.EditorToolCall) -> red.agent.EditorToolRequest {
     red.agent.EditorToolRequest { session: caller.session.clone(), turn: caller.turn, call: move call }
 }
 
@@ -239,7 +277,7 @@ priv fn next_queued<T>(runner: ToolRunner<T>) -> Option<ToolTicket> {
     runner.running.for_each { ticket, running =>
         match running.stage {
             .Queued(_) => if first.is_none() { first = .Some(ticket) },
-            .AtEditor => editor_busy = true,
+            .AtEditor => if !running.detached { editor_busy = true },
             _ => {},
         }
     }
@@ -256,6 +294,10 @@ priv fn advance(
         if move answer is .Some(.Tool(result)) { return .Done(move result) }
         if revoked || expired { AgentFiles.cancel(job) }
         if revoked { return .Done(.Err("agent turn was cancelled")) }
+    }
+    if stage is .Rules(job) && (revoked || expired) {
+        AgentFiles.cancel(job)
+        if revoked { return .Done(.Err("inactive agent turn")) }
     }
     if expired { .Done(.Err(timeout_message.clone())) } else { move stage }
 }

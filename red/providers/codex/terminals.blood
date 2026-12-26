@@ -1,0 +1,192 @@
+// Commands that run in red's terminals, in Codex's sandbox. From src/codex/terminal.rs:255 and 460.
+//
+// Codex runs them with `command/exec` and sends what they print. The editor has the screens and takes the news about
+// them, so a screen that's behind makes Codex wait instead of filling red's memory.
+namespace red.providers
+
+/// The terminals of one conversation.
+pub struct CodexTerminals {
+    settings: red.terminal.approval.Settings
+    /// The names of the programs that run.
+    running: std.BTreeSet<str> = std.BTreeSet.new()
+}
+
+/// What a program did that Codex runs for a screen of red.
+@derive(Eq)
+pub enum ProgramNews {
+    Output(Vec<u8>)
+    /// Nothing else comes. None if nobody knows how it ended, which also happens when it couldn't start.
+    Ended(Option<red.terminal.ExitStatus>)
+}
+
+pub struct ProgramStart {
+    pub session: str
+    /// red's name for the program.
+    pub program: str
+    /// The user's shell, if agents know its language.
+    pub shell: str
+    pub command: red.agent.TerminalCommand
+}
+
+/// News that may wait for the screens before red stops reading from Codex.
+priv const MAX_PROGRAM_NEWS: u64 = 64
+/// What shells use for a command that can't be executed.
+priv const CANNOT_EXECUTE: u32 = 126
+
+/// What a conversation needs for its terminals. None if it has none.
+pub fn CodexWorker.terminals_for(
+    worker: CodexWorker, request: SessionRequest, message: std.json.Value
+) -> Option<CodexTerminals> {
+    if worker.checker.is_none() || !request.terminals { return .None }
+    let nothing: std.json.Value = .Null
+    let thread = message.get_view("result") ?? nothing
+    let settings = red.terminal.approval.thread_settings(thread, thread.get_view("sandbox") ?? nothing)
+    .Some(CodexTerminals { settings: move settings })
+}
+
+/// The user can change the settings while a conversation runs. The next command already follows the new ones.
+pub fn CodexWorker.terminal_settings_updated(mut worker: CodexWorker, session: str, changed: std.json.Value) {
+    if !changed.is_object() { return }
+    let nothing: std.json.Value = .Null
+    worker.change_session(session) { mut found, mut _permits =>
+        if std.mem.take(mut found.terminals) is .Some(known) {
+            let terminals = move known
+            let sandbox = changed.get_view("sandboxPolicy") ?? nothing
+            terminals.settings = red.terminal.approval.thread_settings(changed, sandbox)
+            found.terminals = .Some(move terminals)
+        }
+    }
+}
+
+/// No other program of red ever gets this name, so late output can't reach another screen.
+pub fn CodexWorker.next_program_name(mut worker: CodexWorker) -> str {
+    worker.issued_programs += 1
+    "red-program-${worker.tools.run()}-${worker.issued_programs}"
+}
+
+/// Starts a command that the editor has a screen for.
+pub fn CodexWorker.start_program(mut worker: CodexWorker, start: ProgramStart) {
+    let ProgramStart { session, program, shell, command } = start
+    let sandbox: Option<std.json.Value> = .None
+    if worker.sessions.get_view(session) is .Some(found) && found.terminals is .Some(terminals) {
+        sandbox = .Some(terminals.settings.sandbox.clone())
+    }
+    let .Some(policy) = move sandbox else { return worker.tell_program(program, .Ended(.None)) }
+    let environment = std.json.object()
+    for (name, value) in red.terminal.PAGERS { environment.push(name, json_text(value)) }
+    environment.push("COLORTERM", json_text("truecolor"))
+    let params = json_object([
+        ("command", json_list([json_text(shell), json_text("-lc"), json_text(command.command)])),
+        ("processId", json_text(program)), ("cwd", json_path(command.directory)), ("tty", .Bool(true)),
+        ("size", program_size(command.cols, command.rows)), ("env", environment.finish()),
+        ("disableTimeout", .Bool(true)),
+        // The default limit stops the stream without ending the command.
+        ("disableOutputCap", .Bool(true)), ("sandboxPolicy", move policy)
+    ])
+    worker.change_session(session) { mut found, mut _permits =>
+        if std.mem.take(mut found.terminals) is .Some(known) {
+            let terminals = move known
+            let _ = terminals.running.insert(program.clone())
+            found.terminals = .Some(move terminals)
+        }
+    }
+    worker.ask("command/exec", move params, .Program { session: session.clone(), program: program.clone() })
+}
+
+/// Tells a program what its screen wants. Nothing happens if it doesn't run anymore.
+pub fn CodexWorker.control_program(mut worker: CodexWorker, program: str, control: red.terminal.ProcessControl) {
+    if worker.program_session(program).is_none() { return }
+    let name = json_text(program)
+    let (method, params) = match control {
+        .Input(bytes) => (
+            "command/exec/write",
+            json_object([("processId", move name), ("deltaBase64", json_text(std.enc.base64_str(bytes, .Standard)))])
+        ),
+        .Resize { cols, rows } => (
+            "command/exec/resize", json_object([("processId", move name), ("size", program_size(cols, rows))])
+        ),
+        .Stop => ("command/exec/terminate", json_object([("processId", move name)])),
+    }
+    let id = worker.next_id()
+    worker.send(rpc_request(id, method, params))
+}
+
+/// Ends what a conversation left running, before red forgets it.
+pub fn CodexWorker.stop_programs(mut worker: CodexWorker, session: str) {
+    for program in worker.programs_of(session) { worker.control_program(program, .Stop) }
+}
+
+pub fn CodexWorker.programs_of(worker: CodexWorker, session: str) -> Vec<str> {
+    let names: Vec<str> = []
+    if worker.sessions.get_view(session) is .Some(found) && found.terminals is .Some(terminals) {
+        terminals.running.for_each { name => names.push(name.clone()) }
+    }
+    move names
+}
+
+/// A program printed something.
+pub fn CodexWorker.program_output(mut worker: CodexWorker, params: std.json.Value) {
+    let .Some(program) = text_at(params, "processId") else { return }
+    let .Some(printed) = text_at(params, "deltaBase64") else { return }
+    if worker.program_session(program).is_none() { return }
+    let .Ok(bytes) = try std.enc.base64_decode_vec(printed, .Standard) else { return }
+    worker.tell_program(program, .Output(move bytes))
+}
+
+/// The answer to `command/exec`, which comes after all of the output.
+pub fn CodexWorker.program_ended(mut worker: CodexWorker, session: str, program: str, message: std.json.Value) {
+    let was_running = false
+    worker.change_session(session) { mut found, mut _permits =>
+        if std.mem.take(mut found.terminals) is .Some(known) {
+            let terminals = move known
+            was_running = terminals.running.remove(program)
+            found.terminals = .Some(move terminals)
+        }
+    }
+    if !was_running { return }
+    let status = red.terminal.ExitStatus { code: 1 }
+    if request_failure(message).is_some() {
+        let reason = red.agent.plain_label(text_at(message, "error/message") ?? "unknown error", 512)
+        worker.tell_program(program, .Output(std.bytes.of_str("Codex could not run this command: $reason\r\n")))
+        status.code = CANNOT_EXECUTE
+    } else if whole_number_at(message, "result/exitCode") is .Some(code) && code >= 0 && code <= std.u32.MAX.to_i64() {
+        status.code = code.to_u32()
+    }
+    worker.tell_program(program, .Ended(.Some(status)))
+}
+
+/// The next news for a screen that takes some now. Those for a screen that's gone have to be taken too.
+pub fn CodexWorker.next_program_news(mut worker: CodexWorker, takes: (str) -> bool) -> Option<(str, ProgramNews)> {
+    let full: Set<str> = Set.new()
+    for i in 0..worker.programs.len() {
+        let program = worker.programs[i].0.clone()
+        // What one program did stays in order.
+        if full.contains(program) { continue }
+        if takes(program) { return worker.programs.try_remove(i) }
+        full.insert(move program)
+    }
+    .None
+}
+
+pub fn CodexWorker.has_program_news(worker: CodexWorker) -> bool { !worker.programs.is_empty() }
+
+/// The screens are behind, so red reads no more from Codex.
+pub fn CodexWorker.is_held_up(worker: CodexWorker) -> bool { worker.programs.len() >= MAX_PROGRAM_NEWS }
+
+pub fn CodexWorker.tell_program(mut worker: CodexWorker, program: str, move news: ProgramNews) {
+    worker.programs.push((program.clone(), move news))
+}
+
+priv fn CodexWorker.program_session(worker: CodexWorker, program: str) -> Option<str> {
+    let owner: Option<str> = .None
+    worker.sessions.for_each { name, found =>
+        if found.terminals is .Some(terminals) && terminals.running.contains(program) { owner = .Some(name.clone()) }
+    }
+    owner
+}
+
+priv fn program_size(cols: u16, rows: u16) -> std.json.Value {
+    json_object([
+        ("cols", std.json.Value.from_u64(cols.to_u64())), ("rows", std.json.Value.from_u64(rows.to_u64()))
+    ])
+}
