@@ -71,6 +71,16 @@ def processes(word):
     return [int(pid) for pid in found if int(pid) != os.getpid()]
 
 
+def children(pid):
+    found = subprocess.run(["pgrep", "-P", str(pid)], capture_output=True, text=True).stdout.split()
+    return [int(child) for child in found]
+
+
+def running(pid):
+    state = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
+    return bool(state) and not state.startswith("Z")
+
+
 def processor_time(pid):
     text = subprocess.run(["ps", "-o", "time=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
     return sum(float(part) * 60**i for i, part in enumerate(reversed(text.split(":"))))
@@ -270,6 +280,29 @@ def language_server(editor):
     editor.quits()
     assert heard()[-2:] == ["shutdown", "exit"], f"the server heard {heard()[-3:]} at the end"
     assert server not in processes("stand_in_server"), "the server is still running"
+
+
+def document_symbols(editor):
+    """What's typed before the server answers goes into the list's filter. In the pinned Rust red it changes the text."""
+    log = editor.home / "server.log"
+    heard = lambda: log.read_text().split() if log.exists() else [""]
+    editor.until(lambda: "textDocument/didOpen" in heard(), "the server knows the file")
+    server = int(heard()[0])
+    os.kill(server, signal.SIGSTOP)
+    try:
+        editor.command("LspDocumentSymbols")
+        editor.read(0.5)
+        editor.type("dd")
+        editor.read(0.5)
+    finally:
+        os.kill(server, signal.SIGCONT)
+    editor.until(lambda: "textDocument/documentSymbol" in heard(), "the server is asked for the symbols")
+    editor.read(0.5)
+    editor.type(crash_red.SENT["Escape"])
+    editor.read(0.3)
+    editor.command("w")
+    editor.read(0.5)
+    assert editor.file.read_text() == "b\nc\na\n", f"the filter's keys changed the text: {editor.file.read_text()!r}"
 
 
 COPILOT = f'''
@@ -593,6 +626,52 @@ def plugin_programs():
         time.sleep(0.05)
 
 
+def killed_red():
+    """When red gets killed, the worker for a plugin's draft ends by its own deadline, and a companion because its input
+    ends. In Rust red, such a worker goes on for as long as the plugin does."""
+    home = WORK / "killed_red"
+    config, file = crash_red.empty_home(home)
+    environment = {"HOME": str(home), "PATH": "/usr/bin:/bin", "XDG_CONFIG_HOME": str(config.parent)}
+    endless = home / "endless.lua"  # Lua's own limit counts the calls, not how long each one takes.
+    endless.write_text("""local red = require("red")
+red.command { name = "Endless", run = function()
+    for _ = 1, 300000 do local _ = string.rep("a", 8000000) end
+end }
+""")
+    package = home / "package"
+    package.mkdir()
+    for name, text in RUNNER.items():
+        (package / name).write_text(text)
+        (package / name).chmod(0o755)
+    (package / "init.lua").write_text("""local red = require("red")
+red.command { name = "Runner", run = function() red.process.companion("ask", { n = 1 }, 5000) end }
+""")
+    subprocess.run([BINARY[0], "plugin", "install", "--path", package], capture_output=True, timeout=60, check=True, env=environment)
+
+    def until(what, seconds, problem):
+        end = time.time() + seconds
+        while not (found := what()):
+            assert time.time() < end, problem
+            time.sleep(0.05)
+        return found
+
+    # Red runs below a shell, as usual. As the terminal's first program its end would hang up on the others.
+    window = crash_red.Window("/bin/sh", home, "-c", f"'{BINARY[0]}' '{file}'; echo red ended; sleep 30")
+    red = until(lambda: window.read(0.05) and processes(f"{file}$"), 10, "red doesn't start")
+    assert window.wait_for(rb"NORMAL"), "never drew its first screen"
+    window.type(":Runner\r")
+    until(lambda: window.read(0.05) or processes(f"{package}/helper.sh"), 10, "the companion doesn't start")
+    command = subprocess.Popen([BINARY[0], "plugin", "try", endless, "Endless"], env=environment, cwd=home,
+                               stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    worker = until(lambda: children(command.pid), 10, "no worker starts")
+    for pid in (*red, command.pid):
+        os.kill(int(pid), signal.SIGKILL)
+    command.wait()
+    until(lambda: not processes(f"{package}/helper.sh"), 5, "the companion goes on after red")
+    until(lambda: not any(running(pid) for pid in worker), 30, "the worker goes on after red")
+    window.end()
+
+
 def damaged_package():
     """red starts without a package whose folder is gone, says so, and can remove it. The pinned Rust red doesn't start then."""
     home = WORK / "damaged_package"
@@ -724,6 +803,22 @@ def deleted_values():
     assert stored(), "the value that couldn't be saved is lost"
 
 
+def drawn(screen, data):
+    """The screen after these bytes, as {(row, column): character}. Red only sends the cells that change."""
+    screen, row, column = dict(screen), 1, 1
+    for part in re.finditer(r"(\x1b\[([0-9;?<>=]*)[A-Za-z])|\x1b[^\[]|([^\x1b])", data.decode(errors="replace")):
+        escape, place, character = part[1], part[2], part[3]
+        if character:
+            if character >= " ":
+                screen[row, column] = character
+                column += 1
+        elif escape and escape[-1] == "H":
+            row, column = [int(part or 1) for part in (place.split(";") + ["1"])[:2]] if place else (1, 1)
+        elif escape == "\x1b[2J":
+            screen = {}
+    return screen
+
+
 def git_message():
     """The Git commands for a commit message only take the message itself, never a file that's in its place. The pinned
     Rust red commits the text of whatever is open."""
@@ -741,17 +836,26 @@ def git_message():
                   ("config", "commit.gpgsign", "false"), ("add", "staged.txt")):
         assert git(*words).returncode == 0, f"git {words}"
     window = crash_red.Window(str(BINARY[0]), home, str(file))
+    screen = {}
     assert window.wait_for(rb"NORMAL"), "never drew its first screen"
     window.read(0.5)
 
     def shows(keys, words):
-        """Red only draws what changes, so these are words that land where nothing was before."""
+        """These words are new on the screen after the keys."""
+        nonlocal screen
+        before = drawn(screen, window.seen)
+        assert not on_screen(before, words), f"{words} is on the screen before {keys!r}"
         window.seen, window.answered = b"", 0
         window.type(keys)
         end = time.time() + 20
-        while words not in re.sub(rb"\x1b\[[0-9;]*m", b"", window.seen):
+        while not on_screen(drawn(before, window.seen), words):
             assert time.time() < end and window.read(0.05), f"{keys!r} doesn't show {words}: {window.seen[-600:]!r}"
         window.read(0.3)
+        screen = before
+
+    def on_screen(cells, words):
+        lines = ("".join(cells.get((row, column), " ") for column in range(1, 161)) for row in range(1, 25))
+        return any(words.decode() in line for line in lines)
 
     def open_message():
         shows(":GitDashboard\r", b"staged.txt")
@@ -1373,17 +1477,117 @@ def no_room_for_recovery():
     file.unlink()
 
 
+CLAUDE_THAT_ASKS = """#!/usr/bin/env python3
+import json, os, sys, termios
+home = os.environ["HOME"]
+def log(line):
+    with open(home + "/claude.log", "a") as out: out.write(line + "\\n")
+if sys.argv[1:] == ["--version"]:
+    print("2.1.322 (Claude Code)")
+elif sys.argv[1:] == ["/exit"]:
+    front = all(os.isatty(fd) for fd in (0, 1, 2)) and os.tcgetpgrp(0) == os.getpgrp()
+    log(f"asked front={front} cooked={bool(termios.tcgetattr(0)[3] & termios.ICANON)} in={os.path.basename(os.getcwd())}")
+    print("DO YOU TRUST IT?", flush=True)
+    if sys.stdin.readline().strip() != "y": sys.exit(1)
+    with open(home + "/.claude.json", "w") as out:
+        json.dump({"projects": {os.getcwd(): {"hasTrustDialogAccepted": True}}}, out)
+else:
+    # red asks for the list of models at any time. That start can't send a prompt or run anything of the project.
+    if "--restricted" not in sys.argv: log("conversation")
+    sys.stdin.read()
+"""
+
+
+def claude_setup():
+    """In a folder that Claude Code doesn't know yet, it asks its own question on red's terminal. Without a yes nothing
+    starts. Both times red goes on in the same terminal."""
+    home = WORK / "claude_setup"
+    config, file = crash_red.empty_home(home)
+    program, log = home / "claude", home / "claude.log"
+    program.write_text(CLAUDE_THAT_ASKS)
+    program.chmod(0o755)
+    settings = config / "config.toml"
+    settings.write_text(settings.read_text().replace('claude_command = "/nonexistent/claude"',
+                                                     f'backend = "claude"\nclaude_command = "{program}"'))
+    window = crash_red.Window(str(BINARY[0]), home, str(file))
+    assert window.wait_for(rb"NORMAL"), f"never starts: {window.seen[-300:]!r}"
+
+    def ask(answer):
+        window.seen, window.answered = b"", 0
+        assert window.wait_for(rb"DO YOU TRUST IT"), f"Claude never asks: {window.seen[-300:]!r}"
+        window.type(answer + "\n")
+        assert window.wait_for(rb"\x1b\[\?1049h"), f"red doesn't take the terminal back: {window.seen[-300:]!r}"
+
+    window.type(" A")
+    window.read(1)
+    window.type("hello\r")
+    ask("n")
+    assert window.wait_for(rb"cancelled"), f"doesn't say that nothing was sent: {window.seen[-300:]!r}"
+    window.read(1)
+    asked = "asked front=True cooked=True in=folder"
+    assert log.read_text().splitlines() == [asked], f"Claude has seen {log.read_text()!r}"
+
+    window.type(f"{crash_red.SENT['Escape']}{crash_red.SENT['Escape']}:AgentSendQueued\r")
+    ask("y")
+    end = time.time() + 10
+    while log.read_text().splitlines()[1:] != [asked, "conversation"]:
+        assert time.time() < end and window.read(0.05), f"no conversation after a yes: {log.read_text()!r}"
+    window.type(f"{crash_red.SENT['Escape']}{crash_red.SENT['Escape']}:qa!\r")
+    assert window.end(None) == 0, "doesn't quit"
+
+
+def agent_check():
+    """`red --agent-check` judges the version of the chosen agent, and needs nothing else of the configuration.
+    The four tests of the pinned Rust red's tests/agent_check.rs."""
+    home = WORK / "agent_check"
+    config, _ = crash_red.empty_home(home)
+    settings = (config / "config.toml").read_text()
+
+    def program(name, says):
+        path = home / name
+        path.write_text(f"#!/bin/sh\n[ \"$1\" = --version ] || exit 2\necho '{says}'\n")
+        path.chmod(0o755)
+        return json.dumps(str(path))
+
+    def checked(*overrides):
+        words = [word for override in overrides for word in ("-c", override)]
+        result = subprocess.run([BINARY[0], "--agent-check", "--strict", *words], capture_output=True, text=True, timeout=60,
+                                env={"HOME": str(home), "PATH": "/usr/bin:/bin", "XDG_CONFIG_HOME": str(config.parent)})
+        return result.returncode, result.stdout
+
+    status, told = checked(f"agent.command={program('codex', 'codex-cli 0.144.5')}")
+    for words in ["backend: Codex app-server", "agent-edit readiness: ready", "codex-cli 0.144.5"]:
+        assert status == 0 and words in told, f"a good Codex gives {status}: {told}"
+    status, told = checked(f"agent.command={program('codex', 'codex-cli 0.100.0')}")
+    for words in ["agent-edit readiness: not ready", "0.144.1 or newer"]:
+        assert status != 0 and words in told, f"an old Codex gives {status}: {told}"
+
+    log = json.dumps(str(home / "missing/red.log"))
+    (config / "config.toml").write_text(f'log_file = {log}\ntheme = "missing-agent-check-theme.json"\n')
+    status, told = checked(f"agent.command={program('codex', 'codex-cli 0.144.5')}")
+    assert status == 0 and "agent-edit readiness: ready" in told, f"without its theme and log, it gives {status}: {told}"
+    (config / "config.toml").write_text(settings)
+
+    for version, ready in [("2.1.319", False), ("2.1.322", True)]:
+        claude = program("claude", f"{version} (Claude Code)")
+        status, told = checked("agent.backend=claude", "agent.command=/nonexistent/codex", f"agent.claude_command={claude}")
+        assert (status == 0) == ready, f"Claude Code {version} gives {status}: {told}"
+        for words in ["backend: Claude Code", "Inline assist and commit messages require Codex"]:
+            assert words in told, f"Claude Code {version} gives {told}"
+
+
 BINARY = []
 SETTINGS = {
-    choose_theme: THEME_KEY, language_server: SERVER, watched_files: SERVER, last_session: SERVER, plugins: PLUGINS,
-    progress: PROGRESS, copilot: COPILOT
+    choose_theme: THEME_KEY, language_server: SERVER, document_symbols: SERVER, watched_files: SERVER, last_session: SERVER,
+    plugins: PLUGINS, progress: PROGRESS, copilot: COPILOT
 }
 CHECKS = [
     shell_command, filter_lines, cancel_command, quit_with_command, named_pipes, file_picker, choose_theme, language_server,
-    copilot, watched_files, last_session, plugins, progress, agent, languages_reload, rests, update,
+    document_symbols, copilot, watched_files, last_session, plugins, progress, agent, languages_reload, rests, update,
     few_file_handles, first_start, new_notes, own_folder, no_room_for_recovery, ended_from_outside, ignored_hangup,
-    interrupted_resume, stuck_save, stuck_plugin, one_last_snapshot, failed_start, plugin_programs, typed_at_start,
-    no_terminal, damaged_package, deleted_values, text_from_the_shell, git_message
+    interrupted_resume, stuck_save, stuck_plugin, one_last_snapshot, failed_start, plugin_programs, killed_red,
+    typed_at_start, no_terminal, damaged_package, deleted_values, agent_check, text_from_the_shell, git_message,
+    claude_setup
 ]
 
 
@@ -1404,8 +1608,9 @@ def main():
         try:
             if check in (few_file_handles, first_start, new_notes, own_folder, no_room_for_recovery,
                          ended_from_outside, ignored_hangup, interrupted_resume, stuck_save, stuck_plugin,
-                         one_last_snapshot, failed_start, plugin_programs, typed_at_start, no_terminal, damaged_package,
-                         deleted_values, text_from_the_shell, git_message):
+                         one_last_snapshot, failed_start, plugin_programs, killed_red, typed_at_start, no_terminal,
+                         damaged_package, deleted_values, agent_check, text_from_the_shell, git_message,
+                         claude_setup):
                 check()
             else:
                 editor = Editor(str(binary), check.__name__, settings=SETTINGS.get(check, ""))
@@ -1421,4 +1626,9 @@ def main():
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    if "CHECK_LIMITED" in os.environ:
+        sys.exit(main())
+    # Start again under limits, which also end every program of a check that fails or gets stopped. Three checks compile.
+    limited = [ROOT / "tools/limited", "--gb", "40", "--seconds", "3600", "--", sys.executable, *sys.argv]
+    os.environ["CHECK_LIMITED"] = "yes"
+    os.execv(limited[0], [str(part) for part in limited])

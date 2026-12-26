@@ -1,0 +1,660 @@
+// `:LspRestart`. The cases come from the tests in src/editor/lsp_restart.rs of the newer Rust red, with scripted servers
+// instead of its Python program. red/lsp/manager/restart_tests.blood checks that a new process waits for the old one.
+namespace red.editor
+
+priv const RESTART_SERVER: str = r#"{"jsonrpc":"2.0","result":{"capabilities":{"textDocumentSync":1,"hoverProvider":true,"definitionProvider":true,"completionProvider":{}}}}"#
+
+priv const BROKEN_OFF: str = r#"{"jsonrpc":"2.0","error":{"code":-32801,"message":"content modified"}}"#
+
+priv struct RestartStage {
+    priv stage: LateStage
+    priv dir: str
+    /// All that the servers heard, as "0 method text". The number says which process it was, in the order of starting.
+    priv heard: Vec<str> = []
+    /// Processes that don't answer hovers.
+    priv silent: Vec<u64> = []
+    /// Red's ID of the last hover or definition.
+    priv asked: std.json.Value = .Null
+    /// How many more questions the servers break off.
+    priv breaks_off: u64 = 0
+}
+
+/// An editor with these files, and a server for each (name, command, extension).
+priv fn restart_stage(
+    dir: str, servers: [(str, str, str)], files: [(str, str)]
+) -> RestartStage needs { ReplayServices, std.sys.Env.TestControl } fails {
+    Error, std.sys.IoError, red.text.buffer.Error
+} {
+    std.sys.Env.Test.set("HOME", dir)
+    let services = save_test_services()
+    let buffers: Vec<red.text.buffer.Buffer> = []
+    for (name, text) in files {
+        std.sys.write_text("$dir/$name", text)?
+        let path = "$dir/$name"
+        buffers.push(red.text.buffer.Buffer.load_or_create(services.buffer_ids, .Some(path))?)
+    }
+    let settings = "theme = \"mocha.json\"\n[keys]\n[lsp]\nenabled = true\n"
+    for (name, command, extension) in servers {
+        settings.push("[lsp.servers.$name]\ncommand = \"$command\"\n")
+        settings.push("documents = [{ language_id = \"zz\", file_extensions = [\"$extension\"] }]\n")
+    }
+    let bundled = red.assets.Bundled.open() catch { std.Malformed { .. } => fail Error { message: "assets" } }
+    let config = red.config.Config.from_toml_with_overrides(mut bundled, settings, []) catch {
+        red.config.Error { message, .. } => fail Error { message: message.clone() }
+    }
+    let editor = Editor.test_with_size(services, 80, 24, move config, move red.theme.Theme.default(), move buffers)?
+    let template = std.sys.Fs.read("red/assets/bundled/initialize.json")?
+    editor.connect_language_servers(red.lsp.Initialization { template: move template, process_id: 1 })
+    RestartStage { stage: LateStage { editor: move editor, services: move services }, dir: dir.clone() }
+}
+
+/// Red looks for servers and hears them once.
+priv fn serve_once(mut session: RestartStage, script: Mutex<StandIns>) needs { ReplayServices } fails { Error } {
+    for lookup in session.stage.editor.take_server_lookups() { find_servers(mut session.stage, lookup) }
+    provide { StandInPrograms(script) } {
+        let turn = red.lsp.Turn {}
+        session.stage.editor.service_language_servers(mut turn, session.stage.services)?
+    }
+}
+
+/// Everything goes on until nobody has anything left to say.
+priv fn serve(mut session: RestartStage, script: Mutex<StandIns>) needs { ReplayServices } fails { Error } {
+    let quiet: u64 = 0
+    for _ in 0..100 {
+        if quiet == 4 { return }
+        quiet = if serve_round(mut session, script)? { 0 } else { quiet + 1 }
+        std.sys.Clock.Test.advance(std.time.millis(300))
+    }
+    fail Error { message: "the servers and red never stop talking" }
+}
+
+/// True if red sent something.
+priv fn serve_round(mut session: RestartStage, script: Mutex<StandIns>) -> bool needs { ReplayServices } fails { Error } {
+    serve_once(mut session, script)?
+    let sent = script.with { state => 
+        [std.mem.take(mut state.servers[index].sent) for index in 0..state.servers.len()]
+     }
+    let any = false
+    for index in 0..sent.len() {
+        for message in sent[index] {
+            any = true
+            answer_as_server(mut session, script, index, message)
+        }
+    }
+    any
+}
+
+priv fn answer_as_server(mut session: RestartStage, script: Mutex<StandIns>, index: u64, message: std.json.Value) {
+    let method = sent_method(message)
+    session.heard.push("$index $method ${sent_text(message)}")
+    if message.get_view("id") is .Some(id) {
+        if method == "initialize" { server_writes(script, index, with_id(json_of(RESTART_SERVER), id)) }
+        if method.starts_with("textDocument/") && session.breaks_off > 0 {
+            session.breaks_off -= 1
+            server_writes(script, index, with_id(json_of(BROKEN_OFF), id))
+            return
+        }
+        if method is "textDocument/hover" | "textDocument/definition" { session.asked = id.to_owned() }
+        if method == "textDocument/hover" && !session.silent.contains(index) {
+            let hover = json_of("{\"jsonrpc\":\"2.0\",\"result\":{\"contents\":\"hover $index\"}}")
+            server_writes(script, index, with_id(hover, id))
+        }
+    }
+    if method == "textDocument/didOpen" {
+        let assert .Some(params) = message.get_view("params")
+        let assert .Some(document) = params.get_view("textDocument")
+        let assert .Some(.Str(uri)) = document.get_view("uri")
+        let place = "{\"line\":0,\"character\":0}"
+        let problem = "{\"range\":{\"start\":$place,\"end\":$place},\"message\":\"from $index\"}"
+        server_writes(script, index, json_of(
+            "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":\"$uri\",\"diagnostics\":[$problem]}}"
+        ))
+    }
+}
+
+priv fn json_of(text: str) -> std.json.Value {
+    let assert .Ok(value) = try std.json.Value.parse(text)
+    value
+}
+
+priv fn server_writes(script: Mutex<StandIns>, index: u64, message: std.json.Value) {
+    let decoded = try red.system.json_rpc.decode(red.system.json_rpc.LSP, message.encode())
+    script.with { state => state.servers[index].events.push_back(.Message(move decoded)) }
+}
+
+priv fn started_stage(
+    dir: str, script: Mutex<StandIns>, servers: [(str, str, str)], files: [(str, str)]
+) -> RestartStage needs { ReplayServices, std.sys.Env.TestControl } fails {
+    Error, std.sys.IoError, red.text.buffer.Error
+} {
+    let session = restart_stage(dir, servers, files)?
+    for index in 0..files.len() { sync_server_document(mut session.stage.editor, index, session.stage.services)? }
+    serve(mut session, script)?
+    session.heard.clear()
+    move session
+}
+
+priv fn RestartStage.command(mut session: RestartStage, line: str) needs { ReplayServices } fails { Error } {
+    run(mut session.stage, .App(.Command(line.clone())))?
+}
+
+priv fn RestartStage.message(session: RestartStage) -> str {
+    session.stage.editor.notifications.last_error.clone() ?? ""
+}
+
+/// The problems that the servers report, file by file.
+priv fn RestartStage.reports(session: RestartStage) -> Vec<str> {
+    let all: Vec<str> = []
+    session.stage.editor.servers.reports.documents.for_each { _, document =>
+        for diagnostic in document.merged { all.push(diagnostic.message.clone()) }
+    }
+    all.sort()
+    all
+}
+
+priv fn RestartStage.problems(session: RestartStage) -> Vec<str> {
+    [record.content.summary.clone() for record in session.stage.editor.notifications.notifications.records()
+        if !record.is_dismissed() && record.key is .Some(.Text(key)) && key.starts_with("lsp:")]
+}
+
+priv fn RestartStage.opened(session: RestartStage, index: u64) -> Vec<str> {
+    let start = "$index textDocument/didOpen "
+    [line[start.len()..].clone() for line in session.heard if line.starts_with(start)]
+}
+
+priv const ALPHA: (str, str, str) = ("alpha", "alpha", "restart")
+priv const BETA: (str, str, str) = ("beta", "beta", "restart")
+
+test "servers_are_listed_by_name" {
+    assert describe_servers(["rust"]) == "rust lsp"
+    assert describe_servers(["a", "b", "c"]) == "a lsp, b lsp and c lsp"
+}
+
+test "a_restart_opens_every_file_with_its_unsaved_text" {
+    provide { LateHost } {
+        provide { LateRoom } {
+            let dir = save_test_directory()?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let script = Mutex.new(StandIns {})
+            defer { let _ = Mutex.into_inner(move script) }
+            let session = started_stage(dir.path(), script, [ALPHA], [("a.restart", "one\n"), ("b.restart", "two\n")])?
+            assert session.reports() == ["from 0", "from 0"]
+            run(mut session.stage, .Edits(.InsertString("new ")))?
+
+            session.command("LspRestart")?
+            assert session.message() == "Restarting alpha lsp" && session.reports().is_empty()
+            serve(mut session, script)?
+            assert session.message() == "Restarted alpha lsp"
+            assert session.reports() == ["from 1", "from 1"]
+            assert session.opened(1) == ["new one\n", "two\n"]
+            assert current_buffer(session.stage.editor.documents).contents() == "new one\n"
+            assert current_buffer(session.stage.editor.documents).is_dirty()
+            assert std.sys.Fs.read_text("${dir.path()}/a.restart")? == "one\n"
+
+            // The next edit continues from the text that the new process has.
+            session.heard.clear()
+            run(mut session.stage, .Edits(.InsertString("er")))?
+            serve(mut session, script)?
+            assert session.heard.contains("1 textDocument/didChange new erone\n")
+        }
+    }
+}
+
+test "requests of a stuck server end quietly, and its late answers are dropped" {
+    provide { LateHost } {
+        provide { LateRoom } {
+            let dir = save_test_directory()?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let script = Mutex.new(StandIns {})
+            defer { let _ = Mutex.into_inner(move script) }
+            let session = started_stage(dir.path(), script, [ALPHA], [("a.restart", "one\n")])?
+            session.silent.push(0)
+            run(mut session.stage, .Language(.Hover))?
+            serve(mut session, script)?
+            assert session.heard == ["0 textDocument/hover "]
+
+            session.command("LspRestart alpha")?
+            let late = json_of(r#"{"jsonrpc":"2.0","result":{"contents":"late"}}"#)
+            server_writes(script, 0, with_id(late, session.asked))
+            serve(mut session, script)?
+            assert session.reports() == ["from 1"]
+            assert session.message() == "Restarted alpha lsp"
+            assert session.stage.editor.dialogs.current_dialog.is_none()
+            run(mut session.stage, .Language(.Hover))?
+            serve(mut session, script)?
+            assert session.heard.contains("1 textDocument/hover ")
+            assert session.stage.editor.dialogs.current_dialog.is_some()
+        }
+    }
+}
+
+test "a_crashed_server_starts_again" {
+    provide { LateHost } {
+        provide { LateRoom } {
+            let dir = save_test_directory()?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let script = Mutex.new(StandIns {})
+            defer { let _ = Mutex.into_inner(move script) }
+            let session = started_stage(dir.path(), script, [ALPHA], [("a.restart", "one\n")])?
+            script.with { state => end_with_message(mut state.servers[0].events, "broken") }
+            serve(mut session, script)?
+            std.r#test.assert_msg(session.message().contains(":LspRestart"), session.message())
+            assert session.problems().len() == 1
+
+            session.command("LspRestart")?
+            assert session.problems().is_empty()
+            serve(mut session, script)?
+            assert session.message() == "Restarted alpha lsp" && session.problems().is_empty()
+            assert session.opened(1) == ["one\n"] && session.reports() == ["from 1"]
+        }
+    }
+}
+
+test "a restart says why a server can't start" {
+    provide { LateHost } {
+        provide { LateRoom } {
+            let dir = save_test_directory()?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let script = Mutex.new(StandIns {})
+            defer { let _ = Mutex.into_inner(move script) }
+            let servers = [("alpha", "/missing/alpha", "restart"), BETA]
+            let session = started_stage(dir.path(), script, servers, [("a.restart", "one\n")])?
+            for (command, start) in [
+                ("LspRestart alpha", "Could not restart alpha lsp: failed to start"),
+                ("LspRestart", "Restarted beta lsp. Could not restart alpha lsp: failed to start")
+            ] {
+                session.command(command)?
+                serve(mut session, script)?
+                std.r#test.assert_msg(session.message().starts_with(start), session.message())
+                assert session.message().contains("/missing/alpha") && session.problems().len() == 1
+            }
+        }
+    }
+}
+
+test "one_of_two_servers_restarts_by_name" {
+    provide { LateHost } {
+        provide { LateRoom } {
+            let dir = save_test_directory()?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let script = Mutex.new(StandIns {})
+            defer { let _ = Mutex.into_inner(move script) }
+            let session = started_stage(dir.path(), script, [ALPHA, BETA], [("a.restart", "one\n")])?
+            session.command("LspRestart alpha")?
+            assert session.reports() == ["from 1"]
+            serve(mut session, script)?
+            assert session.message() == "Restarted alpha lsp"
+            assert session.reports() == ["from 1", "from 2"] && session.opened(1).is_empty()
+
+            session.command("LspRestart")?
+            assert session.message() == "Restarting alpha lsp and beta lsp"
+            serve(mut session, script)?
+            assert session.message() == "Restarted alpha lsp and beta lsp"
+            assert session.reports() == ["from 3", "from 4"]
+            assert open_server_names(session.stage.editor.documents, session.stage.editor.servers) == ["alpha", "beta"]
+        }
+    }
+}
+
+test "a file whose servers red still looks for restarts the ones that are there" {
+    provide { LateHost } {
+        provide { LateRoom } {
+            for command in ["alpha", "/missing/alpha"] {
+                let dir = save_test_directory()?
+                defer std.r#test.TempDir.close_quiet(move dir)
+                let script = Mutex.new(StandIns {})
+                defer { let _ = Mutex.into_inner(move script) }
+                let session = restart_stage(
+                    dir.path(), [("alpha", command.clone(), "restart")], [("a.restart", "one\n"), ("b.restart", "two\n")]
+                )?
+                sync_server_document(mut session.stage.editor, 0, session.stage.services)?
+                serve(mut session, script)?
+                run(mut session.stage, .Files(.NextBuffer))?
+                session.command("LspRestart")?
+                serve(mut session, script)?
+                assert session.stage.editor.servers.restarts.is_empty()
+                if command == "alpha" {
+                    assert session.message() == "Restarted alpha lsp" && session.reports() == ["from 1", "from 1"]
+                    assert session.opened(1) == ["one\n", "two\n"]
+                } else {
+                    assert session.message().starts_with("Could not restart alpha lsp: failed to start")
+                    assert session.problems().len() == 1
+                }
+            }
+        }
+    }
+}
+
+test "a reload during a restart changes nothing about its result" {
+    provide { LateHost } {
+        provide { LateRoom } {
+            let dir = save_test_directory()?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let script = Mutex.new(StandIns {})
+            defer { let _ = Mutex.into_inner(move script) }
+            let session = started_stage(dir.path(), script, [ALPHA], [("a.restart", "one\n")])?
+            session.command("LspRestart")?
+            let config = session.stage.editor.settings.config.lsp.clone()
+            reroute_documents(mut session.stage.editor, config, session.stage.services)
+            serve(mut session, script)?
+            assert session.message() == "Restarted alpha lsp"
+            assert session.opened(1) == ["one\n"] && session.reports() == ["from 1"]
+        }
+    }
+}
+
+test "a file that is saved during a restart is saved once for its other server" {
+    provide { LateHost } {
+        provide { LateRoom } {
+            let dir = save_test_directory()?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let script = Mutex.new(StandIns {})
+            defer { let _ = Mutex.into_inner(move script) }
+            let session = started_stage(dir.path(), script, [ALPHA, BETA], [("a.restart", "one\n")])?
+            session.command("LspRestart alpha")?
+            run(mut session.stage, .Edits(.InsertString("a ")))?
+            run(mut session.stage, .Files(.Save))?
+            run(mut session.stage, .Edits(.InsertString("b ")))?
+            serve(mut session, script)?
+            let beta = [line.clone() for line in session.heard if line.starts_with("1 ")]
+            std.r#test.assert_msg(beta == [
+                "1 textDocument/didChange a one\n", "1 textDocument/didSave ", "1 textDocument/didChange a b one\n"
+            ], "$beta")
+            assert session.opened(2) == ["one\n"]
+            assert session.heard.contains("2 textDocument/didChange a b one\n")
+        }
+    }
+}
+
+test "a second restart in between still starts only one new process" {
+    provide { LateHost } {
+        provide { LateRoom } {
+            let dir = save_test_directory()?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let script = Mutex.new(StandIns {})
+            defer { let _ = Mutex.into_inner(move script) }
+            let session = started_stage(dir.path(), script, [ALPHA], [("a.restart", "one\n")])?
+            session.command("LspRestart")?
+            session.command("LspRestart alpha")?
+            serve(mut session, script)?
+            assert session.message() == "Restarted alpha lsp"
+            assert script.with({ state => state.servers.len() }) == 2
+            assert session.opened(1) == ["one\n"] && session.reports() == ["from 1"]
+        }
+    }
+}
+
+test "restarts with different names both get done" {
+    provide { LateHost } {
+        provide { LateRoom } {
+            let dir = save_test_directory()?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let script = Mutex.new(StandIns {})
+            defer { let _ = Mutex.into_inner(move script) }
+            let files = [("a.restart", "one\n"), ("b.restart", "two\n")]
+            let session = restart_stage(dir.path(), [ALPHA, BETA], files)?
+            sync_server_document(mut session.stage.editor, 0, session.stage.services)?
+            serve(mut session, script)?
+            // Red doesn't know the servers of the second file yet.
+            run(mut session.stage, .Files(.NextBuffer))?
+            session.command("LspRestart")?
+            session.command("LspRestart beta")?
+            assert session.stage.editor.servers.restarts.len() == 2
+            serve(mut session, script)?
+            assert session.stage.editor.servers.restarts.is_empty()
+            // Alpha once, and beta once or twice.
+            let reports = session.reports()
+            assert reports.len() == 4 && !reports.contains("from 0") && !reports.contains("from 1")
+            assert session.message() == "Restarted beta lsp"
+        }
+    }
+}
+
+test "a file can get another name during a restart" {
+    provide { LateHost } {
+        provide { LateRoom } {
+            let dir = save_test_directory()?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let script = Mutex.new(StandIns {})
+            defer { let _ = Mutex.into_inner(move script) }
+            let session = started_stage(dir.path(), script, [ALPHA], [("a.restart", "one\n")])?
+            session.command("LspRestart")?
+            let new = "${dir.path()}/b.restart"
+            assert session.stage.editor.servers.restarts[0].files[0].ends_with("a.restart")
+            run(mut session.stage, .Files(.SaveAs(new.clone())))?
+            assert session.stage.editor.servers.restarts[0].files[0].ends_with("b.restart")
+            serve(mut session, script)?
+            assert session.stage.editor.servers.restarts.is_empty()
+            let documents = [line.clone() for line in session.heard if line.starts_with("1 textDocument/")]
+            std.r#test.assert_msg(documents == [
+                "1 textDocument/didOpen one\n", "1 textDocument/didClose ", "1 textDocument/didOpen one\n",
+                "1 textDocument/didSave "
+            ], "$documents")
+            // The save's own warning is newer than the restart.
+            assert session.message().starts_with("format-on-save unavailable")
+        }
+    }
+}
+
+priv const GAMMA: (str, str, str) = ("gamma", "gamma", "other")
+
+/// A server can report on any file of its project, also on one that another server looks after.
+test "a restart leaves the reports of other servers alone" {
+    provide { LateHost } {
+        provide { LateRoom } {
+            let dir = save_test_directory()?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let script = Mutex.new(StandIns {})
+            defer { let _ = Mutex.into_inner(move script) }
+            let files = [("a.restart", "one\n"), ("c.other", "three\n")]
+            let session = started_stage(dir.path(), script, [ALPHA, GAMMA], files)?
+            let assert .Some(uri) = known_uri(session.stage.editor.servers, session.stage.editor.documents.buffers[0])
+            let place = "{\"line\":0,\"character\":0}"
+            let problem = "{\"range\":{\"start\":$place,\"end\":$place},\"message\":\"whole project\"}"
+            server_writes(script, 1, json_of(
+                "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":\"$uri\",\"diagnostics\":[$problem]}}"
+            ))
+            serve(mut session, script)?
+            assert session.reports() == ["from 0", "from 1", "whole project"]
+            session.command("LspRestart")?
+            serve(mut session, script)?
+            assert session.message() == "Restarted alpha lsp"
+            std.r#test.assert_msg(session.reports() == ["from 1", "from 2", "whole project"], "${session.reports()}")
+
+            // If the file had belonged to that server before, its report would go.
+            let id = session.stage.editor.documents.buffers[0].id()
+            let other = document_file(session.stage.editor.servers, session.stage.editor.documents.buffers[1]) ?? ""
+            let gamma = session.stage.editor.servers.manager.attachment_sources_for_file(other)
+            assert gamma.len() == 1
+            note_recheck(mut session.stage.editor.servers, id, [(id, gamma)])
+            let path = document_file(session.stage.editor.servers, session.stage.editor.documents.buffers[0]) ?? ""
+            assert forget_foreign_reports(mut session.stage.editor.servers, id, path, document_uri(path))
+            assert session.reports() == ["from 1", "from 2"]
+        }
+    }
+}
+
+test "a file that gets another server during a restart doesn't restart that one" {
+    provide { LateHost } {
+        provide { LateRoom } {
+            let dir = save_test_directory()?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let script = Mutex.new(StandIns {})
+            defer { let _ = Mutex.into_inner(move script) }
+            let files = [("a.restart", "one\n"), ("c.other", "three\n")]
+            let session = started_stage(dir.path(), script, [ALPHA, GAMMA], files)?
+            session.command("LspRestart")?
+            run(mut session.stage, .Files(.SaveAs("${dir.path()}/b.other")))?
+            serve(mut session, script)?
+            assert session.stage.editor.servers.restarts.is_empty()
+            assert session.opened(1) == ["one\n"]
+            // No new process got a file, and the running server's reports are still there.
+            assert session.opened(2).is_empty()
+            assert session.reports().contains("from 1")
+        }
+    }
+}
+
+test "closing the only file during a restart ends the restart too" {
+    provide { LateHost } {
+        provide { LateRoom } {
+            let dir = save_test_directory()?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let script = Mutex.new(StandIns {})
+            defer { let _ = Mutex.into_inner(move script) }
+            let files = [("a.restart", "one\n"), ("b.other", "two\n")]
+            let session = started_stage(dir.path(), script, [ALPHA], files)?
+            session.command("LspRestart")?
+            run(mut session.stage, .Files(.DeleteBuffer(false)))?
+            serve(mut session, script)?
+            assert session.stage.editor.servers.restarts.is_empty()
+            assert script.with({ state => state.servers.len() }) == 1
+            std.r#test.assert_msg(!session.message().contains("Restart"), session.message())
+        }
+    }
+}
+
+test "the end of a restart leaves a newer message alone" {
+    provide { LateHost } {
+        provide { LateRoom } {
+            let dir = save_test_directory()?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let script = Mutex.new(StandIns {})
+            defer { let _ = Mutex.into_inner(move script) }
+            let session = started_stage(dir.path(), script, [ALPHA], [("a.restart", "one\n")])?
+            session.command("LspRestart")?
+            let now = session.stage.services.now.monotonic
+            set_notification_message(mut session.stage.editor.notifications, .Warning, .Some("saved unformatted"), now)
+            serve(mut session, script)?
+            assert session.stage.editor.servers.restarts.is_empty() && session.reports() == ["from 1"]
+            assert session.message() == "saved unformatted"
+        }
+    }
+}
+
+test "a new process that breaks at once isn't called restarted" {
+    provide { LateHost } {
+        provide { LateRoom } {
+            let dir = save_test_directory()?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let script = Mutex.new(StandIns {})
+            defer { let _ = Mutex.into_inner(move script) }
+            let session = started_stage(dir.path(), script, [ALPHA], [("a.restart", "one\n")])?
+            script.with { state => state.crash = .Some("broken again") }
+            session.command("LspRestart")?
+            serve(mut session, script)?
+            assert session.stage.editor.servers.restarts.is_empty() && session.problems().len() == 1
+            std.r#test.assert_msg(session.message().contains("broken again"), session.message())
+        }
+    }
+}
+
+test "a_restart_by_name_leaves_files_of_other_servers_alone" {
+    provide { LateHost } {
+        provide { LateRoom } {
+            let dir = save_test_directory()?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let script = Mutex.new(StandIns {})
+            defer { let _ = Mutex.into_inner(move script) }
+            // Nobody has shown these files yet.
+            let session = restart_stage(
+                dir.path(), [ALPHA, ("beta", "beta", "other")], [("a.restart", "one\n"), ("b.other", "two\n")]
+            )?
+            session.command("LspRestart alpha")?
+            serve(mut session, script)?
+            assert session.message() == "Restarted alpha lsp" && session.reports() == ["from 0"]
+            assert script.with({ state => state.servers.len() }) == 1
+
+            // The other file still opens once it's shown.
+            sync_server_document(mut session.stage.editor, 1, session.stage.services)?
+            serve(mut session, script)?
+            assert session.opened(1) == ["two\n"]
+        }
+    }
+}
+
+test "a_restart_without_a_server_says_why" {
+    provide { LateHost } {
+        provide { LateRoom } {
+            let dir = save_test_directory()?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let script = Mutex.new(StandIns {})
+            defer { let _ = Mutex.into_inner(move script) }
+            let session = restart_stage(dir.path(), [ALPHA], [("a.restart", "one\n"), ("b.txt", "")])?
+            session.command("LspRestart rust")?
+            assert session.message() == "No open file uses a language server called \"rust\". In use: alpha"
+            run(mut session.stage, .Files(.NextBuffer))?
+            session.command("LspRestart")?
+            assert session.message() == "No language server is configured for this file"
+            session.stage.editor.settings.config.lsp.enabled = false
+            session.command("LspRestart")?
+            assert session.message() == "Language servers are disabled in the configuration"
+            serve(mut session, script)?
+            assert session.heard.is_empty()
+        }
+    }
+}
+
+test "a_repeated_problem_stays_until_the_server_restarts_or_recovers" {
+    provide { LateHost } {
+        provide { LateRoom } {
+            let dir = save_test_directory()?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let script = Mutex.new(StandIns {})
+            defer { let _ = Mutex.into_inner(move script) }
+            let session = started_stage(dir.path(), script, [ALPHA], [("a.restart", "one\n")])?
+            let file = server_file(known_uri(
+                session.stage.editor.servers, current_buffer(session.stage.editor.documents)
+            ).get()?.to_owned())
+            let key = session.stage.editor.servers.manager.servers_for_file(file)[0].key.clone()
+            let line = "alpha lsp: store refused at /${"long/".repeat(40)}"
+            let now = session.stage.services.now
+            let refused = red.lsp.StderrProblem { id: "store refused", line: .Some(line.clone()) }
+            let recovered = red.lsp.StderrProblem { id: "store refused", line: .None }
+
+            report_server_problem(mut session.stage.editor, key, refused, now)
+            let problems = session.problems()
+            assert problems.len() == 1 && problems[0].starts_with(
+                ":LspRestart alpha · alpha lsp keeps reporting: store refused at /long/"
+            )
+            assert session.stage.editor.notifications.notifications.records().any { record =>
+                record.content.details is .Some(details) && details.contains(line)
+            }
+            report_server_problem(mut session.stage.editor, key, recovered, now)
+            assert session.problems().is_empty()
+
+            report_server_problem(mut session.stage.editor, key, refused, now)
+            assert session.problems().len() == 1
+            session.command("LspRestart")?
+            assert session.problems().is_empty()
+        }
+    }
+}
+
+test "a reload leaves the reports of other servers alone" {
+    provide { LateHost } {
+        provide { LateRoom } {
+            let dir = save_test_directory()?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let script = Mutex.new(StandIns {})
+            defer { let _ = Mutex.into_inner(move script) }
+            let files = [("a.restart", "one\n"), ("c.other", "three\n")]
+            let session = started_stage(dir.path(), script, [ALPHA, GAMMA], files)?
+            let assert .Some(uri) = known_uri(session.stage.editor.servers, session.stage.editor.documents.buffers[0])
+            let place = "{\"line\":0,\"character\":0}"
+            let problem = "{\"range\":{\"start\":$place,\"end\":$place},\"message\":\"whole project\"}"
+            server_writes(script, 1, json_of(
+                "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":\"$uri\",\"diagnostics\":[$problem]}}"
+            ))
+            serve(mut session, script)?
+            assert session.reports() == ["from 0", "from 1", "whole project"]
+            session.stage.editor.set_language_reload_source(std.path.OsPath.from_str("${dir.path()}/config.toml"), [])
+            let config = "[lsp.servers.alpha]\ncommand = 'alpha'\nargs = ['new']\ndocuments = [{ language_id = 'zz', file_extensions = ['restart'] }]\n"
+            config.push("[lsp.servers.gamma]\ncommand = 'gamma'\ndocuments = [{ language_id = 'zz', file_extensions = ['other'] }]\n")
+            std.sys.write_text("${dir.path()}/config.toml", config)?
+            let _ = reload_languages(mut session.stage.editor, session.stage.services)?
+            serve(mut session, script)?
+            std.r#test.assert_msg(session.reports() == ["from 1", "from 2", "whole project"], "${session.reports()} ${session.heard}")
+        }
+    }
+}

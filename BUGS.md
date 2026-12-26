@@ -17,6 +17,16 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **Fixed in red** with 3e11bc81d (#588) and dcd769fe7 (#593), except for the next entry.
 - **The port** puts the terminal back, stops its programs and keeps every word. It has five seconds for that. After that it gives the terminal back without waiting for anything, as the newer red does.
 
+### red after 0.17.0 (61a8e0b51, #617): two ways around the check for repositories on another computer
+
+#617 keeps red from reading a repository on a network share by itself. Two cases still do. Only Windows has such paths, so there it matters.
+
+- **A folder that's opened through a link.** `git_stays_local` in `src/utils.rs` checks the folders above the path as it's written. Git and the crate `ignore` start from the real place. If `link` leads to `checkout/src`, nobody checks `checkout/.git`, which can name a share.
+- **A `.git` file with a relative path.** red's check resolves it from the checkout, but `resolve_git_commondir` in `ignore` 0.4.26 does it from the working directory. With `sub/.git` naming `decoy`, red looks at `sub/decoy` and the crate reads `decoy/commondir` in the project's folder. That one can name a share.
+- **Status:** confirmed on macOS with red's own functions from 61a8e0b51 and `ignore` 0.4.26, where `//tmp/x` stands for a share. In both cases the exclude list "on the share" was read and hid a file. Not tried on Windows. Git itself wasn't tried either, only the walk.
+- **Fix:** also check the ancestors of the canonical path, and make the crate's reading of `.git` files unnecessary: switch `git_exclude` off when a `.git` file has a relative path, or add the checked list by hand.
+- **The port** checks both places, and all three walks get the path of the exclude list from the check (`git_exclude_list`).
+
 ### red after 0.17.0 (9ca8e4c1d): closing the window can still lose the last words
 
 - **Where:** `watch` in `src/termination.rs`. It takes any second signal for "don't wait any longer". When a window closes, the system and the shell both send a hangup, right after each other. So red ends before it has written its snapshot.
@@ -76,7 +86,8 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **Where:** `open_disk_conflict_dialog` in `src/editor/file_watch.rs:357`. The answer is a forced save, which doesn't look at the file again.
 - **What happens:** `:diffdisk` shows how the file on disk differs from yours. While you read, another program saves it once more. The dialog keeps showing the old difference, and `y` overwrites the newer text without a word.
 - **Status:** confirmed in both editors by the same session.
-- **The port** asks again, with the new difference.
+- **Fixed in red** with 3e11bc81d (#588).
+- **The port** asks again, with the new difference. It compares while it holds the file's lock, as the newer red does.
 
 ### red 0.17.0: `:s foo` saves the text to a new file
 
@@ -225,6 +236,15 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **Fixed in red** with 2805ba88b, after 0.17.0.
 - **The port** ends such a pattern after about 0.1 seconds and names the line.
 
+### red 0.17.0: a plugin's draft can keep a processor busy after red is gone
+
+- **Where:** `supervise` in `src/plugin/author/worker.rs:49`. `red plugin check`, `test` and `try` run the plugin in a second red, and only the first one watches the 15 seconds. `kill_on_drop` doesn't help when the first one gets killed.
+- **What happens:** the second red goes on for as long as the plugin does. One of our recordings left one that ran for more than two hours, with up to 91% of a processor.
+- **Test:** `tools/check-editor RED killed_red`. It kills `red plugin try` with SIGKILL while an endless command runs. The worker is still there 30 seconds later.
+- **Status:** confirmed with 9ca8e4c1d and by the leftover process.
+- **Fix:** give the second red a deadline of its own, such as `alarm(20)`.
+- **The port** does that. The living parent still reports the timeout after 15 seconds.
+
 ### red 0.17.0 on Linux: a damaged file in the trash ends the editor
 
 - **Where:** `list` in `src/freedesktop.rs:140` of the crate `trash` 5.2.6. It expects a `=` in every line of an info file but the first, and panics if there's none. red calls it on the editor's thread (`restore_paths` in `src/plugin/filesystem.rs:300`).
@@ -335,6 +355,14 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **Status:** confirmed with the release build. `:tutorial next` skips the step. Learn Red (`:learn`) isn't affected, because its lessons don't use vimlet's keys.
 - **The port** notices the undo and goes on.
 
+### red 0.17.0: the cursor can be shown on the wrong row at the end of a file
+
+- **Where:** `render` in `src/editor/rendering.rs:1410`. It follows the cursor, checks the bounds, paints, and then `render_diff` calls `draw_cursor`, which follows the cursor once more. With a last line taller than the window and a `scrolloff`, the bounds check and following the cursor disagree, so the view moves after the paint.
+- **What happens:** the screen shows the line before the last at the top, but the cursor stands on the first row, on text that isn't its own. The next key moves the view back.
+- **Test:** a window of 60x14 with `scrolloff = 3` and `breakindent`, two lines in `a.py`, the second one longer than the window once it's indented. Press `G`, `d`, `d`, `p`. The cursor is on line 2, which starts on the sixth row, and red puts it on the first.
+- **Status:** confirmed with the recorder in the pinned red and in 9ca8e4c1d, and the order of the calls with a debugger. Rare, and the text is right.
+- **The port** paints the same view and has the cursor on its line.
+
 ### red 0.17.0: Escape doesn't cancel a count
 
 - **Where:** `event_to_key_action` in `src/editor.rs:25885`. The count is only cleared once a key has an action. Escape has none in Normal mode, and neither do unknown keys such as `gp`.
@@ -342,7 +370,7 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **Shortest test:** a file with three lines and the keys `2`, Escape, `dd`. Red leaves one line, Neovim leaves two.
 - **Status:** confirmed with the release build and with Neovim 0.12.1.
 - **Fix:** clear the count on Escape, and after a key that does nothing.
-- **The port** does the same, until you decide otherwise. Found by `tools/compare-sessions --suggestions`.
+- **Decided on 2026-12-25:** Escape cancels the count, in Rust red from 0.18 on and in the port with the next pin. Until then the port does the same as 0.17. Found by `tools/compare-sessions --suggestions`.
 
 ### red 0.17.0: `--self-check` passes with an unreadable theme
 
@@ -554,7 +582,7 @@ None of them loses work, and the port does the same unless noted.
 | `src/config.rs` | Wrong kinds of value, such as `plugin_config = 3`, are ignored without a message. |
 | `src/editor/rendering.rs:3874` | The message of a problem covers the label of a Markdown alert, as in "ℹ Not■ problem 7". |
 | `src/editor.rs`, `--resume` | After a crash, a file that you hadn't changed comes back with its old text if another program changed it meanwhile. After a second `--resume` nothing says that it's old. `:w` refuses, so nothing gets overwritten. |
-| `src/ui/completion.rs:861` | After `co; co`, with the list of suggestions open in between, the list doesn't come back until Enter or Escape. |
+| `src/ui/completion.rs:861` | After `co; co`, with the list of suggestions open in between, the list doesn't come back until Enter or Escape. The newer Rust red (9521de7c8) fixes that for typed characters. After Tab or a paste, the emptied list still stays (read in the code, not tried). |
 | Not searched | The first typed character removes the background of the current line. It's back after Enter or Escape. |
 | `src/editor/mouse.rs` | The wheel over another window that can't scroll any further makes it the active one, but the status line shows that only after the next key. The port shows it at once. |
 | `src/cli.rs:172` | `red completions bash` ends with status 101 if its output is a pipe that's closed already. The port ends quietly. |
@@ -650,7 +678,7 @@ None of them loses work, and the port does the same unless noted.
 | `src/ui/statusline_layout.rs:190` | In the status line's layout, `x` on a field that isn't used jumps to the last field in that list and changes nothing. |
 | `src/ui/confirmation.rs:633` | If a plugin's question has a choice with the key `k`, that key moves the selection up instead. |
 | `src/utils.rs:22` | Without `HOME`, even an absolute path in the settings is refused. |
-| `src/buffer.rs:884` | If another program replaces the file while red saves it, red writes to the old, now unreachable file and still says "written". The moment is very short. |
+| `src/buffer.rs:884` | If another program replaces the file while red saves it, red writes to the old, now unreachable file and still says "written". The moment is very short. The port does the same: a test that replaced the file right after red had opened it confirmed it. |
 | `src/editor.rs:27206` | `:q` closes a file that was deleted on disk without asking, if it has no changes. The text on the screen was the last copy. |
 | `src/editor/save.rs:969` | The binding `["ForceSave", { Quit = true }]` on a new buffer without a name quits, although the save failed. Same cause as the binding with `Save` above. |
 | `src/editor.rs:23803` | Pasting a block of one row into an empty buffer adds a line. |
@@ -698,9 +726,14 @@ None of them loses work, and the port does the same unless noted.
 | `src/editor/multi_cursor.rs:118` | With several cursors in one split, a change in another file on the screen can hide them, because red compares the wrong file's version. Read in the code, not tested. The port does the same. |
 | `src/editor.rs:16335` | A binding with the action `Substitute` whose last line comes before the first replaces up to the end of the file, because the number of lines wraps around. `:s` checks its range first. The port does the same. |
 | `src/editor.rs:30634` | The Git status for plugins calls a file with status `AD` a conflict. That status only means that a new file was staged and then deleted. Read in the code, not tested. The port does the same. |
-| `src/editor/file_vim/apply.rs:189` | `q` and `@` get lost right after a `gc` or `gq` over a selection. After `vgcqax`, red is in Insert mode and has typed an `x`, where Neovim records a macro. Confirmed with `tools/compare-keys --keys "v g c q a x"`. The port records it. |
+| `src/editor/file_vim/apply.rs:189` | `q` and `@` get lost right after a `gc` or `gq` over a selection. After `vgcqax`, red is in Insert mode and has typed an `x`, where Neovim records a macro. Confirmed with `tools/compare-keys --keys "v g c q a x"`. The port records it. After `gJ` over a selection, `yy` also moves the cursor to the start of the line, seen with `V g J y y`. |
 | `src/editor.rs`, marks of a selection | After `Vrf`, the range `'<,'>` covers one line too many. `Vrf` and then `:'<,'>s/x*/Z/` change two lines, in Neovim one. Confirmed. The port changes one. |
-| `src/editor.rs`, `<` and `>` | The column that the cursor returns to stays the old one. After `$` and `v<`, red draws the cursor at the end of the line, although the status line says column 1. The port does the same, but after `3@b` with an empty register it draws the cursor at the start and red doesn't. Seen with `tools/compare-keys --keys "$ v < 3 @ b"`. |
+| `src/editor.rs`, `join_line_range` | After `gJ` over a selection, `gv` selects what was selected before that, or says "last visual selection is not set". Joining forgets the selection before Visual mode ends. After `J`, which goes through vimlet, `gv` works, as in Neovim. The port keeps the selection after both. |
+| `src/editor.rs`, `join_line_range` | `:join` over an empty line leaves a space at the end, as after `:2,4j` with two empty lines. If the first line is empty, there's a space at the start. Neovim leaves none, and neither does red's own `J`. The port leaves none. |
+| vimlet's `engine/put.rs`, join | `J` in Visual mode with only one line selected does nothing. Neovim joins at least two lines (`:help v_J`), and so does red's own `gJ`. The port does the same as red for both. |
+| vimlet's `parser.rs`, Enter | In Normal mode, Enter isn't a motion. `d Enter`, `y Enter` and `c Enter` do nothing, where Neovim takes two lines. Confirmed with `tools/compare-keys --keys "j d Enter"`. The port does the same. Right after a `gc` over a selection it does work in red, because vimlet then still thinks that it's in Visual mode (see the entry about `q` and `@`). There the port does nothing. |
+| `src/editor.rs`, windows | After `3gcw` in the middle of a wrapped line at the top of a split window, red's screen starts one line further up than red itself thinks. Seen once, with random keys (seed 130197 of `--more --colors`). The port has the line that's on the screen. |
+| `src/editor.rs`, `<` and `>` | The column that the cursor returns to stays the old one. After `$` and `v<`, red draws the cursor at the end of the line, although the status line says column 1. The next `j` goes to that column too. The port does the same. Seen with `tools/compare-keys --keys "$ v < j"`. |
 | `src/editor.rs`, vimlet's host | If red refuses a command during Insert mode, vimlet goes back to Normal mode while red stays in Insert, with the undo step still open. |
 | `src/plugin/tree.rs:453` | In a plugin's tree, a folder with files and a notice, such as "Cannot read", draws two rows as the last branch (`└`). Read in the code. The port does the same. |
 | `src/plugin/tree.rs:65,615` | A file without a name in a plugin's tree counts as a row but isn't drawn. The bundled file tree always sends names. Read in the code. The port does the same. |

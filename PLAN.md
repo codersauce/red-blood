@@ -34,6 +34,20 @@ Sections: Strategy, Decisions, Scope and versions, How we know it's right, How a
 | Is Husk ever ported? | No |
 | May the port improve red's design? | Yes, as long as no feature gets lost |
 
+### The finish line
+
+You decided this on 2026-12-25:
+
+1. **Beta.** Everything of red 0.17 and the newer changes, but without terminals inside of red (#587 and what followed) and without Flare (#599). Red says at the start that these two are missing. From then on you use it.
+2. **Done.** Both are ported, all checks pass on macOS arm64, Linux x86-64 and Linux arm64, and you trust red for your own work.
+3. **Twice as fast** comes after that. Until then, only what's slower than in Rust red gets faster, and what's already written gets merged.
+
+What that means for the port:
+
+- **The pin moves once more, to a commit on red's `main`** that you name, with the last pieces of 0.18. It doesn't wait for the release. What red gets after that is a short list of its own.
+- **Rust red without terminals is the reference for the beta.** They are a build option, `terminal`, that is off by default and on in red's releases. So the recordings for the new pin come from a build without it, and nothing has to be left out of them by hand. Flare is in every build. Its command, its key and its settings go on the list of what's left out until it's ported.
+- **Flare can be ported beside the terminals.** Red builds it without them too, and it only uses two small functions of theirs (read in the code of 4c391cf55, not tried).
+
 ### Five proposals, all decided
 
 These came up while planning. You accepted 1, 2 and 4 as they were, and 5 with a change. What you said about the jail settled 3.
@@ -225,6 +239,7 @@ Overflow or a bad index ends a Blood program with exit status 101, and none of o
   - **A record doesn't fit.** The same `--resume` opens the snapshot without the journal.
   - **red crashes or hangs.** The next `--resume` opens the snapshot without the journal. It knows because the first one left a marker in the session's folder before it began. That marker only goes away once the screen is drawn and a new snapshot is saved, so it also helps when the restored text crashes the drawing.
   - **The journal is kept either way.** It moves to `failed-journals/` in red's own folder, along with a copy of the snapshot it builds on, because it can't be repeated without that. red never deletes anything there. A message that stays until you close it says which snapshot you see, that later edits are missing, and where the journal is.
+- **If the newest snapshot no longer says where its journal goes on,** because that part of the file is damaged, `--resume` goes back to the snapshot before it. It only does that if the journal has everything since then, and otherwise refuses. A checksum over that part finds every wrong digit, because one in the number of the last action could make red skip edits without noticing. It first copies the damaged file to `failed-journals/`, because its text can be newer than the journal, and a message says where the copy is. If that copy can't be made, for example on a full disk, `--resume` stops and changes nothing. It never goes back behind a file from a newer red.
 - **If the first snapshot can't be written,** because the disk is full, red's folder can't be written to, or the text is too large, red opens the files all the same and warns, as Rust red does:
   - It tries again after 5 seconds, then 10, up to every 5 minutes. Text that's too large only gets another attempt once it's shorter. Until one works there is no journal either, because it would have no snapshot to start from.
   - After `--resume` with edits from the journal, it doesn't try again. The old snapshot and journal stay as they are, and the next `--resume` finds the same edits. Rust red would go on trying, but it has no journal to protect.
@@ -684,6 +699,7 @@ Codex and Claude Code, the agent pane, inline assist, comments, history, reviews
 
 Updates, welcome, tutorial, lessons, what's new, self-check and the commands for red's built-in files. Then we catch up with red a second time, package the three platforms, and take over red's name and folder.
 
+- **The beta comes first,** see "The finish line". For it, `later.blood` may still have the terminals and Flare, and red gets built on your Mac instead of being packaged.
 - **Done when** `later.blood` is empty and nothing calls `todo.port` any more, all recordings, tests and speed limits pass on all three platforms, sessions from Rust red open, and you've used it for your own work long enough to trust it.
 
 ## Astra and Ada
@@ -732,7 +748,7 @@ Improvements: none.
 
 ## Keeping up with red and Blood
 
-- **red.** After each phase, a script lists the commits since the pin, grouped by area. At a catch-up, the pin moves for everything at once: I run `tools/codex-job setup` with the new commits, so the jail gets the same code, and record the new version. You approve the changed recordings, and workers port the differences from the Rust diff.
+- **red.** After each phase, a script lists the commits since the pin, grouped by area. The next one goes to a commit on `main` that the user names, not to a release ("The finish line"). At a catch-up, the pin moves for everything at once: I run `tools/codex-job setup` with the new commits, so the jail gets the same code, and record the new version. You approve the changed recordings, and workers port the differences from the Rust diff.
 - **Blood.** A new version gets installed next to the old one. All recordings, tests and speed checks have to pass on it before the pin moves. Between upgrades we stay on the pinned version, even if a newer one has something we want.
 - **Blood bugs.** We work around them, note the workaround and its issue number in `PORTING.md`, and try to remove it at the next upgrade.
 
@@ -797,6 +813,8 @@ From steps 3a and 3b:
 - A motion that goes nowhere, such as `3k` on the first line, draws the cursor again. Rust red shows the terminal's own cursor until the next key.
 - After `0`, `^` or `$` in a first line that's partly scrolled out, no empty or wrongly cut row appears on top (`BUGS.md`).
 - If the last line is taller than the window and there's a `scrolloff`, `G` moves the view up by the margin at once. Rust red does that at its next full paint.
+- The same goes for `p` and other edits that end on such a last line. Rust red paints the view with the margin too, but then puts the cursor on the first row, as if the line started there (`BUGS.md`). The port has it where the line is.
+- An edit that changes nothing, such as `:s/x*/$1/` without an `x`, leaves the other windows of the file alone. Rust red moves one whose cursor is below its edge after a split, by whole lines.
 - A `scrolloff` or `sidescrolloff` takes at most half the window, as in Vim, and a `sidescroll` ends before the other margin. With larger ones, Rust red's view jumps back and forth. You approved this (improvement 33).
 - A count before a key whose actions contain `Suspend`, such as `3` before Ctrl-Z, suspends once. Rust red stops three times. You approved this.
 - Colors that get blended can differ by one step of 256 from Rust red on macOS, because Apple's `powf` rounds two values differently. On Linux both agree.
@@ -804,7 +822,7 @@ From steps 3a and 3b:
 
 From steps 3c and 3d:
 
-- Editing actions from the palette, a plugin or your own key bindings do what the same keys do (improvement 9). They also fill the registers `-` and `1`, and end Visual mode. If a line is too short for `ReplaceCharsAtCursor`, nothing happens and nothing is said, as after `9rx`.
+- Editing actions from the palette, a plugin or your own key bindings do what the same keys do (improvement 9). They also fill the registers `-` and `1`, and end Visual mode. After `gJ` over a selection, `gv` selects it again, as after `J`. Rust red forgets it there (`BUGS.md`). `:join` over an empty line leaves no space at the end or the start, as with `J` and in Neovim. If a mapping of several actions first shortens the rows of a block and then pastes over it, the port goes by what is left at the block's corners and by columns on the screen. Rust red takes the same characters in every row. `ToggleCommentSelection` and `FormatSelection` stay in Visual mode as in Rust red, because their default keys leave it with an action of their own. `ToggleCommentLines` stays there too. With a count before a key that only has `ToggleCommentSelection` or `FormatSelection`, the port comments or formats once, like `2gc`. Rust red does it that many times, so that `2` comments and uncomments. If a line is too short for `ReplaceCharsAtCursor`, nothing happens and nothing is said, as after `9rx`.
 - Dot after joining a selection works. In Rust red, it ends the editor (`BUGS.md`, top).
 - If a disk is full, a save keeps the old file whole and says so. Rust red can cut the file off (`BUGS.md`, top). You approved this.
 - A `--resume` that ends with an ordinary error, such as a missing folder, can be repeated without losing anything.
@@ -822,8 +840,9 @@ From steps 3c and 3d:
 
 From phase 5:
 
-- After an edit in code with syntax errors, a few colors or indents can differ, because tree-sitter repairs such code differently when it reuses an old tree. Rust red has the same two answers, depending on what was edited before (`STATUS-syntax.md`). With two windows on one buffer it can also happen in valid YAML: after an undo, Rust red paints some keys like strings, also after further redraws, and the port paints them right.
-- How much code above and below a window gets parsed for its colors can differ, and with it the colors of code that starts further up or goes on further down. In Rust red it depends on how often it happened to draw: two windows of one buffer push each other's part of the text out, and `3` before Ctrl-O draws each jump. The port parses once for what it finally shows. So with two windows on one broken file, a function name can stay without its color in one of them until the next scroll or edit. In 600 random runs over colored code, 4 showed this.
+- After an edit in code with syntax errors, a few colors or indents can differ, because tree-sitter repairs such code differently when it reuses an old tree. Rust red has the same two answers, depending on what was edited before (`STATUS-syntax.md`). In a code block in Markdown, the port always shows the colors of a freshly opened file, and Rust red shows others if you typed the broken code. With two windows on one buffer it can also happen in valid YAML: after an undo, Rust red paints some keys like strings, also after further redraws, and the port paints them right.
+- How much code above and below a window gets parsed for its colors can differ, and with it the colors of code that starts further up or goes on further down. In Rust red it depends on how often it happened to draw: two windows of one buffer push each other's part of the text out, and `3` before Ctrl-O draws each jump. The port parses once for what it finally shows. After a split, and when a window changes to a text that another one shows, the port also parses twice, so its colors match there. But with two windows on one broken file, a function name can stay without its color in one of them until the next scroll or edit. In 600 random runs over colored code, 4 showed this. The other way round, Rust red can show normal Markdown text as code after an edit such as `3>>` with two windows, and the port shows it right.
+- A window that's too narrow for its line numbers, which takes six splits in 40 columns, can leave the color of its numbers in one blank cell of the window next to it. Rust red clears each row before it draws text, and the port doesn't, because that's faster.
 - While you type inside a comment or a string, code with a syntax error elsewhere on the screen can change its colors. Rust red keeps the old ones until something makes it parse again.
 - If a language's color query fails, the text is shown without colors, and a message says why. In Rust red, the error ends the editor's current action.
 - When red stops a language server, a plugin's program or a `:!` command, what that program left running goes too. Rust red only stops the program itself, except for `:!` (improvement 3).
@@ -846,6 +865,7 @@ From phase 6:
 - A server that broke is gone. Rust red may report a second error of the same server.
 - **`:languages reload`:** servers that go say goodbye in the background, while Rust red waits for each, up to a second. If a server can't be told of an open file, the new settings stay and the error shows. Rust red goes back to the old ones. A save that waits for a formatter gets written without it (improvement 16).
 - When a detached session ends, its language servers are told. Rust red just kills them.
+- **`:LspRestart`** (newer Rust red) doesn't stop the editor. It shows "Restarting NAME lsp", and the result follows once it's known. Rust red waits, with a stuck server for some seconds. In both, a new process only starts once the old one is gone. If you type while a save waits for a formatter that gets restarted, the port writes the file as it is by then.
 - **A language server that stops reading** gets given up once more than 512 messages or 16 MiB wait, on top of what its pipe's writer already holds (as much again), and it has taken nothing for ten seconds: "… stopped reading messages". One that still takes a message now and then stays, however much is waiting. Rust red never keeps more than its limit. The editor goes on meanwhile. The pinned Rust red freezes. The newer one freezes for a second and then gives the server up.
 - Each start of a detached session has a recovery folder of its own. In the newer Rust red, all starts share one until it holds unsaved work. The message about `red --resume` is the same. The owner takes 32 connections at once, and any more wait. Rust red has no limit.
 - In Markdown, the message of a problem starts behind the label of an alert (`> [!NOTE]`). Rust red draws it over the label (B23).
@@ -860,6 +880,7 @@ From phase 7:
 - When a plugin asks about a file without a language server, the answer can come a moment later, because red looks for servers in the background.
 - **Ending from outside:** after `kill`, a hangup or a closed window, red puts the terminal back, saves what's unsaved for `--resume` and stops its programs. It has five seconds, then the signal ends it. The exit status stays the signal's. Rust red ends at once (`BUGS.md`). The owner of a detached session still does that too.
 - **Limits for plugins that are programs of their own:** 100 documents without a name, 8 MB of stored values, 64 messages per plugin (also for Lua), and 16 MB of progress reports for one call of a companion. Rust red has none.
+- **A killed red and its plugins:** the worker of `red plugin check`, `test` and `try` ends after 20 seconds by itself. In Rust red it can go on forever (`BUGS.md`). A companion ends when its input does, in both. One that never reads again goes on in both, and so does a program that a plugin started. If red was the terminal's first program, without a shell, Rust red's go down with the terminal, but the port's have process groups of their own and stay.
 - **Slow text patterns:** `string.find`, `match`, `gmatch` and `gsub` count towards the limit of a plugin, as in the next Rust red (2805ba88b). In the pinned one they can freeze the editor. The messages for wrong patterns stay those of Lua, with the line in front, which the next one leaves out.
 - **Closing a scratch buffer:** a plugin can only close one that it opened itself, and the Git commands for a commit message only take the message, as in the next Rust red (ee5bda74f). The pinned one commits the text of whatever file is open.
 - **Companions:** what a companion says without being asked isn't taken as the next answer, and one that closed its output starts again (`BUGS.md`). A companion ends with its plugin, also when the plugin loads again, and `$cancel` ends a running call at once. In the pinned Rust red it goes on, and `$cancel` waits its turn. The next one does the same as the port (03064d0e2).
@@ -1187,6 +1208,7 @@ Each keeps its name, except that a shared prefix becomes a folder, a `mod.rs` ta
 | 3 | `red/lsp/` | `config` |
 | 3 | `red/onboarding/` | `splash` |
 | 3 | `red/session/` | `generation`\*, `workspace`\* |
+| next pin | `red/local_paths/` | `local_paths` (with the Git functions of `utils.rs`), a package of its own, because `red.search` needs it too |
 | 3 | `red/system/` | `clipboard`, `file_io`\*, `framing`, `logger`, `perf`, `private_storage`\*, `publication`\*, `utils`, `workspace_access`\* |
 | 3 | `red/system/clipboard/` | `transport` |
 | 3 | `red/text/` | `indent`, `tab_stops`, `text_layout`, `text_position`, `unicode_utils` |

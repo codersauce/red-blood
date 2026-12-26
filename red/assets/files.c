@@ -74,8 +74,8 @@
     X(67, "red/assets/bundled/plugins/indent_guides/tests/editor.lua", 1248, "6211c52c24f01b91c9c4cfdb633ba4a1496eeeb99fe584992d63794bdab6daf0") \
     X(68, "red/assets/bundled/plugins/inlay_hints.lua", 9713, "5074d36b39799955a42bc62eb25a655e7aa1964ecf67a8db281f99b75f931869") \
     X(69, "red/assets/bundled/plugins/inlay_hints/tests/editor.lua", 339, "12e5589c8d2f200ab2bdf514120a47481f781a40cf14c39a0fed2e7432a801cf") \
-    X(70, "red/assets/bundled/plugins/lsp_symbols.lua", 22258, "8387352bd54da956fceaab2dd90f60e7d8c75b426adb35d073330f66c957a3f3") \
-    X(71, "red/assets/bundled/plugins/lsp_symbols/tests/editor.lua", 338, "77fe95f17f5365f56ddb0aee7bee7fe1eceecb9398a474d637155015cf612800") \
+    X(70, "red/assets/bundled/plugins/lsp_symbols.lua", 22341, "534f91f55d127e552da7ddc5878b02570cb6f6422c4f5f45f3941306b0c8e28d") \
+    X(71, "red/assets/bundled/plugins/lsp_symbols/tests/editor.lua", 681, "53d1ba012be75349631375e139a37525807c2686cefae4e559dc970ea6f6d367") \
     X(72, "red/assets/bundled/plugins/neotree.lua", 529, "e2224d62763d0aef1abd766eeac661d71e306f1c293626a51e9a1695cf2f07ea") \
     X(73, "red/assets/bundled/plugins/neotree/controller.lua", 1863, "2a011d7b965d34871ca3f7d934c9ca573b9301ee8b2ee5afbb032db9e409cbb2") \
     X(74, "red/assets/bundled/plugins/neotree/files.lua", 12036, "996d4a6fbf44a09f52f75879311a25f57dc70fdacba5c1f88cefa935122abfc9") \
