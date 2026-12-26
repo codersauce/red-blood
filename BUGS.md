@@ -85,6 +85,15 @@ All three were found by Ada in the review `safe-saves-review`, by reading. None 
 
 On a drive that doesn't number its files, red asks before it repairs a file that its own save broke, as for any file that somebody else has changed. That's the safe side, and `:w!` still works. The second review tried this one.
 
+### Port and red: another program that writes into the same file during a save can spoil it, and red says "written"
+
+- **Where:** `write_buffer_contents` and `ensure_still_there` in `red/text/buffer`, and `write_buffer_contents` in Rust red's `src/buffer.rs`.
+- **What happens:** before a save, red compares the file with what it last saw there, and asks if it's different. After it, the port only checks that it's still the same file, not what's in it. If another program writes into that file in between, the file can end up with a mix of both texts, or with the other one, and the text counts as saved.
+- **How likely:** it takes a program that writes in place, without respecting red's lock, in the very milliseconds of the save. Most programs put a new file in the place of the old one, and the port notices that.
+- **What's left of the text:** red compares open files with the disk about every quarter of a second. So it soon loads what's in the file into the window, without a question, because the text counts as saved. `u` brings the text back. After `:wq` nothing shows it: red has ended, and the file has the mix.
+- **Status:** read in the code, not tried. The tests in `disk_meddling_tests.blood` replace or remove the file, they don't write into it.
+- **Fix:** see "Read a saved file back before saying written" in `IDEAS.md`.
+
 ### red (881ac1915): `:bd` closes a removed file without asking, and its text is gone
 
 - **Where:** `detach_backing_file` in `src/buffer.rs:838`, called at `src/editor.rs:26084`. It doesn't mark the buffer as unsaved, though the message says "Removed file kept open as an unsaved scratch buffer".

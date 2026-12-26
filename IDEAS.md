@@ -224,3 +224,13 @@ You want this one, later, as a change of its own in red.
 - **Could break:** the size check also notices a closed terminal and a request to end, and it's the safety net if a worker's wake-up gets lost. So the second step needs tests that a closed window and a signal still end red as fast as today, also with text from a pipe. The first step delays messages about changed files, and tests that wait for them can depend on the 50 ms.
 - **Effort:** two numbers, plus tests. The second step touches the main loop, so it needs a review. Before that, it also has to be written down how long a closed terminal can go unnoticed, and what happens to unsaved text in that time.
 - **Decided by Port core on 2026-12-26:** the first step on a branch of its own after `read-short-snapshots`, with the wake-ups measured before and after. The second one separately and later.
+
+## Read a saved file back before saying "written"
+
+- **Where:** the port. Rust red doesn't do this either.
+- **Today:** after a save, red checks that the file is still the same one, but not what's in it. If another program writes into it during the save, red says "written" although the file has something else (`BUGS.md`).
+- **Better:** after the sync, read the file back and compare it with the saved text. If it's different, the text stays unsaved, with a message, as when another program replaces the file.
+- **Costs:** about 0.4 ms for 5 MB and next to nothing for 4 KB, where a save takes 2.2 and 0.4 ms today. Measured with a small Python script outside of red on this Mac, which was in use, so it's only a rough number. The file came from the system's memory. A network drive may have to send it once more, which can take much longer.
+- **Doesn't help:** if the other program writes after the comparison. The watch for changed files has to notice that, as for any later change.
+- **Could break:** a drive that changes texts while it stores them, such as line endings, would never count as saved.
+- **Effort:** small, but it touches crash safety: a review by Ada, and a test in which another program writes into the file at each step of a save.
