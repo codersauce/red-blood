@@ -3,12 +3,13 @@
 // carries out requests needing them, in order, before it pumps the windows.
 namespace red.editor
 
-@derive(Copy)
 priv enum WatchInput {
     Shortcut(u64)
     Open
     Error(bool)
     Wheel(i64)
+    /// Another terminal of the conversation, from a title above a window.
+    Switch(red.terminal.windows.CommandKey)
 }
 
 /// Maximum command length in a question for the agent.
@@ -65,7 +66,7 @@ priv fn run_watch_input(mut editor: Editor, services: Services) needs { ActionSe
     for input in move std.mem.take(mut editor.agents.watch_input) {
         match input {
             .Shortcut(now) => agent_terminal_shortcut(mut editor, services, now),
-            .Open => open_watched_command(mut editor, services, services.now.monotonic),
+            .Open => open_clicked_command(mut editor, services, services.now.monotonic),
             .Error(forward) => if editor.terminals.panes.watch.current() is .Some(at) {
                 editor.terminals.panes.watch.commands[at].next_error(forward)
             },
@@ -74,23 +75,41 @@ priv fn run_watch_input(mut editor: Editor, services: Services) needs { ActionSe
                 screen.wheel(lines)
                 editor.terminals.panes.watch.commands[at].screen = .Some(move screen)
             },
+            .Switch(key) => switch_agent_terminal(mut editor, key, services, services.now.monotonic),
         }
     }
     note_change(mut editor.changes, .Everything)
 }
 
+/// A command that asks something opens ready for the answer.
+priv fn open_clicked_command(mut editor: Editor, services: Services, now: u64) needs { ActionServices } {
+    if editor.terminals.panes.watch.shown is .Some(shown) && editor.terminals.agents.terminals.is_asking(shown) {
+        let key = shown.clone()
+        return answer_agent_terminal(mut editor, key, services, now)
+    }
+    open_watched_command(mut editor, services, now)
+}
+
 /// Shows the latest command again, or opens the one on screen as a window.
 priv fn agent_terminal_shortcut(mut editor: Editor, services: Services, now: u64) needs { ActionServices } {
+    // A question comes first, and opens ready for the answer.
+    if editor.terminals.agents.terminals.latest_asking() is .Some(asking) {
+        let key = asking.clone()
+        return answer_agent_terminal(mut editor, key, services, now)
+    }
     if agent_watch_window(editor).is_none() {
+        // Between turns, what the agent left running matters more than what is over.
+        let left: Option<red.terminal.windows.CommandKey> =
+            if editor.agents.work == .Some(.Running) { .None } else { editor.terminals.agents.terminals.latest_running() }
         let count = editor.terminals.panes.watch.commands.len()
-        if count == 0 {
+        if left.is_none() && count > 0 { left = .Some(editor.terminals.panes.watch.commands[count - 1].key.clone()) }
+        let .Some(latest) = left else {
             set_quiet_message(mut editor.notifications, .Some("The agent has not run a command yet"), now)
             return
         }
-        let latest: view red.terminal.watch.Command = editor.terminals.panes.watch.commands[count - 1]
-        if latest.owned { return todo.port("src/editor/agent_watch.rs:1143 agent_terminal_shortcut") }
-        let key = latest.key.clone()
-        if editor.terminals.panes.find_agent(key).is_some() {
+        let key = latest.clone()
+        // One in a terminal of its own opens right away.
+        if red.agent_terminals.has_terminal(editor.terminals.panes, key) {
             let _ = show_agent_terminal(mut editor, key, services, now)
             return
         }
@@ -116,18 +135,29 @@ priv fn show_agent_terminal(
 }
 
 priv fn open_watched_command(mut editor: Editor, services: Services, now: u64) needs { ActionServices } {
-    if editor.terminals.panes.watch.shown.take() is .Some(key) { open_command(mut editor, key, services, now) }
+    if editor.terminals.panes.watch.shown.take() is .Some(key) { open_command(mut editor, key, .Split, services, now) }
+}
+
+/// Where a terminal of the agent's opens.
+@derive(Copy, Eq)
+priv enum AgentPlace {
+    /// In the active window.
+    Here
+    /// Where there is room for one of the agent's.
+    Split
+    /// The same, but the focus stays where it is.
+    Behind
 }
 
 /// Opens a window on a command. On failure the preview keeps its screen.
 priv fn open_command(
     mut editor: Editor,
     key: red.terminal.windows.CommandKey,
+    place: AgentPlace,
     services: Services,
     now: u64
 ) needs { ActionServices } {
     let .Some(at) = editor.terminals.panes.watch.find(key) else { return }
-    if editor.terminals.panes.watch.commands[at].owned { return todo.port("src/editor/agent_watch.rs:1195 open_command") }
     if editor.terminals.panes.watch.commands[at].screen.is_none() {
         let options = watch_options(editor, 80, 24)
         let _ = editor.terminals.panes.watch.commands[at].prepare(options, now, true)
@@ -137,12 +167,17 @@ priv fn open_command(
         return
     }
     screen.feed(std.mem.take(mut editor.terminals.panes.watch.commands[at].pending))
-    if open_agent_terminal(mut editor, at, move screen, services, now) is .Some(returned) {
+    if open_agent_terminal(mut editor, at, move screen, place, services, now) is .Some(returned) {
         editor.terminals.panes.watch.commands[at].screen = .Some(move returned)
-        editor.terminals.panes.watch.shown = .Some(key.clone())
+        if place != .Here { editor.terminals.panes.watch.shown = .Some(key.clone()) }
         return
     }
-    if editor.terminals.panes.watch.commands[at].end.is_some() {
+    if editor.terminals.panes.watch.commands[at].end.is_none() { return }
+    if editor.terminals.panes.watch.commands[at].owned {
+        // The next command in a terminal of red's own replaces it.
+        let status = command_exit_status(editor.terminals.panes.watch.commands[at].outcome())
+        if editor.terminals.panes.find_agent(key) is .Some(pane) { editor.terminals.panes.list[pane].settle(status) }
+    } else {
         end_agent_terminals(mut editor.terminals.panes, now) { other => other == key }
         let _ = editor.terminals.panes.watch.commands.try_remove(at)
     }
@@ -152,6 +187,7 @@ priv fn open_agent_terminal(
     mut editor: Editor,
     at: u64,
     move session: red.terminal.Session,
+    place: AgentPlace,
     services: Services,
     now: u64
 ) -> Option<red.terminal.Session> needs { ActionServices } {
@@ -162,21 +198,34 @@ priv fn open_agent_terminal(
     buffer.set_syntax_selection(.Off)
     let id = buffer.id()
     push_buffer(mut editor.documents, move buffer)
-    editor.screen.panels.focus_editor()
-    if !place_agent_terminal(mut editor, id, services) {
+    if place != .Behind { editor.screen.panels.focus_editor() }
+    let is_shown = match place {
+        .Here => {
+            select_buffer_by_id(mut editor, id)
+            true
+        },
+        .Split => place_agent_terminal(mut editor, id, services),
+        .Behind => place_agent_terminal_behind(mut editor, id, services),
+    }
+    if !is_shown {
         let _ = pop_buffer(mut editor.documents, mut editor.syntax)
-        set_legacy_message(mut editor.notifications, .Some("No room for a terminal window"), now)
+        if place != .Behind {
+            set_legacy_message(mut editor.notifications, .Some("No room for a terminal window"), now)
+        }
         if origin is .Some(target) { let _ = focus_target(mut editor.documents, mut editor.screen, target) }
         return .Some(move session)
     }
+    let key = editor.terminals.panes.watch.commands[at].key.clone()
+    let is_owned = editor.terminals.agents.terminals.find(key).is_some()
+    editor.terminals.agents.terminals.note_placed(key)
     let pane = red.terminal.windows.Pane {
-        buffer_id: id, agent: .Some(editor.terminals.panes.watch.commands[at].key.clone()),
+        buffer_id: id, agent: .Some(key), owned: is_owned,
         session: move session, command: .Some(label.clone()), label: move label, started: now,
         colors: editor.terminals.panes.watch.commands[at].colors.clone()
     }
     editor.terminals.panes.open(move pane)
     name_terminal(mut editor, id)
-    editor.terminals.return_to = move origin
+    if place == .Split { editor.terminals.return_to = move origin }
     .None
 }
 
@@ -207,7 +256,11 @@ priv fn place_agent_terminal(mut editor: Editor, id: red.text.buffer.BufferId, s
     let places = terminal_places(editor)
     let active = editor.screen.window_manager.active_window_id()
     match editor.terminals.panes.spot(places, active, true, .None) {
-        .Some(.Split { at, beside }) => split_for_terminal(mut editor, id, at, beside, services),
+        .Some(.Split { at, beside }) => {
+            if !split_for_terminal(mut editor, id, at, beside, services) { return false }
+            let _ = set_active_window(mut editor.documents, mut editor.screen, at + 1)
+            true
+        },
         .Some(.Finished(at)) => {
             show_in_window(mut editor, at, id)
             true
@@ -223,4 +276,27 @@ priv fn place_agent_terminal(mut editor: Editor, id: red.text.buffer.BufferId, s
             true
         },
     }
+}
+
+/// The same, but the user stays where they are, and no other terminal gets covered.
+priv fn place_agent_terminal_behind(mut editor: Editor, id: red.text.buffer.BufferId, services: Services)
+    -> bool needs { ActionServices } {
+    editor.terminals.panes.replaced = .None
+    match agent_spot(editor) {
+        .Some(.Split { at, beside }) => split_for_terminal(mut editor, id, at, beside, services),
+        .Some(.Finished(at)) => {
+            let before = editor.screen.window_manager.active_stable_window_id()
+            show_in_window(mut editor, at, id)
+            restore_active_window(mut editor, before)
+            true
+        },
+        .None => false,
+    }
+}
+
+/// Where there is room for a terminal of the agent's.
+priv fn agent_spot(editor: Editor) -> Option<red.terminal.windows.Spot> {
+    editor.terminals.panes.spot(
+        terminal_places(editor), editor.screen.window_manager.active_window_id(), true, .None
+    )
 }

@@ -1,0 +1,134 @@
+// What an agent hears about the user's terminals, from src/editor/shared_terminals.rs.
+namespace red.shared_terminals
+
+/// An object with its names in order, as serde writes them.
+priv fn report_of(move fields: Vec<(str, std.json.Value)>) -> std.json.Value {
+    fields.sort_by { a, b => a.0.cmp(b.0) }
+    let object = std.json.object()
+    for (name, value) in move fields { object.push(name, value) }
+    object.finish()
+}
+
+priv fn number_of(value: u64) -> std.json.Value { .Number(std.json.Number { text: "$value" }) }
+
+/// The folder of a terminal's program, as the user would write it.
+priv fn folder(pane: red.terminal.windows.Pane, home: Option<str>) -> Option<str> needs { red.terminal.TerminalPrograms } {
+    let path = pane.session.directory()?.to_str_lossy()
+    let .Some(given) = home else { return .Some(path) }
+    let base: view str = given
+    while base.ends_with("/") { base = base[..base.len() - 1] }
+    if given.is_empty() || !path.starts_with(base) { return .Some(path) }
+    let rest: view str = path[base.len()..]
+    if rest.is_empty() || rest == "/" { return .Some("~") }
+    if !rest.starts_with("/") { return .Some(path) }
+    .Some("~$rest")
+}
+
+priv fn folder_value(pane: red.terminal.windows.Pane, home: Option<str>) -> std.json.Value
+    needs { red.terminal.TerminalPrograms } {
+    if folder(pane, home) is .Some(path) { .Str(path) } else { .Null }
+}
+
+/// The user's terminals beside those of the conversation's own, which come as `yours`.
+pub fn SharedTerminals.list_terminals(
+    shared: SharedTerminals, panes: red.terminal.windows.Panes, session: str, move yours: std.json.Value, setting: Setting
+) -> std.json.Value needs { red.terminal.TerminalPrograms } {
+    let own: Vec<std.json.Value> = []
+    for pane in panes.list {
+        if !is_own(pane) { continue }
+        let access = match shared.access(pane.buffer_id, session) {
+            .None => "none",
+            .Some(.Read) => "read",
+            .Some(.Run) => "run",
+        }
+        own.push(report_of([
+            ("terminal", .Str(pane.name())), ("folder", folder_value(pane, setting.home)),
+            ("status", .Str(shared.idle_or_busy(pane))), ("access", .Str(access)),
+        ]))
+    }
+    report_of([("ok", .Bool(true)), ("yours", move yours), ("the_users", .List(move own.items))])
+}
+
+priv fn SharedTerminals.idle_or_busy(shared: SharedTerminals, pane: red.terminal.windows.Pane) -> str
+    needs { red.terminal.TerminalPrograms } {
+    if shared.is_idle(pane) { "idle" } else { "busy" }
+}
+
+pub fn SharedTerminals.report(
+    shared: SharedTerminals, pane: red.terminal.windows.Pane, lines: u64, first: bool, setting: Setting
+) -> Vec<(str, std.json.Value)> needs { red.terminal.Emulator, red.terminal.TerminalPrograms } fails { red.terminal.Error } {
+    let text = if first { pane.session.output()? } else { pane.session.transcript()?.text }
+    let clipped = red.agent.clip_output(text, lines, if first { red.agent.TERMINAL_HEAD_LINES } else { 0 })
+    let fields: Vec<(str, std.json.Value)> = [
+        ("ok", .Bool(true)), ("terminal", .Str(pane.name())), ("folder", folder_value(pane, setting.home)),
+        ("output", .Str(clipped.text.clone())), ("output_truncated", .Bool(clipped.is_missing_lines)),
+    ]
+    let at = shared.find(pane.buffer_id)
+    if at is .Some(i) && shared.list[i].job is .Some(job) {
+        add_job(mut fields, job, shared.is_handed_over(pane.buffer_id), setting.now)
+    } else {
+        fields.push(("status", .Str(shared.idle_or_busy(pane))))
+    }
+    fields
+}
+
+priv fn add_job(mut fields: Vec<(str, std.json.Value)>, job: Job, can_run: bool, now: u64) {
+    let note: Option<str> = .None
+    let spent = now.saturating_sub(job.started)
+    fields.push(("command", .Str(job.line.clone())))
+    if job.step is .Ended { code, elapsed } {
+        spent = elapsed
+        fields.push(("status", .Str("exited")))
+        match code {
+            .Some(number) => fields.push(("exit_code", number_of(number.to_u64()))),
+            .None => note = .Some("This shell does not report exit codes. Judge by the output."),
+        }
+    } else {
+        fields.push(("status", .Str("running")))
+    }
+    fields.push(("elapsed_ms", number_of(spent / 1_000_000)))
+    if job.asking.is_some() { fields.push(("waiting_for_input", .Bool(true))) }
+    if !can_run {
+        fields.push(("user_has_control", .Bool(true)))
+        note = .Some("The user took the terminal back. You can still read it.")
+    }
+    if note is .Some(text) { fields.push(("note", .Str(text.clone()))) }
+}
+
+/// The answer to `request_terminal`, once the agent may use it.
+pub fn SharedTerminals.access_report(shared: SharedTerminals, pane: red.terminal.windows.Pane, setting: Setting)
+    -> std.json.Value needs { red.terminal.Emulator, red.terminal.TerminalPrograms } {
+    let fields = match try shared.report(pane, red.agent.TERMINAL_READ_LINES, false, setting) {
+        .Ok(report) => move report,
+        .Err(_) => [],
+    }
+    let access = "read"
+    if shared.is_handed_over(pane.buffer_id) { access = "run" }
+    fields.push(("access", .Str(access)))
+    report_of(move fields)
+}
+
+/// What the title says about the agent's command: a sign and a few words.
+pub fn SharedTerminals.job_status(shared: SharedTerminals, id: red.text.buffer.BufferId, now: u64) -> (str, str) {
+    let .Some(at) = shared.find(id) else { return ("◇", "Ready") }
+    let .Some(job) = shared.list[at].job else { return ("◇", "Ready") }
+    let line = red.agent.plain_label(job.line, 24)
+    match job.step {
+        .Clearing(_) | .Typed { .. } => ("◆", line),
+        .Running { at: since, .. } => {
+            if job.asking.is_some() { return ("◆", "Needs you") }
+            ("◆", "$line · ${clock_text(now.saturating_sub(since))}")
+        },
+        .Ended { code: .Some(0), .. } => ("✓", line),
+        .Ended { code: .Some(_), .. } => ("✗", line),
+        .Ended { .. } => ("◇", line),
+    }
+}
+
+/// Such as 7s or 1m 05s, from src/editor/agent_watch.rs:159.
+priv fn clock_text(elapsed: u64) -> str {
+    let total = elapsed / 1_000_000_000
+    if total < 60 { return "${total}s" }
+    let rest = total % 60
+    "${total / 60}m ${if rest < 10 { "0" } else { "" }}${rest}s"
+}
