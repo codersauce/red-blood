@@ -18,8 +18,8 @@ It has everything from red 0.17, except for what's listed under "What's missing"
 
 - **Terminals inside of red** come after the beta.
 - **Flare** also comes after the beta.
-- **Helix mode.** If your settings ask for it, red says so and uses the Vim keys.
-- **Plugins written in Husk.** Lua plugins work, and all of red's own are written in Lua.
+- **Helix mode.** If your settings ask for it, red reports a problem in them and uses the Vim keys. `:config-diagnostics` says what it is.
+- **Plugins written in Husk.** red reports them in the same way. Lua plugins work, and all of red's own are written in Lua.
 - **Mermaid diagrams.** You see their text instead.
 - **Updates.** `:update` finds nothing yet, so install a new beta by hand.
 - **Windows and Macs with an Intel processor.**
@@ -34,7 +34,7 @@ It has everything from red 0.17, except for what's listed under "What's missing"
 - **`markdown_images = "off"`** really reads and downloads no pictures.
 - **Ctrl-O and Ctrl-I** go on working after `gd` in a file without a language server.
 - **Scroll margins** take up at most half the window.
-- **Some things show up a moment later,** such as Git changes in the status line and the problems from your last session, because red no longer waits for them.
+- **Joining lines in Visual mode** with a key of your own no longer ends red.
 
 ## If something goes wrong
 
