@@ -96,7 +96,7 @@ class Reds:
     def look(self, seen):
         """Adds every open text to `seen`. Saves files that have a name, and leaves the other texts with `:q`."""
         for _ in self.open_texts():
-            self.user.window.type(f"{self.files.TO_THE_TEXT}\x1b[18~")  # F7 goes to the next one.
+            self.user.command("bn")
             self.user.settle()
             shown, = [text for text in self.open_texts() if text.active]
             seen.append(shown.words)
