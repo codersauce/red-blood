@@ -2,7 +2,10 @@
 
 For a session that starts fresh. Session Port terminals, branch `terminals`, worktree `/Users/fcoury/code/red-port.terminals`. Last updated 2026-12-26. The plan and the list of C functions are in `TERMINALS.md`.
 
-**Now:** the windows (area E) and the agent's commands in Follow (area F) are written, together on branch `terminals`, and 144 of the 145 recordings pass. Port plugins reviewed E and Port core reviewed F. What they found is fixed, except for one point that Port agents has (below). The pull request goes through Port core, and into `main` only when the user has the beta. Nothing is connected in the finished `red` yet: `Host` in `red/program.blood` has `NoEmulator` and `NoPrograms`, because `red` may depend on Ghostty's library only after the beta.
+**Now:** the windows (area E) and the agent's commands in Follow (area F) are written and reviewed, together on branch `terminals`. `main` with PR 37 is merged in (009cc521): `:qa` and saved layouts are `main`'s, with only the terminals' parts added. The pull request goes through Port core once the tests below are through, and into `main` only when the user has the beta. Nothing is connected in the finished `red` yet
+
+- **Tests still to run:** the second Mac runs `.jobs/parts2.sh` at 009cc521 (log `.jobs/m3-parts2.log`). At 8c335074, 32 of 41 passed there, 6 were stopped at 36 GB in groups of three, and 3 failed because of mistakes in the tests, all fixed since: a clock that stood still, and two tests about `:qa` that never suspended a workspace. `red/editor/agent`, `agent/lsp`, `inline` and `session/workspace_session_tests.blood` need the CI.
+- **To write when `agent-runs` is in:** a test that output of a command opened from Follow wakes red (`Session.has_news`). Port agents' fix covers it, but no test does.
 
 - **What the recordings can't show:** they call each round of the terminals themselves. So they didn't notice that red would have slept with output left to show. `Session.next_pump` and `terminals_deadline` wake it now, tested in `service_tests.blood` and `session_tests.blood`.
 - **Open, in Port agents' files:** `agent/context.blood` and `inline/target.blood` give the agent text from frozen or finished terminals. Rust red leaves it out (`editor.rs` 8112, 8175, 8380). It has to be fixed before the windows get connected.
