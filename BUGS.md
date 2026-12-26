@@ -8,6 +8,14 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 
 - **Five of the 12 problems in red 0.17.0** listed in [PLAN.md](PLAN.md#problems-in-rust-red-that-the-port-fixes): a stuck language server freezes the editor, a reload during a save loses that save and makes `:q` hang, a plugin that can't save ends the editor, a crash while saving can empty the settings file, and a stuck plugin helper holds up quitting. The first three are confirmed with `probes/redproblems/run.py`, the last two suspected.
 
+### red with Flare (881ac1915, and the same code is in 519f91520): the editor hangs when a finished search isn't needed any more
+
+- **Where:** `carry_out` in `src/editor/guide/requests.rs:512`, and the same check in `consent.rs:492`. While `guide.search` is there, the command goes back to the front of the queue. Only `search_project` takes a finished search away. If the command ends before it gets there, the search stays, and `carry_out_steps` runs the same command again and again without ever waiting.
+- **What happens:** ask Flare to go to something that no window shows, so it looks through the project. Meanwhile click into the editor and write or open that definition, or close the window that the model named. When you come back with Alt-g and the search is over, red stands still and uses a whole core. No key works any more.
+- **Status:** confirmed with the recorder's copy of 881ac1915 and a stand-in for the model, both ways (`fn parse_everything() {}` typed meanwhile, and `Ctrl-w o` with `>do cursor.go_to w1 | parse_everything`). The runs were stopped after 20 seconds. The same sessions without the change end normally. Not tried with a real model, or with a build of 519f91520.
+- **Fix, not tried:** put the command back only if the search has no result yet, and otherwise drop the search: `if self.guide.search.as_ref().is_some_and(|search| search.found.is_none())`.
+- **The port** had the same loop.
+
 ### red 0.17.0 and newer: joining lines from Visual mode by a command ends the editor, and Flare can do it
 
 - **Where:** `join_line_range` in `src/editor.rs`. It clears `selection` and `selection_start`, but red stays in Visual mode. The next drawing sets a selection without a start, and the one after that ends at `self.selection_start.unwrap()` in `update_selection_end`.
