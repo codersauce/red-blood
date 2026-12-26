@@ -143,9 +143,9 @@ You want this one, later, as a change of its own in red.
 ## Take keys while the first snapshot is written
 
 - **Where:** the port
-- **Today:** right after the first picture, the port writes a snapshot of the session and takes no key until it's on the disk, because the crash journal builds on it. From the start until the first key is answered it takes 102 ms with a small file and 258 ms with 60 MB. In Rust red it's 59 and 85 ms. It writes its first snapshot only after about five seconds. (M3 Max, 2026-12-26)
+- **Today:** right after the first picture, the port writes a snapshot of the session and takes no key until it's on the disk, because the crash journal builds on it. From the start until the first key is answered it takes 107 ms with a small file and 293 ms with 60 MB. In Rust red it's 63 and 94 ms. It writes its first snapshot only after about five seconds. (M3 Max, 2026-12-26, in a home already in use)
 - **Better:** take keys at once, and keep the journal's records in memory until the snapshot is there. Then write them behind it, in the same order.
-- **Saves:** most of the wait for the first key, so about 25 ms with a small file and 170 ms with 60 MB. These are estimates.
+- **Saves:** most of the wait for the first key, so about 28 ms with a small file and 175 ms with 60 MB. That's how long the port saves before it takes the key. What would be left is an estimate: about 79 and 100 ms.
 - **Could break:** a crash in that short time loses what was typed in it. Now nothing can be typed then, and Rust red can lose up to five seconds. If the snapshot fails, the records in memory have to be handled like a journal that couldn't be opened.
 - **Effort:** medium to large, because it touches crash safety: a review by Ada and Port core, and `crash-red`.
 - **My advice:** after the beta. Of all scenarios measured so far, only this and quitting take clearly longer than in Rust red.

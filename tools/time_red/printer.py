@@ -6,7 +6,7 @@
 import sys
 import time
 
-DONE = "\u00a7"  # nothing else in these scenarios shows it
+DONE = "\u00a7"  # END in files.py
 LINE = "\x1b[32m   Compiling\x1b[0m part {0:07} of the project, with \x1b[1;33mwarning {0:07}\x1b[0m: the value is never read\r\n"
 
 

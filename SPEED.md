@@ -63,6 +63,7 @@ How fast the Blood port is next to Rust red, step by step. **The goal is twice a
 
 **What the table says.** It's from the quiet M3 Max (2026-12-26, from 11:09 to 11:29), with the port at 9284ad1e and Rust red at the pin, 881ac191. **2x isn't reached yet:** the time is 1.03 times as fast.
 
+- **The first key after an everyday start is answered after 107 ms, and after 63 in Rust red.** That's what one feels most, and saving is the bigger part of it. Below is where the 44 ms go.
 - **Everything after the start is at least as fast as in Rust red:** 1.44 times over the 17 scenarios that are neither a start nor quitting. The slowest is pasting 1 MB, at 1.04.
 - **The ten that are slower by the clock** are the nine starts and quitting, all of them because the port makes sure that work is safe on the disk, or because of the plugins ("Where 2x can't be reached").
 - **Against the table before** (5dffc412): typing in text went from 0.94 to 1.08, long wrapped lines from 1.07 to 1.37, and typing in Rust from 1.09 to 1.19, all from the faster search for suggestions. No scenario got slower by more than the spread. Two starts are new in the table, those for the second time. Without them, the time went from 1.04 to 1.07, and the instructions from 1.49 to 1.55.
@@ -71,6 +72,21 @@ How fast the Blood port is next to Rust red, step by step. **The goal is twice a
 - **A detached session** (`tools/time-sessions`): a letter takes 5.4 ms and 4.6 in Rust red. The wheel, a whole redraw, a paste and coming back are as fast as there, or up to 10% faster.
 - **How exact the times are:** the same program twice came out at 0.95 to 1.01. So a time between about 0.9 and 1.1 means "the same". Instructions were at 0.99 to 1.00.
 - **What else ran there:** nothing of ours, load 2 to 4, no swap in use.
+
+**Until the first key is answered,** in a home already in use (M3 Max, alone, 2026-12-26, medians of 24 starts each in turns, 8 with 60 MB, half a second between them). `G`, pressed at the first picture, jumps to a line that nothing else can bring to the screen, so no other picture counts:
+
+| Milliseconds | Small text file, Rust red → port | Without plugins | 60 MB of text |
+|---|---|---|---|
+| Until the first picture | 58 → 73 | 47 → 50 | 90 → 91 |
+| The first snapshot, and opening the journal | 0 → 28 | 0 → 32 | 0 → 175 |
+| Answering the key | 5 → 5 | 5 → 3 | 4 → 3 |
+| **From the start until the key is answered** | **63 → 107** | **52 → 84** | **94 → 293** |
+
+- **Of the 44 ms with a small file,** 15 come before the first picture (plugins, and the sync of the session's folder), and about 28 from saving after it. Answering the key takes the same time in both.
+- **Saving waits for the disk:** seven syncs, 16 of the 28 ms on the main thread and 9 on the writer's. Rust red writes its first snapshot about five seconds later.
+- **Taking keys during that time** (question 5 in `QUESTIONS.md`) would bring a small file from about 107 to 79 ms, and 60 MB from about 290 to 100.
+- **The later pictures don't hold up the key.** Plugins draw again until about 100 ms after the start, but the key is answered on its own.
+- The parts were recorded in starts of their own, so they don't add up exactly. "First key answered" in the next table stops at the last picture after `j`, also if a plugin drew it, and it's from new homes.
 
 **Starting, in milliseconds** (the same run): until the first picture, until the last one, and until a `j` pressed at the first picture is answered:
 
@@ -191,5 +207,6 @@ From profiles of Rust red at the old pin, a9af0d1f. None of them has been tried 
 - **Typing: the parse for the indentation** runs for each letter of a line's first word. In the bundled languages a word like `let` can never close a block, so it could be skipped.
 - **Markdown tables** are all laid out again after each key, and that's about 40% of the time for a key in a file with many tables. The port now moves the rows of unchanged tables over.
 - **Selecting: the readable color** is looked for again in each selected cell (`apply_selection_for_points`), though most cells have the same style as the one before. In the port that was most of a key's work with several lines selected. Rust red has the same loop, but I haven't measured its share there.
+- **Terminals inside of red take in at most about 1.7 MB a second** on macOS, so a program that prints a lot has to wait for red. 20 MB take 11.6 s, and only 1.3 s of that is work. macOS hands out a terminal's output in pieces of 1,024 bytes, also if the reader offers 64 KB (tried on the M3 Max). The queue holds 16 pieces (`QUEUED_CHUNKS` in `embedded_terminal/session.rs`), so a round of about 10 ms takes in 16 KB at most, long before its limit of 6 ms. Counting bytes instead of pieces, such as 1 MB, would let the 6 ms decide. Not tried.
 - **A build with profile data (PGO)**, for the release only.
 

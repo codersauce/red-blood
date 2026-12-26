@@ -18,6 +18,7 @@ LONG_LINES = "letters.txt"  # 2,000 paragraphs, each a single line that takes se
 BIG_TEXT = "big.txt"  # 60 MB
 SIGNS = "signs.txt"  # 3,000 lines, and each begins with another letter than its neighbours. ASCII has none of them.
 LETTERS = "".join(map(chr, range(0x100, 0x130)))
+END = "\u00a7"  # only the last line of SIGNS has it, and what a program prints when it's done
 WORDS = ("the editor keeps every line of your text safe while you type and draws only what has changed on screen since "
          "the last key so that long files feel as quick as short ones").split()
 
@@ -31,7 +32,7 @@ def prepare(folder):
     (folder / MARKDOWN).write_text("".join(chapter(chance, number) for number in range(200)))
     other = random.Random(2)  # so that the files above and below stay the same
     (folder / LONG_LINES).write_text("".join(paragraph(other) for _ in range(2000)))
-    (folder / SIGNS).write_text("".join(f"{LETTERS[number % len(LETTERS)]} {prose(other)}" for number in range(3000)))
+    (folder / SIGNS).write_text("".join(f"{LETTERS[number % len(LETTERS)]} {prose(other)}" for number in range(3000)) + f"{END} the end\n")
     with (folder / BIG_TEXT).open("w") as big:
         part = "".join(prose(chance) for _ in range(20_000))
         while big.tell() < 60e6:

@@ -8,7 +8,7 @@ import time
 import typing
 from pathlib import Path
 
-from .files import BIG_RUST, BIG_TEXT, LETTERS, LONG_LINES, LUA, MARKDOWN, RUST, SIGNS, TEXT
+from .files import BIG_RUST, BIG_TEXT, END, LETTERS, LONG_LINES, LUA, MARKDOWN, RUST, SIGNS, TEXT
 
 TYPED = "let total = count + first_line(window) * 2; // the rest of it "
 BLOCK = "if ready {\rwork(count);\rlet next = Some(1);\r}\r"  # one key at a time, so every line is unfinished for a while
@@ -51,6 +51,17 @@ def start_and_move(file):
         editor.press("j", quiet=0.4)
         editor.first, editor.done = [sum(editor.first)], [sum(editor.done)]
     return play
+
+
+def start_and_jump(editor):
+    """Presses `G` as soon as the text is there, in a home that's already in use, and counts from the start until the last
+    line is on the screen. Other pictures, such as those of plugins, don't count."""
+    editor.open(SIGNS)
+    editor.leave()
+    editor.measure()
+    editor.open(SIGNS, wait=0)
+    editor.press_until("G", DONE)
+    editor.first, editor.done = [sum(editor.first)], [sum(editor.done)]
 
 
 def keys(file, before, presses, plugins=True):
@@ -136,7 +147,7 @@ def detached(presses, rest=0.0):
 
 
 PRINTER = f":terminal {shlex.quote(sys.executable)} {shlex.quote(str(Path(__file__).with_name('printer.py')))}"
-DONE = re.compile("\u00a7".encode())
+DONE = re.compile(END.encode())
 ANY_LETTER = re.compile("|".join(LETTERS).encode())
 
 
@@ -210,6 +221,7 @@ SCENARIOS = {
     "start-bare": Scenario("Start with a Rust file, no plugins", start(RUST, plugins=False), runs=3),
     "start-big": Scenario("Start with 60 MB of text", start(BIG_TEXT), runs=2),
     "start-move": Scenario("Start with a text file and move at once", start_and_move(TEXT), runs=3),
+    "start-again-key": Scenario("Start for the second time and jump to the end at once", start_and_jump, runs=3),
     "start-big-move": Scenario("Start with 60 MB of text and move at once", start_and_move(BIG_TEXT), runs=3),
     "type-text": Scenario("Type in a text file", keys(TEXT, ["100G", "o"], TYPED * 2)),
     "type-rust": Scenario("Type in a Rust file", keys(RUST, ["100G", "o"], TYPED * 2)),
