@@ -5,9 +5,13 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 
 
+def pinned_commit():
+    return re.search(r"^red=(\w+)", (ROOT / "tools/recorder/setup").read_text(), re.M)[1]
+
+
 def pinned_red():
     """Where the program is. Stops if it's missing or not the red that `setup` pins. `record-all` notes what it built."""
-    commit = re.search(r"^red=(\w+)", (ROOT / "tools/recorder/setup").read_text(), re.M)[1]
+    commit = pinned_commit()
     built = ROOT / ".rust/red-plain/target/built"
     found = built.read_text().strip() if built.exists() else "a build that doesn't say what it was made from"
     if found != commit:

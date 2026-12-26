@@ -1,6 +1,6 @@
 # Where the speed work stands
 
-For a session that starts fresh. Branch `speed-folders` (these notes) on top of `speed-search`, worktree `/Users/fcoury/code/red-port.audit/.jobs/speed/probe`. Everything from the older branches (`speed`, `speed-memory`, `speed-registry`, `speed-typing`, `speed-limit`, `speed-28`) is in `main`. `SPEED.md` has the goal, the table and what was tried.
+For a session that starts fresh. Branch `speed-pin`, on top of Port core's `pinned-red`, worktree `/Users/fcoury/code/red-port.audit/.jobs/speed/probe`. Everything from the older branches (`speed`, `speed-memory`, `speed-registry`, `speed-typing`, `speed-limit`, `speed-28`) is in `main`. `SPEED.md` has the goal, the table and what was tried.
 
 **Files I'm changing:** `tools/time-red`, `tools/time_red/`, `SPEED.md`, `red/speed-board.json`, `pkg/rope/scan.blood`, `red/session/`, `red/session_writer.blood`, `red/editor/turn.blood`, `red/editor/run_loop.blood`, `red/editor/perf_trace.blood`, `red/editor/prompt/saves.blood`, `red/onboarding/preferences/saving.blood`, `red/editor/markdown/`, and on a branch of its own, `speed-registry`, on top of Port plugins' work: `red/plugin/registry`, `red/plugin/runtime`, `red/plugin/lua`, `red/editor/display_layout/lines.blood`.
 
@@ -46,6 +46,8 @@ Tried out for the point about linked folders: the settings folder moved while re
 **`speed-quit`: one last snapshot instead of two.** Port plugins and Port core have read it. `save_last_values` in `red/editor/prompt/saves.blood` saves what plugins store in `before_exit` and waits for that, for 100 ms at most. If that isn't enough, the second snapshot corrects the first, as before. If a signal or a closed terminal ends red, it doesn't wait. A signal that arrives while red is already quitting doesn't shorten the wait.
 
 **The new pin** is in `main`: red 881ac191 and vimlet 0.2.2. On the second Mac, Rust red at this pin is `~/port/side/.rust/on-main/.rust/red-plain/target/release/red`. The old one is still in `~/port/big/.rust/red-plain`, and its sources are the files that both editors open, so the tables can be compared.
+
+**Which Rust red gets measured:** `tools/time-red` says which commit it's from, and `--save` only takes the pinned one. A copy needs a note beside it, such as `rust.commit` next to `rust`. The tables until now are right: my script checked the pin before it copied Rust red.
 
 **My folders on the second Mac** (2026-12-26, 09:50). Nothing is deleted, the user decides about all of them at once.
 

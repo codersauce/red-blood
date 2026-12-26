@@ -39,6 +39,12 @@ def compare(rust, port, names, rounds, port_environment=None, at_once=1):
         shutil.rmtree(folder, ignore_errors=True)
 
 
+def made_from(rust):
+    """The commit of a Rust red. `record-all red-plain` notes it in `target/built`. A copy needs a note beside it, NAME.commit."""
+    notes = [note for note in (rust.with_name(f"{rust.name}.commit"), rust.parents[1] / "built") if note.exists()]
+    return notes[0].read_text().strip() if notes else None
+
+
 def pairs(name, editors, folder, rounds, timed):
     """Plays one scenario. The order changes in every round, so a slower moment hits both editors."""
     each = {"rust": [], "port": []}
@@ -123,13 +129,13 @@ def report(results):
 # --- Keeping the results ---
 
 
-def save(results, build):
+def save(results, build, rust):
     """Adds this run to the board. A run of a few scenarios keeps the newest results of the others in the table."""
     commit = subprocess.run(["git", "describe", "--always", "--dirty", "--exclude=*"], cwd=ROOT, capture_output=True,
                             text=True, check=True).stdout.strip()
     runs = json.loads(BOARD.read_text()) if BOARD.exists() else []
     mac = subprocess.run(["sysctl", "-n", "machdep.cpu.brand_string"], capture_output=True, text=True, check=True).stdout.strip()
-    runs.append({"commit": commit, "mac": mac, "date": datetime.datetime.now().isoformat(" ", "minutes"), "build": build, "scenarios": results})
+    runs.append({"commit": commit, "rust": rust, "mac": mac, "date": datetime.datetime.now().isoformat(" ", "minutes"), "build": build, "scenarios": results})
     BOARD.write_text(json.dumps(runs, indent=1) + "\n")
     before, _, rest = PAGE.read_text().partition(BEGIN)
     PAGE.write_text(before + BEGIN + "\n\n" + table(runs) + "\n" + END + rest.partition(END)[2])
@@ -151,12 +157,13 @@ def table(runs):
               "|---|---|---|---|---|---|---|---|"]
     for name, result in results.items():
         run, rust, port = newest[name][0], result["rust"], result["port"]
+        against = f" against {run['rust'][:8]}" if "rust" in run else ""
         noisy = " (busy)" if result["load"][1] > QUIET_LOAD else ""
         lines.append(" | ".join([
             f"| {SCENARIOS[name].title}", ratio(result, "instructions"), ratio(result, "time_ms") + (noisy if "p50_ms" in rust else ""),
             *(f"{side['p50_ms']:.1f} and {side['p95_ms']:.1f} ms" if "p50_ms" in side else "-" for side in (rust, port)),
             f"{rust['memory_mb']:.0f} → {port['memory_mb']:.0f}", f"{rust['output'] / 1e3:.0f} → {port['output'] / 1e3:.0f}",
-            f"{run['commit']}, {run['date'][:10]}, {result['load'][0]:.0f} to {result['load'][1]:.0f}, {run.get('mac', 'Apple M5 Max').removeprefix('Apple ')} |"]))
+            f"{run['commit']}{against}, {run['date'][:10]}, {result['load'][0]:.0f} to {result['load'][1]:.0f}, {run.get('mac', 'Apple M5 Max').removeprefix('Apple ')} |"]))
     return "\n".join(lines) + "\n"
 
 
