@@ -241,7 +241,7 @@ Expected from the code, not measured. The real list comes from recording with th
 | Where | Reason |
 |---|---|
 | `editing`, `unicode`, `test_emoji_handling`, a few in `lib` | Improvement 9: an action does what its key does. |
-| `dialogs`, two in `editing` and `lib` | The palette and the lists of keys. With the pin, red has 122 commands. The port had 112 and has 119 with `panel-copies`, `blood-mode` and `window-size-commands` (four that change a window's size). The last three open Flare (W34) and terminals, so those sessions wait in `later.tsv`. |
+| `dialogs`, two in `editing` and `lib` | The palette and the lists of keys. With the pin, red has 122 commands. The port had 112 and has 119 with `panel-copies`, `blood-mode` and four that change a window's size (3d1a9931 on `pin-trial`). The last three open Flare (W34) and terminals, so those sessions wait in `later.tsv`. |
 | `lib` | Sessions with Helix, which the port leaves out, and one with Mermaid. |
 | `found`, 9 | A block that a mapping changes with `TransformSelection` or `ReplaceSelection`. Red goes by the columns on the screen now (3d23e0d85, #572). **Done** on `block-columns`, 8 of the 9. The last one differs only in where the last selection began, after a dot that changes nothing. The tests in `red/editor/file_vim` haven't run with it. |
 | `explores`, `noticed`, `requests`, `typed`: 8 or so | Buffer numbers are one higher, because Flare's question box takes one when red starts (W34). The port skips one number at the start, on `flare-traces`. With it, all 77 sessions in `requests` agree and 35 of 36 in `explores`. The last one, `a_review`, runs into its time limit on this Mac, to be played on the second one. |
