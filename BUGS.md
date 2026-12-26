@@ -19,7 +19,8 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **Fix, tried by that session:** in `run_guide_command` (`commands.rs:161`), right before `let waits = …`, drop the search if `search.found.is_some()`. All of red's Flare tests pass with it, and four new ones for this.
 - **Not this way:** our first proposal dropped the search in `requests.rs` and `consent.rs`. That ends the hang, but `waits` still counts the finished search as running, so a failed jump doesn't stop the steps after it. With `>do edit.join 2` as the next step, the join changes another file.
 - **Also:** `skip_approved` in `consent.rs` can leave a search behind. That's only untidy.
-- **The port** drops the search in the same place. `red/editor/detached/guide_search_tests.blood` has the four cases.
+- **Fixed in red's `main`** with #640 (70695f2d3), in another way: a step says itself that it waits for a search, a search that no step wants is dropped, and an offer replaces one that is still searching.
+- **The port** does the same. `red/editor/detached/guide_search_tests.blood` has the four cases and a fifth: before it took over red's fix, the port ran an offer twice if the user chose it while another one was still searching.
 
 ### red 0.17.0 and newer: joining lines from Visual mode by a command ends the editor, and Flare can do it
 
