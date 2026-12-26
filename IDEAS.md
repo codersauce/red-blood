@@ -200,3 +200,25 @@ You want this one, later, as a change of its own in red.
 - **Effort:** small, but it touches crash safety: a review by Ada and Port core, `crash-red`, and a measurement in red itself.
 - **Looked at and not safe:** only pointing at the file instead of writing its text. Another program can change that file, red's own `:w` overwrites it in place, and a hash would notice this but not bring the text back. A copy-on-write clone of the file only works on the same APFS volume, and still needs a comparison with the text in memory, a sync and a file format of its own.
 - **Approved on 2026-12-26,** for after the beta. It's improvement 35 in `IMPROVEMENTS.md` now, with the user's conditions. It doesn't depend on "Take keys while the first snapshot is written".
+
+## Wake up less often while nobody types
+
+- **Where:** the port. Rust red looks for input every 10 ms, so it wakes up even more often.
+- **Today:** macOS counts about 80 wake-ups a second for an idle red with a file, and about 36 without one. It's the same with and without plugins, in a text or a Rust file, and in a folder with or without Git. An open terminal adds none. Measured with the beta (4f1e8cae) on an M5 Max on 2026-12-26, language servers off. The count is higher than the number of times that red really starts working, because one round of the main loop counts three times:
+
+  | What wakes red | Times a second | Counted wake-ups a second |
+  |---|---|---|
+  | The main loop checks the window's size every 100 ms (`TERMINAL_SIZE_RECONCILE_INTERVAL` in `red/editor/run_loop.blood`) | 10 | 30 |
+  | With a file: the worker for changes on disk empties its queue every 50 ms (`WATCH_PUMP_INTERVAL` in `red/editor/file_watch/worker.blood`) | 20 | 40 |
+  | With a file: the main loop compares the open files' times every 250 ms, as Rust red does (`OPEN_FILE_POLL_INTERVAL`) | 4 | about 4 |
+  | Something short in the main thread once a second, cause not found | 1 | 6 to 8 |
+
+- **How that was found:** the wake-ups come in exactly these rhythms, and only the main thread and one other use processor time. Small programs with nothing but one of these waits count one wake-up each, and the size check adds a second one. Where the round's third comes from isn't known.
+- **Ruled out:** plugins and their timers, highlighting, Git, terminals, the wait for signals, and waits that end too early.
+- **Better, in two separate steps:**
+  1. **Look at the file watch's queue every 250 ms.** The main loop compares the files that often anyway. A change by another program then shows after at most a quarter of a second, instead of about 50 ms.
+  2. **Check the size once a second.** The system reports a new size by itself (SIGWINCH), and that already wakes red at once. The regular check is only there in case that gets lost.
+- **Saves:** about 60 of the 80 counted wake-ups with a file, and about 27 of 36 without one. This is an estimate from the table. The processor time is small already: 2 to 3 ms a second here, and about 10 on the second Mac. How much battery that is hasn't been measured.
+- **Could break:** the size check also notices a closed terminal and a request to end, and it's the safety net if a worker's wake-up gets lost. So the second step needs tests that a closed window and a signal still end red as fast as today, also with text from a pipe. The first step delays messages about changed files, and tests that wait for them can depend on the 50 ms.
+- **Effort:** two numbers, plus tests. The second step touches the main loop, so it needs a review.
+- **My advice:** yes, the first step on its own first. It saves the most and doesn't touch the main loop's order.
