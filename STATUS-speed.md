@@ -1,6 +1,6 @@
 # Where the speed work stands
 
-For a session that starts fresh. Branch `speed-start-map` (documents only), on top of `speed-select`, worktree `/Users/fcoury/code/red-port.audit/.jobs/speed/probe`. Everything from the older branches (`speed`, `speed-memory`, `speed-registry`, `speed-typing`, `speed-limit`, `speed-28`) is in `main`. `SPEED.md` has the goal, the table and what was tried.
+For a session that starts fresh. Branch `speed-table` (the new table), from `main`, worktree `/Users/fcoury/code/red-port.audit/.jobs/speed/probe`. Everything from the older branches (`speed`, `speed-memory`, `speed-registry`, `speed-typing`, `speed-limit`, `speed-28`) is in `main`. `SPEED.md` has the goal, the table and what was tried.
 
 **Files I'm changing:** `tools/time-red`, `tools/time_red/`, `SPEED.md`, `red/speed-board.json`, `pkg/rope/scan.blood`, `red/session/`, `red/session_writer.blood`, `red/editor/turn.blood`, `red/editor/run_loop.blood`, `red/editor/perf_trace.blood`, `red/editor/prompt/saves.blood`, `red/onboarding/preferences/saving.blood`, `red/editor/markdown/`, and on a branch of its own, `speed-registry`, on top of Port plugins' work: `red/plugin/registry`, `red/plugin/runtime`, `red/plugin/lua`, `red/editor/display_layout/lines.blood`.
 
@@ -63,10 +63,10 @@ Tried out for the point about linked folders: the settings folder moved while re
 
 **Where to go on** (big runs only on the second Mac, `ssh m3pro port/run BRANCH COMMAND`, and measurements there with `--alone`):
 
-1. The complete table with the new pin is in `SPEED.md` (2026-12-26, 5dffc412).
+1. The complete table is in `SPEED.md` (2026-12-26, 9284ad1e, with everything up to PR 39).
 2. Slower than in Rust red are the starts, quitting, and with 60 MB the first key. The first key and quitting are about crash safety. Both have an entry in `IDEAS.md`, and need the user's approval and a review by Ada and Port core.
 3. The small starts are explained in `SPEED.md`, "Where 2x can't be reached": 8 ms for the plugins, because Rust red prepares them on several threads, and 4.5 for the new session's folder and its sync, which stays without the user's word. Two ideas are in `IDEAS.md` and need the user's word: read the plugins' source code on other threads (about 5 ms, tested outside of red), and sync the folder while the plugins load (up to 4.5 ms). `start-again-empty` and `start-again-text` measure an everyday start.
-4. The search for suggestions looks at 64 bytes at a time (`speed-search`, 3352b2a3). Typing in text is at 1.17 of Rust red's speed, and long wrapped lines are at 1.38.
+4. **Next: scenarios with a terminal inside of red** (`speed-terminals`, `tools/time-red --terminals`), for when the port has its terminals. Until then, Rust red runs against itself. It needs a build with `--features terminal`.
 5. Measure `wrapped` with the cursor in the middle of the window too, for Port catch-up.
 6. Catching up on skipped parses tries the newest text first, to see whether it has an error. If the tree before had one already, that try is mostly for nothing: go straight to catching up. Measure with `type-block`.
 7. Selecting lines and words is at 1.34 of Rust red's speed (`speed-select`, dbdc0ee5), before that at 0.92. Of what's kept aside, only the start with a Lua file is still slower (0.67), for the same reasons as the other starts.
