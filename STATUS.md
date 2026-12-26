@@ -39,7 +39,8 @@ The user decided on 2026-12-25 how the port gets finished: first a beta without 
 | No questions about pictures inside tmux (#632) | Port plugins | – |
 | The comparison of the speed with the new pin | Port speed | the pin in `main`, and room on the second Mac's disk |
 | Packages for macOS arm64, Linux x86-64 and Linux arm64, with a note at the start that agent terminals and Flare are missing, and a draft of the installer | Port syntax | – |
-| A Linux build that needs glibc 2.34 instead of 2.38, and an answer about AVX2, see below | Port syntax, with the packages | – |
+| A Linux build that needs glibc 2.34 instead of 2.38 | Port syntax, with the packages | a build on Linux |
+| Does the port need AVX2 on Linux x86-64, as Rust red doesn't? For the beta yes, and the installer says so. `BLOOD_CPU=generic` builds without it, but Blood's guide only mentions that for arm64. Before the release, measure what it costs | Port syntax, then the user | the beta |
 | One complete run on Linux arm64 | Port core | the packages |
 | Where the releases come from, who signs them, and the second push to the public repository | the user | – |
 
