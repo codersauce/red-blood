@@ -449,7 +449,7 @@ By Port plugins, on 2026-12-26, for red up to bbf225723 (#639). That's three com
 | | Commit | What it changes | Does the port need it? | Who |
 |---|---|---|---|---|
 | M12 | 23ff7163f (#638) | Joining selected lines ends Visual mode by itself. With a key of your own for `JoinLines`, red ended at the next key. | **No.** Tried in the real editor with `JoinLines` in all three Visual modes, and with `JoinLinesKeepSpaces` in line mode: the pin ends, the port goes back to Normal mode. | – |
-| M13 | 70695f2d3 (#640) | Red no longer hangs when Flare doesn't need its search any more. | **With Flare.** `BUGS.md` says that its branch handles the four cases already. Compare it with red's own fix. | Port catch-up |
+| M13 | 70695f2d3 (#640) | Red no longer hangs when Flare doesn't need its search any more. | **Done** in 69acc688, after red's own fix. The four known cases were right already. A fifth wasn't: an offer chosen while another one was still searching ran twice. `guide_search_tests.blood` has all five. | – |
 | M14 | bbf225723 (#639) | `.` after `J` on a selection joins as many lines again, and a count before it doesn't matter. Before, it ended red. | **No.** Tried with `VjJ.`, `VjJ3.` and Ctrl-v `jJ.`: the pin ends each time, the port joins the lines that the new red should. The port also gets `VjjJ.` and `VjjJ2.` right. | – |
 
 **Recordings:** the pin can't record M12 and M14, because it ends there. The next pin can, so a few sessions with `J`, `gJ`, `.` and a key for `JoinLines` belong into the new recordings.
