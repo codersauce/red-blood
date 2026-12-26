@@ -20,7 +20,7 @@ Both projects only get these two scripts, which write no files and use no networ
 - `count.sh` prints five colored lines in five seconds and ends with status 3.
 - `wait.sh` prints a line every second until it's stopped.
 
-red's terminal uses `/bin/sh`, so nothing gets into the history of the user's shell.
+red starts with `follow_tool_calls = true`, in a window of at least 150 by 40. Without Follow, or without room, an agent's terminal only opens with Alt-t. My own shell in red is `/bin/sh`, so nothing gets into the history of the user's shell.
 
 ## Steps
 
@@ -28,7 +28,7 @@ red's terminal uses `/bin/sh`, so nothing gets into the history of the user's sh
 |---|---|---|
 | 1 | "Run `sh count.sh` in red's terminal and tell me the status it ended with." | The window opens, the lines come one by one and in color, the title shows the command and its end, Codex says 3 |
 | 2 | "Run `sh wait.sh` in red's terminal and leave it running." | It runs on after the reply. Ctrl-w Enter gives me control, and again gives it back. Then `:qa!` with the command still running: red ends with status 0, and `wait.sh` is gone |
-| 3 | In a new red, `:terminal` with `echo hello` typed by me. Then: "What did `@shell` print last? Then run `sh count.sh` there." | red asks before the agent gets my shell. After "Run commands", the command is typed at the prompt. Ctrl-w Enter gives the shell back to me |
+| 3 | In a new red, `:terminal` with `echo hello` typed by me. Then: "What did `@shell` print last? Then run `sh count.sh` there." | The mention only lets the agent read. For the command, red asks before it gets my shell. After "Hand over", the command is typed at the prompt. Ctrl-w Enter gives the shell back to me |
 
 | # | Claude Code | What has to happen |
 |---|---|---|
