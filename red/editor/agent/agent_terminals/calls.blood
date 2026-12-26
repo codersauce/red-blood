@@ -1,0 +1,208 @@
+// The calls of an agent about terminals: what the editor adds to red/agent_terminals. From src/editor/agent_terminals.rs.
+//
+// Which terminal a command gets, how it ends and what the agent hears is all in the package. The editor knows the
+// folder, the windows, the provider and the unsaved files.
+namespace red.editor
+
+/// Columns and rows of a terminal that no window shows and Follow has no room for.
+priv const UNSEEN_COLUMNS: u64 = 100
+priv const UNSEEN_ROWS: u64 = 30
+/// Unsaved files that a result mentions.
+priv const UNSAVED_FILES: u64 = 20
+
+priv struct AgentRuns {
+    priv terminals: red.agent_terminals.AgentTerminals = red.agent_terminals.AgentTerminals.new()
+    /// The calls that wait for a command, by the number the package knows them by.
+    priv calls: Map<u64, AgentCall> = Map.new()
+    priv last_call: u64 = 0
+    /// Answers that go out once the provider is at hand.
+    priv answers: Vec<(u64, std.json.Value)> = []
+    /// What the titles in the windows show.
+    priv titles: Map<red.text.buffer.BufferId, TitlePicture> = Map.new()
+}
+
+/// Handles a call to one of the terminal tools. Most are answered later.
+priv fn start_terminal_call(
+    mut editor: Editor, mut provider: red.providers.AgentProvider, move call: AgentCall, services: Services
+) needs { ActionServices, std.sys.Random } {
+    let now = services.now.monotonic
+    if !provider.is_tool_live(call.ticket, call.request) {
+        provider.answer_tool(call.ticket, .Err("inactive agent turn"))
+        return
+    }
+    let asked = call.request.clone()
+    if red.shared_terminals.is_about_own_terminal(asked.call) {
+        let yours = editor.terminals.agents.terminals.list(asked.session.raw, now)
+        if take_own_terminal_call(mut editor, mut provider, move call, move yours, now) is .Some(question) {
+            hold_question(mut editor, mut provider, question)
+        }
+        return
+    }
+    let found = match asked.call {
+        .RunInTerminal { command, terminal, directory, .. } =>
+            try start_agent_run(mut editor, mut provider, asked.session, command, terminal, directory, now),
+        .ReadTerminal { terminal, .. } => try agent_terminal_named(editor, asked.session, terminal),
+        .StopTerminal { terminal } => try stop_named_run(mut editor, asked.session, terminal),
+        _ => return,
+    }
+    match found {
+        .Ok(key) => {
+            editor.terminals.agents.last_call += 1
+            let number = editor.terminals.agents.last_call
+            let _ = editor.terminals.agents.calls.insert(number, move call)
+            editor.terminals.agents.terminals.wait_for(key, number, asked.call, now)
+        },
+        .Err(error) => provider.answer_tool(call.ticket, .Err(error.message.clone())),
+    }
+}
+
+priv fn agent_terminal_named(editor: Editor, session: red.agent.SessionId, name: str) -> red.terminal.windows.CommandKey
+    fails { Error } {
+    editor.terminals.agents.terminals.named(session.raw, name) catch {
+        red.terminal.Error { message } => fail Error { message: move message }
+    }
+}
+
+priv fn stop_named_run(mut editor: Editor, session: red.agent.SessionId, name: str) -> red.terminal.windows.CommandKey
+    needs { red.terminal.TerminalPrograms } fails { Error } {
+    let key = agent_terminal_named(editor, session, name)?
+    editor.terminals.agents.terminals.stop_for_agent(mut editor.terminals.panes, key) catch {
+        red.terminal.Error { message } => fail Error { message: move message }
+    }
+    key
+}
+
+/// In the order of Rust red, so nothing changes for a terminal if the provider refuses the command.
+priv fn start_agent_run(
+    mut editor: Editor, mut provider: red.providers.AgentProvider, session: red.agent.SessionId, command: str,
+    name: Option<str>, directory: Option<str>, now: u64
+) -> red.terminal.windows.CommandKey needs { ActionServices } fails { Error } {
+    editor.terminals.agents.terminals.check_room() catch {
+        red.terminal.Error { message } => fail Error { message: move message }
+    }
+    let folder = agent_run_directory(editor, directory)?
+    let claim = editor.terminals.agents.terminals.claim(session.raw, name) catch {
+        red.terminal.Error { message } => fail Error { message: move message }
+    }
+    let last = if claim.renamed is .Some(renamed) { renamed.clone() } else { claim.key.clone() }
+    // Whoever still waits for the last command hears about that one.
+    let wanted = wanted_agent_calls(editor, provider)
+    answer_agent_run(mut editor, last, wanted, now)
+    let options = if red.agent_terminals.terminal_size(editor.terminals.panes, last) is .Some((cols, rows)) {
+        watch_options(editor, cols.to_u64(), rows.to_u64())
+    } else {
+        let (cols, rows) = agent_watch_size(editor) ?? (UNSEEN_COLUMNS, UNSEEN_ROWS)
+        watch_options(editor, cols, rows)
+    }
+    let started = provider.run_in_terminal(session, red.agent.TerminalCommand {
+        command: command.clone(), directory: folder.clone(), cols: options.cols, rows: options.rows
+    }) catch { error => fail Error { message: error.message() } }
+    editor.terminals.agents.terminals.rename(mut editor.terminals.panes, claim)
+    let runner: red.agent_terminals.Runner = match started {
+        .RunByProvider(program) => .Provider(program.clone()),
+        .RunByRed => .Red(red.terminal.SpawnOptions {
+            shell: red.terminal.approval.agent_shell(std.sys.Env.var("SHELL")), command: .Some(command.clone())
+            cwd: folder.clone(), screen: options.clone(), for_agent: true
+        }),
+    }
+    let run = red.agent_terminals.Command { key: claim.key.clone(), text: command.clone(), directory: folder }
+    begin_agent_run(mut editor, run, options, runner, now)?
+    claim.key.clone()
+}
+
+priv fn agent_run_directory(editor: Editor, named: Option<str>) -> std.path.OsPath needs { std.sys.Fs } fails { Error } {
+    let .Some(root) = editor.agents.root else { fail Error { message: "no agent workspace is active" } }
+    let folder = checked_agent_path(editor, root, named.clone() ?? ".", .Directory)?
+    if (try std.sys.Fs.stat_follow_os(folder)) is .Ok(found) && found.kind == .Dir { return folder }
+    fail Error { message: "${folder.to_str_lossy()} is not a directory" }
+}
+
+/// Runs something on a clean page of a terminal, and notes it everywhere the terminal is shown.
+priv fn begin_agent_run(
+    mut editor: Editor, command: red.agent_terminals.Command, options: red.terminal.ScreenOptions,
+    runner: red.agent_terminals.Runner, now: u64
+) needs { ActionServices } fails { Error } {
+    let is_visible = editor.terminals.panes.find_agent(command.key) is .Some(at)
+        && terminal_window(editor.screen, editor.terminals.panes.list[at].buffer_id).is_some()
+    let unused: Option<red.text.buffer.BufferId> = .None
+    let opened = try editor.terminals.agents.terminals.open_page(
+        mut editor.terminals.panes, command.key, options, runner, is_visible, mut unused
+    )
+    if unused is .Some(id) { drop_hidden_buffer(mut editor, id) }
+    let page = match move opened {
+        .Ok(made) => made,
+        .Err(error) => fail Error { message: error.message.clone() },
+    }
+    let window = editor.terminals.agents.terminals.begin_run(mut editor.terminals.panes, command, move page, now)
+    let .Some(id) = window else { return }
+    // Do not pull text away from someone who reads or searches it.
+    let is_read = current_buffer(editor.documents).id() == id && !editor.terminals.panes.is_live(id)
+    if !is_read { let _ = thaw(mut editor, id) }
+    name_terminal(mut editor, id)
+}
+
+/// Opens the user's shell in an agent terminal that has nothing to do. The agent sees it, and gets the terminal back once
+/// the shell ends.
+priv fn open_shell_for_user(mut editor: Editor, key: red.terminal.windows.CommandKey, now: u64)
+    needs { ActionServices } fails { Error } {
+    // The last command is over, so every call that still waits for it can have its answer.
+    let waiting: Set<u64> = Set.new()
+    for number in editor.terminals.agents.calls.keys_view() { let _ = waiting.insert(number) }
+    answer_agent_run(mut editor, key, waiting, now)
+    let directory = editor.git.working_directory.clone()
+    if editor.terminals.agents.terminals.directory(key) is .Some(last)
+        && (try std.sys.Fs.stat_follow_os(last)) is .Ok(found) && found.kind == .Dir { directory = last.clone() }
+    let options = watch_options(editor, UNSEEN_COLUMNS, UNSEEN_ROWS)
+    let runner: red.agent_terminals.Runner = .Red(red.terminal.SpawnOptions {
+        shell: editor.settings.config.terminal.shell.clone() ?? default_shell(), command: .None
+        cwd: directory.clone(), screen: options.clone(), for_agent: false
+    })
+    let command = red.agent_terminals.Command { key: key.clone(), text: "your shell", directory, yours: true }
+    begin_agent_run(mut editor, command, options, runner, now)?
+}
+
+/// The calls whose answers the agent still waits for.
+priv fn wanted_agent_calls(editor: Editor, provider: red.providers.AgentProvider) -> Set<u64> {
+    let wanted: Set<u64> = Set.new()
+    for number in editor.terminals.agents.calls.keys_view() {
+        let .Some(call) = editor.terminals.agents.calls.get_view(number) else { continue }
+        if provider.is_tool_live(call.ticket, call.request) { let _ = wanted.insert(number) }
+    }
+    wanted
+}
+
+/// Answers the calls that have waited long enough for a command.
+priv fn answer_agent_run(mut editor: Editor, key: red.terminal.windows.CommandKey, wanted: Set<u64>, now: u64)
+    needs { ActionServices } {
+    let answers: Vec<red.agent_terminals.Answer> = []
+    editor.terminals.agents.terminals.answer(
+        mut editor.terminals.panes, key, { number => wanted.contains(number) }, now, mut answers
+    )
+    keep_agent_answers(mut editor, move answers)
+}
+
+priv fn keep_agent_answers(mut editor: Editor, move answers: Vec<red.agent_terminals.Answer>)
+    needs { std.sys.Env, std.sys.Fs } {
+    for answer in move answers {
+        let made = move answer
+        let unsaved: Vec<str> = if made.report.wants_unsaved_files { unsaved_agent_files(editor) } else { [] }
+        editor.terminals.agents.answers.push((made.call, (move made.report).finish(unsaved)))
+    }
+}
+
+/// Open files whose text differs from what a command reads on disk.
+priv fn unsaved_agent_files(editor: Editor) -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let names: Vec<str> = []
+    let .Some(root) = editor.agents.root else { return names }
+    let allowed = editor.settings.config.agent.allow_sensitive_paths
+    for buffer in editor.documents.buffers {
+        if names.len() == UNSAVED_FILES { break }
+        if !buffer.is_dirty() { continue }
+        let .Some(file) = buffer.file else { continue }
+        let normalized: Option<std.path.OsPath> = try red.system.utils.normalized_file_path(file)
+        let .Some(path) = normalized else { continue }
+        if !allowed && red.system.workspace_access.agent_context_path_is_sensitive(path) { continue }
+        if statusline_strip_prefix(path.to_str_lossy(), root) is .Some(name) { names.push(name.clone()) }
+    }
+    names
+}

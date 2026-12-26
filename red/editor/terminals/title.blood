@@ -1,0 +1,257 @@
+// The title above a terminal that an agent uses, and what shines in its output. From src/editor/terminal_control.rs.
+//
+// What it says is prepared with the frame, because it needs the emulator. Painting has no services.
+namespace red.editor
+
+/// Below this a title would leave too little of the terminal.
+priv const TITLE_MIN_HEIGHT: u64 = 5
+/// Below this there is no room for the command under the title.
+priv const COMMAND_MIN_HEIGHT: u64 = 8
+
+/// The title that the windows of a terminal have, if they are high enough.
+@derive(Copy, Eq)
+priv enum TerminalTitle {
+    Control
+    ControlAndCommand
+}
+
+/// A title as it was prepared for the frame.
+priv struct TitlePicture {
+    priv title: red.agent_terminals.Title
+    /// Rows on the screen that stand out, below the title.
+    priv tints: Vec<(u64, red.theme.Color)> = []
+}
+
+/// Rows above a terminal that say who has control of it and what runs.
+priv fn agent_title_height(documents: Documents, window: red.editing.window.Window) -> u64 {
+    let .Some(kind) = documents.terminal_titles.lookup(window.buffer_id) else { return 0 }
+    let height = window.inner_height()
+    let rows: u64 = if height >= TITLE_MIN_HEIGHT { 1 } else { 0 }
+    if kind == .ControlAndCommand && height >= COMMAND_MIN_HEIGHT { rows + 1 } else { rows }
+}
+
+priv fn agent_title(editor: Editor, id: red.text.buffer.BufferId, now: u64) -> Option<red.agent_terminals.Title>
+    needs { red.terminal.Emulator } {
+    let at = editor.terminals.panes.find(id)?
+    let still = editor.settings.config.agent.reduced_motion
+    if editor.terminals.sharing.shared.shared_access(id).is_none() {
+        return editor.terminals.agents.terminals.title(editor.terminals.panes, at, now, still)
+    }
+    let control = terminal_control(editor.terminals, at)?
+    let title = red.agent_terminals.Title {
+        name: editor.terminals.panes.list[at].name(), mark: "", control, own: true
+    }
+    let (mark, status) = editor.terminals.sharing.shared.job_status(id, now)
+    title.mark = mark
+    if control == .Agent {
+        title.status = status
+        title.slide = red.agent_terminals.slide_step(editor.terminals.sharing.shared.handoff(id), now, still)
+        if title.slide.is_some() { title.mark = " " }
+    }
+    .Some(title)
+}
+
+/// Whether a title on screen no longer says what it should.
+priv fn agent_titles_changed(editor: Editor, now: u64) -> bool needs { red.terminal.Emulator } {
+    for window in editor.screen.window_manager.windows() {
+        if agent_title_height(editor.documents, window) == 0 { continue }
+        if !editor.screen.window_manager.is_presented(window.id) { continue }
+        let title = agent_title(editor, window.buffer_id, now)
+        let .Some(painted) = editor.terminals.agents.titles.get_view(window.buffer_id) else {
+            if title.is_some() { return true }
+            continue
+        }
+        if title is .Some(wanted) && wanted == painted.title { continue }
+        return true
+    }
+    false
+}
+
+/// When a title on screen can change although no program says anything.
+priv fn agent_titles_deadline(editor: Editor, now: u64) -> u64 {
+    let next = std.u64.MAX
+    for window in editor.screen.window_manager.windows() {
+        if agent_title_height(editor.documents, window) == 0 { continue }
+        let .Some(painted) = editor.terminals.agents.titles.get_view(window.buffer_id) else { continue }
+        let title: view red.agent_terminals.Title = painted.title
+        let is_typing = title.glow.command is .Some((line, shown)) && shown < line.char_count()
+        let moves = title.slide.is_some() || title.glow.trail.is_some() || title.glow.ink > 0 || title.glow.party.is_some()
+            || is_typing
+        if moves { return now.saturating_add(FRAME_INTERVAL_NS) }
+        if title.control != .Idle { next = now.saturating_add(TITLE_INTERVAL_NS) }
+    }
+    next
+}
+
+/// The mark of a quiet command breathes, and the title counts the seconds.
+priv const TITLE_INTERVAL_NS: u64 = 100_000_000
+
+/// Call it after the terminals have their sizes for this frame.
+priv fn prepare_agent_titles(mut editor: Editor, now: u64) needs { red.terminal.Emulator } {
+    let titles: Map<red.text.buffer.BufferId, TitlePicture> = Map.new()
+    for window in editor.screen.window_manager.windows() {
+        let id = window.buffer_id
+        if titles.contains(id) || agent_title_height(editor.documents, window) == 0 { continue }
+        let .Some(title) = agent_title(editor, id, now) else { continue }
+        titles.insert(id, TitlePicture { title, tints: glowing_rows(editor.terminals, id, now) })
+    }
+    editor.terminals.agents.titles = move titles
+}
+
+/// Fresh output, and the errors of a failed command.
+priv fn glowing_rows(terminals: Terminals, id: red.text.buffer.BufferId, now: u64) -> Vec<(u64, red.theme.Color)>
+    needs { red.terminal.Emulator } {
+    let tints: Vec<(u64, red.theme.Color)> = []
+    let .Some(at) = terminals.panes.find(id) else { return tints }
+    let pane: view red.terminal.windows.Pane = terminals.panes.list[at]
+    if !pane.owned || pane.is_frozen() { return tints }
+    let first = pane.session.position().top
+    for (row, strength) in pane.ink.rows(now) { if row >= first { tints.push((row - first, green_tint(strength))) } }
+    if pane.errors is .Some(errors) {
+        for row in errors { if row >= first { tints.push((row - first, DELETED_TINT)) } }
+    }
+    tints
+}
+
+/// Returns false if the window has no such title.
+priv fn render_agent_title(
+    editor: Editor, mut buffer: red.ui.RenderBuffer, window: red.editing.window.Window, rows: PaintRows
+) -> bool {
+    let height = agent_title_height(editor.documents, window)
+    if height == 0 { return false }
+    let .Some(picture) = editor.terminals.agents.titles.get_view(window.buffer_id) else { return true }
+    let area = TerminalArea { left: window.position.x, top: window.position.y, width: window.inner_width(), height }
+    let (text, buttons) = picture.title.layout(terminal_prefix(editor.settings).0, area.width)
+    if paints_row(rows, area.top) { paint_title_row(mut buffer, area, picture.title, text, buttons, editor.theme()) }
+    if height > 1 && paints_row(rows, area.top + 1) { paint_title_command(mut buffer, area, picture.title, editor.theme()) }
+    true
+}
+
+priv fn title_accent(theme: red.theme.Theme) -> red.theme.Style {
+    red.theme.Style { bold: true, ..theme.ui_style.popup_title }
+}
+
+priv fn paint_title_row(
+    mut buffer: red.ui.RenderBuffer, area: TerminalArea, title: red.agent_terminals.Title, text: str,
+    buttons: Vec<red.agent_terminals.Button>, theme: red.theme.Theme
+) {
+    let accent = title_accent(theme)
+    buffer.fill_rect(area.left, area.top, area.width, 1, std.text.Char(' '), theme.style, theme)
+    buffer.set_text(area.left, area.top, text, accent)
+    if title.glow.party is .Some(party) {
+        let free = area.width
+        for button in buttons { free = std.num.min(free, button.start) }
+        let used = red.text.unicode_utils.display_width(text)
+        sparks(mut buffer, TerminalArea { width: free, ..area }, used, party.to_u64(), accent)
+        tint(mut buffer, area, 0, green_tint((red.terminal.watch.STEPS - party) * 9), theme)
+    } else if title.glow.failed && title.control != .User {
+        tint(mut buffer, area, 0, DELETED_TINT, theme)
+    }
+    if title.control == .User {
+        tint(mut buffer, area, 0, green_tint(TITLE_TINT), theme)
+        if title.slide.is_none() && area.width > 2 { buffer.set_text(area.left + area.width - 2, area.top, "◆", accent) }
+    }
+    let button_style = red.theme.Style {
+        fg: theme.style.bg, bg: if accent.fg.is_some() { accent.fg } else { theme.style.fg }, bold: true
+        ..red.theme.Style.default()
+    }
+    let link_style = red.theme.Style { bold: false, ..accent }
+    for button in buttons {
+        let style = if button.press is .Control { button_style.clone() } else { link_style.clone() }
+        buffer.set_text(area.left + button.start, area.top, button.text, style)
+    }
+    paint_sliding_mark(mut buffer, area, title, text, buttons, accent)
+}
+
+/// How strongly the title is tinted while the user has control.
+priv const TITLE_TINT: u8 = 44
+
+/// It passes behind the words, which stay readable.
+priv fn paint_sliding_mark(
+    mut buffer: red.ui.RenderBuffer, area: TerminalArea, title: red.agent_terminals.Title, text: str,
+    buttons: Vec<red.agent_terminals.Button>, accent: red.theme.Style
+) {
+    let .Some((mark, dots)) = title.sliding_mark(area.width) else { return }
+    let used = red.text.unicode_utils.display_width(text)
+    let parts: Vec<(u64, str)> = []
+    for dot in dots { if dot is .Some(column) { parts.push((column, "·")) } }
+    parts.push((mark, "◆"))
+    for (column, part) in parts {
+        if column <= used || buttons.any({ button => column >= button.start && column < button.end }) { continue }
+        buffer.set_text(area.left + column, area.top, part, accent)
+    }
+}
+
+priv fn paint_title_command(
+    mut buffer: red.ui.RenderBuffer, area: TerminalArea, title: red.agent_terminals.Title, theme: red.theme.Theme
+) {
+    buffer.fill_rect(area.left, area.top + 1, area.width, 1, std.text.Char(' '), theme.style, theme)
+    let .Some((line, shown)) = title.glow.command else { return }
+    // The mark in front of it and the cursor behind it need room too.
+    let command = command_prompt(line, shown, area.width.saturating_sub(5))
+    let bold = red.theme.Style { bold: true, ..theme.style }
+    buffer.set_text(area.left + 2, area.top + 1, "$", theme.gutter_style)
+    buffer.set_text(area.left + 4, area.top + 1, command, bold)
+    if title.glow.party is .Some(party) {
+        tint(mut buffer, area, 1, green_tint((red.terminal.watch.STEPS - party) * 5), theme)
+    }
+}
+
+/// Paints what stands out in the output of an agent's terminal, once it is drawn.
+priv fn render_agent_glow(
+    editor: Editor, mut buffer: red.ui.RenderBuffer, window: red.editing.window.Window, rows: PaintRows
+) {
+    let height = agent_title_height(editor.documents, window)
+    if height == 0 { return }
+    let .Some(picture) = editor.terminals.agents.titles.get_view(window.buffer_id) else { return }
+    if picture.title.own { return }
+    let theme = editor.theme()
+    let area = TerminalArea {
+        left: window.position.x, top: window.position.y, width: window.inner_width(), height: window.inner_height()
+    }
+    for (row, color) in picture.tints {
+        if height + row < area.height && paints_row(rows, area.top + height + row) {
+            tint(mut buffer, area, height + row, color, theme)
+        }
+    }
+    if height < 2 { return }
+    let accent = title_accent(theme)
+    let output = area.height - height
+    if picture.title.glow.trail is .Some(row) && row <= output && paints_row(rows, area.top + 1 + row) {
+        buffer.set_text(area.left, area.top + 1 + row, "·", accent)
+    }
+    let marker = picture.title.glow.marker
+    if marker <= output && paints_row(rows, area.top + 1 + marker) {
+        buffer.set_text(area.left, area.top + 1 + marker, "◆", accent)
+    }
+}
+
+/// A click in a title. `None` if the pointer is somewhere else.
+priv fn agent_title_mouse(mut editor: Editor, mouse: tty.MouseEvent) -> Option<Option<red.config.KeyAction>>
+    needs { red.syntax.highlighter.Queries } {
+    let (_, target) = editor.screen.window_manager.window_at_position(mouse.column.to_u64(), mouse.row.to_u64())?
+    let window = target.to_owned()
+    if mouse.row.to_u64() < window.position.y { return .None }
+    let row = mouse.row.to_u64() - window.position.y
+    if row >= agent_title_height(editor.documents, window) { return .None }
+    if !(mouse.kind is .Down(.Left)) { return .Some(.None) }
+    let pressed: Option<red.agent_terminals.Press> = .None
+    if editor.terminals.agents.titles.get_view(window.buffer_id) is .Some(picture) && row == 0 {
+        let (_, buttons) = picture.title.layout(terminal_prefix(editor.settings).0, window.inner_width())
+        let column = mouse.column.to_u64().saturating_sub(window.position.x)
+        for button in buttons {
+            if column >= button.start && column < button.end { pressed = .Some(button.press.clone()) }
+        }
+    }
+    let _ = focus_target(mut editor.documents, mut editor.screen, .Window(window.id))
+    let action: red.config.Action = match move pressed {
+        .Some(.Control) => .Windows(.ToggleTerminalControl),
+        .Some(.Open(address)) => .Files(.OpenExternalUrl(address)),
+        .Some(.Show(key)) => {
+            editor.agents.watch_input.push(.Switch(key))
+            .App(.Refresh)
+        },
+        .None => .App(.Refresh),
+    }
+    .Some(.Some(.Single(action)))
+}

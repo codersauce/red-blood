@@ -1,0 +1,206 @@
+// Handing a terminal that an agent uses to the user, and back. From src/editor/terminal_control.rs.
+namespace red.editor
+
+/// Who has the terminal in the active window, if it can change hands.
+priv fn active_terminal_control(editor: Editor) -> Option<red.agent_terminals.Control> {
+    let id = window_terminal(editor.documents, window(editor.screen))?
+    terminal_control(editor.terminals, editor.terminals.panes.find(id)?)
+}
+
+/// `at` is the position in `panes`.
+priv fn terminal_control(terminals: Terminals, at: u64) -> Option<red.agent_terminals.Control> {
+    let pane: view red.terminal.windows.Pane = terminals.panes.list[at]
+    match terminals.sharing.shared.shared_access(pane.buffer_id) {
+        .Some(.Run) => .Some(.Agent),
+        .Some(.Read) => .Some(.Read),
+        .None => terminals.agents.terminals.control(pane),
+    }
+}
+
+/// A terminal of the user's in the active window that an agent may use.
+priv fn active_shared_terminal(editor: Editor) -> Option<red.text.buffer.BufferId> {
+    let id = window_terminal(editor.documents, window(editor.screen))?
+    if editor.terminals.sharing.shared.shared_access(id).is_some() { .Some(id) } else { .None }
+}
+
+/// Takes control from the agent, or returns it.
+priv fn change_terminal_control(mut editor: Editor, services: Services, mut step: ActionStep)
+    needs { ActionServices } fails { Error } {
+    step.damage = .Everything
+    if active_shared_terminal(editor) is .Some(id) {
+        resume_terminal(mut editor, services, mut step)?
+        // The agent may be waiting for an answer, which takes its provider.
+        editor.agents.errands.push(.TakeTerminalBack(id))
+        return
+    }
+    let control = active_terminal_control(editor)
+    if control != .Some(.User) && finish_answering(mut editor) { return }
+    match control {
+        .None => say_whose_terminal(mut editor, services.now.monotonic),
+        .Some(.Agent) => {
+            // Control is for typing, so follow the program again.
+            resume_terminal(mut editor, services, mut step)?
+            take_terminal_control(mut editor, false, services.now.monotonic)
+        },
+        .Some(.Idle) => {
+            resume_terminal(mut editor, services, mut step)?
+            take_idle_terminal(mut editor, services.now.monotonic)
+        },
+        .Some(.User | .Read) => return_terminal_control(mut editor, services.now.monotonic),
+    }
+}
+
+priv fn say_whose_terminal(mut editor: Editor, now: u64) {
+    let message = "Only terminals can change hands"
+    if window_terminal(editor.documents, window(editor.screen)) is .Some(id)
+        && editor.terminals.panes.find(id) is .Some(at) && editor.terminals.panes.list[at].agent.is_none() {
+        let name = editor.terminals.panes.list[at].name()
+        message = "This terminal is yours · mention $name to share it with the agent"
+    }
+    set_legacy_message(mut editor.notifications, .Some(message), now)
+}
+
+/// Gives the user the keys of the terminal in the active window.
+priv fn take_terminal_control(mut editor: Editor, answering: bool, now: u64) needs { ActionServices } {
+    let prefix = terminal_prefix(editor.settings).0
+    let id = current_buffer(editor.documents).id()
+    let .Some(at) = editor.terminals.panes.find(id) else { return }
+    let message = match try editor.terminals.panes.list[at].session.take_control() {
+        .Ok(_) => {
+            editor.terminals.panes.list[at].handoff = .Some(now)
+            editor.terminals.panes.list[at].answering = answering
+            let back = if answering { "goes back" } else { "returns control" }
+            "You have control · $prefix Enter $back · The agent can see this terminal"
+        },
+        .Err(error) => "Could not take control: ${error.message}",
+    }
+    name_terminal(mut editor, id)
+    set_legacy_message(mut editor.notifications, .Some(message), now)
+}
+
+priv fn take_idle_terminal(mut editor: Editor, now: u64) needs { ActionServices } {
+    let id = current_buffer(editor.documents).id()
+    let .Some(at) = editor.terminals.panes.find(id) else { return }
+    let .Some(owner) = editor.terminals.panes.list[at].agent else { return }
+    let key = owner.clone()
+    let prefix = terminal_prefix(editor.settings).0
+    let message = match try open_shell_for_user(mut editor, key, now) {
+        .Ok(_) => {
+            if editor.terminals.panes.find(id) is .Some(now_at) {
+                editor.terminals.panes.list[now_at].handoff = .Some(now)
+            }
+            "Your shell · $prefix Enter closes it · The agent can see this terminal"
+        },
+        .Err(error) => "Could not open a shell: ${error.message}",
+    }
+    set_legacy_message(mut editor.notifications, .Some(message), now)
+}
+
+/// Takes the user back to where they were before they answered a question. The command can end right after the answer, so
+/// there may be no control left to return.
+priv fn finish_answering(mut editor: Editor) -> bool needs { ActionServices } {
+    let .Some(at) = editor.terminals.panes.find(current_buffer(editor.documents).id()) else { return false }
+    if !std.mem.take(mut editor.terminals.panes.list[at].answering) { return false }
+    leave_terminal(mut editor)
+    true
+}
+
+priv fn return_terminal_control(mut editor: Editor, now: u64) needs { ActionServices } {
+    let id = current_buffer(editor.documents).id()
+    let .Some(at) = editor.terminals.panes.find(id) else { return }
+    if editor.terminals.panes.list[at].agent is .Some(key) && editor.terminals.agents.terminals.is_yours(key) {
+        let yours = key.clone()
+        let is_busy = editor.terminals.panes.list[at].session.is_busy()
+        if !is_busy { editor.terminals.agents.terminals.stop(mut editor.terminals.panes, yours) }
+        let message = if is_busy { "Your shell still runs something · End that first" }
+            else { "The agent can use this terminal again" }
+        set_legacy_message(mut editor.notifications, .Some(message), now)
+        return
+    }
+    editor.terminals.panes.list[at].session.set_read_only(true)
+    editor.terminals.panes.list[at].handoff = .Some(now)
+    let answered = std.mem.take(mut editor.terminals.panes.list[at].answering)
+    name_terminal(mut editor, id)
+    set_legacy_message(mut editor.notifications, .Some("The agent has control again"), now)
+    if answered { leave_terminal(mut editor) }
+}
+
+/// Opens a command that asks something, ready for the user to answer.
+priv fn answer_agent_terminal(
+    mut editor: Editor, key: red.terminal.windows.CommandKey, services: Services, now: u64
+) needs { ActionServices } {
+    if !show_agent_terminal(mut editor, key, services, now) { return }
+    let _ = thaw(mut editor, current_buffer(editor.documents).id())
+    if active_terminal_control(editor) == .Some(.Agent) { take_terminal_control(mut editor, true, now) }
+}
+
+/// Shows another terminal of the conversation in this window, or goes to its own.
+priv fn switch_agent_terminal(
+    mut editor: Editor, key: red.terminal.windows.CommandKey, services: Services, now: u64
+) needs { ActionServices } {
+    let .Some(at) = editor.terminals.panes.find_agent(key) else {
+        return open_command(mut editor, key, .Here, services, now)
+    }
+    let id = editor.terminals.panes.list[at].buffer_id
+    if terminal_window(editor.screen, id).is_some() {
+        let _ = focus_agent_terminal(mut editor, key, services, now)
+    } else {
+        select_buffer_by_id(mut editor, id)
+    }
+}
+
+/// Shows the next terminal of the same owner in this window. Elsewhere, the action does nothing.
+priv fn next_terminal(mut editor: Editor, services: Services, mut step: ActionStep) needs { ActionServices } {
+    let .Some(at) = editor.terminals.panes.find(current_buffer(editor.documents).id()) else { return }
+    let .Some(owner) = editor.terminals.panes.list[at].agent else {
+        return next_own_terminal(mut editor, services, mut step)
+    }
+    step.damage = .Everything
+    let key = owner.clone()
+    let all = editor.terminals.agents.terminals.siblings(key)
+    let here = all.find_index { other => other == key } ?? 0
+    for by in 1..all.len() {
+        let next = all[(here + by) % all.len()].clone()
+        if red.agent_terminals.has_terminal(editor.terminals.panes, next) {
+            return switch_agent_terminal(mut editor, next, services, services.now.monotonic)
+        }
+    }
+    set_legacy_message(
+        mut editor.notifications, .Some("This conversation has no other terminal"), services.now.monotonic
+    )
+}
+
+/// Names a terminal after its program. The statusline then also says who has control. Every change of a terminal's owner
+/// comes through here, so it also notes what kind of title its windows have.
+priv fn name_terminal(mut editor: Editor, id: red.text.buffer.BufferId) {
+    let .Some(at) = editor.terminals.panes.find(id) else { return }
+    let pane: view red.terminal.windows.Pane = editor.terminals.panes.list[at]
+    let access = editor.terminals.sharing.shared.shared_access(id)
+    let name = terminal_display_name(pane)
+    match access {
+        .Some(.Run) => name.push(" · Agent has control"),
+        .Some(.Read) => name.push(" · Agent can read"),
+        .None => {},
+    }
+    if pane.owned && pane.exit.is_none() {
+        name.push(if pane.user_has_control() { " · You have control" } else { " · Agent has control" })
+    }
+    // The user's shell has a prompt of its own.
+    let is_yours = pane.agent is .Some(key) && editor.terminals.agents.terminals.is_yours(key)
+    let title: Option<TerminalTitle> = if pane.owned { .Some(if is_yours { .Control } else { .ControlAndCommand }) }
+        else if access.is_some() { .Some(.Control) } else { .None }
+    if title is .Some(kind) { editor.documents.terminal_titles.insert(id, kind) }
+        else { let _ = editor.documents.terminal_titles.remove(id) }
+    let .Some(index) = buffer_index(editor.documents, id) else { return }
+    editor.documents.buffers[index].set_display_name(name)
+}
+
+priv fn terminal_display_name(pane: red.terminal.windows.Pane) -> str {
+    if pane.owned && pane.agent is .Some(key) {
+        let line = red.text.unicode_utils.truncate_display_width(pane.label, 24)
+        return red.terminal.windows.terminal_name("${key.id} · $line")
+    }
+    let title = pane.session.title()
+    let shown = if title.is_empty() { pane.label.clone() } else { title.to_owned() }
+    "${red.terminal.windows.terminal_name(shown)} ${pane.name()}"
+}
