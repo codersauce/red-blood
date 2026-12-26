@@ -4,10 +4,12 @@ use std::path::Path;
 use serde_json::{json, Value};
 use uuid::Uuid;
 
-use super::{super::super::Random, trust, Program, Session};
+use super::{super::super::{agents::images, Random}, trust, Program, Session};
 use crate::agent_backend::{backend::AgentBackend, ids::*, types::*};
 
-const SESSIONS: usize = 260;
+const SESSIONS: usize = 320;
+/// From this one on, prompts bring pictures and Claude reads some. A prompt then has a list of them at its end.
+const PICTURES: usize = 260;
 const PLAYERS: usize = 4;
 
 pub async fn sessions(work: &Path) -> anyhow::Result<Vec<Value>> {
@@ -47,6 +49,7 @@ struct Script {
     turns: u64,
     named: u64,
     asked: i64,
+    pictures: bool,
 }
 
 async fn conversation(work: &Path, number: usize, mut random: Random) -> anyhow::Result<Value> {
@@ -57,7 +60,7 @@ async fn conversation(work: &Path, number: usize, mut random: Random) -> anyhow:
     let session = Session::open(work, &mut program, sensitive, &model).await?;
     let mut script = Script {
         random, session, steps: vec![], turn: String::new(), accepted: false, offers: vec![], questions: vec![], open: vec![],
-        turns: 0, named: 0, asked: 0,
+        turns: 0, named: 0, asked: 0, pictures: number >= PICTURES,
     };
     let length = 20 + script.random.below(50);
     for _ in 0..length {
@@ -116,9 +119,11 @@ impl Script {
         self.turns += 1;
         let context = self.chance(3).then(|| EditorContext { uri: "file:///w/a.rs".into(), text: "fn a() {}\n".into() });
         let recap = self.chance(5).then(|| "You: hi\nAgent: hello".to_string());
-        let step = json!(["command", "prompt", "SESSION", self.turns, "Please é", context.as_ref().map(|context| json!([context.uri, context.text])), recap]);
+        let mut step = json!(["command", "prompt", "SESSION", self.turns, "Please é", context.as_ref().map(|context| json!([context.uri, context.text])), recap]);
+        let images = if self.pictures { images::some(&self.session.work, &mut self.random) } else { vec![] };
+        if self.pictures { step.as_array_mut().unwrap().push(json!(images)) }
         let turn = turn_id(self.turns);
-        let result = self.session.backend.prompt(&self.session.id, turn, Prompt { text: "Please é".into(), context, recap });
+        let result = self.session.backend.prompt(&self.session.id, turn, Prompt { text: "Please é".into(), context, recap, images });
         if result.is_ok() {
             self.session.turn = Some(turn);
             self.turn = turn.to_string();
@@ -306,6 +311,11 @@ impl Script {
     }
 
     fn call(&mut self) -> (&'static str, Value) {
+        if self.pictures && self.chance(2) {
+            let name = self.pick(&["small.png", "small.PNG", "photo.JPG", "photo.jpg", "a café shot.png", "missing.png", "one.rs"]);
+            let file = images::path(&self.session.work, name).display().to_string();
+            return ("Read", json!({"file_path": self.pick(&[file.as_str(), file.as_str(), file.as_str(), "pictures/small.png"])}));
+        }
         let position = json!({"line": 0, "character": 0});
         let file = self.session.work.join("w/src/one.rs").display().to_string();
         let calls = [
