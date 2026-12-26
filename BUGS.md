@@ -926,8 +926,8 @@ None of them loses work, and the port does the same unless noted.
 - **Where:** `src/tables.rs:93`, `set_emoji_presentation`, and the same mistake in `set_text_presentation` (121) and `set_vs1_2` (145). Rust reads `a | b & !c` as `a | (b & !c)`, so an earlier selector isn't cleared.
 - **What happens:** lam, U+FE01, U+FE0E, alef has a width of 2. It should be 1, as with one selector or none.
 - **Shortest test:** `"\u{644}\u{FE01}\u{FE0E}\u{627}".width()`. The two selectors the other way round give 2 as well.
-- **Status:** confirmed in 0.2.1 (red's version) and 0.2.2. Fixed in 0.2.3.
-- **The port** keeps it, because its widths have to match red's. Found by Ada and Astra in the job `unicode-width`.
+- **Status:** confirmed in 0.2.1 and 0.2.2. Fixed in 0.2.3, which red has used since 1c0e87252 (#585).
+- **The port** has the fix since it moved to 0.2.3's tables. Found by Ada and Astra in the job `unicode-width`.
 
 ### fuzzy-matcher 0.3.7: a score can depend on the rows before it
 
@@ -1072,12 +1072,11 @@ Found in 0.0.19. Issues #917, #717 and #1610 are still open in 0.0.22, and #917 
 - **Status:** confirmed. Details in `RESEARCH.md`, "Status and risks".
 - **The port** works around it: Linux programs are built on Linux, and Intel Macs stay on Rust red.
 
-### Broken Devanagari text can join two characters
+### Not a bug: broken Devanagari text can join two characters
 
 - **Where:** the grapheme rules in `std.text`
-- **What happens:** a virama without a consonant before it joins the consonant after it. The Rust crate `unicode-segmentation` 1.13.3 keeps them apart. The Unicode rule needs a consonant before the virama, so Rust is right.
-- **Status:** confirmed, once in 200,000 random mixtures. No real text we tried is affected.
-- **The port** keeps it.
+- **What happens:** a virama without a consonant before it joins the consonant after it. The Rust crate `unicode-segmentation` 1.13.3 keeps them apart, as the rules did until Unicode 17.
+- **Status:** Unicode 18 has changed the rule, so Blood is right. `unicode-segmentation` 1.14.0, which red 881ac1915 uses, joins them too.
 
 ### The type checker can refuse a pattern because of an earlier line
 

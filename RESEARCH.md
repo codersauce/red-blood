@@ -171,8 +171,8 @@ Several scripts in `scripts/` take a binary, so they can time both editors: `key
 ### Exists, but doesn't fit as is
 
 - **`terminal`:** turns on more Kitty keyboard modes than red does, lacks xterm's `modifyOtherKeys`, drops pastes over 1 MiB, and stops at 1024×512 cells.
-- **Character widths:** 1,424 characters differ from `unicode-width` 0.2.1, mostly newly assigned ones, but also the soft hyphen.
-- **Graphemes:** the same as in `unicode-segmentation` 1.13.3 for every assigned character. In 200,000 random mixtures there was one difference: Blood joins a virama to the next consonant even without a consonant before it, which is broken text.
+- **Character widths:** 1,424 characters differed from `unicode-width` 0.2.1, mostly newly assigned ones, but also the soft hyphen. Not counted again for 0.2.3.
+- **Graphemes:** the same as in `unicode-segmentation` 1.13.3 for every assigned character. In 200,000 random mixtures there was one difference: Blood joins a virama to the next consonant even without a consonant before it. The rules of Unicode 18 say the same, and with 1.14.0, which red 881ac1915 uses, 150,000 random mixtures agree without a difference.
 - **Automatic JSON for enums:** writes `{"EnterMode":{"0":"Insert"}}` where red's configs have `{"EnterMode":"Insert"}`. A type can write its own JSON instead.
 - **`tree_sitter`:** incremental, and checked against the C library on 4 grammars. But it recovers from syntax errors differently, can't parse several separate ranges, includes only JavaScript's scanner, and reads its own table format instead of red's language packs.
 - **`md`:** gives source positions for blocks but not for inline text. Four red files need them (`src/editor/markdown_conceal.rs`, `_math.rs`, `_mermaid.rs`, `_tables.rs`).
