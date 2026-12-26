@@ -87,7 +87,7 @@ Found by reading both sides, nothing is played yet. "Missing" means that I saw t
   - 9 in `servers` wait for W4, one each in `bundled` and `surfaces` for N15.
   - **Not compared yet,** because my recorder can't play them: 106 in `pictures`, all of which first differ at the notice, 7 in `copilot`, and 15 in `programs`, `rare`, `status`, `twins` and `waits`. They have to be compared when the pin moves.
 - **W10, repaired** on 2026-12-26, on `macro-quit`. Since 9b566ea9 (W10), what follows a command in a mapping also waits if an earlier command of the same plugin could still stop it. A quit that had waited like that went wrong in three ways: a macro and `.` could end red, which Rust red answers with an error, and a key with `Quit = true` did nothing if text was unsaved. Now the rest knows whether a macro or `.` still plays it, and a key's late quit counts like any other. `red/fixtures/plugins/quits.jsonl` has 31 sessions of the pin with 1,238 steps, and 10 of them fail before the repair. Port plugins read it, and found that a macro could also quit after a suspend (`[Suspend, Quit]`, older than W10). That's repaired too. The main loop goes another way than the recordings, so `quits_by_key` and `quits_after_a_suspend` in `tools/check-editor` try it in a terminal. Two rare leftovers after a suspend in a macro, found by reading and not tried: with two plugin commands before the suspend, a Ctrl-C after it doesn't stop what follows the macro (`cancel_macro_keys` would have to clear `after_macro`). And while such a macro waits for a program, a typed key that drops it can leave the macro in what `.` repeats (`resume_after_suspend` would have to call `finish_semantic_change_event`).
-    - **Still open, and older than W10:** a plugin's program that can't be started. Rust red knows at once, opens the notice and goes on with the rest of the mapping. The port starts programs beside the editor, so it first says "is starting", later that the plugin was stopped, and drops the rest. Nothing quits or gets lost. Tried with the player of the recordings: `[Ask, InsertString "t"]` types the `t` only in Rust red.
+    - **Still open, and older than W10:** a plugin's program that can't be started. Rust red knows at once, opens the notice and goes on with the rest of the mapping. The port starts programs beside the editor, so it first says "is starting", later that the plugin was stopped, and drops the rest. Nothing quits or gets lost. Tried with the player of the recordings: `[Ask, InsertString "t"]` types the `t` only in Rust red. **Doubtful since 2026-12-26:** the player's stand-in reports every program as started, even a missing one. The real port looks for the program first (683a5ca2) and should fail at once, as Rust red does. To be tried in the real editor.
 - **W7 and W15** by Port plugins, in 203bb763 on `phase-7-patterns`, handed to Port core. Its extra recording (`record-author --newer`) is gone with the pin, because `author.jsonl` has all of its answers.
 - **By Port syntax:** W1 (PR 26), and on `syntax-after-pin` (b8b1c0c6), for the pin: W2, W3, W4 and N15. On 2026-12-25 I merged that branch at 163696a7 with this one for a trial and played the shared recordings. W4 and N15 agree with red 9ca8e4c1d in all sessions that my recorder can play.
 - **W9** by Port plugins: the first part is 6b12a78b (PR 28), the second 179a881b on `symbols-after-pin`, which starts from `pin-config` and waits for the pin.
@@ -386,12 +386,21 @@ What Rust red does at 881ac1915, by place. Files are below `src/editor/`. The po
 6. **Keys and drawing** (`guide/keys.rs:74`, 247 to 250, `terminal_windows.rs:410`, `rendering.rs:4345`). While Flare has the keyboard, the terminal doesn't, but the status line still says TERMINAL. With `disable_ai`, Alt-g goes to the program in the terminal while the layer is closed. In the port `active_window_has_keyboard` doesn't ask Flare yet.
 7. **What counts as a change** (`guide/commands.rs:63` to 95, 112, 182, `guide/motion.rs:195`, `guide/places.rs:245`). A program's output is no change, and a terminal's cursor is no place. A new terminal belongs to the buffers that a request opened. The port has to be compared here, nothing in it is marked.
 
+**Written on `flare-terminals` on 2026-12-26,** all seven, and all 113 sessions in `flare_terminals.jsonl` pass (`red/terminal_recordings/flare_tests.blood`). Four things that weren't in the list above:
+
+- Between Flare's steps Rust red draws, and in that frame the layer can move out of the way. The port now draws that frame in memory.
+- In that same frame terminals get their new size, so their programs hear of it between two steps.
+- `guide_file_windows` and "save all" leave out terminals (`guide/sight.rs:184`, `guide/commands.rs:484`), found by Port plugins. No recording shows them.
+- Rust red looks through the project in a thread of its own. `record-flare-terminals` waits for that after each step, or the result comes by chance.
+
+Still to do: a review, and checks with a real shell.
+
 **Who does what,** agreed with Port terminals: Port catch-up takes all of it, on `flare-terminals`, also the line in `active_window_has_keyboard`, once `terminals-connect` is in `main`. In `red/editor/terminals/` there's already:
 
 - the user's own terminals: `editor.terminals.panes.list`, those without `agent` and `exit`, the last used at the end. `Pane.name()`, and it's a shell if `command` is `None`.
 - `busy_terminal_name` and `terminal_is_busy`, `show_in_window`, `close_terminal`, `editor.terminals.return_to`, `editor.terminals.panes.replaced`
 
-**Missing:** opening beside a window (`Place::Beside`, `terminal_windows.rs:1087`). It belongs in `show_new_terminal` (`open.blood`): `panes.replaced` becomes `None`, then a split, and for left and up a swap with the neighbour.
+**Was missing:** opening beside a window (`Place::Beside`, `terminal_windows.rs:1087`). It belongs in `show_new_terminal` (`open.blood`): `panes.replaced` becomes `None`, then a split, and for left and up a swap with the neighbour.
 
 **How to check it:** `tools/recorder/record-terminal-windows` already records the pinned red with the option `terminal` and stand-in programs, and `record-flare` the model's words. A recorder for both needs the two kinds of input in one session, which the player reads since the merge. New files only, the existing recordings stay.
 
