@@ -1,0 +1,223 @@
+// What bleeds while blood mode is on: deleted text and saved files. Errors are in errors.blood.
+// From src/editor/blood_mode/moments.rs.
+//
+// Each moment only starts a drawing. None of them changes text, waits for an edit or holds one up. In Rust red a deletion
+// asks the whole editor where its letters stand. Here the code that replaces text only knows the text, so whoever opens an
+// edit notes the letters first.
+namespace red.editor
+
+/// A macro can save many times before the next frame.
+priv const MAX_HAPPENED: u64 = 16
+/// A terminal that takes this long for a frame would hold up the next key.
+priv const SLOW_BLOOD_FRAME: u64 = 50_000_000
+priv const BLOOD_REST: u64 = 10_000_000_000
+
+/// Something that bleeds with the next frame, and the window that it happened in.
+priv struct Happening {
+    /// None for a saved file, where the cursor beats.
+    moment: Option<red.blood_mode.Moment>
+    area: red.ui.ScreenRect
+}
+
+/// The letters on the screen, as long as the text and the view stay the same.
+priv struct PageLetters {
+    buffer_id: red.text.buffer.BufferId
+    revision: u64
+    scroll: (u64, u64, u64)
+    inserting: bool
+    area: red.ui.ScreenRect
+    letters: Vec<PageLetter>
+}
+
+priv struct PageLetter {
+    at: red.text.undo.TextPosition
+    cut: red.blood_mode.CutLetter
+}
+
+/// What the user has seen, and whether the terminal is fast enough.
+priv struct BloodWatch {
+    slow_frames: u64 = 0
+    rests_until: Option<u64> = .None
+    /// The errors that the user has seen in the current buffer.
+    errors: Option<SeenErrors> = .None
+    /// When the last report about errors came, and its number.
+    changed: Option<u64> = .None
+    generation: u64 = 0
+}
+
+/// A connection takes more frames than it can show at once. Nothing here notices that until the user waits for a letter, so
+/// moments stay on this machine.
+priv fn moments_bleed(editor: Editor) -> bool {
+    !editor.screen.blood.remote && editor.screen.output.terminal_output_enabled && wears_blood(editor.themes)
+        && !editor.settings.config.agent.reduced_motion && editor.dialogs.current_dialog.is_none()
+        && !workspace_active(editor) && editor.screen.window_manager.active_window().is_some()
+}
+
+priv fn blood_rests(watch: BloodWatch, now: u64) -> bool { watch.rests_until is .Some(until) && now < until }
+
+/// The active window without its bars.
+priv fn moment_area(documents: Documents, screen: Screen) -> red.ui.ScreenRect {
+    let pane = window(screen)
+    red.ui.ScreenRect {
+        x: window_to_terminal_x(pane, 0),
+        y: pane.position.y + window_content_top(documents, pane),
+        width: pane.inner_width(),
+        height: window_content_height(documents, pane)
+    }
+}
+
+/// A spill covers everything. Moments end when their window moves or is covered.
+priv fn shows_moments(editor: Editor, motion: red.blood_mode.Motion, now: u64) -> bool {
+    let .Some(area) = motion.area else { return true }
+    moments_bleed(editor) && !blood_rests(editor.screen.blood.watch, now)
+        && area == moment_area(editor.documents, editor.screen)
+}
+
+/// Starts to draw what happened since the last frame.
+priv fn start_moments(mut editor: Editor, page: red.ui.RenderBuffer, cursor: Option<(u64, u64)>, now: u64) {
+    for happening in std.mem.take(mut editor.screen.blood.happened) {
+        if blood_rests(editor.screen.blood.watch, now) { continue }
+        if happening.moment is .Some(moment) {
+            add_moment(mut editor, moment, happening.area, page, now)
+        } else if cursor is .Some((x, y)) {
+            add_moment(mut editor, .Saved(x, y), happening.area, page, now)
+        }
+    }
+}
+
+priv fn add_moment(
+    mut editor: Editor,
+    moment: red.blood_mode.Moment,
+    area: red.ui.ScreenRect,
+    page: red.ui.RenderBuffer,
+    now: u64
+) {
+    let running = editor.screen.blood.motion is .Some(motion) && !motion.blood.is_over(now)
+        && shows_moments(editor, motion, now)
+    if !running {
+        let floor = std.num.min(area.y + area.height, page.height)
+        let blood = red.blood_mode.Blood.moments(page.width, page.height, floor, now)
+        if editor.settings.config.calm_blood { blood.calm_down() }
+        let motion = red.blood_mode.Motion.new(move blood, page.clone(), editor.themes.theme.style)
+        motion.area = .Some(area)
+        editor.screen.blood.motion = .Some(move motion)
+    }
+    let assert .Some(taken) = editor.screen.blood.motion.take()
+    let motion = move taken
+    // A spill is already the bigger event.
+    if motion.blood.takes_moments() { motion.blood.add(moment, now) }
+    editor.screen.blood.motion = .Some(move motion)
+}
+
+/// Whether the terminal is fast enough to go on. A single slow frame is no problem, and a busy computer gets a pause instead
+/// of an end.
+priv fn note_blood_frame(mut screen: Screen, started: u64, ended: u64) {
+    if !(screen.blood.motion is .Some(motion) && motion.area.is_some()) { return }
+    let slow = ended.saturating_sub(started) > SLOW_BLOOD_FRAME
+    screen.blood.watch.slow_frames = if slow { screen.blood.watch.slow_frames + 1 } else { 0 }
+    if screen.blood.watch.slow_frames < 3 { return }
+    screen.blood.watch.slow_frames = 0
+    screen.blood.watch.rests_until = .Some(started + BLOOD_REST)
+    screen.blood.motion = .None
+}
+
+priv fn bleed(mut screen: Screen, area: red.ui.ScreenRect, move moment: Option<red.blood_mode.Moment>) {
+    if screen.blood.happened.len() < MAX_HAPPENED { screen.blood.happened.push(Happening { moment: move moment, area }) }
+}
+
+priv fn bleed_saved(mut editor: Editor) {
+    if !moments_bleed(editor) { return }
+    let area = moment_area(editor.documents, editor.screen)
+    bleed(mut editor.screen, area, .None)
+}
+
+/// Remembers where the letters of the active window stand, before an edit takes some of them away.
+priv fn note_letters(mut editor: Editor, id: red.text.buffer.BufferId) needs { red.filetype.Callback } {
+    if !moments_bleed(editor) || window(editor.screen).buffer_id != id { return }
+    // A macro can edit thousands of times before the next frame.
+    if editor.screen.last_rendered_viewport != rendered_viewport(editor.documents, editor.screen) { return }
+    let letters = letters_on_page(
+        editor.documents, editor.settings, editor.screen, editor.input.mode, mut editor.syntax, mut editor.layout,
+        editor.markdown
+    )
+    let pane = window(editor.screen)
+    let area = moment_area(editor.documents, editor.screen)
+    editor.screen.blood.letters = .Some(PageLetters {
+        buffer_id: id, revision: editor.documents.buffers[pane_buffer_index(editor.documents, pane)].revision(),
+        scroll: (pane.vtop, pane.vleft, pane.skipcol), inserting: is_insert(editor.input.mode), area, letters: move letters
+    })
+}
+
+priv fn letters_on_page(
+    documents: Documents,
+    settings: Settings,
+    screen: Screen,
+    mode: red.editing.Mode,
+    mut syntax: Syntax,
+    mut layout: Layout,
+    markdown: Markdown
+) -> Vec<PageLetter> needs { red.filetype.Callback } {
+    let pane = window(screen)
+    let index = pane_buffer_index(documents, pane)
+    let buffer: view red.text.buffer.Buffer = documents.buffers[index]
+    let tabs = tab_stops_for_buffer_index(documents, settings, mut syntax, index)
+    let rows = prepared_rows(markdown, pane, buffer)
+    let painted = layout_for_window(documents, settings, mode, mut syntax, mut layout, pane, rows)
+    let letters: Vec<PageLetter> = []
+    let points: Vec<red.ui.Point> = []
+    let last: Option<u64> = .None
+    for row in painted.rows {
+        // A wrapped line has several rows.
+        if last == .Some(row.line) { continue }
+        last = .Some(row.line)
+        let .Some(text) = buffer.line_text(row.line) else { continue }
+        let content = text.as_str()
+        let at: u64 = 0
+        let character: u64 = 0
+        let column: u64 = 0
+        while at < content.len() {
+            let end = content.next_grapheme(at)
+            let glyph: view str = content[at..end]
+            let place = red.text.undo.TextPosition { line: row.line, character }
+            let start = column
+            at = end
+            for _ in glyph.chars() { character += 1 }
+            column += settings.config.editing_model.source_cell_width(glyph, start) { from => tabs.advance(from) }
+            if red.text.unicode_utils.trim_text(glyph).is_empty() || column != start + 1 { continue }
+            points.clear()
+            display_col_range_points_in_layout(documents, pane, painted, row.line, start, column, mut points, rows)
+            if points.is_empty() { continue }
+            let cut = red.blood_mode.CutLetter { column: points[0].x, row: points[0].y, glyph: glyph.to_owned() }
+            letters.push(PageLetter { at: place, cut: move cut })
+        }
+    }
+    letters
+}
+
+/// Call this before `range` is replaced, while its letters still have a place.
+priv fn bleed_cut(
+    mut screen: Screen,
+    buffer: red.text.buffer.Buffer,
+    range: red.text.undo.TextRange,
+    new_text: str
+) {
+    let .Some(page) = screen.blood.letters else { return }
+    // Replaced text did not go away, and a corrected typo is not worth a drop.
+    let one_letter = range.start.line == range.end.line && range.end.character <= range.start.character + 1
+    if (one_letter && page.inserting) || !red.text.unicode_utils.trim_text(new_text).is_empty() { return }
+    let pane = window(screen)
+    if page.buffer_id != buffer.id() || page.revision != buffer.revision()
+        || page.scroll != (pane.vtop, pane.vleft, pane.skipcol) { return }
+
+    let gone: Vec<red.blood_mode.CutLetter> = []
+    for letter in page.letters {
+        if gone.len() == red.blood_mode.MAX_LETTERS { break }
+        if !is_before(letter.at, range.start) && is_before(letter.at, range.end) { gone.push(letter.cut.clone()) }
+    }
+    let area = page.area
+    if !gone.is_empty() { bleed(mut screen, area, .Some(.Cut(move gone))) }
+}
+
+priv fn is_before(left: red.text.undo.TextPosition, right: red.text.undo.TextPosition) -> bool {
+    left.line < right.line || (left.line == right.line && left.character < right.character)
+}

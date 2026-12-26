@@ -37,32 +37,76 @@ test "random numbers and the blocks of a cell match Rust exactly" {
 }
 
 test "every sampled step of a spill and of its way back matches Rust" {
-    provide { std.sys.Host } {
-        let motions: u64 = 0
-        for line in std.sys.Fs.read_text(FIXTURE)?.lines_views() {
-            let row = std.json.Value.parse(line)?
-            if row.get_view("motion").is_none() { continue }
-            check_motion(row)?
-            motions += 1
-        }
-        assert motions == 5
-    }
+    provide { std.sys.Host } { assert check_motions(.Full)? == 5 }
 }
 
-priv fn check_motion(row: std.json.Value) needs { std.r#test.Asserts } fails { std.NotFound } {
+test "every sampled step of calm blood matches Rust" {
+    provide { std.sys.Host } { assert check_motions(.Calm)? == 2 }
+}
+
+test "deleted letters, errors and saved files bleed as in Rust" {
+    provide { std.sys.Host } { assert check_motions(.Moments)? == 2 }
+}
+
+@derive(Copy, Eq)
+priv enum Part { Full, Calm, Moments }
+
+priv fn check_motions(part: Part) -> u64 needs { std.sys.Fs, std.r#test.Asserts } fails { std.sys.IoError, std.json.Bad, std.Malformed, std.NotFound } {
+    let checked: u64 = 0
+    for line in std.sys.Fs.read_text(FIXTURE)?.lines_views() {
+        if !line.contains("\"motion\"") { continue }
+        let row = std.json.Value.parse(line)?
+        let is_calm = member(row, "calm")?.as_bool().get()?
+        let is_moments = text_of(row, "kind")? == "moments"
+        if part != (if is_moments { Part.Moments } else if is_calm { Part.Calm } else { Part.Full }) { continue }
+        check_samples(row)?
+        check_whole(row)?
+        checked += 1
+    }
+    checked
+}
+
+priv fn new_motion(row: std.json.Value) -> Motion fails { std.NotFound } {
     let size = list_of(row, "size")?
     let (width, height) = (size[0].as_u64().get()?, size[1].as_u64().get()?)
-    let cursor = list_of(row, "cursor")?
     let old = list_of(row, "old")?
     let old_style = red.theme.Style { fg: color(old[0]), bg: color(old[1]), bold: false, italic: false, underline: false }
-    let returning = member(row, "returning")?.as_bool().get()?
-    let wound = (cursor[0].as_u64().get()?, cursor[1].as_u64().get()?)
-    let motion = Motion.new(page(width, height, old_style), old_style, wound, returning, 0)
+    let before = page(width, height, old_style)
+    let wound = place(member(row, "cursor")?)?
+    let solid: Vec<bool> = []
+    mark_words(before, mut solid)
+    let kind = text_of(row, "kind")?
+    let area = red.ui.ScreenRect { x: 2, y: 1, width: width - 5, height: height - 3 }
+    let blood = if kind == "spill" {
+        Blood.spill(width, height, wound, 0)
+    } else if kind == "drain" {
+        Blood.drain(width, height, solid, wound, 0)
+    } else {
+        Blood.moments(width, height, area.y + area.height, 0)
+    }
+    if member(row, "calm")?.as_bool().get()? { blood.calm_down() }
+    let motion = Motion.new(move blood, move before, old_style)
+    if kind == "moments" { motion.area = .Some(area) }
+    motion
+}
 
+priv fn check_samples(row: std.json.Value) needs { std.r#test.Asserts } fails { std.NotFound } {
+    let motion = new_motion(row)?
+    let (width, height) = (motion.before.width, motion.before.height)
     let worst = Worst {}
     let first = member(row, "first")?
-    worst.state = apart(motion.absorbs, floats(text_of(first, "absorbs")?))
+    worst.state = std.f32.max(
+        apart(motion.blood.absorbs, floats(text_of(first, "absorbs")?)),
+        apart([motion.blood.heart.0, motion.blood.heart.1], floats(text_of(first, "heart")?))
+    )
     compare_state(mut worst, motion, member(first, "state")?)?
+
+    for added in list_of(row, "added")? {
+        load_state(mut motion, member(added, "before")?)?
+        motion.blood.add(happened(member(added, "moment")?)?, 0)
+        motion.field = Field.new(width, height)
+        compare_state(mut worst, motion, member(added, "after")?)?
+    }
 
     let live = page(width, height, BLOOD_PAGE)
     let typed = page(width, height, BLOOD_PAGE)
@@ -72,14 +116,11 @@ priv fn check_motion(row: std.json.Value) needs { std.r#test.Asserts } fails { s
     let samples = list_of(row, "samples")?
     for sample in samples {
         let now = if member(sample, "typed")?.as_bool().get()? { typed } else { live }
-        mark_words(now, mut motion.solid)
         load_state(mut motion, member(sample, "before")?)?
-        motion.step()
-        motion.paint_field()
-        motion.soak()
+        let steps = member(sample, "steps")?.as_u64().get()?
+        motion.blood.last_step = 0
+        motion.advance(now, step_time(steps))
         compare_state(mut worst, motion, member(sample, "after")?)?
-        load_state(mut motion, member(sample, "after")?)?
-        motion.paint_field()
         if member(sample, "kept")?.as_bool().get()? {
             motion.compose(now, BLOOD_PAGE, kept, mut shown)
         } else {
@@ -87,9 +128,63 @@ priv fn check_motion(row: std.json.Value) needs { std.r#test.Asserts } fails { s
         }
         compare_frame(mut worst, shown, list_of(sample, "frame")?)?
     }
-    // The largest differences on a Mac were 0.0000019, 0.00017 and 0.0000014.
+    assert worst.compared == width * height * samples.len()
     assert worst.place < 0.00001 && worst.speed < 0.001 && worst.state < 0.00001
-    assert worst.texts == 0 && worst.cells == 0 && worst.compared == width * height * samples.len()
+    assert worst.texts == 0 && worst.cells == 0
+}
+
+/// Half a step more than `steps`, so that rounding can't take one away.
+priv fn step_time(steps: u64) -> u64 { ((steps.to_f32() + 0.5) * STEP * 1_000_000_000.0).to_u64() }
+
+/// Runs a motion from its beginning. It has to end with the same picture.
+priv fn check_whole(row: std.json.Value) needs { std.r#test.Asserts } fails { std.NotFound } {
+    // Of a held key, only the first and the last moments are recorded.
+    let added = list_of(row, "added")?
+    if text_of(row, "motion")? == "moments" { return }
+    let motion = new_motion(row)?
+    let live = page(motion.before.width, motion.before.height, BLOOD_PAGE)
+    let typed_at = member(row, "typed_at")?.as_u64().get()?
+    let next: u64 = 0
+    let picture: u64 = 0
+    loop {
+        while next < added.len() && member(added[next], "picture")?.as_u64().get()? == picture {
+            motion.blood.add(happened(member(added[next], "moment")?)?, 0)
+            next += 1
+        }
+        if motion.blood.is_over(0) && next == added.len() { break }
+        if picture == typed_at { live.set_text(2, 2, "typed", BLOOD_PAGE) }
+        motion.blood.last_step = 0
+        motion.advance(live, step_time(1 + picture % 3))
+        picture += 1
+    }
+    assert picture == member(row, "pictures")?.as_u64().get()?
+    assert (motion.blood.clock - floats(text_of(row, "clock")?)[0]).abs() < 0.00001
+}
+
+priv fn place(value: std.json.Value) -> (u64, u64) fails { std.NotFound } {
+    let parts = list(value)?
+    (parts[0].as_u64().get()?, parts[1].as_u64().get()?)
+}
+
+priv fn happened(value: std.json.Value) -> Moment fails { std.NotFound } {
+    if value.get_view("error") is .Some(at) {
+        let (column, row) = place(at)?
+        return .Error(column, row)
+    }
+    if value.get_view("fixed") is .Some(at) {
+        let (column, row) = place(at)?
+        return .Fixed(column, row)
+    }
+    if value.get_view("saved") is .Some(at) {
+        let (column, row) = place(at)?
+        return .Saved(column, row)
+    }
+    let letters: Vec<CutLetter> = []
+    for letter in list_of(value, "cut")? {
+        let (column, row) = place(letter)?
+        letters.push(CutLetter { column, row, glyph: list(letter)?[2].as_str().get()?.clone() })
+    }
+    .Cut(move letters)
 }
 
 /// The largest differences so far.
@@ -112,24 +207,66 @@ priv fn page(width: u64, height: u64, style: red.theme.Style) -> red.ui.RenderBu
 }
 
 priv fn load_state(mut motion: Motion, state: std.json.Value) fails { std.NotFound } {
-    motion.clock = floats(text_of(state, "clock")?)[0]
-    motion.poured = member(state, "poured")?.as_u64().get()?
-    motion.reached = floats(text_of(state, "reached")?)
-    let flow = member(state, "flow")?
-    if motion.returning {
-        motion.threads = []
-        for text in list_of(flow, "threads")? {
-            let t = floats(text.as_str().get()?)
-            motion.threads.push(Thread { x: t[0], y: t[1], leaves_at: t[2], takes: t[3], bend: t[4] })
+    motion.blood.clock = number(state, "clock")?
+    motion.blood.ends_at = number(state, "ends_at")?
+    motion.blood.poured = member(state, "poured")?.as_u64().get()?
+    motion.blood.dice.state = member(state, "dice")?.as_u64().get()?.to_u32()
+    motion.blood.reached = floats(text_of(state, "reached")?)
+    motion.blood.fluid.dice.state = member(state, "fluid_dice")?.as_u64().get()?.to_u32()
+    motion.blood.fluid.beads = beads(state, "beads")?
+    motion.blood.fluid.waiting = beads(state, "waiting")?
+    motion.blood.threads = []
+    for text in list_of(state, "threads")? {
+        let t = floats(text.as_str().get()?)
+        motion.blood.threads.push(Thread { x: t[0], y: t[1], home: (t[2], t[3]), leaves_at: t[4], takes: t[5], bend: t[6] })
+    }
+    motion.blood.swells = []
+    for text in list_of(state, "swells")? {
+        let s = floats(text.as_str().get()?)
+        motion.blood.swells.push(Swell { x: s[0], y: s[1], at: s[2], size: s[3], width: s[4] })
+    }
+    motion.blood.letters = []
+    for letter in list_of(state, "letters")? {
+        let parts = list(letter)?
+        let l = floats(parts[1].as_str().get()?)
+        motion.blood.letters.push(Letter {
+            glyph: parts[0].as_str().get()?.clone(), x: l[0], y: l[1], velocity: (l[2], l[3]), born: l[4], falls_at: l[5],
+            dies_at: l[6]
+        })
+    }
+    load_field(mut motion.field, member(state, "field")?)?
+}
+
+/// Only the calm look remembers earlier pictures, so only its field is recorded.
+priv fn load_field(mut field: Field, state: std.json.Value) fails { std.NotFound } {
+    field = Field.new(field.width / 2, field.height / 2)
+    if state.get_view("wet").is_none() { return }
+    let edges = list_of(state, "wet")?
+    let wet = Wet {
+        left: edges[0].as_u64().get()?, top: edges[1].as_u64().get()?, right: edges[2].as_u64().get()?, bottom: edges[3].as_u64().get()?
+    }
+    field.wet = .Some(wet)
+    let values = floats(text_of(state, "samples")?)
+    let next: u64 = 0
+    for y in wet.top..wet.bottom {
+        for x in wet.left..wet.right {
+            field.samples[y * field.width + x] = Sample {
+                film: values[next], age: values[next + 1], relief: values[next + 2], slow: values[next + 3]
+            }
+            next += 4
         }
-        return
     }
-    motion.fluid.dice.state = member(flow, "dice")?.as_u64().get()?.to_u32()
-    motion.fluid.beads = []
-    for text in list_of(flow, "beads")? {
+}
+
+priv fn number(state: std.json.Value, key: str) -> f32 fails { std.NotFound } { floats(text_of(state, key)?)[0] }
+
+priv fn beads(state: std.json.Value, key: str) -> Vec<Bead> fails { std.NotFound } {
+    let beads: Vec<Bead> = []
+    for text in list_of(state, key)? {
         let b = floats(text.as_str().get()?)
-        motion.fluid.beads.push(Bead { x: b[0], y: b[1], vx: b[2], vy: b[3], lands_at: b[4], dies_at: b[5], size: b[6] })
+        beads.push(Bead { x: b[0], y: b[1], vx: b[2], vy: b[3], lands_at: b[4], dies_at: b[5], size: b[6] })
     }
+    beads
 }
 
 priv fn compare_state(
@@ -137,31 +274,70 @@ priv fn compare_state(
     motion: Motion,
     expected: std.json.Value
 ) needs { std.r#test.Asserts } fails { std.NotFound } {
-    assert motion.poured == member(expected, "poured")?.as_u64().get()?
-    let others = std.f32.max(
-        (motion.clock - floats(text_of(expected, "clock")?)[0]).abs(),
-        apart(motion.reached, floats(text_of(expected, "reached")?))
-    )
-    worst.state = std.f32.max(worst.state, others)
-    let flow = member(expected, "flow")?
-    if motion.returning {
-        let threads = list_of(flow, "threads")?
-        assert motion.threads.len() == threads.len()
-        for index in 0..threads.len() {
-            let t = motion.threads[index]
-            worst.state = std.f32.max(worst.state, apart([t.x, t.y, t.leaves_at, t.takes, t.bend], floats(threads[index].as_str().get()?)))
-        }
-        return
+    let blood = motion.blood
+    assert blood.poured == member(expected, "poured")?.as_u64().get()?
+    assert blood.dice.state.to_u64() == member(expected, "dice")?.as_u64().get()?
+    assert blood.fluid.dice.state.to_u64() == member(expected, "fluid_dice")?.as_u64().get()?
+    worst.state = std.f32.max(worst.state, std.f32.max(
+        apart([blood.clock, blood.ends_at], [number(expected, "clock")?, number(expected, "ends_at")?]),
+        apart(blood.reached, floats(text_of(expected, "reached")?))
+    ))
+    compare_beads(mut worst, blood.fluid.beads, beads(expected, "beads")?)
+    compare_beads(mut worst, blood.fluid.waiting, beads(expected, "waiting")?)
+    let threads = list_of(expected, "threads")?
+    assert blood.threads.len() == threads.len()
+    for index in 0..threads.len() {
+        let t = blood.threads[index]
+        let ours = [t.x, t.y, t.home.0, t.home.1, t.leaves_at, t.takes, t.bend]
+        worst.state = std.f32.max(worst.state, apart(ours, floats(threads[index].as_str().get()?)))
     }
-    assert motion.fluid.dice.state.to_u64() == member(flow, "dice")?.as_u64().get()?
-    let beads = list_of(flow, "beads")?
-    assert motion.fluid.beads.len() == beads.len()
-    for index in 0..beads.len() {
-        let b = motion.fluid.beads[index]
-        let r = floats(beads[index].as_str().get()?)
-        worst.place = std.f32.max(worst.place, apart([b.x, b.y], r[0..2]))
-        worst.speed = std.f32.max(worst.speed, apart([b.vx, b.vy], r[2..4]))
-        worst.state = std.f32.max(worst.state, apart([b.lands_at, b.dies_at, b.size], r[4..7]))
+    let swells = list_of(expected, "swells")?
+    assert blood.swells.len() == swells.len()
+    for index in 0..swells.len() {
+        let s = blood.swells[index]
+        worst.state = std.f32.max(worst.state, apart([s.x, s.y, s.at, s.size, s.width], floats(swells[index].as_str().get()?)))
+    }
+    compare_letters(mut worst, blood.letters, list_of(expected, "letters")?)?
+    compare_field(mut worst, motion.field, member(expected, "field")?)?
+}
+
+priv fn compare_beads(mut worst: Worst, ours: [Bead], theirs: [Bead]) needs { std.r#test.Asserts } {
+    assert ours.len() == theirs.len()
+    for index in 0..ours.len() {
+        let (b, r) = (ours[index], theirs[index])
+        worst.place = std.f32.max(worst.place, apart([b.x, b.y], [r.x, r.y]))
+        worst.speed = std.f32.max(worst.speed, apart([b.vx, b.vy], [r.vx, r.vy]))
+        worst.state = std.f32.max(worst.state, apart([b.lands_at, b.dies_at, b.size], [r.lands_at, r.dies_at, r.size]))
+    }
+}
+
+priv fn compare_letters(
+    mut worst: Worst,
+    ours: [Letter],
+    theirs: [std.json.Value]
+) needs { std.r#test.Asserts } fails { std.NotFound } {
+    assert ours.len() == theirs.len()
+    for index in 0..ours.len() {
+        let l: view Letter = ours[index]
+        let parts = list(theirs[index])?
+        assert l.glyph == parts[0].as_str().get()?
+        let mine = [l.x, l.y, l.velocity.0, l.velocity.1, l.born, l.falls_at, l.dies_at]
+        worst.state = std.f32.max(worst.state, apart(mine, floats(parts[1].as_str().get()?)))
+    }
+}
+
+priv fn compare_field(
+    mut worst: Worst,
+    ours: Field,
+    state: std.json.Value
+) needs { std.r#test.Asserts } fails { std.NotFound } {
+    if state.get_view("wet").is_none() { return }
+    let theirs = Field.new(ours.width / 2, ours.height / 2)
+    load_field(mut theirs, state)?
+    assert ours.wet == theirs.wet
+    for index in 0..ours.samples.len() {
+        let (a, b) = (ours.samples[index], theirs.samples[index])
+        worst.state = std.f32.max(worst.state, apart([a.film, a.age, a.relief, a.slow], [b.film, b.age, b.relief, b.slow]))
     }
 }
 
