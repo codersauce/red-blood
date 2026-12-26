@@ -173,7 +173,8 @@ The highest amount in each scenario, in MB, medians of three runs each on 2026-1
 - **Starting: take keys while the first snapshot is written.** See `IDEAS.md`.
 - **Quitting: save the preferences and the last snapshot at the same time.** See `IDEAS.md`.
 - **No SHA-256 for snapshots that the writer still has.** It could compare the file with the bytes it holds. A quarter of the time of a start with 60 MB is hashing, all of it in the background.
-- **Starting: read the plugins' source code on other threads.** 9.4 of the 15 ms that the plugins take are Lua turning source code into its own bytecode. An interpreter can't change threads, but bytecode can. Threads with an interpreter of their own could read the sources, and the main thread would only load the finished bytecode. The SDK would be read once instead of 13 times. I expect 5 to 8 ms less per start, which leaves about the 4.5 ms for the session's folder. How long loading bytecode takes isn't measured. Files from plugins must still count as source code only, never as bytecode, and error messages have to keep their lines. It touches nothing that saves.
+- **Starting: read the plugins' source code on other threads.** See `IDEAS.md`. A timing test outside of red says 7.5 → 2.2 ms with four threads, so about 5 of the 8 ms that the plugins cost more than in Rust red.
+- **Starting: sync the new session's folder while the plugins load.** See `IDEAS.md`. Up to 4.5 ms, not measured.
 
 ## Ideas that would also help Rust red
 
