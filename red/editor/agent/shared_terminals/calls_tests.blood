@@ -1,0 +1,328 @@
+// An agent in the user's own terminal, as the user sees it in the editor. From src/editor/shared_terminals_tests.rs. The
+// recordings in red/shared_terminals say what gets typed and answered, and when.
+namespace red.editor
+
+priv const COPIES: str = "\x1b]52;c;YWdlbnQ=\x07"
+
+@derive(Copy)
+priv enum SharingScene { HandsOver, ReadsOnly, Declines, Closes, Mentions, CopiesNothing, Pastes, Replaced }
+
+priv struct SharingDesk {
+    priv desk: AgentDesk
+    priv terminal: red.text.buffer.BufferId
+}
+
+priv fn play_sharing(scene: SharingScene) needs { SaveTestHost, std.r#test.Asserts } fails {
+    Error, red.agent.AgentError, red.text.buffer.Error, std.sys.IoError
+} {
+    let folder = std.r#test.TempDir.with_prefix("red-sharing")?
+    defer std.r#test.TempDir.close_quiet(move folder)
+    let root = std.sys.Fs.resolve(folder.path())?
+    let agent = Mutex.new(AgentScript {})
+    defer { let _ = Mutex.into_inner(move agent) }
+    let files = red.providers.AgentFileQueue.with_verdict(.Some(.Clear))
+    defer files.close()
+    let (screens, script) = (red.terminal.PlainScreens.new(), red.terminal.programs.Script.new())
+    defer close_stage(move screens, move script)
+    share_with_agent(scene, root, agent, files, screens, script)?
+}
+
+priv fn share_with_agent(
+    scene: SharingScene, root: str, agent: Mutex<AgentScript>, files: red.providers.AgentFileQueue
+    screens: red.terminal.PlainScreens, script: red.terminal.programs.Script
+) needs { SaveTestHost, std.r#test.Asserts } fails {
+    Error, red.agent.AgentError, red.text.buffer.Error, std.sys.IoError
+} {
+    provide {
+        ScriptedAgent(agent), red.providers.AgentFiles.Queue(files), red.terminal.PlainEmulator(screens)
+        red.terminal.programs.Scripted(script)
+    } {
+        let desk = AgentDesk.open(agent, root)?
+        desk.editor.settings.config.terminal.shell = .Some("/bin/sh")
+        desk.editor.execute(.Windows(.OpenTerminal), desk.services)?
+        let shared = SharingDesk { terminal: current_buffer(desk.editor.documents).id(), desk }
+        let _ = script.act(0, .EditsLine(true))
+        let _ = script.act(0, .Prints("$ "))
+        shared.rounds(script, "", 2)?
+        match scene {
+            .HandsOver => hands_over(mut shared, agent, script)?,
+            .ReadsOnly => lets_it_read(mut shared, agent),
+            .Declines => declines(mut shared, agent),
+            .Closes => closes(mut shared, agent, script)?,
+            .Mentions => mentions(mut shared, agent)?,
+            .CopiesNothing => copies_nothing(mut shared, agent, script)?,
+            .Pastes => pastes(mut shared, agent, script)?,
+            .Replaced => asks_for_a_closed_one(mut shared, agent),
+        }
+        close_terminals(mut shared.desk.editor)
+        shared.desk.provider.shutdown()
+    }
+}
+
+/// Turns of the editor, 100 ms each. The shell echoes what it gets. After Enter it prints `output`, and is back at its prompt.
+priv fn SharingDesk.rounds(mut shared: SharingDesk, script: red.terminal.programs.Script, output: str, count: u64)
+    needs { AgentDeskNeeds } fails { Error } {
+    for _ in 0..count {
+        shared.desk.services.now.monotonic += 100_000_000
+        for (_, asked) in script.take_asked() {
+            if asked is .Input(typed) {
+                let _ = script.act(0, .Prints(typed.replace("\r", "\r\n$output$ ")))
+            }
+        }
+        service_terminals(mut shared.desk.editor, shared.desk.services)?
+        follow_shared_terminals(mut shared.desk.editor, mut shared.desk.provider, shared.desk.services.now.monotonic)
+        while shared.desk.provider.advance(shared.desk.services.now.monotonic) {}
+    }
+}
+
+/// The agent calls a tool about the user's terminals. Returns the ID, and the call if the user has to decide.
+priv fn SharingDesk.calls(mut shared: SharingDesk, agent: Mutex<AgentScript>, tool: str, arguments: str) -> (str, Option<AgentCall>)
+    needs { AgentDeskNeeds } {
+    let id = shared.desk.calls(agent, tool, arguments)
+    let assert .Some(call) = next_agent_call(shared.desk.editor, mut shared.desk.provider)
+    assert red.shared_terminals.is_about_own_terminal(call.request.call)
+    let now = shared.desk.services.now.monotonic
+    let yours: Vec<std.json.Value> = []
+    let asks = take_own_terminal_call(mut shared.desk.editor, mut shared.desk.provider, move call, .List(move yours.items), now)
+    while shared.desk.provider.advance(now) {}
+    (id, move asks)
+}
+
+/// The agent asks for the terminal, and the user answers. Returns what the agent hears.
+priv fn SharingDesk.request(mut shared: SharingDesk, agent: Mutex<AgentScript>, access: str, answer: Option<red.agent.TerminalAccess>)
+    -> Option<std.json.Value> needs { AgentDeskNeeds } {
+    let (id, asks) = shared.calls(agent, "request_terminal", "{'terminal':'@shell','access':'$access'}")
+    let assert .Some(call) = asks
+    assert agent_heard(agent, id).is_none()
+    let result = answer_own_terminal(
+        mut shared.desk.editor, shared.desk.services.window_ids, shared.desk.provider.kind, "t", "@shell", answer
+        shared.desk.services.now.monotonic
+    )
+    shared.desk.provider.answer_tool(call.ticket, move result)
+    while shared.desk.provider.advance(shared.desk.services.now.monotonic) {}
+    agent_heard(agent, id)
+}
+
+priv fn SharingDesk.may_copy(shared: SharingDesk) -> bool {
+    let terminals: view Terminals = shared.desk.editor.terminals
+    let assert .Some(at) = terminals.panes.find(shared.terminal)
+    terminals.sharing.shared.may_copy(terminals.panes.list[at])
+}
+
+priv fn heard_text(answer: Option<std.json.Value>, name: str) -> str {
+    let .Some(value) = answer else { return "" }
+    if value.get_view(name) is .Some(.Str(text)) { text.clone() } else { "" }
+}
+
+test "a terminal handed over comes into view, runs the agent's command, and goes back in two steps" {
+    provide { SaveTestHost } { play_sharing(.HandsOver)? }
+}
+
+priv fn hands_over(mut shared: SharingDesk, agent: Mutex<AgentScript>, script: red.terminal.programs.Script)
+    needs { AgentDeskNeeds } fails { Error } {
+    // The user has hidden it, and reads the document.
+    shared.desk.editor.execute(.Windows(.ToggleTerminal), shared.desk.services)?
+    shared.desk.editor.execute(.App(.Quit(false)), shared.desk.services)?
+    if terminal_window(shared.desk.editor.screen, shared.terminal).is_some() {
+        shared.desk.editor.execute(.Windows(.OnlyWindow), shared.desk.services)?
+    }
+    assert terminal_window(shared.desk.editor.screen, shared.terminal).is_none()
+    let place = window(shared.desk.editor.screen).id
+
+    let answer = shared.request(agent, "run", .Some(.Run))
+    assert heard_flag(answer, "ok") == .Some(true) && heard_text(answer, "access") == "run"
+    assert terminal_window(shared.desk.editor.screen, shared.terminal).is_some()
+    assert window(shared.desk.editor.screen).id == place && !in_terminal(shared.desk.editor)
+
+    let (id, _) = shared.calls(agent, "run_in_terminal", "{'terminal':'@shell','command':'make'}")
+    assert agent_heard(agent, id).is_none() && shared.desk.editor.terminals.sharing.calls.len() == 1
+    shared.rounds(script, "built\r\n", 20)?
+    let report = agent_heard(agent, id)
+    assert heard_text(report, "status") == "exited" && heard_text(report, "output").contains("built")
+    assert shared.desk.editor.terminals.sharing.calls.is_empty()
+
+    let now = shared.desk.services.now.monotonic
+    take_own_terminal_back(mut shared.desk.editor, shared.terminal, now)
+    assert terminal_message(shared.desk.editor) == "@shell is yours again · Codex can still read it · Ctrl-w Enter stops that"
+    take_own_terminal_back(mut shared.desk.editor, shared.terminal, now)
+    assert terminal_message(shared.desk.editor) == "Codex can no longer read @shell"
+}
+
+test "an agent that asked for less gets no button for more" {
+    provide { SaveTestHost } { play_sharing(.ReadsOnly)? }
+}
+
+priv fn lets_it_read(mut shared: SharingDesk, agent: Mutex<AgentScript>) needs { AgentDeskNeeds } {
+    let now = shared.desk.services.now.monotonic
+    let kind = shared.desk.provider.kind
+    for access in [red.agent.TerminalAccess.Read, red.agent.TerminalAccess.Run] {
+        let assert .Some(question) = own_terminal_question(shared.desk.editor, kind, [1; 16], "@shell", access, now)
+        assert red.ui.Component.shortcut_context(question) == APPROVAL_TITLE
+        let surface = full_surface(shared.desk.editor.screen)
+        let buffer = red.ui.RenderBuffer.new(surface.width, surface.height, red.theme.Style.default())
+        red.ui.Component.draw(question, mut buffer, red.theme.Theme.default())
+        let text = ""
+        for cell in buffer.cells { text.push(cell.text) }
+        assert text.contains("Decline") && text.contains("Let it read ") && text.contains("Hand over ") == (access == .Run)
+    }
+    let answer = shared.request(agent, "read", .Some(.Read))
+    assert heard_text(answer, "access") == "read"
+    let (id, _) = shared.calls(agent, "run_in_terminal", "{'terminal':'@shell','command':'make'}")
+    assert agent_heard(agent, id).is_some() && heard_text(agent_heard(agent, id), "status") == ""
+    let (read, _) = shared.calls(agent, "read_terminal", "{'terminal':'@shell'}")
+    assert heard_text(agent_heard(agent, read), "output").contains("$")
+
+    // Nothing moves in the title of a terminal that the agent only reads, so red can sleep.
+    let later = shared.desk.services.now.monotonic
+    prepare_terminals(mut shared.desk.editor, later)
+    assert shared.desk.editor.terminals.agents.titles.contains(shared.terminal)
+    assert agent_titles_deadline(shared.desk.editor, later) == std.u64.MAX
+}
+
+test "a declined terminal stays closed to the agent, without a second question" {
+    provide { SaveTestHost } { play_sharing(.Declines)? }
+}
+
+priv fn declines(mut shared: SharingDesk, agent: Mutex<AgentScript>) needs { AgentDeskNeeds } {
+    let answer = shared.request(agent, "run", .None)
+    assert heard_flag(answer, "declined") == .Some(true) && heard_flag(answer, "ok") == .Some(false)
+    let (id, asks) = shared.calls(agent, "request_terminal", "{'terminal':'@shell','access':'read'}")
+    assert asks.is_none() && heard_flag(agent_heard(agent, id), "declined") == .Some(true)
+}
+
+test "closing the terminal answers a call that waits for it" {
+    provide { SaveTestHost } { play_sharing(.Closes)? }
+}
+
+priv fn closes(mut shared: SharingDesk, agent: Mutex<AgentScript>, script: red.terminal.programs.Script)
+    needs { AgentDeskNeeds } fails { Error } {
+    let _ = shared.request(agent, "run", .Some(.Run))
+    let (id, _) = shared.calls(agent, "run_in_terminal", "{'terminal':'@shell','command':'make'}")
+    shared.desk.editor.terminals.panes.close(shared.terminal)
+    shared.rounds(script, "", 1)?
+    assert heard_error(agent, id).contains("the user's terminal was closed")
+    assert shared.desk.editor.terminals.sharing.calls.is_empty()
+}
+
+test "a mention lets the agent read, and the user hears it" {
+    provide { SaveTestHost } { play_sharing(.Mentions)? }
+}
+
+priv fn mentions(mut shared: SharingDesk, agent: Mutex<AgentScript>) needs { AgentDeskNeeds } fails { Error } {
+    // Nothing is shared before the message is on its way, or if it never is.
+    for forgets in [red.plugin.HostCall.AgentDiscardQueued, red.plugin.HostCall.AgentReset(false)] {
+        shared.submits("what went wrong in @shell?")?
+        shared.asks(forgets)?
+        assert !shared.sends("go on")?.contains("@shell")
+        let (id, _) = shared.calls(agent, "read_terminal", "{'terminal':'@shell'}")
+        assert was_refused(agent, id)
+    }
+
+    shared.submits("what went wrong in @shell?")?
+    let context = shared.sends("what went wrong in @shell?")?
+    assert context.contains("The user mentioned @shell, a terminal of their own") && context.contains("It ends with:\n$")
+    assert terminal_message(shared.desk.editor) == "Codex can read @shell"
+    let (read, _) = shared.calls(agent, "read_terminal", "{'terminal':'@shell'}")
+    assert heard_text(agent_heard(agent, read), "output").contains("$")
+    let (run, _) = shared.calls(agent, "run_in_terminal", "{'terminal':'@shell','command':'ls'}")
+    assert was_refused(agent, run) && shared.desk.editor.terminals.sharing.calls.is_empty()
+    // The next message says nothing more about it.
+    assert !shared.sends("go on")?.contains("@shell")
+}
+
+/// The agent's pane and its plugin ask the editor for something.
+priv fn SharingDesk.asks(mut shared: SharingDesk, call: red.plugin.HostCall) needs { AgentDeskNeeds } fails { Error } {
+    apply_agent_request(mut shared.desk.editor, mut shared.desk.provider, call, .None, shared.desk.services)?
+}
+
+priv fn SharingDesk.submits(mut shared: SharingDesk, text: str) needs { AgentDeskNeeds } fails { Error } {
+    shared.asks(.AgentSubmit { text: text.clone(), transcript: "" })?
+}
+
+/// The message is on its way. It waits for the agent's turn, so its context can be read here.
+priv fn SharingDesk.sends(mut shared: SharingDesk, text: str) -> str needs { AgentDeskNeeds } fails { Error } {
+    shared.asks(.AgentPrompt { session_id: "t", text: text.clone() })?
+    let assert .Ok(sent) = try shared.desk.editor.agents.queued.pop()
+    let assert .Some(context) = sent.context
+    context.text.clone()
+}
+
+test "an agent's command never writes the user's clipboard" {
+    provide { SaveTestHost } { play_sharing(.CopiesNothing)? }
+}
+
+priv fn copies_nothing(mut shared: SharingDesk, agent: Mutex<AgentScript>, script: red.terminal.programs.Script)
+    needs { AgentDeskNeeds } fails { Error } {
+    shared.desk.editor.settings.config.clipboard.enabled = true
+    let _ = shared.request(agent, "run", .Some(.Run))
+    let (id, _) = shared.calls(agent, "run_in_terminal", "{'terminal':'@shell','command':'copy'}")
+    shared.rounds(script, "${COPIES}done\r\n", 20)?
+    assert heard_text(agent_heard(agent, id), "output").contains("done")
+    assert copied_text().is_none()
+
+    // Something that the command left in the background.
+    let now = shared.desk.services.now.monotonic
+    for _ in 0..2 { take_own_terminal_back(mut shared.desk.editor, shared.terminal, now) }
+    let _ = script.act(0, .Prints(COPIES))
+    shared.rounds(script, "", 1)?
+    assert copied_text().is_none()
+
+    // The user's own command copies as before.
+    terminal_press(mut shared.desk.editor, shared.desk.services, "Enter")?
+    shared.rounds(script, COPIES, 2)?
+    assert copied_text() == .Some("agent")
+}
+
+priv fn copied_text() -> Option<str> needs { Clipboard } {
+    let text: Option<Option<str>> = try Clipboard.read_text()
+    text ?? .None
+}
+
+test "a paste is a command of the user's only if it runs" {
+    provide { SaveTestHost } { play_sharing(.Pastes)? }
+}
+
+priv fn pastes(mut shared: SharingDesk, agent: Mutex<AgentScript>, script: red.terminal.programs.Script)
+    needs { AgentDeskNeeds } fails { Error } {
+    let paste = tty.Event.Paste("true\ntrue\n")
+    shared.agent_runs(agent, script)?
+    let _ = terminal_key_event(mut shared.desk.editor, paste, shared.desk.services.now.monotonic)
+    assert shared.may_copy()
+
+    // What a shell prints that takes a paste as text. It runs nothing before Enter.
+    shared.agent_runs(agent, script)?
+    let _ = script.act(0, .Prints("\x1b[?2004h"))
+    shared.rounds(script, "", 1)?
+    let _ = terminal_key_event(mut shared.desk.editor, paste, shared.desk.services.now.monotonic)
+    assert !shared.may_copy()
+    terminal_press(mut shared.desk.editor, shared.desk.services, "Enter")?
+    assert shared.may_copy()
+}
+
+/// The agent has run a command, and the user has the terminal back.
+priv fn SharingDesk.agent_runs(mut shared: SharingDesk, agent: Mutex<AgentScript>, script: red.terminal.programs.Script)
+    needs { AgentDeskNeeds } fails { Error } {
+    let _ = shared.request(agent, "run", .Some(.Run))
+    let _ = shared.calls(agent, "run_in_terminal", "{'terminal':'@shell','command':'make'}")
+    shared.rounds(script, "built\r\n", 20)?
+    let now = shared.desk.services.now.monotonic
+    for _ in 0..2 { take_own_terminal_back(mut shared.desk.editor, shared.terminal, now) }
+    assert !shared.may_copy()
+}
+
+test "a question about a terminal that is gone can't be asked, and an answer gives nothing away" {
+    provide { SaveTestHost } { play_sharing(.Replaced)? }
+}
+
+priv fn asks_for_a_closed_one(mut shared: SharingDesk, agent: Mutex<AgentScript>) needs { AgentDeskNeeds } {
+    let (id, asks) = shared.calls(agent, "request_terminal", "{'terminal':'@shell','access':'run'}")
+    assert asks.is_some() && agent_heard(agent, id).is_none()
+    shared.desk.editor.terminals.panes.close(shared.terminal)
+    let now = shared.desk.services.now.monotonic
+    let kind = shared.desk.provider.kind
+    assert own_terminal_question(shared.desk.editor, kind, [1; 16], "@shell", .Run, now).is_none()
+    let result = answer_own_terminal(
+        mut shared.desk.editor, shared.desk.services.window_ids, kind, "t", "@shell", .Some(.Run), now
+    )
+    assert result.is_err()
+}

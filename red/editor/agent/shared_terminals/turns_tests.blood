@@ -1,0 +1,144 @@
+// A command of the agent's in the user's terminal, over whole turns of the main loop, in their real order. The stand-ins are
+// those of the main loop's tests, so these have a file of their own.
+namespace red.editor
+
+@derive(Copy)
+priv enum SharedTurn { TakenBack, OutlivesItsCall }
+
+test "once the user takes their terminal back, the agent's command never starts" {
+    provide { ServiceTestHost } { play_shared_turn(.TakenBack)? }
+}
+
+test "red stays awake for a question of a command that outlives its call" {
+    provide { ServiceTestHost } { play_shared_turn(.OutlivesItsCall)? }
+}
+
+priv fn play_shared_turn(turn: SharedTurn) needs { ServiceTestHost, std.r#test.Asserts } fails { Error, std.sys.IoError } {
+    let agent = Mutex.new(AgentScript { leaves: true })
+    defer { let _ = Mutex.into_inner(move agent) }
+    let files = red.providers.AgentFileQueue.with_verdict(.Some(.Clear))
+    defer files.close()
+    let home = detached_test_folder()?
+    defer std.r#test.TempDir.close_quiet(move home)
+    let (screens, programs) = (red.terminal.PlainScreens.new(), red.terminal.programs.Script.new())
+    defer close_stage(move screens, move programs)
+    share_in_main_loop(turn, agent, files, screens, programs)?
+}
+
+/// The agent has the user's terminal, and its command is at the prompt.
+priv fn share_in_main_loop(
+    turn: SharedTurn, agent: Mutex<AgentScript>, files: red.providers.AgentFileQueue, screens: red.terminal.PlainScreens
+    programs: red.terminal.programs.Script
+) needs { ServiceTestHost, std.r#test.Asserts } fails { Error } {
+    provide {
+        ScriptedAgent(agent), red.providers.AgentFiles.Queue(files), red.terminal.PlainEmulator(screens)
+        red.terminal.programs.Scripted(programs)
+    } {
+        let services = save_test_services()
+        let editor = detached_test_editor(services, "one\n", 100, 24)?
+        editor.settings.config.agent.command = .Some("/bin/sh")
+        // Only in the preferences of this editor, which has a home of its own.
+        let workspace = red.system.utils.get_workspace_path().to_str_lossy()
+        editor.prompt.preferences.store.trust_native_codex(workspace)
+        editor.settings.config.terminal.shell = .Some("/bin/sh")
+        let core = DetachedEditorCore.new(move editor, mut services)?
+        defer DetachedEditorCore.shutdown(move core, services)
+        core.agents.offer_terminals()
+        start_talk(mut core, mut services, agent, ",$ALLOWED")?
+        core.runtime.send_request(.Call {
+            owner: "", call: .AgentPrompt { session_id: "t", text: "build it" }, reply: .None
+        })
+        core.service_background(mut services)?
+        answer_turn_start(agent, "u")
+        core.service_background(mut services)?
+
+        core.editor.execute(.Windows(.OpenTerminal), services)?
+        assert programs.act(0, .EditsLine(true)) && programs.act(0, .Prints("$ "))
+        time_passes(mut core, mut services, 200)?
+        let given = answer_own_terminal(
+            mut core.editor, services.window_ids, .Codex, "t", "@shell", .Some(.Run), services.now.monotonic
+        )
+        std.r#test.assert_msg(given.is_ok(), given.err() ?? "")
+        let arguments = "{'terminal':'@shell','command':'make','wait_seconds':1}"
+        let params = "{'threadId':'t','turnId':'u','callId':'c1','tool':'run_in_terminal','arguments':$arguments}"
+        agent_says(agent, "{'id':'c1','method':'item/tool/call','params':$params}")
+        let line = gets_the_line(mut core, mut services, programs)?
+        std.r#test.assert_msg(line == "make", "at the prompt: ${red.text.debug_string(line)}, heard: ${heard_error(agent, "c1")}")
+        match turn {
+            .TakenBack => takes_it_back(mut core, mut services, agent, programs)?,
+            .OutlivesItsCall => outlives_its_call(mut core, mut services, agent, programs)?,
+        }
+        close_terminals(mut core.editor)
+    }
+}
+
+priv fn takes_it_back(mut core: DetachedEditorCore, mut services: Services, agent: Mutex<AgentScript>, programs: red.terminal.programs.Script)
+    needs { AgentCaseNeeds } fails { Error } {
+    // The line has been there long enough, so the next step is Enter. But the user is first.
+    services.now.monotonic += 1_000_000_000
+    core.editor.execute(.Windows(.ToggleTerminalControl), services)?
+    // The very next key is the user's own.
+    let _ = terminal_key_event(mut core.editor, .Key(terminal_test_key("x")), services.now.monotonic)
+    let wakes = terminals_deadline(core.editor, services.now.monotonic)
+    service_agents(mut core.editor, mut core.runtime, mut core.agents, services)?
+    let message = terminal_message(core.editor)
+    time_passes(mut core, mut services, 1_000)?
+    let typed = typed_in_terminal(programs)
+    std.r#test.assert_msg(!typed.contains("\r") && typed.contains("x"), "typed: ${red.text.debug_string(typed)}")
+    assert message == "@shell is yours again · Codex can still read it · Ctrl-w Enter stops that"
+    assert heard_error(agent, "c1").contains("the user took the terminal back before the command ran")
+    assert wakes == services.now.monotonic - 1_000 * NANOSECONDS_PER_MS
+}
+
+priv fn outlives_its_call(mut core: DetachedEditorCore, mut services: Services, agent: Mutex<AgentScript>, programs: red.terminal.programs.Script)
+    needs { AgentCaseNeeds } fails { Error } {
+    time_passes(mut core, mut services, 500)?
+    assert typed_in_terminal(programs) == "\r"
+    assert programs.act(0, .Starts) && programs.act(0, .Prints("\r\nworking"))
+    time_passes(mut core, mut services, 100)?
+    time_passes(mut core, mut services, 1_000)?
+    assert heard_text(agent_heard(agent, "c1"), "status") == "running"
+    assert core.editor.terminals.sharing.calls.is_empty()
+    // Nobody sees the terminal, and nobody waits for the command any more.
+    let terminal = current_buffer(core.editor.documents).id()
+    let _ = core.editor.execute(.App(.Quit(false)), services)?
+    assert terminal_window(core.editor.screen, terminal).is_none()
+    assert programs.act(0, .Prints("\r\npackage name? "))
+    time_passes(mut core, mut services, 100)?
+    for _ in 0..30 {
+        let next = terminals_deadline(core.editor, services.now.monotonic)
+        std.r#test.assert_msg(next < std.u64.MAX, "red sleeps, although the command may ask something")
+        if terminal_message(core.editor).contains("@shell needs you") { return }
+        time_passes(mut core, mut services, 100)?
+    }
+    std.r#test.assert_msg(false, "nobody heard of the question")
+}
+
+/// The part of a turn that terminals and agents have, after some time.
+priv fn time_passes(mut core: DetachedEditorCore, mut services: Services, ms: u64) needs { AgentCaseNeeds } fails { Error } {
+    services.now.monotonic += ms * NANOSECONDS_PER_MS
+    service_terminals(mut core.editor, services)?
+    service_agents(mut core.editor, mut core.runtime, mut core.agents, services)?
+}
+
+/// Waits until red has put a line at the prompt, and lets the shell show it.
+priv fn gets_the_line(mut core: DetachedEditorCore, mut services: Services, programs: red.terminal.programs.Script) -> str
+    needs { AgentCaseNeeds } fails { Error } {
+    let _ = programs.take_asked()
+    for _ in 0..10 {
+        time_passes(mut core, mut services, 50)?
+        let typed = typed_in_terminal(programs)
+        if typed.is_empty() { continue }
+        assert programs.act(0, .Prints(typed.clone()))
+        service_terminals(mut core.editor, services)?
+        return typed
+    }
+    ""
+}
+
+/// What the terminal got since the last time.
+priv fn typed_in_terminal(programs: red.terminal.programs.Script) -> str {
+    let text = ""
+    for (_, asked) in programs.take_asked() { if asked is .Input(typed) { text.push(typed) } }
+    text
+}
