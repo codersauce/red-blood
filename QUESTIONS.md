@@ -13,7 +13,7 @@ For the beta:
 For the terminals and Flare, whose pull requests wait only for this:
 
 8. **May eleven recordings go onto the list of known differences, `red/fixtures/later.tsv`?** I recommend yes. The suite fails without them.
-    - **Ten only count the commands in the palette.** Rust red has 122. The terminals' branch has 121 without Flare's command, which is the one recording `a_dialog_over_a_terminal`. Flare's branch lacks the terminals' commands, and that's nine. These ten rows go again once both are in `main`, because the suite fails on a listed recording that passes.
+    - **Ten only count the commands in the palette.** Rust red has 122. The terminals' branch has 121 without Flare's command, which is the one recording `a_dialog_over_a_terminal`. Flare's branch lacks the terminals' commands, and that's nine. With the terminals' row, one test also expects 36 recordings instead of 37, until Flare is in. These ten rows go again once both are in `main`, because the suite fails on a listed recording that passes.
     - **One is a visible difference that stays for now:** `lsp_code_action`, explained below under "New differences".
 
 For later:
