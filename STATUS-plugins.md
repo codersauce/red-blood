@@ -4,7 +4,7 @@ On branch `small-fixes-2` in `~/code/red-port.plugins`, on top of `small-fixes` 
 
 **In PR 35:** `blood-moments` (red #630, #635 and #636) and `tmux-title` (M7).
 
-**Ready to merge: 61069e89 (`small-fixes-2`),** for the beta. The merge of `small-fixes` after it only changes `BUGS.md`.
+**Merged into `small-fixes`: 61069e89 (`small-fixes-2`),** for the beta.
 
 - `:qa`, `:wqa` and `:xa` close every read-only preview and quit, as in Rust red. Unsaved text still stops `:qa`, but not `:qa!`.
 - `u`, `U` and `~` after a mouse selection from Insert mode leave the cursor where Rust red has it, also after a triple click or if nothing changes.
@@ -17,7 +17,20 @@ On branch `small-fixes-2` in `~/code/red-port.plugins`, on top of `small-fixes` 
 
 **Reviewed: the terminal windows (area E, e5672ca3).** Eight differences from Rust red, found by reading and not run. Port terminals has fixed theirs in f8bd1fb5, which I've read. The one in Port agents' files, terminal output in the agent's context, is fixed on `agent-terminals`, which I haven't read.
 
-**Next:** a review of `red/editor/agent/shared_terminals/` once Port syntax says that `shared-jobs` is ready, then the editor's half of the agents' terminals, once Port agents names the commit.
+**Reviewed for Port catch-up, by reading only:** `macro-quit` (c106ebcb) and Flare up to 7b2d0aa3 on `flare`. What I found is repaired, or in `CATCHUP.md` (W10 and W34d).
+
+**Next:** a review of `red/editor/agent/shared_terminals/` once Port syntax says that `shared-jobs` is ready. Port terminals reviews the editor's half of the agents' terminals.
+
+**My files on the second Mac,** looked up on 2026-12-26 at 09:45. Nothing is deleted, the user decides. I don't need any of them any more:
+
+| In `~/port` | Size | What it is |
+|---|---|---|
+| `big/.jobs/red-purge` | 41 MB | a build of `plugin-purge` |
+| `big/.jobs/red-blood` | 41 MB | a build of `blood-mode` |
+| `big/.jobs/purge` | 272 KB | the test homes of `tools/compare-purge` |
+| `side/.jobs/mouse.log` | 20 KB | the log of a recording |
+
+I still need nothing there that's only mine. I use two shared folders: `.blood/store-main` in both lanes, and `side/.rust/on-main` for recordings.
 
 **Measured for Port agents:** `edit_decision_tests` needs 46.1 GiB on this Mac, on `main` as well as on their branch, and each half of it 27.9. In the CI it passed under 20 GB in PR 36's run.
 
