@@ -951,6 +951,18 @@ None of them loses work, and the port does the same unless noted.
 - **Status:** confirmed by Ada with a small test of red's parser. Not tried in a running red.
 - **The port** does the same.
 
+### Terminals in red 881ac1915: small slips in windows and in Follow
+
+Read in `src/editor/terminal_windows.rs` and `src/editor/agent_watch.rs` by the workers who translated them. None can lose work.
+
+- **AltGr with a key bound directly to the toggle:** the character is taken as the shortcut instead of going to the program.
+- **Two mouse buttons at once in a terminal:** when the second press comes before the first release, the selection and its owner stay behind.
+- **Closing the last window of a terminal** doesn't forget which window to return to.
+- **The agent's commands:** when the full output replaces the streamed one, the received bytes count twice.
+- **More than eight commands:** Follow keeps eight. If red runs all of them for the agent, there can be more. Dropping the oldest can also hit a command that still runs with its window open, or leave Follow pointing at a command that's gone.
+- **Status:** suspected, not tried in Rust red.
+- **The port** does the same.
+
 ## Rust libraries
 
 ### unicode-width 0.2.1: two variation selectors keep Arabic lam and alef apart
