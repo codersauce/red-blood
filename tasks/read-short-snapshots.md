@@ -45,6 +45,8 @@ What has been tried so far:
 | The five test files around choosing a session, after `find-text` changed that code (d46f60eb) | the merge 478544ba | 50 of 50 pass |
 | `red/startup_tests.blood`, optimized build | 3516e409 | 19 of 19 pass |
 | `blood check red` | the code of 3516e409 | passes |
+| Review by a separate Claude of another model: every byte of the block changed (77,520 changes), 1,811 damaged variants, 50 mixtures of the two files, 120 orders of sessions | 3516e409 | all six rules hold. The message said too much, and three tests checked less than their names say. Both changed since |
+| `newer_sessions_tests.blood` and `read_short_tests.blood` after that, now also with the clean-up and with changes to every byte of the block | the commit after 071cf2c4 | 8 of 8 pass |
 | All tests again, the editor's session tests and `compare-sessions` | - | not yet, they wait for the bundle's last commit |
 | Finished programs: a session with an unknown number beside others, sessions of the real beta, Rust red | - | not yet, after the tests |
 
