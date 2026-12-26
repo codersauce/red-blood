@@ -47,6 +47,7 @@ For later:
 - **Terminals, not in the beta:** if red closes a terminal whose program it may not end, such as `sudo`, text that the program hasn't read yet is lost. Rust red still delivers it. That's rare, and waiting would hold up closing.
 
 **After the beta**
+- **The licences of Ghostty's library go into the package** when the terminals get connected. By our reading, all of them only ask that their text comes along. One thing for you to know before a public release: the library contains a list of 297 characters that Ghostty took from a file of kitty's documentation, and kitty is under GPL 3. The file says it's an excerpt of Unicode's own data, whose licence is included. I see no problem in it, but that's a judgement, not legal advice. Rust red uses the same library, so it's the same question there.
 - **Blood stays at 0.0.22 for the beta.** 0.0.21 and 0.0.22 can compile one kind of nested loop wrongly (Blood's PR #4872, fixed in 0.0.23). Port syntax searched all the code of the beta de4e223b for all three platforms, and no loop in it is compiled that way. The same check runs before every package. The move to 0.0.23 comes afterwards as work of its own, because it has other breaking changes.
 - The terminals come next. They're the largest part still missing, and only a try by hand shows what recordings can't.
 - The port fixes a bug that both have: in Markdown, text below a code block can get the color of code after scrolling up (`G` and three times Ctrl-U in a window of 80x24).
