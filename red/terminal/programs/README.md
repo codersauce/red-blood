@@ -45,6 +45,8 @@ close descriptors from 3 up. On macOS, `spawn.c` forks, claims the slave
 with `setsid` and `TIOCSCTTY`, then uses SETEXEC with CLOEXEC_DEFAULT.
 Only native code runs in the child. A close-on-exec pipe reports setup
 errors. The parent reaps a failed child before returning the error.
+A script that doesn't name its program (ENOEXEC) starts again with
+`/bin/sh`, in a new terminal, because the first try hung up its own.
 
 ## Safety rules
 
@@ -64,10 +66,15 @@ errors. The parent reaps a failed child before returning the error.
   A failed wait gives only that terminal code 1.
 - Recheck each target in `may_signal`. Never signal a number below 2.
   After reap the first group must be a leftover. A foreground leader must
-  still lead its group in the original session, or the group must be a
-  leftover. POSIX group checks and signals cannot be atomic.
+  still lead its group in the original session. If it has ended, somebody
+  must still run in the group. Darwin answers `getsid` and `getpgid` with
+  ESRCH for a leader that wasn't collected yet, even between the two calls.
+  POSIX group checks and signals cannot be atomic.
+- Closing a window seals the input. What waits still gets written, then LF
+  and VEOF, so a program that ignores the hangup can finish by itself.
 - Check ending groups about every 10 ms. Forget vanished groups and try
-  SIGKILL once after 500 ms. Signals are best effort, including when a
-  privileged job denies permission. On quit allow up to 100 ms for the
+  SIGKILL once after 500 ms. Signals are best effort. A program that red
+  may not end, such as `sudo`, loses its terminal 100 ms later, so that the
+  kernel hangs up, and stays in `unreaped` until it ends. On quit allow up to 100 ms for the
   last reaps. A broken poller ends the worker after cleanup. A crash
   leaves only the kernel’s hangup, which a program can ignore.
