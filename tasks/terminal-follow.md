@@ -29,7 +29,7 @@ write: red/editor/plugins/panel_keys.blood
 write: red/editor/plugins/panel_requests.blood
 write: red/editor/rendering/agent_preview.blood
 write: red/editor/rendering/frame.blood
-check: blood check && blood lint red/editor/terminals red/editor/agent red/editor/rendering && blood test red/editor/terminals/watch_view_tests.blood red/editor/terminals/watch_events_tests.blood red/editor/terminals/watch_input_tests.blood
+check: blood check && blood lint red/editor/terminals red/editor/agent red/editor/rendering
 
 # Show the commands an agent runs in Follow
 
@@ -55,6 +55,8 @@ While the user watches the agent (Follow), red shows the command that the agent 
 - **`busy_commands` joins `busy_terminals`.** Nothing is busy without owned commands.
 
 - **Leave the five calls for terminals in `red/editor/agent/tool_calls.blood` failing as they do.**
+
+- **Run the tests yourself:** `blood test red/editor/terminals/watch_view_tests.blood`, the two other new files, `red/editor/agent/preview_tests.blood` and `red/editor/terminals/toggle_tests.blood` if there is one. The check here only compiles, because each of them needs 16 GB. Say which ones ran and how they ended.
 
 Follow `PORTING.md`: files below 500 lines, functions of about 40. No improvement from `IMPROVEMENTS.md` applies. Don't change a test that exists, also if it fails. If one contradicts the Rust, say so instead.
 
