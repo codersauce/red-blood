@@ -143,9 +143,41 @@ You want this one, later, as a change of its own in red.
 ## Take keys while the first snapshot is written
 
 - **Where:** the port
-- **Today:** right after the first picture, the port writes a snapshot of the session and takes no key until it's on the disk, because the crash journal builds on it. From the start until the first key is answered it takes 102 ms with a small file and 258 ms with 60 MB. In Rust red it's 59 and 85 ms. It writes its first snapshot only after about five seconds. (M3 Max, 2026-12-26)
+- **Today:** right after the first picture, the port writes a snapshot of the session and takes no key until it's on the disk, because the crash journal builds on it. From the start until the first key is answered it takes 107 ms with a small file and 293 ms with 60 MB. In Rust red it's 63 and 94 ms. It writes its first snapshot only after about five seconds. (M3 Max, 2026-12-26, in a home already in use)
 - **Better:** take keys at once, and keep the journal's records in memory until the snapshot is there. Then write them behind it, in the same order.
-- **Saves:** most of the wait for the first key, so about 25 ms with a small file and 170 ms with 60 MB. These are estimates.
+- **Saves:** most of the wait for the first key, so about 28 ms with a small file and 175 ms with 60 MB. That's how long the port saves before it takes the key. What would be left is an estimate: about 79 and 100 ms.
 - **Could break:** a crash in that short time loses what was typed in it. Now nothing can be typed then, and Rust red can lose up to five seconds. If the snapshot fails, the records in memory have to be handled like a journal that couldn't be opened.
 - **Effort:** medium to large, because it touches crash safety: a review by Ada and Port core, and `crash-red`.
 - **My advice:** after the beta. Of all scenarios measured so far, only this and quitting take clearly longer than in Rust red.
+
+## Read the plugins' source code on other threads
+
+- **Where:** the port. Rust red already prepares its plugins on several threads.
+- **Today:** at every start, the main thread reads the source code of the 13 bundled plugins, 47 files with 478 KB, and that of the SDK 13 times over. An everyday start takes 42 ms until the first picture and 31 in Rust red, and 8 of these 11 ms are the plugins (`SPEED.md`, "Where 2x can't be reached").
+- **Better:** four threads turn the source code into Lua's bytecode, each with an interpreter of its own that's thrown away afterwards. The main thread only loads the finished bytecode, in the same order as today, and the SDK is read once.
+- **Saves:** about 5 of the 8 ms. A timing test outside of red, with the port's copy of Lua and the same files (M3 Max, alone, medians of 31 processes each):
+
+  | Way | Main thread |
+  |---|---|
+  | Today: read all source code | 7.5 ms |
+  | Load finished bytecode, nothing else | 1.1 ms |
+  | 2 threads make it, the main thread loads it and waits where it has to | 3.9 ms |
+  | 3 threads | 2.7 ms |
+  | 4 threads | 2.2 ms |
+  | 8 threads | 2.2 ms |
+
+  Making the bytecode alone takes 6.4 ms on one thread, 3.6 on two, 2.8 on three and 2.2 on four. So about 3 of the 8 ms would be left, and a start would take about 37 ms. In red itself, reading the source code took 9.4 ms in a profile, so it may save a little more. Handing the bytecode to `pkg/lua` isn't in these numbers.
+- **Error messages stay the same.** Loading the bytecode of all 49 files and writing it again gives the same bytes, and those include every file name, line and variable name. Twelve plugin errors gave the same text and the same traceback both ways, apart from one table's address in memory, which is a different one in every run. A file with a mistake in it would be read by the main thread as today, so its message can't change.
+- **Could break:** loading damaged or foreign bytecode can crash Lua. So only bytecode that red has made itself in the same start may be loaded, straight from memory. Files from the disk stay source code only, as `pkg/lua` demands today (mode "t"). The memory limit of each plugin counts a little differently, because reading source code needs more memory for a moment than loading bytecode.
+- **Effort:** medium. `pkg/lua` needs two new calls, and the loader in `red/plugin/lua` has to know a plugin's files before it runs them.
+- **My advice:** yes, after the terminals and Flare. It touches nothing that saves.
+
+## Sync the new session's folder while the plugins load
+
+- **Where:** the port. Rust red doesn't sync this folder before the first picture.
+- **Today:** each start creates a folder for its session and waits until the disk has it, before red does anything else. That takes 4.5 ms of each start (`open_or_create_session_child` in `red/session/directories.blood`).
+- **Better:** create and lock the folder as today, but let another thread do the sync while red opens the file and loads the plugins. Red waits for it before it takes the first key and before it writes the first snapshot or opens the journal.
+- **Saves:** up to 4.5 ms until the first picture. This is an estimate, nothing is measured. Together with the idea above, an everyday start would take about as long as in Rust red.
+- **Could break:** nothing can be lost as long as the wait comes before the first key, because nobody has typed anything until then. But a sync that fails is noticed later, when the terminal is already taken over, and has to end the start with the same message as today. If the power goes in these milliseconds, the folder can be missing, and there's nothing in it yet.
+- **Effort:** small to medium, but it touches crash safety: a review by Ada and Port core, and `crash-red`.
+- **My advice:** only together with "Take keys while the first snapshot is written", because both change the same order of steps. By itself, 4.5 ms aren't worth it.
