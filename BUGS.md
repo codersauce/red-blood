@@ -28,7 +28,7 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **Without Flare:** a key of your own for `JoinLines` or `JoinLinesKeepSpaces` in Visual mode, without `EnterMode = "Normal"` after it. red ends with the next key. The default keys `J` and `gJ` have it and are safe.
 - **Status:** confirmed. The key with the installed red 0.17.0 (`[keys.visual_line]`, `"F5" = { JoinLines = 2 }`), Flare with the recorder's copy of 881ac1915 and a stand-in for the model. Not tried with a real model, or with 519f91520.
 - **Fix:** end Visual mode in `join_line_range`, or let `update_selection_end` start at the cursor if there's no start.
-- **Fixed in red** by #638 (23ff7163f), says the session that works on red. Not tried with Flare.
+- **In red,** #638 (23ff7163f) is meant to fix it. Not tried with Flare.
 - **The port** ends Visual mode after such a command (improvement 9).
 
 ### red 0.17.0: closing the window or `kill` loses the last words and leaves the terminal broken
