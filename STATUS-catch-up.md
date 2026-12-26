@@ -8,25 +8,32 @@ Port core owns `STATUS.md`, `main` and all merges. Last updated 2026-12-26. What
 
 ## Now: Flare (W34)
 
-On the branch `flare`, next as PR 43. It stays switched off in a normal build (`red/config/later.blood`), and only recordings and tests switch it on. `main` with PR 42 is merged in (dade5118).
+**Ready to merge: 67f182b5** on the branch `flare`, as PR 43. Port core builds the PR on `flare-pr`. It stays switched off in a normal build (`red/config/later.blood`), and only recordings and tests switch it on. `main` with PR 42 is merged in (dade5118).
 
 | Step | State |
 |---|---|
 | Recordings | 255 of the 256 sessions in `flare.jsonl` and `flare_commands.jsonl` pass |
-| Reviews | Ada in several rounds. Port plugins up to 194bfdde, and I asked it to read the merges after that. |
+| Reviews | Ada in several rounds. Port plugins up to dade5118, Port core 69acc688 (red's fix #640). |
 | Linux container | At db3ab2ec: Flare's recordings take 17.4 GB, `red/editor/recordings` 19.6 GB, both without `--release` |
-| Second Mac | The final run is going on a5c22c7f. The groups that the last merge touches follow on dade5118. |
+| Second Mac | The full run at a5c22c7f, with `check-loops`, and the groups that PR 42 and #640 touch at 67f182b5. All pass except `lsp_code_action`. `red/editor/agent` takes 36.1 GB there (macOS, `--release`). |
 | The real models | Tried on 2026-12-26 with Claude Code and Codex, four questions each, all right. What that didn't cover is in the PR's text. |
 
 **The one that differs:** in `lsp_code_action`, without a language server, Rust red draws a "loading" list in the middle of the action, so Flare's window jumps to the top and stays there. In the port it stays at the bottom. Port core adds its row to `later.tsv` on the PR's branch.
 
 ## Flare and terminals together (W34e)
 
-On `flare-terminals` (8a23f575), after Flare's PR and before both are switched on. All 113 new sessions in `flare_terminals.jsonl` pass, 10,860 steps. Still to do:
+On `flare-terminals` (d3639b7e), as PR 45, after PR 43 and PR 44 (`terminals-connect`). Turning Flare on is its last commit, and the user sees the list of what to know and try before that. The 113 sessions in `flare_terminals.jsonl` and the 145 in `terminal_windows` pass at 1c68ff76. Its tests are in two groups that build with 18.5 GB (`--release`).
 
-- **Its tests haven't run yet.** Building them takes more than 32 GB, with `--release` too, so they need a smaller group for the CI.
-- Checks with a real shell, `tools/compare-terminals` and `tools/check-editor`, once `terminals-connect` is in `main`.
-- A review by someone else.
+**GPT-Ada reviewed it.** Flare counted a terminal as open while its program was still starting, so after a failed start the next steps ran anyway. Repaired in 1c68ff76, with two tests. Two findings in the terminals' own code are fixed on `terminals-connect` (47889fe6). Four faults that Rust red has too are in `BUGS.md` on `flare-terminals`.
+
+Still to do:
+
+- Merge PR 43 and PR 44. A trial shows two small conflicts, in `later.blood` and `terminals/service.blood`.
+- Checks with a real shell: `tools/compare-terminals` and `tools/check-editor`.
+- Memory in the Linux container, and the time that its recordings take in the CI.
+- Someone has to read 1c68ff76.
+
+**The user decides:** whether red gets a repair for `@@shell` in Flare's draft for the agent (`BUGS.md`) before Flare is switched on.
 
 **Decided there:** between Flare's steps the port now draws a frame in memory, because Rust red's frame there can move the layer. And 22 sessions were recorded again with a step that waits for the project search, because five of them had left its time to chance.
 
