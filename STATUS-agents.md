@@ -2,10 +2,10 @@
 
 On branches `agent-pictures` and `agent-conversation-pictures` in `~/code/red-port.agents`, on top of `preview-row` a0bfc0e0 (red 881ac191). The first session owns `STATUS.md`, `main` and all merges. Last updated 2026-12-26.
 
-**Ready to merge:** nothing yet.
+**Ready to merge:** nothing. All of my work is in PR 35, which Port core opened on 12-26.
 
 - **W19 is finished** and in `pin-final`. The jump targets of the inline history match the new recordings: all 64 tests of `red/agent` pass on 12-26, with the three changed rows of `change_summaries`.
-- **W25 and W33 (`agent-conversation-pictures`):** written, with their recordings, and read by Port core. Only the tests of `red/editor/agent` are missing. Port core opens the PR. See "Pictures" below. `agent-pictures` (8bdb2082) is W25 without the last fixes, only for reading.
+- **W25 and W33 (`agent-conversation-pictures`):** finished: written, with their recordings, read by Port core, tested, and tried with the real agent programs. In PR 35. See "Pictures" and "The live test" below. `agent-pictures` (8bdb2082) is W25 without the last fixes, only for reading.
 - The trust of worktrees (red #622) is in `next-pin` (de9aa1df). For `main`, 815be8c5 is in Port core's `merge-32`. PR 32 has part 20, Claude Code's own question about trust, W19's check, and "agents" no longer missing. Parts 1 to 19 are on `main` (PR 30).
 
 ## Pictures (W25 and W33)
@@ -27,7 +27,8 @@ On branches `agent-pictures` and `agent-conversation-pictures` in `~/code/red-po
 - **Test runs on this Mac, 12-26, on c423ec10:** no failures in `red/providers` (91), `red/agent` (66), `red/images` (7), `red/ui` (431), `red/system` (207, one more is only for Linux) and `pkg/clipboard` (9). Lint has four pieces of advice, none for my files. `red/plugin`: 733 of 734. "a plugin hears what went wrong with its helper program" failed in the whole package on a very busy Mac and passes alone. It waits five seconds for a real program, so the load is the likely reason, but not a proven one.
 - **On 13d0f278:** `blood check red` is clean. `pkg/clipboard` (11), `red/images` (9) and `red/providers` (91) pass, and lint has no advice for the changed files.
 - **On the second Mac, 12-26, on 16bf1270 (code of 13d0f278):** `red/editor/markdown` 244 of 244 (peak 34.8 GB), the four files next to changed code 38 of 38, quitting during a paste 1 of 1, pasted paths 2 of 2. The release build passes `check-editor` and `check-sessions`, also as a client of Rust red. With Rust red as the client one check fails, `client_ended_from_outside`, but that Rust red is 0.17.0 and fails it with itself too: its signal handling came later (#588, #593, #605). A Rust red of the pin hasn't been paired with it.
-- **Still to run on 13d0f278:** `red/editor/agent` on this Mac, with up to 60 GB. On the second Mac even a third of it was stopped at the limit of 38 GB, before any test ran. The complete set runs in the CI with the PR, which Port core opens (agreed on 12-26).
+- **`red/editor/agent` on this Mac, 12-26, on `next-pr` a0a5dd7b:** 99 of 99 (peak 46.1 GB).
+- **Still to run:** the complete set, in the CI of PR 35, and `check-sessions` with a Rust red of the pin, once Port core says so.
 - **Markdown (12-25):** 239 of 244 tests of `red/editor/markdown` passed on the second Mac. The other five are in `questions_tests.blood` and fail only with the old recording: with the one from f51b7a33, which is in `pin-final`, all 12 tests of that file pass.
 - **For the merge:** W33 raises the plugin API to 0.25.0 and takes the bundled agent of red 0.18. Its recordings (`w33-recordings`, 47997d66) are merged into the branch, because both only work together. After a merge, write `red/assets/files.c` anew with `pkg/embed/make-embed`.
 - **Recorded conversations with pictures:** 60 with Codex, 60 with Claude, the transcripts, 400 texts with names of pictures, and 28 pastes. They found a bug: a picture that Claude reads wasn't shown if Claude had refused to stop before (2ff838af).
@@ -170,7 +171,7 @@ Approved by the user on 2026-12-25, with limits: no changes to logins or setting
 | Going on with the conversation | Codex still knew its first story |
 | `:wqa` | Clean exit, both programs ended |
 
-Not tested: native Codex, which is the default. It asks for trust, and Codex may keep that in its settings.
+Native Codex, which is the default, was tried on 12-26 (below).
 
 **Claude Code (2.1.358, default model, low effort): finished its task too.** Six messages, in the main checkout, because the user has trusted that folder. The files were in a throwaway folder below `.blood/`, which is gone again.
 
@@ -197,37 +198,36 @@ Inline requests go to Codex with this setting too, so they weren't tried again.
 
 **A dead end in worktrees, in Rust red as well.** In a folder below this worktree, Claude Code ran `/exit` without a question, because it goes by the main checkout. red looks from the folder up to the first `.git`, finds no entry in the worktree, and refuses. So nobody gets past that inside red. Claude has an entry for the main checkout only. **Decided on 2026-12-25:** Rust red gets the fix in codersauce/red#622 (`src/claude/trust.rs`), and the port takes it over with the pin, with its tests for foreign projects. A worktree then has the trust of its main checkout, but only if the repository's own `worktrees/NAME/gitdir` leads back to exactly this folder. Until then the port keeps the old rule.
 
-### What's left, prepared but not started
+### Pictures, worktrees and native Codex (2026-12-26)
 
-**Approved by the user on 2026-12-26, through the adviser's session,** for when the tests and the build of `agent-conversation-pictures` are through:
+Approved by the user through the adviser's session, with the limits of 12-25. Run with the release build of `next-pr` a0a5dd7b, which has W25 and W33, in a real terminal of 150 by 40. **Six messages in total:** two to Codex with red's tools, one to native Codex, three to Claude Code. Default models, all with low effort. The two test pictures have nothing personal in them.
 
-- **Part A:** about six short messages in total, with the two test pictures.
-- **Native Codex:** one message, in a new, empty project. Codex may note in `~/.codex` that this one folder is trusted, and nothing else there may change. Write down here exactly what was added, so that the user can take it out. Don't remove it.
-- **Not approved:** more messages (ask the adviser first if something fails), a yes to Claude Code's question about trust, and Ctrl-V. The last two stay with the user.
-- The adviser gets the result, also if something looks wrong.
-
-Everything is in `.blood/live-agents`, which Git ignores: `live.py` holds red in a terminal of 150 by 40 and takes orders, `config` is red's own configuration folder, `project` has two pictures. The program will be the finished build of `agent-conversation-pictures`. The limits of 12-25 apply again: default models, low effort, no changes to logins or settings, and nothing gets committed that names an account or a path.
-
-**Part A, pictures and worktrees. About six messages, and no settings of the agent programs change:**
-
-| Program | Step | Right if |
+| Program | Step | Result |
 |---|---|---|
-| Codex, `native_codex = false` | Paste the path of `shot.png`, ask how many bars there are, which is the tallest, and what is in the corner | A small picture above the draft. Five green bars, the third, a red disc |
-| Codex | Ask for a reply that shows `shot.png` with Markdown | The picture is below the reply |
-| Codex | Paste both paths, delete one name, send nothing | The deleted picture is gone from above the draft, and the other keeps its number |
-| Codex | `kill -9`, then `red --resume` | The pictures are back in the conversation, and no program is left |
-| Claude Code | Start in this worktree, without a `.git` in `project` | No question about trust, because the main checkout has it (red #622) |
-| Claude Code | Paste the path of `wide.png` (2600 by 1300, so red scales it down), ask for the shapes from left to right | Square, disc, square, square, in orange and purple |
-| Claude Code | Ask it to open `shot.png` itself and describe it | The picture is below that step |
-| Claude Code | `kill -9`, then `red --resume`, and one question about the first picture | The pictures are back, and Claude still knows them |
+| Codex, `native_codex = false` | Pasted path of `shot.png`, with a question about it (message 1) | `[Image #1]`, a small picture above the draft, the picture in the conversation. Right answer: five green bars, the third is the tallest, a red circle at the top right |
+| Codex | A reply that shows the picture with Markdown (message 2) | The picture is below the reply |
+| Codex | Two pictures in a draft, delete the last or first name, undo, clear. Nothing sent | The deleted picture is gone, the other keeps its number |
+| Codex | `kill -9`, then `red --resume` | Conversation, pictures and the draft with its picture are back. No program was left behind |
+| Claude Code | Start in this worktree | No question about trust, because the main checkout has it (red #622) |
+| Claude Code | Pasted path of `wide.png`, which red scales down (message 3) | Right: orange square, purple circle, orange square, orange square |
+| Claude Code | Reads `shot.png` itself (message 4) | The picture is below that step, right description |
+| Claude Code | `kill -9`, `red --resume`, a question about the first picture from memory (message 5) | Right. The user's picture is back. The picture of Claude's own step isn't (below). No program was left behind |
+| Claude Code | The same conversation from the list of sessions | Both pictures are there |
+| Native Codex, in a new, empty project | red's question about trust, then one read-only command (message 6) | "Cancel" is selected first. After "Trust workspace" Codex ran `ls -la` with its own tool, red showed the command with its exit status, right answer |
+| All | `:qa!` | Status 0, no program left, the projects unchanged |
 
-The two pictures have nothing personal in them. They do go to OpenAI and Anthropic with the messages.
+**Noticed, and the same in Rust red by its code (not tried there):**
 
-**Part B. Only the first is approved:**
+- After `red --resume` the picture and the activity line of an agent's own step are missing, although the conversation is connected again. red first shows its own copy, which has only the texts, and then keeps it. Opening the conversation from the list shows them. See `BUGS.md`.
+- A conversation opened from the list gets Claude's default effort (high), not the one chosen for it before. After `red --resume` it keeps the choice.
+- The small picture above the draft is only one row high, though three are reserved: a wide picture gets 1.9 rows by red's formula, rounded down.
 
-1. **Native Codex, red's default.** red asks for trust and remembers a yes in its own test folder. But Codex may remember it as well, in the user's `~/.codex`, for the repository and its worktrees (red's `docs/AGENT_WORKFLOW.md`), and it may run commands by the user's own rules. In a new, empty project outside of the port's folders the entry only covers that folder. One message. To find the entry, look in `~/.codex/config.toml` for the name of that folder only, and show nothing else of the file.
-2. **Ctrl-V with the real clipboard.** It would replace what the user has on the clipboard. The tests of `pkg/clipboard` read a real picture on the Mac, but from a clipboard of their own. The whole way from a copied picture to the message can only be tried by hand: copy a picture, then Ctrl-V in the message.
-3. **Yes to Claude's own question about trust.** Only the user can give that, by hand. It leaves an entry for one new folder in Claude Code's record.
+**What Codex added to the user's `~/.codex/config.toml`:** one entry with two lines, `[projects."FOLDER"]` and `trust_level = "trusted"`, plus an empty line. No other line changed. FOLDER is the empty test project, whose name ends in `codex-native-test`. The exact text is in `.blood/live-agents/codex-entry.txt`, which Git ignores. It's still there, for the user to take out. Codex also keeps the test's conversations in its history, like any other.
+
+**What only the user can try, by hand:**
+
+1. **Ctrl-V with the real clipboard.** It would have replaced what is on the user's clipboard. Copy a picture, then Ctrl-V in the message.
+2. **Yes to Claude's own question about trust.** It leaves an entry for one folder in Claude Code's record.
 
 ## The split
 

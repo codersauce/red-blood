@@ -321,6 +321,13 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 
 - **The other seven of the 12 problems** are in the same table.
 
+### red 0.18 (881ac191): after `--resume`, the pictures that the agent looked at are missing
+
+- **Where:** `shows_session` in the bundled agent plugin's `recovery.lua`
+- **What happens:** at the start red shows its own copy of the conversation, which has only the texts. When the agent program has loaded the conversation, with the pictures it read, the plugin keeps the copy because it already shows that conversation. The activity line of the step is missing too. Nothing is lost: opening the conversation from the list of sessions shows the pictures.
+- **Status:** seen in the port with the real Claude Code. For Rust red only read in the code: the plugin is the same file, and `restore_agent_plugin_state` in `src/editor.rs` sends the same event.
+- **The port** does the same.
+
 ### red 0.17.0: what you type at the end of a long paragraph isn't visible
 
 - **Where:** `ensure_cursor_visible`, `check_bounds` and `buffer_line_visible_from` in `src/editor.rs`. To follow the cursor, red is content if any row of its line is visible. The margin of three lines (`scrolloff`) then moves the window up, also if the cursor's own row leaves it.
