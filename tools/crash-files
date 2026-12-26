@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Works in several files at once as people do, ends red in different ways, and looks for lost or changed text.
 
-    tools/crash-files BINARY [--runs 100] [--from SEED] [--at-once 4] [--keep] [--trace]
+    tools/crash-files BINARY [--nameless | --replaced] [--runs 100] [--from SEED] [--at-once 4] [--keep] [--trace]
 
 The user types or pastes lines "user-N-end" into four files, saves some of them, and goes back and forth with commands, the
 pickers, the file tree and splits. Files get renamed in the tree, and another program adds lines to them on the disk. Then
@@ -11,12 +11,20 @@ red quits, gets SIGTERM, SIGHUP or SIGKILL, and `--resume` brings it back, up to
     unsaved text may be newer, if another program changed it.
 Nothing gets deleted in the tree, because that would go to the real trash.
 
+--nameless and --replaced do something else: see tools/crash_nameless.py and tools/crash_replaced.py.
+
 --trace looks for the lines after each step and names the step that made one disappear. The runs are slower then.
 
 Each run has a home of its own in the system's temporary folder. Those that fail stay in .rust/crash-files.
 """
+import sys
+
+sys.dont_write_bytecode = True  # Before the modules next to this file.
+
 import argparse
+import collections
 import contextlib
+import dataclasses
 import importlib.machinery
 import importlib.util
 import multiprocessing
@@ -24,25 +32,28 @@ import random
 import re
 import shutil
 import signal
-import sys
 import tempfile
 import time
 from pathlib import Path
 
+import crash_nameless
+import crash_replaced
+
 ROOT = Path(__file__).resolve().parents[1]
-sys.dont_write_bytecode = True
 loader = importlib.machinery.SourceFileLoader("crash_red", str(ROOT / "tools/crash-red"))
 crash_red = importlib.util.module_from_spec(importlib.util.spec_from_loader("crash_red", loader))
 loader.exec_module(crash_red)
 WORK = ROOT / ".rust/crash-files"
+crash_files = sys.modules[__name__]
 FILES = ["one.txt", "two.txt", "sub/three.txt", "sub/four.txt"]
 ESCAPE = crash_red.SENT["Escape"]
 CONTROL_W = "\x17"
 TO_THE_TEXT = f"{ESCAPE * 3}{CONTROL_W}l"  # The file tree is on the left.
 
 
-# F9 writes each open file's path and text into the folder "texts" and then their number, without touching windows or texts.
-# A program does the writing, because red's plugins can't write files outside of the project.
+# F9 writes what each open text is into the folder "texts", and then their number, without touching windows or texts. A
+# text without a name only comes along if it's in the window. F8 goes to an unsaved text. A program does the writing,
+# because red's plugins can't write files outside of the project.
 READER = """local red = require("red")
 local function write(name, text)
     red.process.spawn { command = "sh", stdin = text, raw_output = true,
@@ -51,16 +62,34 @@ end
 red.command { name = "WriteTexts", run = function(ctx)
     local buffers = ctx.buffers.list()
     for i, buffer in ipairs(buffers) do
-        if type(buffer.path) == "string" and buffer.path ~= "" then
-            local document = assert(ctx.documents.snapshot(buffer.path)).document
-            write("text-" .. i, buffer.path .. "\\n" .. tostring(buffer.dirty) .. "\\n" .. assert(document.text))
-        else
-            write("text-" .. i, "\\nfalse\\n")
+        local path = type(buffer.path) == "string" and buffer.path or ""
+        local text = "?"
+        if path ~= "" then
+            text = assert(ctx.documents.snapshot(path)).document.text
+        elseif buffer.active then
+            text = assert(ctx.documents.snapshot()).document.text
         end
+        write("text-" .. i, path .. "\\n" .. tostring(buffer.dirty) .. "\\n" .. tostring(buffer.active) .. "\\n" .. assert(text))
     end
     write("count", tostring(#buffers))
 end }
+red.command { name = "GoToUnsaved", run = function(ctx)
+    for _, buffer in ipairs(ctx.buffers.list()) do
+        if buffer.dirty then
+            ctx.buffers.open(buffer.id)
+            return
+        end
+    end
+end }
 """
+
+
+@dataclasses.dataclass(frozen=True)
+class Text:
+    path: str
+    dirty: bool
+    active: bool
+    words: str
 
 
 def plain(seen):
@@ -184,7 +213,7 @@ class User:
     def reloaded(self, name, before, after):
         """A file without unsaved text may show what another program wrote right before red ended."""
         disk = (self.folder / self.names[name]).read_bytes().decode().replace("\r\n", "\n")
-        return before[name][0] == after[name][0] == "false" and after[name][1].replace("\r\n", "\n") == disk
+        return not before[name].dirty and not after[name].dirty and after[name].words.replace("\r\n", "\n") == disk
 
     def step(self):
         steps = {self.type_line: 50, self.picker: 8, self.search: 3, self.tree: 6, self.splits: 9, self.undo_and_redo: 5 * self.undoes,
@@ -201,11 +230,10 @@ class User:
             assert not missing, f"{missing} disappeared in step {len(self.done)}, {self.done[-3:]}"
 
     def missing(self, open_texts):
-        texts = [text for _, text in open_texts.values()] + [path.read_text() for path in self.folder.rglob("*.txt")]
+        texts = [text.words for text in open_texts.values()] + [path.read_text() for path in self.folder.rglob("*.txt")]
         return [word for word in self.typed if not any(word in text for text in texts)]
 
-    def texts(self, when):
-        """All four texts as red has them, and whether it knows that they aren't saved."""
+    def open_texts(self, when):
         folder = self.home / "texts"
         shutil.rmtree(folder, ignore_errors=True)
         folder.mkdir()
@@ -214,27 +242,37 @@ class User:
         while not (folder / "count").exists() or len(list(folder.glob("text-*[0-9]"))) < int((folder / "count").read_text()):
             assert time.time() < limit, f"red never tells its texts {when}: {plain(self.window.seen)[-600:]}"
             self.alive(0.05)
-        texts = {}
+        texts = []
         for file in folder.glob("text-*[0-9]"):
-            path, dirty, text = file.read_bytes().decode().split("\n", 2)
-            for first, name in self.names.items():
-                if path == str(self.folder / name):
-                    texts[first] = (dirty, text)
-        away = [f"{first}, now {self.names[first]}" for first in FILES if first not in texts]
-        assert not away, f"not open {when}: {away}"
+            path, dirty, active, words = file.read_bytes().decode().split("\n", 3)
+            texts.append(Text(path, dirty == "true", active == "true", words))
         return texts
 
+    def texts(self, when):
+        """All four files as red has them."""
+        shown = {text.path: text for text in self.open_texts(when)}
+        away = [f"{first}, now {name}" for first, name in self.names.items() if str(self.folder / name) not in shown]
+        assert not away, f"not open {when}: {away}"
+        return {first: shown[str(self.folder / name)] for first, name in self.names.items()}
 
-def run(seed, binary, home, windows, trace):
-    rng = random.Random(seed)
+
+def self_changed(before, after):
+    return (before.dirty, before.words) != (after.dirty, after.words)
+
+
+def prepare(home):
+    """An empty home whose red has the plugin that reads the texts."""
     crash_red.empty_home(home)
-    folder = home / "folder"
     settings = home / ".config/red"
     (settings / "plugins").mkdir()
     (settings / "plugins/reader.lua").write_text(READER.replace("TEXTS", str(home / "texts")))
     with open(settings / "config.toml", "a") as file:
-        file.write('[plugins]\nreader = "reader.lua"\n[keys.normal]\n"F9" = { PluginCommand = "WriteTexts" }\n'
+        file.write('[plugins]\nreader = "reader.lua"\n[keys.normal]\n"F9" = { PluginCommand = "WriteTexts" }\n"F8" = { PluginCommand = "GoToUnsaved" }\n'
                    '[plugin_permissions.reader]\nprocess = ["sh"]\n')
+
+
+def run(rng, binary, home, windows, trace):
+    folder = home / "folder"
     (folder / "sub").mkdir()
     for name in FILES:
         text = rng.choice(["file NAME\nalpha\nbeta gamma\n\nlast\n", "file NAME\r\nalpha\r\n", "file NAME\nno line break", "file NAME\n"])
@@ -266,7 +304,7 @@ def run(seed, binary, home, windows, trace):
         after = user.texts(f"after-{crash}")
         if before:
             compared += 1
-            other = [name for name in FILES if before[name] != after[name] and not user.reloaded(name, before, after)]
+            other = [name for name in FILES if self_changed(before[name], after[name]) and not user.reloaded(name, before, after)]
             assert not other, f"{end} number {crash} changed {[(before[name], after[name]) for name in other]}"
         missing = [word for word in user.missing(after) if word not in on_the_way]
         user.typed = [word for word in user.typed if word not in on_the_way or word not in user.missing(after)]
@@ -274,22 +312,32 @@ def run(seed, binary, home, windows, trace):
     user.window.type(f"{TO_THE_TEXT}:qa!\r")
     status = user.window.end(None)
     assert status == 0, f"quitting ended with {status}"
-    return ends, len(user.typed), compared, user.done.count("rename")
+    counts = collections.Counter(ends)
+    counts.update({"lines kept": len(user.typed), "exact comparisons": compared, "renamed": user.done.count("rename")})
+    return counts
 
 
 def attempt(arguments):
-    seed, binary, keep, trace = arguments
+    seed, options = arguments
+    binary = str(options.binary.resolve())
     folder = Path(tempfile.mkdtemp(prefix="crash-files-")).resolve()
     failure, windows = None, []
     try:
-        result = run(seed, binary, folder / "home", windows, trace)
+        prepare(folder / "home")
+        rng = random.Random(seed)
+        if options.nameless:
+            result = crash_nameless.run(crash_files, binary, folder / "home", rng, windows)
+        elif options.replaced:
+            result = crash_replaced.run(crash_files, binary, folder / "home", rng, windows)
+        else:
+            result = run(rng, binary, folder / "home", windows, options.trace)
     except Exception as error:  # Every kind of failure belongs in the report.
         result, failure = None, f"{type(error).__name__}: {error}"
         for number, window in enumerate(windows):
             (folder / f"home/screen-{number}").write_bytes(window.seen)
         with contextlib.suppress(OSError):  # Its process may be gone, and then its terminal is closed already.
             windows[-1].end()
-    if failure or keep:
+    if failure or options.keep:
         shutil.rmtree(WORK / f"run-{seed}", ignore_errors=True)
         shutil.copytree(folder / "home", WORK / f"run-{seed}", symlinks=True, ignore_dangling_symlinks=True)
     shutil.rmtree(folder, ignore_errors=True)
@@ -304,21 +352,21 @@ def main():
     options.add_argument("--at-once", type=int, default=4)
     options.add_argument("--keep", action="store_true")
     options.add_argument("--trace", action="store_true")
+    kind = options.add_mutually_exclusive_group()
+    kind.add_argument("--nameless", action="store_true")
+    kind.add_argument("--replaced", action="store_true")
     options = options.parse_args()
     WORK.mkdir(parents=True, exist_ok=True)
-    failed, ends, counts = 0, {}, [0, 0, 0]
-    seeds = [(seed, str(options.binary.resolve()), options.keep, options.trace) for seed in range(options.first, options.first + options.runs)]
+    failed, counts = 0, collections.Counter()
+    seeds = [(seed, options) for seed in range(options.first, options.first + options.runs)]
     with multiprocessing.Pool(options.at_once) as pool:
         for seed, result, failure in pool.imap_unordered(attempt, seeds):
             if failure:
                 failed += 1
                 print(f"seed {seed}: {failure[:1500]}", flush=True)
-                continue
-            for end in result[0]:
-                ends[end] = ends.get(end, 0) + 1
-            counts = [sum(pair) for pair in zip(counts, result[1:])]
-    print(f"{options.runs} runs, {failed} failed. The others kept {counts[0]} lines, had exactly the same texts after "
-          f"{counts[1]} of these ends: {ends}, and renamed {counts[2]} times.")
+            else:
+                counts.update(result)
+    print(f"{options.runs} runs, {failed} failed. In the others:", ", ".join(f"{name} {count}" for name, count in sorted(counts.items())))
     sys.exit(failed > 0)
 
 
