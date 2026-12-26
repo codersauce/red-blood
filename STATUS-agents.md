@@ -24,13 +24,44 @@ On branches `agent-pictures` and `agent-conversation-pictures` in `~/code/red-po
 | What floats above a picture stays readable: plugin overlays, the workspace, both lesson cards | written, with W33 |
 
 - **`red/images`** has decoding, scaling and `prepare_uploads`, because the providers need them too. `pictures-next` is merged.
-- **Older than the pin, not from pictures:** three author tests of `red/plugin` (`lsp_symbols` has grown) and the command palette (three commands more since be971dfb, W17 and W18). The new recordings settle both.
 - **Memory:** compiling the tests of one file of `red/editor` takes 35 GB and more on this Mac, and my two files more than 42. So here they need `tools/limited --gb 60`, one at a time.
 - **Test runs on this Mac, 12-26, on c423ec10:** no failures in `red/providers` (91), `red/agent` (66), `red/images` (7), `red/ui` (431), `red/system` (207, one more is only for Linux) and `pkg/clipboard` (9). Lint has four pieces of advice, none for my files. `red/plugin`: 733 of 734. "a plugin hears what went wrong with its helper program" failed in the whole package on a very busy Mac and passes alone. It waits five seconds for a real program, so the load is the likely reason, but not a proven one.
-- **Still to run on c423ec10:** the editor's parts, its agent part alone with 60 GB, and the build with `check-editor` and `check-sessions`. All of it waits for Port core's word: a film has the Mac.
+- **Still to run on c423ec10:** `red/editor/agent`, `red/editor/markdown`, and the test files of `red/editor/plugins` and `red/editor/state` next to changed code, then the build with `check-editor` and `check-sessions`. The editor's other parts run in the CI with the PR (agreed with Port core on 12-26).
 - **Markdown (12-25):** 239 of 244 tests of `red/editor/markdown` passed on the second Mac. The other five are in `questions_tests.blood` and fail only with the old recording: with the one from f51b7a33, which is in `pin-final`, all 12 tests of that file pass.
 - **For the merge:** W33 raises the plugin API to 0.25.0 and takes the bundled agent of red 0.18. Its recordings (`w33-recordings`, 47997d66) are merged into the branch, because both only work together. After a merge, write `red/assets/files.c` anew with `pkg/embed/make-embed`.
 - **Recorded conversations with pictures:** 60 with Codex, 60 with Claude, the transcripts, 400 texts with names of pictures, and 28 pastes. They found a bug: a picture that Claude reads wasn't shown if Claude had refused to stop before (2ff838af).
+
+### For the reader
+
+`agent-conversation-pictures` contains W25 and W33 and is enough for one PR. To read them apart, on `preview-row` 6b3df54a:
+
+- **W25:** `git diff 6b3df54a...agent-pictures`, 113 files and about 3,500 new lines without recordings, 1,450 of them tests
+- **W33:** `git diff agent-pictures...agent-conversation-pictures`, 57 files and about 1,040 new lines without recordings, 480 of them tests
+
+| Commit | What it does |
+|---|---|
+| **W25** | |
+| 7114316c | A message names its pictures, `[Image #1]`. Numbers and files, Codex's parts, resumed conversations, pictures that agents read |
+| b651142e | The first prompt: names stay whole while editing, and rows are kept free for the pictures |
+| 49a4ac44 | `pkg/clipboard` reads pictures, on macOS and Linux |
+| 3e561254 | The same for the draft in the panel, and a saved session keeps the files |
+| f1b6634d | Pasted pictures become files that only the user can read. Old ones go after 30 days |
+| 4eb9e784, 6dbfad34 | Moves only: a new name, and decoding and scaling go to `red/images`, because the providers need them |
+| d0b02d28 | Claude gets the image data, scaled down until the message fits |
+| 43462d50 | The editor: Ctrl-V with its worker, pasted paths, and the small pictures. **The one to read most carefully,** with `draft_paste.blood` |
+| 507ce561 | Fix: changed files are noticed without an open Markdown file |
+| 2ff838af | Fix: a picture that Claude reads is shown after a refused stop. All recorded conversations with pictures count |
+| **W33** | |
+| 18b7ab6f | Pictures below the text that names them, in the panel and on the screen. **Also one to read carefully,** with `conversation_pictures.blood` |
+| b156e87e | Plugin API 0.25.0 with the picture of a step |
+| d14a452c | Fix: a damaged picture is tried once, and each frame looks only at visible files |
+| 75f68c24 | PLAN: what is in `red/images` |
+| bf4787fd, 8c5278c9 | Recordings with the whole red |
+| 47997d66 | The recorders' switch for a red without pictures is gone (Port catch-up) |
+
+The rest are merges and changes of this file. A review agent without my reasons has read 43462d50 and 18b7ab6f. What it found is fixed in 507ce561 and d14a452c. A second one is reading the other commits now, on 12-26.
+
+**For the PR:** the last commit must not say `[skip ci]`, or no run starts. `CATCHUP.md` still says in lines 126, 134, 270 and 322 that pictures come later. That file is Port catch-up's.
 
 **What it has:**
 
@@ -192,7 +223,7 @@ The two pictures have nothing personal in them. They do go to OpenAI and Anthrop
 **Part B. Only the first is approved:**
 
 1. **Native Codex, red's default.** red asks for trust and remembers a yes in its own test folder. But Codex may remember it as well, in the user's `~/.codex`, for the repository and its worktrees (red's `docs/AGENT_WORKFLOW.md`), and it may run commands by the user's own rules. In a new, empty project outside of the port's folders the entry only covers that folder. One message. To find the entry, look in `~/.codex/config.toml` for the name of that folder only, and show nothing else of the file.
-2. **Ctrl-V with the real clipboard.** It would replace what the user has on the clipboard. The tests only have a stand-in for the helper programs of Linux, so nothing has read a real picture from the Mac's clipboard yet. The user can try it by hand: copy a picture, then Ctrl-V in the message.
+2. **Ctrl-V with the real clipboard.** It would replace what the user has on the clipboard. The tests of `pkg/clipboard` read a real picture on the Mac, but from a clipboard of their own. The whole way from a copied picture to the message can only be tried by hand: copy a picture, then Ctrl-V in the message.
 3. **Yes to Claude's own question about trust.** Only the user can give that, by hand. It leaves an entry for one new folder in Claude Code's record.
 
 ## The split
