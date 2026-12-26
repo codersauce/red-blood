@@ -216,7 +216,7 @@ red has a test that keeps its lower layers from using higher ones. In Blood, eac
 ### Main loop and background work
 
 - **One owner.** As in red, only the main thread touches the editor. Workers send results, and the main loop applies them.
-- **One wait.** Rust red checks for input every 10 ms. The port sleeps until a key, a resize, a timer or a worker's result arrives. A result wakes it in about 14 µs, and it uses no measurable CPU when idle (checked).
+- **One wait.** Rust red checks for input every 10 ms. The port sleeps until a key, a resize, a timer or a worker's result arrives. A result wakes it in about 14 µs. The wait itself costs nothing, but red isn't quiet when idle: fixed intervals wake it about 35 times a second with a file open (`IDEAS.md`, "Wake up less often while nobody types").
 - **One paint per round.** Actions only note what changed. The screen gets painted once, before the loop waits again (improvement 7).
 - **Long-lived workers.** File watching, search, highlighting, snapshots, child programs and downloads each get a worker with its own queue.
 - **Workers only wait in Blood's own calls.** Then 285 of them can wait at once, even with a single thread in Blood's pool. A worker that waits inside C keeps its thread, and by default there are only as many as cores (checked).
