@@ -196,7 +196,7 @@ F7 = { "a" = "MoveDown", "B" = { SearchKeyboardShortcuts = "private words" }, " 
 "#;
 
 fn keys() -> anyhow::Result<[Keys; 3]> {
-    let own: Config = toml::from_str(KEYS)?;
+    let own: Config = toml::from_str(&format!("theme = \"none\"\n{KEYS}"))?;
     let red: Config = toml::from_str(include_str!("../../default_config.toml"))?;
     Ok([red.keys, own.keys, Keys::default()])
 }
