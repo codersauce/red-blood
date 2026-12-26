@@ -1,0 +1,114 @@
+// Exec confirmation for portable-pty/src/unix.rs. Never wait synchronously
+// for a fork child. Its close-on-exec pipe wakes the same poller as the PTY.
+namespace red.terminal.programs
+
+priv struct Confirmation {
+    priv reader: Descriptor
+    priv registered: bool
+    priv shell: str
+}
+
+priv fn launch_with_report(pair: Pair, mut spec: Command, shell: str)
+    -> (Leader, Confirmation) needs { Worker } fails { Error } {
+    let (reader, writer) = report_pipe()?
+    errdefer close_descriptor(.Some(move reader))
+    defer close_descriptor(.Some(move writer))
+    spec.report = writer.raw
+    let leader = spawn_command(pair, spec)?
+    (move leader, Confirmation { reader: move reader, registered: false, shell: shell.clone() })
+}
+
+priv fn report_pipe() -> (Descriptor, Descriptor) needs { Worker } fails { Error } {
+    let pair = std.sys.PipePair { read: -1, write: -1 }
+    if std.os.target() is .Linux {
+        std.sys.ProcSys.pipe2(mut pair, std.os.O_CLOEXEC) catch { error => fail system_error(error) }
+        return protect_report(pair)?
+    }
+    let held = std.sys.WatchedSpawn.hold()
+    defer std.sys.WatchedSpawn.release(move held)
+    std.sys.ProcSys.pipe(mut pair) catch { error => fail system_error(error) }
+    protect_report(pair)?
+}
+
+priv fn protect_report(pair: std.sys.PipePair) -> (Descriptor, Descriptor) needs { Worker } fails { Error } {
+    let reader = own_terminal(pair.read) catch { error => {
+        std.sys.close_raw(pair.write)
+        fail error
+    } }
+    errdefer close_descriptor(.Some(move reader))
+    let writer = own_terminal(pair.write)?
+    errdefer close_descriptor(.Some(move writer))
+    std.os.fcntl_nonblocking(reader.raw, true) catch { error => fail system_error(error) }
+    std.os.fcntl_nonblocking(writer.raw, true) catch { error => fail system_error(error) }
+    (move reader, move writer)
+}
+
+// A single atomic errno word or EOF, including immediate success on modern Linux.
+priv fn exec_result(fd: i32) -> Option<i32> needs { std.os.Libc } {
+    let bytes = [0u8; 4]
+    let result = try std.os.Libc.read(fd, mut bytes)
+    match result {
+        .Ok(0) => .Some(0),
+        .Ok(4) => .Some(std.bytes.load_u32_le(bytes, 0).to_i32()),
+        .Ok(_) => .Some(std.os.EIO),
+        .Err(error) => if retry_write(result) { .None } else { .Some(error.code) },
+    }
+}
+
+priv fn confirm_exec(service: Service, mut poller: std.sys.Poller, mut process: Process)
+    -> bool needs { Worker } {
+    let .Some(report) = process.confirmation.take() else { return true }
+    let report = move report
+    let fd = report.reader.raw
+    let .Some(code) = exec_result(fd) else {
+        if !report.registered {
+            let token = std.sys.Token { raw: std.sync.next_unique_id() }
+            report.registered = (try std.sys.Poll.register(mut poller, fd, token, std.sys.Interest.of(.Readable))).is_ok()
+        }
+        process.probe_at = if report.registered { .None } else { .Some(std.sys.Clock.now() + PROBE_NS) }
+        let previous = std.mem.replace(mut process.confirmation, move .Some(move report))
+        close_report(mut poller, move previous)
+        return false
+    }
+    if std.os.target() is .Linux { close_descriptor(process.pair.slave.take()) }
+    let id = process.id
+    let registered = try update_interest(mut poller, mut process, std.sys.Interest.of(.Readable))
+    service.state.with { state =>
+        let i = run_index(state, id)
+        if code != 0 {
+            let cause = system_error(std.os.Errno { code })
+            launch_failed(mut state.runs[i], Error { message: "Could not start ${report.shell}: ${cause.message}" })
+        } else {
+            publish_launch(mut state.runs[i], process, process.size, registered)
+        }
+    }
+    close_report(mut poller, .Some(move report))
+    watch_leader(mut poller, mut process)
+    true
+}
+
+priv fn close_report(mut poller: std.sys.Poller, move report: Option<Confirmation>) needs { Worker } {
+    if move report is .Some(handle) {
+        let Confirmation { reader, registered, .. } = move handle
+        if registered { deregister_closing(mut poller, reader.raw) }
+        close_descriptor(.Some(move reader))
+    }
+}
+
+// A fork child may still be setting up its session. Until exec confirms,
+// address only our waitable PID, never the editor's inherited process group.
+priv fn stop_pending(service: Service, mut driver: Driver, i: u64, now: u64) needs { Worker } {
+    let id = driver.processes[i].id
+    if !service.state.with({ state => state.runs[run_index(state, id)].stop }) { return }
+    let .Some(at) = driver.processes[i].pre_exec_stop else {
+        driver.processes[i].pre_exec_stop = .Some(now + HANGUP_GRACE_NS)
+        return
+    }
+    if now < at { return }
+    let pid = driver.processes[i].session
+    if may_signal(driver, pid, .Pinned(id)) {
+        let result = try std.sys.ProcSys.send_signal(pid, std.sys.SIGKILL)
+        if result is .Err(error) && error.code != std.os.ESRCH { driver.error = .Some(system_error(error)) }
+    }
+    driver.processes[i].pre_exec_stop = .Some(std.u64.MAX)
+}

@@ -15,6 +15,7 @@ priv enum Authority {
 @derive(Copy)
 priv struct Ending {
     priv group: i32
+    priv session: Option<i32>
     priv authority: Authority
     priv since: u64
     // After SIGKILL only probe for disappearance. This record no longer pins a leader.
@@ -24,47 +25,251 @@ priv struct Ending {
 /// Arm kqueue NOTE_EXIT or pidfd and probe immediately to cover an early exit.
 /// If no watch can be armed use the regular probe deadline.
 priv fn watch_leader(mut poller: std.sys.Poller, mut process: Process) needs { Worker } {
-    todo.port("src/embedded_terminal/session.rs:129 run")
+    let .Some(leader) = process.leader else { return }
+    let watch: Option<Descriptor> = try exit_watch(leader.pid)
+    if move watch is .Some(fd) {
+        let token = std.sys.Token { raw: process.watch_token }
+        let result = try std.sys.Poll.register(mut poller, fd.raw, token, std.sys.Interest.of(.Readable))
+        if result.is_err() {
+            close_descriptor(.Some(move fd))
+        } else {
+            let old = std.mem.replace(mut process.watch, move .Some(move fd))
+            close_descriptor(move old)
+        }
+    }
+    process.probe_at = .Some(0)
 }
 
 /// Observe with WNOWAIT | WNOHANG. ECHILD revokes all leader authority.
 /// Publish status even when the output queue is full or descendants hold the slave.
 priv fn probe_leader(service: Service, mut process: Process) needs { Worker } {
-    todo.port("src/embedded_terminal/session.rs:268 pump")
+    let .Some(leader) = process.leader else { return }
+    let result = try observe(leader.pid)
+    let code: u32 = 1
+    let lost = false
+    process.probe_at = .None
+    match result {
+        .Ok(.None) => {
+            if process.watch.is_none() { process.probe_at = .Some(std.sys.Clock.now() + PROBE_NS) }
+            return
+        },
+        .Ok(.Some(exit)) => { if exit is .Code(value) { code = value.to_u32() } },
+        .Err(error) => {
+            lost = error.code == std.os.ECHILD
+            process.error = .Some(system_error(error))
+        },
+    }
+    let status = red.terminal.ExitStatus { code }
+    let id = process.id
+    service.state.with { state =>
+        let i = run_index(state, id)
+        if state.runs[i].live.take() is .Some(live) {
+            state.runs[i].live = .Some(Live { pid: .None, ..live })
+        }
+        if result.is_err() && !lost { state.runs[i].stop = true }
+        if state.runs[i].launch is .Started {
+            state.runs[i].status = .Some(status)
+            state.runs[i].notify = true
+        }
+    }
+    process.status = .Some(status)
+    if lost { relinquish(process.leader.take()) }
 }
 
 /// Retire against stop/release under the mailbox lock. Wait only for this child,
 /// with WNOHANG, once no signal still needs its number. Retry EINTR or a delayed reap.
 /// After natural agent exit record verified leftovers even across begin/release.
 priv fn reap_leader(service: Service, mut process: Process, ending: [Ending]) needs { Worker } {
-    todo.port("src/embedded_terminal/session.rs:214 note_leftovers")
+    if process.status.is_none() || pinned(ending, process.id) { return }
+    let .Some(leader) = process.leader else { return }
+    let pid = leader.pid
+    let status = std.sys.SpawnStatus { value: 0 }
+    let result = try std.sys.ProcSys.wait(pid, mut status, std.sys.WNOHANG)
+    if result is .Err(error) && error.code != std.os.EINTR {
+        process.error = .Some(system_error(error))
+        if error.code == std.os.ECHILD {
+            process.probe_at = .None
+            relinquish(process.leader.take())
+            return
+        }
+    }
+    if !(result is .Ok(reaped) && reaped == pid) {
+        process.probe_at = .Some(std.sys.Clock.now() + PROBE_NS)
+        return
+    }
+    process.probe_at = .None
+    relinquish(process.leader.take())
+    if process.for_agent && !process.stopping && is_leftover(pid) {
+        let terminal = process.terminal
+        service.state.with { state =>
+            for window in mut state.windows {
+                if window.terminal == terminal { window.leftovers.push(pid) }
+            }
+        }
+    }
 }
 
 /// Ends the child the way closing a terminal does, then insists. Sample the
 /// foreground before HUP, deduplicate both groups and exclude numbers <= 1.
 priv fn hang_up(mut driver: Driver, id: Id) needs { Worker } {
-    todo.port("src/embedded_terminal/session.rs:565 hang_up")
+    let .Some(i) = driver.processes.find_index({ p => p.id == id }) else { return }
+    if driver.processes[i].stopping { return }
+    driver.processes[i].stopping = true
+    let .Some(leader) = driver.processes[i].leader else { return }
+    let pid = leader.pid
+    let foreground = Pty.foreground(driver.processes[i].pair.master.raw) ?? -1
+    end_group(mut driver, pid, .Pinned(id))
+    if foreground != pid { end_group(mut driver, foreground, .Foreground(id)) }
 }
 
 /// Whether a group outlived its leader. A leader present after reap is a stranger.
 priv fn is_leftover(group: i32) -> bool needs { std.sys.ProcSys } {
-    todo.port("src/embedded_terminal/session.rs:581 is_leftover")
+    if group <= 1 { return false }
+    let leader = try std.sys.ProcSys.send_signal(group, 0)
+    leader is .Err(error) && error.code == std.os.ESRCH && std.sys.ProcSys.kill(-group, 0) == 0
 }
 
 /// Revalidate immediately before each signal. A foreground leader must still
 /// belong to the pinned session, or be absent with its group surviving.
 priv fn may_signal(driver: Driver, group: i32, authority: Authority) -> bool needs { Control } {
-    todo.port("src/embedded_terminal/session.rs:581 is_leftover")
+    if group <= 1 { return false }
+    let id = match authority {
+        .Leftover => return is_leftover(group),
+        .Pinned(run) => run,
+        .Foreground(run) => run,
+    }
+    let .Some(i) = driver.processes.find_index({ p => p.id == id }) else { return false }
+    let .Some(leader) = driver.processes[i].leader else { return false }
+    if leader.pid <= 1 || (try observe(leader.pid)).is_err() { return false }
+    if authority is .Pinned(_) { return group == leader.pid }
+    if group == leader.pid { return true }
+    if (Pty.session(group) ?? -1) == leader.pid && (Pty.group(group) ?? -1) == group {
+        return true
+    }
+    is_leftover(group)
 }
 
 /// Send SIGHUP once and record the worker clock after sending it.
 priv fn end_group(mut driver: Driver, group: i32, authority: Authority) needs { Worker } {
-    todo.port("src/embedded_terminal/session.rs:587 end_groups")
+    if driver.ending.find_index({ item => item.group == group }).is_some() { return }
+    let session: Option<i32> = .None
+    if authority is .Foreground(id) {
+        let .Some(i) = driver.processes.find_index({ p => p.id == id }) else { return }
+        session = .Some(driver.processes[i].session)
+    }
+    if !may_signal(driver, group, authority) { return }
+    let _ = std.sys.ProcSys.kill(-group, std.os.SIGHUP)
+    driver.ending.push(Ending { group, authority, session, since: std.sys.Clock.now(), killed: false })
 }
 
 /// Kill surviving, still-authorized groups after their grace. Return whether
 /// others remain. Keep a probe-only record until disappearance or loss of
 /// identity. Report a failed kill and retain the obligation for retry.
 priv fn kill_the_rest(mut driver: Driver, now: u64) -> bool needs { Worker } fails { Error } {
-    fail todo.port<Error>("src/embedded_terminal/session.rs:541 kill_the_rest")
+    let problem: Option<Error> = .None
+    let i = driver.ending.len()
+    while i > 0 {
+        i -= 1
+        let item = driver.ending[i]
+        if item.killed {
+            if !still_present(driver, item) {
+                let _ = driver.ending.try_remove(i)
+            } else if now >= item.since + CLEANUP_NS {
+                problem = .Some(Error { message: "Terminal group ${item.group} survived SIGKILL" })
+            }
+            continue
+        }
+        if now < item.since + HANGUP_GRACE_NS { continue }
+        if !may_signal(driver, item.group, item.authority) {
+            let _ = driver.ending.try_remove(i)
+            continue
+        }
+        let result = try std.sys.ProcSys.send_signal(-item.group, std.sys.SIGKILL)
+        if result is .Err(error) && error.code != std.os.ESRCH {
+            // Darwin returns EPERM for a group containing only our zombie.
+            if !(std.os.macos() && error.code == std.os.EPERM && item.authority is .Pinned(_)) {
+                problem = .Some(system_error(error))
+                continue
+            }
+        }
+        if item.authority is .Pinned(id) {
+            for process in mut driver.processes {
+                if process.id == id { process.escalated = true }
+            }
+        }
+        driver.ending[i].killed = true
+        driver.ending[i].since = now
+    }
+    if problem is .Some(error) { fail error.clone() }
+    !driver.ending.is_empty()
+}
+
+// Bound confirmation after SIGKILL. Never send a second kill to a recycled number.
+priv const CLEANUP_NS: u64 = 5_000_000_000
+
+priv fn still_present(driver: Driver, item: Ending) -> bool needs { Control } {
+    if item.group <= 1 { return false }
+    if is_leftover(item.group) { return true }
+    // The foreground group can outlive our reaped session leader.
+    if item.session is .Some(session) {
+        return (Pty.session(item.group) ?? -1) == session && (Pty.group(item.group) ?? -1) == item.group
+    }
+    may_signal(driver, item.group, item.authority)
+}
+
+priv fn pinned(ending: [Ending], id: Id) -> bool {
+    for item in ending {
+        if item.killed { continue }
+        match item.authority {
+            .Pinned(run) | .Foreground(run) => { if run == id { return true } },
+            .Leftover => (),
+        }
+    }
+    false
+}
+
+priv fn relinquish(move leader: Option<Leader>) {
+    if move leader is .Some(token) { let Leader { .. } = move token }
+}
+
+priv fn observe(pid: i32) -> Option<std.sys.Exit> needs { std.sys.ProcSys } fails { std.os.Errno } {
+    let flags = std.sys.WEXITED | std.sys.WNOHANG | std.sys.WNOWAIT
+    loop {
+        let info = std.sys.WaitSigInfo.zero()
+        let result = try std.sys.ProcSys.waitid(std.sys.P_PID, pid.to_u32(), mut info, flags)
+        if result is .Err(error) {
+            if error.code == std.os.EINTR { continue }
+            fail error
+        }
+        if std.sys.decode_waitid_siginfo(std.os.linux(), info) is .Some(status) {
+            return .Some(status.exit)
+        }
+        return .None
+    }
+}
+
+// Linux arm64 and x86_64 syscall number and Darwin sys/event.h.
+priv const PIDFD_OPEN: i64 = 434
+priv const EVFILT_PROC: i16 = -5
+priv const NOTE_EXIT: u32 = 0x80000000
+
+priv fn exit_watch(pid: i32) -> Descriptor needs { Worker } fails { std.os.Errno } {
+    if std.os.target() is .Linux {
+        let fd = red.system.children.Native.pidfd(PIDFD_OPEN, pid.to_i64(), 0).to_i32()
+        if fd < 0 { fail std.os.Errno { code: std.os.ENOSYS } }
+        return Descriptor { raw: fd }
+    }
+    let held = std.sys.WatchedSpawn.hold()
+    defer std.sys.WatchedSpawn.release(move held)
+    let raw = std.os.KqueueSys.kqueue()?
+    let watch = Descriptor { raw }
+    errdefer close_descriptor(.Some(move watch))
+    std.sys.close_on_exec(raw)?
+    let change = std.os.Kevent64 {
+        ident: pid.to_u64(), filter: EVFILT_PROC, flags: std.os.EV_ADD | std.os.EV_ONESHOT,
+        fflags: NOTE_EXIT, udata: 0
+    }
+    let none = std.os.Kevent64 { ident: 0, filter: 0, flags: 0, udata: 0 }
+    std.os.KqueueSys.kevent64_one(raw, change, 1, mut none, 0, 0, .None)?
+    move watch
 }

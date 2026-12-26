@@ -1,0 +1,93 @@
+// How long quitting takes, and what trouble with one terminal does to the others. Rust red waits in end_programs only as
+// long as a program is still there, and ignores what the system says to a signal.
+namespace red.terminal.programs
+
+// In milliseconds, from the request to the worker's end.
+priv fn quit_with(script: str) -> u64 needs { TestHost } fails { Error } {
+    let from: u64 = 0
+    {
+        let service = test_service()?
+        defer Service.close(move service)?
+        let driver = open_driver(service)?
+        defer finish_driver(service, move driver)?
+        for _ in 0..3 {
+            let id = start(service, service.terminal()?, script)?
+            let _ = wait_text(service, mut driver, id, "go")?
+        }
+        from = std.sys.Clock.now()
+    }
+    (std.sys.Clock.now() - from) / 1_000_000
+}
+
+// The best of a few, because a busy computer can hold up any single one.
+priv fn quickest(script: str) -> u64 needs { TestHost } fails { Error } {
+    let best = std.u64.MAX
+    for _ in 0..4 { best = std.num.min(best, quit_with(script)?) }
+    best
+}
+
+test "red quits as soon as the programs have ended" {
+    provide { LiveTests } { assert quickest("echo go; exec sleep 40")? < 250 }
+}
+
+test "red quits as soon as a shell and its program have ended" {
+    provide { LiveTests } { assert quickest("echo go; sleep 40; echo after")? < 250 }
+}
+
+test "stubborn programs get their half second together, and red doesn't wait longer for them" {
+    provide { LiveTests } {
+        let took = quickest("trap '' HUP; echo go; while :; do sleep 0.2; done")?
+        assert took >= 500 && took < 900
+    }
+}
+
+priv fn wait_for(service: Service, id: Id) -> u32 needs { std.sys.Clock } fails { Error } {
+    let until = deadline()
+    loop {
+        if service.launch(id) is .Failed(error) { fail error.clone() }
+        if service.exit(id) is .Some(status) { return status.code }
+        check_time(until)?
+        std.sys.Clock.sleep(std.time.Duration { ns: 1_000_000 })
+    }
+}
+
+// Ends a program and takes its exit status, so that the worker can't get it any more.
+priv fn steal(pid: i32) needs { Worker } fails { Error } {
+    if pid <= 1 { fail Error { message: "no program" } }
+    let _ = std.sys.ProcSys.kill(pid, std.sys.SIGKILL)
+    let status = std.sys.SpawnStatus { value: 0 }
+    let until = deadline()
+    loop {
+        let found = try std.sys.ProcSys.wait(pid, mut status, std.sys.WNOHANG)
+        if found is .Ok(reaped) && reaped == pid { return }
+        check_time(until)?
+        std.sys.Clock.sleep(std.time.Duration { ns: 100_000 })
+    }
+}
+
+priv fn with_stolen_status(service: Service) -> (u32, u32) needs { Worker, std.tasks.Tasks } fails { Error } {
+    scope {
+        let worker = fork { try service.serve({ => () }) }
+        defer { if std.tasks.Task.join_ok(move worker) is .Err(error) { fail error.clone() } }
+        defer service.end_programs()
+        let odd = start(service, service.terminal()?, "exec sleep 40")?
+        let until = deadline()
+        while service.foreground(odd).is_none() { check_time(until)? }
+        let .Some(front) = service.foreground(odd) else { fail Error { message: "no program" } }
+        steal(front.group)?
+        let code = wait_for(service, odd)?
+        let next = start(service, service.terminal()?, "exit 7")?
+        (code, wait_for(service, next)?)
+    }
+}
+
+test "a terminal whose exit status is lost reports 1, and the others go on" {
+    provide { LiveTests } {
+        let codes = {
+            let service = test_service()?
+            defer Service.close(move service)?
+            with_stolen_status(service)?
+        }
+        assert codes == (1, 7)
+    }
+}

@@ -2,7 +2,11 @@
 // The poller replaces read_output and InputWriter. Both directions share the same fd.
 namespace red.terminal.programs
 
-/// Maximum bytes in one read.
+// Darwin can report EAGAIN between each pair of 1 KiB reads in a burst.
+// Batch bulk output across poll turns for at most 1 ms. Deliver small replies immediately.
+priv const BULK_BYTES: u64 = 1024
+priv const BATCH_NS: u64 = 1_000_000
+/// Maximum bytes in one output chunk.
 priv const READ_CHUNK: u64 = 64 * 1024
 /// At capacity remove read interest until the screen returns credit.
 priv const QUEUED_CHUNKS: u64 = 16
@@ -25,63 +29,234 @@ pub enum Output {
 /// Move out the oldest chunk and wake the worker on returning credit.
 /// A retired ID is disconnected. The screen applies its own six millisecond budget.
 pub fn Service.try_recv(service: Service, id: Id) -> Output {
-    todo.port("src/embedded_terminal/session.rs:54 try_recv")
+    let resume = false
+    let output = service.state.with { state =>
+        let .Some(i) = attached(state, id) else { return Output.Disconnected }
+        resume = state.runs[i].output.len() == QUEUED_CHUNKS
+        if state.runs[i].output.try_remove(0) is .Some(bytes) { return Output.Chunk(move bytes) }
+        if state.runs[i].drained { Output.Disconnected } else { Output.Empty }
+    }
+    if resume { service.wake.wake() }
+    output
 }
 
 /// Poll the leader status independently of EOF. Sticky until begin or release.
 /// A signal or wait error gives code 1. The screen reports exit once, after draining.
 pub fn Service.exit(service: Service, id: Id) -> Option<red.terminal.ExitStatus> {
-    todo.port("src/embedded_terminal/session.rs:268 pump")
+    service.state.with { state =>
+        let .Some(i) = attached(state, id) else { return Option<red.terminal.ExitStatus>.None }
+        state.runs[i].status
+    }
 }
 
 /// Sends user input, dropping an entire submission over the input limit.
 /// A single configured signal key bypasses a stuck queue when ISIG is on.
 pub fn Service.send(service: Service, id: Id, move bytes: Vec<u8>) needs { Control } {
-    todo.port("src/embedded_terminal/session.rs:68 send")
+    let now = std.sys.Clock.now()
+    let wake = service.state.with { state =>
+        let .Some(i) = attached(state, id) else { return false }
+        if state.runs[i].input.is_stuck(now) && state.runs[i].live is .Some(live) {
+            if signal_of(bytes, live.master) is .Some(signal) {
+                let group = Pty.foreground(live.master) ?? -1
+                state.runs[i].input.clear()
+                state.runs[i].interrupts.push((group, signal))
+                return true
+            }
+        }
+        enqueue(mut state.runs[i], std.mem.take(mut bytes), MAX_INPUT)
+    }
+    if wake { service.wake.wake() }
 }
 
 /// Answers a question about the terminal. Use the smaller credit and never interpret keys.
 pub fn Service.answer(service: Service, id: Id, move bytes: Vec<u8>) {
-    todo.port("src/embedded_terminal/session.rs:93 answer")
+    let wake = service.state.with { state =>
+        let .Some(i) = attached(state, id) else { return false }
+        enqueue(mut state.runs[i], std.mem.take(mut bytes), MAX_ANSWERS)
+    }
+    if wake { service.wake.wake() }
 }
 
 /// Seal input, drain it, then attempt LF and the current nonzero VEOF once.
 /// The master remains open for output, even after a write error.
 pub fn Service.close_input(service: Service, id: Id) {
-    todo.port("src/embedded_terminal/session.rs:129 run")
+    service.state.with { state =>
+        if attached(state, id) is .Some(i) { state.runs[i].input.close() }
+    }
+    service.wake.wake()
 }
 
 /// Clamp to at least one cell. Save the latest size during launch or apply it
 /// immediately under the same lock as publication. The screen logs a resize error.
 pub fn Service.resize(service: Service, id: Id, cols: u16, rows: u16) needs { std.os.Libc } fails { Error } {
-    fail todo.port<Error>("src/embedded_terminal/session.rs:380 resize")
+    let size = dimensions(cols, rows)
+    service.state.with { state =>
+        let .Some(i) = attached(state, id) else { fail detached() }
+        if state.runs[i].size == size { return }
+        state.runs[i].size = size
+        if state.runs[i].live is .Some(live) { resize_pty(live.master, size)? }
+    }
 }
 
 /// The signal the system would make of a key. Test VINTR, VQUIT and VSUSP in order.
 priv fn signal_of(bytes: [u8], master: i32) -> Option<i32> needs { Pty } {
-    todo.port("src/embedded_terminal/session.rs:494 signal_of")
+    if bytes.len() != 1 { return .None }
+    let modes = terminal_modes(master)?
+    if local_flags(modes) & ISIG == 0 { return .None }
+    if control_char(modes, VINTR) == bytes[0] { return .Some(std.os.SIGINT) }
+    if control_char(modes, VQUIT) == bytes[0] { return .Some(std.os.SIGQUIT) }
+    if control_char(modes, VSUSP) == bytes[0] { return .Some(std.os.SIGTSTP) }
+    .None
 }
 
 /// Signal the live foreground and flush unread input via a nonblocking O_NOCTTY
 /// slave open. Clear preserves the active piece, as in InputQueue.
-priv fn interrupt(live: Live, signal: i32) needs { Control } {
-    todo.port("src/embedded_terminal/session.rs:515 interrupt")
+priv fn interrupt(driver: Driver, index: u64, group: i32, signal: i32) needs { Control } {
+    let process: view Process = driver.processes[index]
+    if group == (Pty.foreground(process.pair.master.raw) ?? -1) &&
+        may_signal(driver, group, .Foreground(process.id)) {
+        let _ = std.sys.ProcSys.kill(-group, signal)
+    }
+    let flags = NOCTTY | std.os.O_NONBLOCK | std.os.O_CLOEXEC
+    let fd = std.os.Libc.open(process.pair.name, flags, 0) ?? return
+    defer std.sys.close_raw(fd)
+    let _ = Pty.flush(fd, if std.os.linux() { 0 } else { 1 }) ?? -1
 }
 
 /// Read at most one chunk with credit. Retry EINTR, pause on EAGAIN, drain on HUP.
 /// Zero, Linux EIO and other terminal errors disconnect behind the queued bytes.
 priv fn read_output(service: Service, mut process: Process) needs { Worker } {
-    todo.port("src/embedded_terminal/session.rs:633 read_output")
+    let id = process.id
+    let (discard, credit) = service.state.with { state =>
+        let i = run_index(state, id)
+        (state.runs[i].discarded || state.runs[i].drained, state.runs[i].output.len() < QUEUED_CHUNKS)
+    }
+    if !discard && !credit && !needs_drain(process) { return }
+
+    let bytes = std.mem.take(mut process.suffix)
+    if !process.read_end { process.read_end = read_chunk(mut process, mut bytes) }
+    if discard {
+        process.flush_at = .None
+        return
+    }
+    if bytes.is_empty() && !process.read_end { return }
+    if !credit || batch_output(mut process, bytes.len()) {
+        process.suffix = move bytes
+        return
+    }
+    process.flush_at = .None
+    let chunk = std.bytes.Bytes.into_vec(move bytes)
+    service.state.with { state =>
+        let i = run_index(state, id)
+        if !state.runs[i].discarded {
+            publish_output(mut state.runs[i], std.mem.take(mut chunk), process.read_end)
+        }
+    }
 }
 
 /// Start the piece's clock even if the fd is already full. Keep the offset and
 /// start time across partial writes and EAGAIN. Disable write interest on failure.
 priv fn write_input(service: Service, mut process: Process, now: u64) needs { Worker } {
-    todo.port("src/embedded_terminal/session.rs:68 send")
+    let id = process.id
+    let fd = process.pair.master.raw
+    let finished = service.state.with { state =>
+        let i = run_index(state, id)
+        if state.runs[i].discarded || !state.runs[i].interrupts.is_empty() { return false }
+        let piece = state.runs[i].input.next_piece(now)
+        if piece.len() > 0 {
+            let result = try std.os.Libc.write(fd, piece)
+            wrote(mut state.runs[i].input, result)
+        }
+        state.runs[i].input.is_finished()
+    }
+    if finished { write_eof(mut process) }
 }
 
 /// Commit one nonblocking write. EINTR and EAGAIN preserve the piece.
 /// Zero or a permanent error fails the queue and starts best-effort writer teardown.
 priv fn wrote(mut queue: red.terminal.InputQueue, result: Result<i64, std.os.Errno>) {
-    todo.port("src/embedded_terminal/session.rs:68 send")
+    if result is .Ok(n) && n > 0 {
+        queue.wrote(n.to_u64())
+    } else if !retry_write(result) {
+        queue.fail_writing()
+    }
+}
+
+priv fn enqueue(mut run: Mailbox, move bytes: Vec<u8>, limit: u64) -> bool {
+    let idle = run.input.is_empty()
+    run.input.push(move bytes, limit)
+    idle && !run.input.is_empty()
+}
+
+priv fn retry_write(result: Result<i64, std.os.Errno>) -> bool {
+    result is .Err(error) && (error.code == std.os.EINTR || error.code == std.os.EAGAIN)
+}
+
+priv fn batch_output(mut process: Process, size: u64) -> bool needs { std.sys.Clock } {
+    if size < BULK_BYTES || size >= READ_CHUNK || process.read_end || process.status.is_some() { return false }
+    let now = std.sys.Clock.now()
+    if process.flush_at is .Some(at) { return now < at }
+    process.flush_at = .Some(now + BATCH_NS)
+    true
+}
+
+// Drain the setup slave first. Darwin can revoke it during leader exit.
+// Confirm EOF on the master without our extra slave reference.
+priv fn read_chunk(mut process: Process, mut bytes: std.bytes.Bytes) -> bool needs { Worker } {
+    let buffer = [0u8; 8192]
+    while bytes.len() < READ_CHUNK {
+        let room = std.num.min(buffer.len(), READ_CHUNK - bytes.len())
+        let result = try std.os.Libc.read(process.pair.master.raw, mut buffer[..room])
+        if result is .Ok(n) && n > 0 {
+            bytes.push_bytes(buffer[..n.to_u64()])
+            continue
+        }
+        if result is .Err(error) && error.code == std.os.EINTR { continue }
+        let blocked = result is .Err(error) && error.code == std.os.EAGAIN
+        if process.pair.slave.is_some() && (blocked || result is .Ok(0)) {
+            if process.status.is_some() {
+                close_descriptor(process.pair.slave.take())
+                process.revoked = false
+            } else if !blocked {
+                process.revoked = true
+            }
+            return false
+        }
+        return !blocked
+    }
+    false
+}
+
+priv fn publish_output(mut run: Mailbox, move bytes: Vec<u8>, drained: bool) {
+    // The editor already has a wake (or another tick scheduled) for unread output.
+    run.notify = run.notify || drained || run.output.is_empty()
+    run.drained = drained
+    if bytes.is_empty() { return }
+    if !run.output.is_empty() {
+        let last = run.output.len() - 1
+        if run.output[last].len() + bytes.len() <= READ_CHUNK {
+            run.output[last].append_copy(bytes)
+            return
+        }
+    }
+    run.output.push(move bytes)
+}
+
+priv fn write_eof(mut process: Process) needs { Worker } {
+    if process.eof_sent == 2 { return }
+    let fd = process.pair.master.raw
+    if process.eof.is_none() {
+        let key = if terminal_modes(fd) is .Some(modes) { control_char(modes, VEOF) } else { 0 }
+        if key == 0 {
+            process.eof_sent = 2
+            return
+        }
+        process.eof = .Some(key)
+    }
+    let bytes: [u8; 2] = ['\n', process.eof ?? 0]
+    while process.eof_sent < 2 {
+        let result = try std.os.Libc.write(fd, bytes[process.eof_sent..])
+        if retry_write(result) { return }
+        if result is .Ok(n) && n > 0 { process.eof_sent += n.to_u64() } else { process.eof_sent = 2 }
+    }
 }

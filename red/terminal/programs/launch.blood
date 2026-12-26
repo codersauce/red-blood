@@ -3,6 +3,22 @@ namespace red.terminal.programs
 
 /// Native calls needed only while preparing a terminal command.
 pub shareable extern service LaunchSystem {
+    /// On Darwin and older glibc the fork child reports exec failure through report.
+    fn spawn(
+        mut pid: std.sys.SpawnPid,
+        mut actions: std.sys.SpawnActions,
+        mut attrs: std.sys.SpawnAttrs,
+        path: std.ffi.CStr,
+        directory: std.ffi.CStr,
+        @ptr arguments: [u64],
+        @ptr environment: [u64],
+        @ptr extra: [i32],
+        count: u64,
+        slave: i32,
+        report: i32
+    ) -> i32 = "red_terminal_spawn"
+    /// memset returns the buffer address, for bounds-checking passwd string offsets.
+    fn base(@ptr mut storage: [u8], byte: i32, size: u64) -> u64 = "memset"
     /// Real user ID used by portable-pty for the account lookup.
     fn user() -> u32 = "getuid"
     /// Reentrant passwd lookup. Keep the string storage alive until both paths are copied.
@@ -25,6 +41,7 @@ pub shareable extern service LaunchSystem {
 pub struct Account { priv words: [u64; 9] }
 
 priv struct Command {
+    priv report: i32 = -1
     priv path: std.path.OsPath
     priv directory: std.path.OsPath
     priv arguments: Vec<std.bytes.Bytes>
@@ -36,14 +53,35 @@ priv struct Command {
 /// inherited size and termcap, then sort by raw key. Inherited SHELL wins last.
 priv fn command(service: Service, options: red.terminal.SpawnOptions) -> Command
     needs { Worker } fails { Error } {
-    fail todo.port<Error>("src/embedded_terminal/session.rs:129 run")
+    let (home, shell) = home_and_shell(service.environment)?
+    let directory = if is_directory(options.cwd) { options.cwd.clone() } else { std.path.OsPath.from_str(home) }
+    let path = search_path(options.shell, directory, variable(service.environment, "PATH"))?
+    let arguments: Vec<std.bytes.Bytes> = [word(options.shell)]
+    if options.command is .Some(line) {
+        arguments.push(word("-c"))
+        arguments.push(word(line))
+    }
+    Command {
+        path, directory, arguments, environment: variables(service, shell, options.for_agent)
+    }
 }
 
 /// Resolve HOME before testing cwd. Fall back to the account's home or /.
 /// Resolve an executable SHELL, then the account shell, then /bin/sh.
 priv fn home_and_shell(environment: [std.sys.EnvEntryBytes]) -> (str, str)
     needs { Worker } fails { Error } {
-    fail todo.port<Error>("src/embedded_terminal/session.rs:129 run")
+    let home = variable_text(environment, "HOME")
+    let shell = variable_text(environment, "SHELL")
+    let executable = shell is .Some(path) && can_execute(path)
+    if home.is_some() && executable { return (home ?? "/", shell ?? "/bin/sh") }
+
+    let (folder, login) = account_paths()
+    let resolved = if home is .Some(value) { value.clone() } else {
+        folder.to_str() catch { std.Malformed { .. } => fail Error { message: "failed to resolve home dir" } }
+    }
+    let fallback = login.to_str() ?? "/bin/sh"
+    let program = if executable { shell ?? "/bin/sh" } else if can_execute(fallback) { fallback } else { "/bin/sh" }
+    (resolved, program)
 }
 
 /// Keep the three portable-pty search rules and their separate diagnostics.
@@ -53,12 +91,163 @@ priv fn search_path(
     directory: std.path.OsPath,
     path: Option<view std.bytes.Bytes>
 ) -> std.path.OsPath needs { Worker } fails { Error } {
-    fail todo.port<Error>("src/embedded_terminal/session.rs:129 run")
+    let requested = std.path.OsPath.from_str(executable)
+    if requested.is_absolute() { return check_path(move requested, true)? }
+    if executable.starts_with("./") || executable.starts_with("../") || executable == "." || executable == ".." {
+        return check_path(directory.join_str(executable), false)?
+    }
+    let errors: Vec<str> = []
+    if path is .Some(value) {
+        let bytes = value.view_of()
+        let start: u64 = 0
+        loop {
+            let end = std.bytes.find_byte(bytes, start, bytes.len(), ':')
+            let candidate = directory.join(bytes[start..end]).join_str(executable)
+            if is_directory(candidate) {
+                errors.push("${candidate.to_str_lossy()} exists but is a directory")
+            } else if (try test_access(candidate, 1)).is_ok() {
+                return candidate
+            } else if (try test_access(candidate, 0)).is_ok() {
+                errors.push("${candidate.to_str_lossy()} exists but is not executable")
+            }
+            if end == bytes.len() { break }
+            start = end + 1
+        }
+        errors.push("No viable candidates found in PATH ${std.text.fmt_quoted(std.text.from_utf8_lossy(bytes))}")
+    } else {
+        errors.push("Unable to resolve the PATH")
+    }
+    let details = std.text.join(errors, ".\n")
+    fail Error { message: "Unable to spawn $executable because:\n$details" }
 }
 
 /// Set session, signal defaults and empty mask before opening the controlling
 /// slave as stdin. Duplicate onto stdout and stderr, close other fds, change
 /// directory and exec. Return ownership even if release raced the spawn.
 priv fn spawn_command(pair: Pair, spec: Command) -> Leader needs { Worker } fails { Error } {
-    fail todo.port<Error>("src/embedded_terminal/session.rs:129 run")
+    let actions = std.sys.SpawnActions { words: [0u64; 12] }
+    spawn_result(std.sys.ProcSys.actions_init(mut actions))?
+    defer { let _ = std.sys.ProcSys.actions_destroy(mut actions) }
+    let attrs = std.sys.SpawnAttrs { words: [0u64; 48] }
+    spawn_result(std.sys.ProcSys.attrs_init(mut attrs))?
+    defer { let _ = std.sys.ProcSys.attrs_destroy(mut attrs) }
+    configure_session(mut attrs)?
+    spawn_result(std.sys.ProcSys.actions_open(mut actions, 0, pair.name, std.os.O_RDWR, 0))?
+    spawn_result(std.sys.ProcSys.actions_dup(mut actions, 0, 1))?
+    spawn_result(std.sys.ProcSys.actions_dup(mut actions, 0, 2))?
+
+    let pid = std.sys.SpawnPid { value: 0 }
+    provide { std.mem.Arena } {
+        let directory = native_string(spec.directory.view_of())?
+        let program = native_string(spec.path.view_of())?
+        let arguments = pointers(spec.arguments)?
+        let environment = pointers(spec.environment)?
+        let extra = close_inherited(mut actions)?
+        let .Some(side) = pair.slave else { fail Error { message: "Missing terminal slave" } }
+        spawn_result(LaunchSystem.spawn(mut pid, mut actions, mut attrs, program, directory,
+            arguments, environment, extra, extra.len(), side.raw, spec.report))?
+    }
+    Leader { pid: pid.value }
+}
+
+priv fn is_directory(path: std.path.OsPath) -> bool needs { std.sys.Fs } {
+    (try std.sys.Fs.stat_follow_os(path)) is .Ok(stat) && stat.kind == .Dir
+}
+
+priv fn test_access(path: std.path.OsPath, mode: i32) needs { LaunchSystem } fails { std.os.Errno } {
+    provide { std.mem.Arena } {
+        let name = std.ffi.CStr.from_bytes(path.view_of()) catch {
+            std.Malformed { .. } => fail std.os.Errno { code: std.os.EINVAL }
+        }
+        let _ = LaunchSystem.access(name, mode)?
+    }
+}
+
+priv fn can_execute(path: str) -> bool needs { LaunchSystem } {
+    (try test_access(std.path.OsPath.from_str(path), 1)).is_ok()
+}
+
+priv fn check_path(move path: std.path.OsPath, absolute: bool)
+    -> std.path.OsPath needs { Worker } fails { Error } {
+    let prefix = "Unable to spawn ${path.to_str_lossy()} because it"
+    if is_directory(path) { fail Error { message: "$prefix is a directory" } }
+    let .Err(error) = try test_access(path, 1) else { return move path }
+    if (try test_access(path, 0)).is_ok() {
+        fail Error { message: "$prefix is not executable" }
+    }
+    if absolute {
+        fail Error { message: "$prefix doesn't exist on the filesystem (${error.name()}: ${error.message()})" }
+    }
+    fail Error { message: "$prefix does not exist" }
+}
+
+priv fn spawn_result(code: i32) fails { Error } {
+    if code != 0 { fail system_error(std.os.Errno { code }) }
+}
+
+// POSIX signal numbers and Darwin spawn.h.
+priv const SIGALRM: i32 = 14
+priv const CLOEXEC_DEFAULT: i16 = 0x4000
+
+priv fn configure_session(mut attrs: std.sys.SpawnAttrs) needs { Worker } fails { Error } {
+    let mask = std.sys.SigSet { words: [0u64; 16] }
+    let defaults = mask
+    let held = std.sys.WatchedSpawn.hold()
+    defaults.words[0] = held.sigdef
+    std.sys.WatchedSpawn.release(move held)
+    for sig in [std.os.SIGHUP, std.os.SIGINT, std.os.SIGQUIT, SIGALRM, std.os.SIGTERM, std.os.SIGCHLD, std.sys.SIGPIPE] {
+        defaults.words[0] |= 1u64 << (sig - 1).to_u64()
+    }
+    spawn_result(std.sys.ProcSys.attrs_sigdefault(mut attrs, mut defaults))?
+    spawn_result(std.sys.ProcSys.attrs_sigmask(mut attrs, mut mask))?
+    let flags = std.sys.SPAWN_SETSID | std.sys.SPAWN_SETSIGDEF | std.sys.SPAWN_SETSIGMASK
+    if std.os.target() is .MacOs { flags |= CLOEXEC_DEFAULT }
+    spawn_result(std.sys.ProcSys.attrs_flags(mut attrs, flags))?
+}
+
+// F_GETFD inspects other owners' flags without changing them. An fd closed
+// between the directory listing and spawn no longer needs protection.
+priv const GETFD: i32 = 1
+
+priv fn close_inherited(mut actions: std.sys.SpawnActions) -> Vec<i32> needs { Worker } fails { Error } {
+    let extra: Vec<i32> = []
+    if std.os.target() is .Linux {
+        let entries = std.sys.Fs.list("/proc/self/fd") ?? []
+        for entry in entries {
+            let fd = std.num.parse_i32(entry.name) ?? continue
+            if fd <= 2 { continue }
+            let .Some(flags) = inherited_flags(fd)? else { continue }
+            if flags & std.os.FD_CLOEXEC == 0 {
+                spawn_result(LaunchSystem.close_in_child(mut actions, fd))?
+                extra.push(fd)
+            }
+        }
+    }
+    extra
+}
+
+priv fn inherited_flags(fd: i32) -> Option<i32> needs { std.os.Libc } fails { Error } {
+    loop {
+        let result = try std.os.Libc.fcntl(fd, GETFD, 0)
+        match result {
+            .Ok(flags) => return .Some(flags),
+            .Err(error) => {
+                if error.code == std.os.EBADF { return .None }
+                if error.code != std.os.EINTR { fail system_error(error) }
+            },
+        }
+    }
+}
+
+priv fn native_string(bytes: [u8]) -> std.ffi.CStr needs { std.mem.Arena } fails { Error } {
+    std.ffi.CStr.from_bytes(bytes) catch {
+        std.Malformed { .. } => fail Error { message: "nul byte found in provided data" }
+    }
+}
+
+priv fn pointers(words: [std.bytes.Bytes]) -> Vec<u64> needs { std.mem.Arena } fails { Error } {
+    let result: Vec<u64> = Vec.with_capacity(words.len() + 1)
+    for item in words { result.push(native_string(item)?.as_ptr()) }
+    result.push(0)
+    result
 }
