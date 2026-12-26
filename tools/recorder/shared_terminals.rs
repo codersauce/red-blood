@@ -523,6 +523,7 @@ impl Walk {
                 "share": pane.share.as_ref().map(|share| json!([share.session, share.access])),
                 "job": job,
                 "agent_ran": pane.agent_ran,
+                "handoff": pane.handoff.map(at),
                 "read_only": !pane.user_has_control(),
                 "idle": pane.is_idle(),
                 "may_copy": pane.may_copy(),
