@@ -1,6 +1,8 @@
 # The third port session: phase 7, "Plugins"
 
-On branch `small-fixes-2` in `~/code/red-port.plugins`, on top of `small-fixes` da8188d3. The first session owns `STATUS.md`, `main` and all merges. Last updated 2026-12-26.
+On branch `helper-names` in `~/code/red-port.plugins`, on top of `main` a2183ab9. The first session owns `STATUS.md`, `main` and all merges. Last updated 2026-12-26.
+
+**Ready to merge: `helper-names`,** for one of the next PRs. The test of a plugin's helper program names the helper that didn't answer in time and goes on with the others. Only that test changes, and its limit of five seconds stays. It passes on this Mac, and with a limit of 40 ms it names seven helpers. The branch also has the rare programs that only fail when started (`PLAN.md`), and what the next pin means for plugins, files and the file tree (end of `CATCHUP.md`).
 
 **For PR 43: e48d40f5 (`removed-files`), which Port core has merged on `flare-pr` and is testing,** on top of `journal-renames` (f6c021da), with PR 42 merged in.
 
@@ -32,9 +34,9 @@ On branch `small-fixes-2` in `~/code/red-port.plugins`, on top of `small-fixes` 
 **Answered for Port core on 2026-12-26, without code:**
 
 - **A plugin's program that can't be started.** Tried in both real editors on this Mac: a program that's missing or not executable, or whose `#!` line names a missing one, fails at once in the port too, and the rest of the key runs. The port still finds out later, and drops the rest, for a program built for another processor and for a `#!` line with a relative path, a very long one, a folder or a file that isn't executable. My advice is to leave that for the beta.
-- **`a plugin hears what went wrong with its helper program`** failed once because an answer took more than the test's own five seconds. The likely reason is load, which isn't proven. I offered to let the test name the recording when that happens.
+- **`a plugin hears what went wrong with its helper program`** failed once because an answer took more than the test's own five seconds. The likely reason is load, which isn't proven. The test now names the recording when that happens.
 
-**Next:** nothing is waiting for me, except Port core's word on that test. After PR 43, a look at `terminals` if Port terminals asks. After the beta, `self-check-terminals` goes in together with the terminal windows.
+**Next:** nothing is waiting for me. After PR 43, a look at `terminals` if Port terminals asks. After the beta, `self-check-terminals` goes in together with the terminal windows.
 
 **On the second Mac** I have no files of my own any more: Port core has cleaned up there on 2026-12-26. The shared copy for recordings, `side/.rust/on-main`, is still there, with the pinned Rust red. The one in the big lane is gone, so `tools/recorder/on-main tools/recorder/setup` has to run before anyone records there.
 
