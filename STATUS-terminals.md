@@ -13,7 +13,8 @@ For a session that starts fresh. Session Port terminals, branch `terminals`, wor
 
   All of it is fixed, with tests in `trouble_tests.blood` and `stopping_tests.blood`.
 - **A difference that stays:** if the wanted folder is missing and `HOME` isn't UTF-8, the program starts in `/`. Rust red takes the home folder from the user list. A missing `HOME` makes no difference, because red sets it at the start.
-- **Next:** a review of these fixes by a Claude that didn't write them (everything since b7ab205e). Then a run on Linux in the CI, through Port core. It needs glibc 2.34, like Rust red's packages.
+- **The review of those fixes** found a serious mistake in one of them. A half-typed command could run when its window closed, because the end of the input went out before the hangup. Now nothing goes into a terminal between the decision to stop it and its hangup. Also fixed: a script without `#!` keeps its name on macOS, quitting doesn't wait for a program that red may not signal, input that still waits when the shell ends first gets written, and the worker doesn't wake every second for programs that it let go. A program that red let go is collected the next time the worker has something to do, not at once as in Rust red. Nobody can see the difference except in a list of processes.
+- **Next:** the same reviewer looks at these last changes. Then a run on Linux in the CI, through Port core. It needs glibc 2.34, like Rust red's packages.
 
 | Area | State |
 |---|---|

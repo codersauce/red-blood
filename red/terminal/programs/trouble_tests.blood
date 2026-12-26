@@ -92,7 +92,9 @@ test "a script without a first line that names its program runs in sh" {
         let folder = red.system.file_io.test_directory("terminal-script")?
         defer std.r#test.TempDir.close_quiet(move folder)
         let path = folder.join("shell")?
-        std.sys.write_text(path, "echo \"plain [$$1] [$$2]\"; exit 5\n")?
+        // On macOS sh keeps the script's name. Called sh, it would refuse <().
+        let script = if std.os.macos() { r#"cat <(echo "plain [$1] [$2]"); exit 5"# } else { r#"echo "plain [$1] [$2]"; exit 5"# }
+        std.sys.write_text(path, script)?
         make_runnable(path)?
         let report = with_driver { service, driver, window =>
             let spec = options(.Some("some words"), false)
@@ -172,16 +174,78 @@ test "red lets go of the terminal of a program that it may not end" {
 
 test "a window that closes during the start leaves nothing behind" {
     provide { LiveTests } {
-        let left = with_driver { service, driver, window =>
+        let (launch, left) = with_driver { service, driver, window =>
             let id = start(service, window, "exec sleep 40")?
-            start_program(service, mut driver, id)
-            let pid = driver.processes[0].session
+            let spec = service.state.with({ state => state.runs[0].request.take() })
+            let .Some(wanted) = move spec else { fail Error { message: "nothing to start" } }
+            let process = launch_process(service, id, (100, 30), wanted)?
+            let pid = process.session
             service.release(window)
+            adopt(service, mut driver, move process, (100, 30))
+            let launch = service.state.with { state => state.runs[0].launch is .Started }
             let until = deadline()
             while !driver.processes.is_empty() || alive(pid) { tick(service, mut driver, until)? }
-            service.state.with { state => state.runs.len() + state.windows.len() }
+            (launch, service.state.with { state => state.runs.len() + state.windows.len() })
         }?
+        assert !launch
         assert left == 0
+    }
+}
+
+test "a half-typed command doesn't run when its window closes" {
+    provide { LiveTests } {
+        let folder = red.system.file_io.test_directory("terminal-half")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let early = with_driver { service, driver, window =>
+            let spec = options(.Some("echo go; read -r line; echo \"$$line\" > ran"), false)
+            spec.cwd = std.path.OsPath.from_str(folder.path())
+            let id = service.run(window, spec, 40, 5)?
+            let _ = wait_text(service, mut driver, id, "go")?
+            service.send(id, b"half".to_vec())
+            tick(service, mut driver, deadline())?
+            // The worker is past this terminal's controls when the window closes, and there is time to answer.
+            service.release(window)
+            for _ in 0..5 { poll_programs(service, mut driver, .Some(20_000_000))? }
+            driver.processes[0].eof_sent
+        }?
+        assert early == 0
+        assert !std.sys.Fs.exists(folder.join("ran")?)?
+    }
+}
+
+test "a program that was told to stop keeps its terminal while its window is open" {
+    provide { LiveTests } {
+        let (kept, code) = with_driver { service, driver, window =>
+            let id = start(service, window, "echo go; read line; exit 7")?
+            let _ = wait_text(service, mut driver, id, "go")?
+            driver.processes[0].killed_at = .Some(0)
+            for _ in 0..5 { tick(service, mut driver, deadline())? }
+            let kept = driver.processes.len()
+            service.send(id, b"\n".to_vec())
+            (kept, wait_status(service, mut driver, id)?)
+        }?
+        assert kept == 1
+        assert code == 7
+    }
+}
+
+test "the worker looks after an unwatched terminal by itself, and otherwise sleeps" {
+    provide { LiveTests } {
+        let (watched, unwatched) = with_driver { service, driver, window =>
+            let id = start(service, window, "echo go; exec sleep 40")?
+            let _ = wait_text(service, mut driver, id, "go")?
+            driver.unreaped.push(driver.processes[0].session)
+            for _ in 0..20 { tick(service, mut driver, deadline())? }
+            let from = std.sys.Clock.now()
+            poll_programs(service, mut driver, .Some(1_500_000_000))?
+            let watched = std.sys.Clock.now() - from
+            driver.processes[0].unwatched = true
+            poll_programs(service, mut driver, .Some(1_500_000_000))?
+            driver.unreaped.clear()
+            (watched, std.sys.Clock.now() - from - watched)
+        }?
+        assert watched >= 1_400_000_000
+        assert unwatched < 1_000_000_000
     }
 }
 

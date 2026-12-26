@@ -6,15 +6,14 @@ pub bundle Worker = { red.system.children.Host, std.sys.Fs, Pty, LaunchSystem }
 
 /// Check ending groups, missing exit watches and delayed reaps every 10 ms.
 priv const PROBE_NS: u64 = 10_000_000
-/// How often to look for programs that red couldn't end.
-priv const UNREAPED_NS: u64 = 1_000_000_000
 
 priv struct Driver {
     priv poller: std.sys.Poller
     priv ready: Vec<std.sys.PollEvent>
     priv processes: Vec<Process>
     priv ending: Vec<Ending>
-    // Programs that red couldn't end, such as sudo. Their terminal is closed, and they still get collected.
+    // Programs that red couldn't end, such as sudo. Their terminal is closed. Once they end, they get collected the
+    // next time the worker has something to do.
     priv unreaped: Vec<i32> = []
     priv first: u64
 }
@@ -116,7 +115,6 @@ priv fn poll_programs(service: Service, mut driver: Driver, limit: Option<u64>)
         let deadline = std.num.min(now + PROBE_NS, item.since + HANGUP_GRACE_NS)
         at = std.num.min(at, deadline)
     }
-    if !driver.unreaped.is_empty() { at = std.num.min(at, now + UNREAPED_NS) }
     let timeout: Option<u64> = if at == std.u64.MAX { .None } else { .Some(at.saturating_sub(std.sys.Clock.now())) }
     let _ = std.sys.Poll.wait(mut driver.poller, mut driver.ready, timeout) catch {
         error => fail Error { message: "$error" }
@@ -139,6 +137,13 @@ priv fn start_program(service: Service, mut driver: Driver, id: Id) needs { Work
         }
         return
     } }
+    adopt(service, mut driver, move process, size)
+}
+
+/// From here on the worker looks after the program, even if its window closed during the start.
+priv fn adopt(service: Service, mut driver: Driver, move started: Process, size: (u16, u16)) needs { Worker } {
+    let process = move started
+    let id = process.id
     if std.os.target() is .Linux { close_descriptor(process.pair.slave.take()) }
     update_interest(mut driver.poller, mut process, std.sys.Interest.of(.Readable))
     watch_leader(mut driver.poller, mut process)
@@ -276,6 +281,11 @@ priv fn check_leader(service: Service, mut driver: Driver, i: u64, now: u64) nee
     }
 }
 
+/// The hangup goes first, as in Rust red. Otherwise the end of the input would run a half-typed command.
+priv fn awaits_hangup(run: Mailbox, process: Process) -> bool {
+    run.stop && !process.stopping
+}
+
 priv fn desired(service: Service, process: Process) -> std.sys.Interest {
     let id = process.id
     service.state.with { state =>
@@ -285,7 +295,8 @@ priv fn desired(service: Service, process: Process) -> std.sys.Interest {
         if run.discarded || run.drained || run.output.len() < QUEUED_CHUNKS || needs_drain(process) {
             interest = interest.with(.Readable)
         }
-        if !run.input.is_empty() || (run.input.is_finished() && process.eof_sent < 2) {
+        let waits = !run.input.is_empty() || (run.input.is_finished() && process.eof_sent < 2)
+        if waits && !awaits_hangup(run, process) {
             interest = interest.with(.Writable)
         }
         interest

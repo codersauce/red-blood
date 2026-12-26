@@ -72,9 +72,11 @@ A script that doesn't name its program (ENOEXEC) starts again with
   POSIX group checks and signals cannot be atomic.
 - Closing a window seals the input. What waits still gets written, then LF
   and VEOF, so a program that ignores the hangup can finish by itself.
+  All of it only after the hangup, or a half-typed command would run.
 - Check ending groups about every 10 ms. Forget vanished groups and try
-  SIGKILL once after 500 ms. Signals are best effort. A program that red
-  may not end, such as `sudo`, loses its terminal 100 ms later, so that the
-  kernel hangs up, and stays in `unreaped` until it ends. On quit allow up to 100 ms for the
+  SIGKILL once after 500 ms. Signals are best effort. For a program that red
+  may not signal, such as `sudo`, there is no grace. It loses its terminal
+  after 100 ms, so that the kernel hangs up, and stays in `unreaped` until
+  it has ended and the worker runs again. On quit allow up to 100 ms for the
   last reaps. A broken poller ends the worker after cleanup. A crash
   leaves only the kernel’s hangup, which a program can ignore.
