@@ -14,6 +14,7 @@ For later:
 
 4. **May Port catch-up try Flare with your real Claude Code and Codex?** That's a few short questions about a test file, with your accounts. So far only a stand-in answered. I recommend yes, because nothing else shows whether Flare really works.
 5. **May the port take keys while it writes its first recovery copy?** With a 60 MB file, the first key is answered 170 ms later than in Rust red, because the port saves that copy first. Rust red does it about five seconds later. A crash in that short moment could then lose what was just typed. I recommend yes, after the beta, with a review by Ada and `tools/crash-red`.
+    - **Two ideas would make starting about as fast as in Rust red** (`IDEAS.md`). Today it's 42 ms against 31. Getting the plugins ready on several threads saves about 5 ms and touches nothing that saves your work. Syncing the session's folder beside other work saves up to 4.5 ms and belongs to the change above. I recommend yes to both, after the terminals and Flare.
 6. **Two things in the jail:**
     - **May I look at which credentials the Codex workers can see there?** Only at the names, never the values. Codex warns: "This command will run with unmasked credentials." I recommend yes, before the next big round of jobs. Any change there stays with you.
     - **May I delete the leftover folder `worktrees/red-port.plugins-registry-rpc`?** A stopped job left it behind. I recommend yes, after a look inside.
