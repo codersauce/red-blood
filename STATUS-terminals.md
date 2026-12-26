@@ -24,7 +24,7 @@ For a session that starts fresh. Session Port terminals, branch `terminals`, wor
   - Against `main` 0e4edb64: the seven plain starts 0.99 to 1.01, `quit` 1.06, scrolling 1.01, idle 0.95 in processor time. Two starts with a key right away and `type-rust` looked 5 to 8% slower at first. That was chance: with 15 rounds in both orders there's no difference, and the number of instructions is the same.
   - Against Rust red with terminals: open 2.01, print 20 MB 59.5, type beside a printing program 0.93 (0.91 to 0.97), scroll beside it 1.01 (0.70 to 1.05). Instructions while idle 0.61.
   - Slower than Rust red: typing beside a printing program, and idling with a terminal (0.69 in processor time).
-  - red's own limits don't fit that Mac: Rust red breaks the same two. Port speed looks into the scrolling there, which isn't about the terminals.
+  - red's own limits don't fit that Mac: Rust red breaks the same two. The port's time for each scroll event also includes drawing, Rust red's doesn't.
 - **Still to do:** `main` once more after the repairs for `red --resume` and saving, then the full round.
 - **The 15 rows with the step `terminals` in `later.tsv`** also need Flare, because the palette counts 122 commands with both. They've left the list on `flare`, so this branch doesn't touch them.
 - **Speed** (Port speed, 5 rounds alone on the second Mac, Rust red to the port): opening 37 to 16 ms, printing 20 MB 11 to 0.2 s, typing 2.6 to 2.9 ms per key, scrolling 4.3 to 4.2 ms. No output gets lost: 200,000 lines arrive the same in both.
