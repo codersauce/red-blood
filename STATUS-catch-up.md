@@ -8,22 +8,27 @@ Port core owns `STATUS.md`, `main` and all merges. Last updated 2026-12-26. What
 
 ## Now: Flare (W34)
 
-On the branch `flare`. It comes after the beta. Since 7b2d0aa3 it's switched off in a normal build (`red/config/later.blood`), and only recordings and tests switch it on. `main` and `macro-quit` are merged in. The plan has Port core's yes.
+On the branch `flare`, next as PR 43. It stays switched off in a normal build (`red/config/later.blood`), and only recordings and tests switch it on. `main` with PR 42 is merged in (dade5118).
 
 | Step | State |
 |---|---|
-| 1. Recordings | 192 sessions in `flare.jsonl` and 64 in `flare_commands.jsonl` |
-| 2. Foundation | done |
-| 3. The six parts without the editor | Done. GPT-Ada wrote the program behind Flare, and I reviewed it. |
-| 4. The editor's side | 246 of the 256 sessions pass. Ada reviewed it in two parts, and its findings are repaired in dd2677f3, except those below. |
-| 5. Switching it on | Ready, but off: Alt-g, the palette's entry, `flare_model`, `guide_greeted`. The three Copilot sessions that waited for it pass and left `later.tsv`. |
-| 6. Trying it | The real editor with a stand-in for Claude Code works. The real models wait for the user. |
+| Recordings | 255 of the 256 sessions in `flare.jsonl` and `flare_commands.jsonl` pass |
+| Reviews | Ada in several rounds. Port plugins up to 194bfdde, and I asked it to read the merges after that. |
+| Linux container | At db3ab2ec: Flare's recordings take 17.4 GB, `red/editor/recordings` 19.6 GB, both without `--release` |
+| Second Mac | The final run is going on a5c22c7f. The groups that the last merge touches follow on dade5118. |
+| The real models | Tried on 2026-12-26 with Claude Code and Codex, four questions each, all right. What that didn't cover is in the PR's text. |
 
-**Before its PR:** the steps under "Next". At a9eae4f3, 385 tests and eight terminal checks passed on m3pro, and the one test that failed passes since 194bfdde. Port plugins has read everything up to 194bfdde. `main` with PR 39 is merged in (d0bc86c7).
+**The one that differs:** in `lsp_code_action`, without a language server, Rust red draws a "loading" list in the middle of the action, so Flare's window jumps to the top and stays there. In the port it stays at the bottom. Port core adds its row to `later.tsv` on the PR's branch.
 
-**The ten sessions that differ:** nine show 120 commands in the palette instead of 122, until the terminals are in. In `lsp_code_action`, without a language server, Rust red draws a "loading" list in the middle of the action, so Flare's window jumps to the top and stays there. In the port it stays at the bottom. `red/editor/flare_recordings/recordings_tests.blood` counts on rows for these ten in `later.tsv`, which need the user's yes, so it isn't committed yet.
+## Flare and terminals together (W34e)
 
-**For the merge with `terminals`:** the lists of missing commands and settings get empty, `palette.jsonl` is recorded again, and the 15 `terminals` rows leave `later.tsv`. Whoever is second does it.
+On `flare-terminals` (8a23f575), after Flare's PR and before both are switched on. All 113 new sessions in `flare_terminals.jsonl` pass, 10,860 steps. Still to do:
+
+- **Its tests haven't run yet.** Building them takes more than 32 GB, with `--release` too, so they need a smaller group for the CI.
+- Checks with a real shell, `tools/compare-terminals` and `tools/check-editor`, once `terminals-connect` is in `main`.
+- A review by someone else.
+
+**Decided there:** between Flare's steps the port now draws a frame in memory, because Rust red's frame there can move the layer. And 22 sessions were recorded again with a step that waits for the project search, because five of them had left its time to chance.
 
 **From Ada's reviews, still open:** an external formatter that Flare starts holds up the editor for up to 30 seconds, as in Rust red, although nothing should wait (improvement 3). And before every step Flare copies the text of all open files, which Rust red shares. After a step it doesn't any more.
 
