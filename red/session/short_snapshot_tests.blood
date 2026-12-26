@@ -1,0 +1,140 @@
+// A snapshot has the text of a big unchanged file only once. The number in its journal block says so, because an older port
+// takes a missing saved text for unknown. Rust red writes both, and takes a missing one for the same text.
+namespace red.session
+
+/// Big enough to leave out the saved one.
+priv fn big_text(last: str) -> str { "${"line \"one\" é\n".repeat(SHORT_FROM_BYTES / 13)}$last" }
+
+/// `saved` is the text in the file as red knows it.
+priv fn snapshot_of(text: str, saved: str) -> SessionSnapshot {
+    let snapshot = journal_snapshot(0)
+    snapshot.buffers[0].contents = text.clone()
+    snapshot.buffers[0].saved_contents = .Some(saved.clone())
+    snapshot.buffers[0].dirty = text != saved
+    snapshot
+}
+
+priv fn write_snapshots(claim: EditorClaim, texts: [(str, str)]) needs { red.system.file_io.TestFiles } fails { Error } {
+    let writer = claim.writer()?
+    let revisions = store_revisions()
+    for i in 0..texts.len() {
+        revisions.parts.insert(.Buffer(1), i)
+        let _ = revisions.parts.remove(.Buffer(0))
+        let snapshot = snapshot_of(texts[i].0, texts[i].1)
+        publish_capture(mut writer, claim.directory, mut snapshot, revisions, .Periodic, { _ => () })?
+    }
+}
+
+/// The number in the file, and whether the file has the saved text.
+priv fn form_of(claim: EditorClaim, name: str) -> (u64, bool) needs { std.sys.Fs, std.r#test.Asserts } fails {
+    std.sys.IoError, std.Malformed, std.json.Bad, std.Overflow
+} {
+    let file = std.json.Value.parse(std.sys.Fs.read_text_os(claim.store.directory.join_str(name))?)?
+    let assert .Some(block) = file.get_view(JOURNAL_FIELD)
+    let assert .Some(version) = block.get_view("version")
+    let assert .Some(buffers) = file.get_view("buffers")
+    let assert .Some(buffer) = buffers.at_view(0)
+    (version.encode().parse_u64()?, buffer.get_view("saved_contents").is_some())
+}
+
+test "only a big text that's the same as the saved one stays out" {
+    let big = big_text("")
+    let edge = "x".repeat(SHORT_FROM_BYTES)
+    check_form(big, .Some(big), false, true)
+    check_form(edge, .Some(edge), false, true)
+    let below = "x".repeat(SHORT_FROM_BYTES - 1)
+    check_form(below, .Some(below), false, false)
+    // The flag alone is never enough, and neither are equal texts.
+    check_form(big, .Some(big_text("other")), false, false)
+    check_form(big, .None, false, false)
+    check_form(big, .Some(big), true, false)
+}
+
+priv fn check_form(text: str, saved: Option<view str>, dirty: bool, is_short: bool) needs { std.r#test.Asserts } {
+    let buffer = journal_snapshot(0).buffers[0]
+    buffer.contents = text.clone()
+    buffer.saved_contents = saved.map { move known => known.to_owned() }
+    buffer.dirty = dirty
+    let whole = std.json.encode(buffer).len()
+    let json = encode_buffer(buffer, false, .UnlessSame)
+    let is_same = buffer.saved_contents == .Some(text.clone())
+    assert part_length(encode_buffer(buffer, false, .Always)) == whole
+    buffer.saved_contents = .None
+    assert json.is_short == is_short
+    assert part_length(json) == (if is_short { std.json.encode(buffer).len() } else { whole })
+    // The editor has compared them already then, and doesn't send the second one.
+    if is_same { assert encode_buffer(buffer, true, .UnlessSame).is_short == is_short }
+}
+
+test "each snapshot is read by its own number, also after the other one is damaged" {
+    provide { red.system.file_io.TestFiles } {
+        let big = big_text("")
+        let edited = "x$big"
+        // Before the first edit and after it, and the other way round after `u`.
+        for turned in [false, true] {
+            let same = (big.clone(), big.clone())
+            let changed = (edited.clone(), big.clone())
+            let (first, second) = if turned { (move changed, move same) } else { (move same, move changed) }
+            let dir = session_temp()?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let claim = journal_claim(dir.path())?
+            defer EditorClaim.release(move claim)?
+            write_snapshots(claim, [first.clone(), second.clone()])?
+
+            for (name, texts) in [(PREVIOUS, first.clone()), (LATEST, second.clone())] {
+                let is_short = texts.0 == texts.1
+                assert form_of(claim, name)? == (if is_short { 2 } else { 1 }, !is_short)
+                let found = read_generation(claim.directory, name, .Recover)?
+                assert found.buffers[0].contents == texts.0
+                assert found.buffers[0].saved_contents == .Some(texts.1.clone())
+                assert found.buffers[0].dirty != is_short
+                assert test_binding(found).version == JOURNAL_VERSION && !found.journal_is_damaged
+            }
+
+            // First only the journal block is damaged, and then the whole file.
+            let _ = damage_latest(claim)?
+            for _ in 0..2 {
+                let base = chosen(claim)?
+                assert base.generation == 1
+                assert base.buffers[0].contents == first.0 && base.buffers[0].saved_contents == .Some(first.1.clone())
+                std.sys.Fs.write_os(claim.store.latest_path(), b"{")?
+            }
+        }
+    }
+}
+
+test "a missing saved text stays unknown without the number, and a changed number shows" {
+    provide { red.system.file_io.TestFiles } {
+        let big = big_text("")
+        let dir = session_temp()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let claim = journal_claim(dir.path())?
+        defer EditorClaim.release(move claim)?
+
+        write_snapshots(claim, [(big.clone(), big.clone())])?
+        let _ = change_latest(claim, "\"version\":2", "\"version\":1")?
+        assert decode_snapshot(std.sys.Fs.read_os(claim.store.latest_path())?)?.journal_is_damaged
+
+        let unknown = snapshot_of(big, big)
+        unknown.buffers[0].saved_contents = .None
+        let bytes = encode_snapshot(unknown)?
+        let found = decode_snapshot(bytes)?
+        assert found.buffers[0].saved_contents.is_none() && !found.journal_is_damaged
+        let text = std.text.from_utf8(bytes)?.replace("\"$JOURNAL_FIELD\":{\"version\":1", "\"$JOURNAL_FIELD\":{\"version\":2")
+        assert decode_snapshot(std.bytes.of_str(text))?.journal_is_damaged
+    }
+}
+
+test "the clean-up keeps a session with a number that it doesn't know" {
+    provide { red.system.file_io.TestFiles } {
+        let big = big_text("")
+        let dir = session_temp()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let claim = journal_claim(dir.path())?
+        defer EditorClaim.release(move claim)?
+        write_snapshots(claim, [(big.clone(), big.clone())])?
+        assert inspect_old_session(claim)?.is_some()
+        let _ = change_latest(claim, "\"version\":2", "\"version\":3")?
+        assert (try inspect_old_session(claim)) is .Err(.Unsupported(_))
+    }
+}
