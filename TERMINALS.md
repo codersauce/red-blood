@@ -4,7 +4,7 @@ Written 2026-12-25 by Port terminals, before the pin. Read from Rust red `1fee48
 
 ## What the trials showed
 
-`probes/ghosttyprobe/run.sh` runs both on macOS arm64. The library and the system calls work for us there. **Linux hasn't been tried.** It needs Zig, which only the CI may have.
+`probes/ghosttyprobe/run.sh` runs both on macOS arm64. The library and the system calls work for us there. On Linux x86-64 all of it runs in the CI since 2026-12-26 (section 7).
 
 | Question | Answer |
 |---|---|
@@ -113,7 +113,7 @@ Real programs depend on the clock, the system and the shell's version. So most c
 
 ## 5. Risks
 
-- **Linux is untested.** Same calls, but a closed terminal reports an error there instead of an end, and the library comes from another compiler.
+- **Linux on arm64 is untested.** Its library gets built, but no test has run with it.
 - **Ending programs.** A mistake leaves shells running or ends the wrong one. C and closing in E get a second review by Ada, and the checks look at real processes.
 - **Rights.** H and I decide what an agent may run and see. Their tests come first, and Ada reviews with only the Rust next to it.
 - **Red moves on.** Flare already changed three of these files. I compare again when the pin is named.

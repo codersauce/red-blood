@@ -4,8 +4,8 @@ For a session that starts fresh. Session Port terminals, branch `terminals`, wor
 
 **Now:** the user said on 2026-12-26 not to wait for the pin in `main`, but to build the next areas on top of it (`pin-ready`, 1267b5b8). Work happens on `terminals-try`, which is ahead of `terminals`.
 
-- **Linux:** the library builds for both processors and answers like red's own crate (run 51899358152, section 7 of `TERMINALS.md`). Building twice gives different files, so only the sources are pinned. The trial of a shell hung there, but not because of the terminals: `sh` is dash on Linux, and an interactive dash goes back to its prompt after Ctrl-C. The trial is gone, and `terminal-tests.yml` runs the real tests instead. Port core pushes `terminals-linux` for that.
-- **Area D, the screen:** done on macOS. All 438 recorded cases give Rust red's 28,484 answers, and the 46,800 keys still do. Nobody else has reviewed it yet, and Rust red's own `session_tests.rs` isn't translated yet.
+- **Linux:** everything passes on x86-64 (run 51904747385, commit 58083a395): the library, all 87 tests of `red/terminal` twice, the 438 screens, the keys and real shells. Rust red's own recorder gives the same screens there as on macOS. Only 918 keys with Super held differ, because Ghostty sends no text for them on macOS, so `keys-linux.jsonl` is Rust red's own recording from that run. On arm64, only the library has been built.
+- **Area D, the screen:** done on macOS. All 438 recorded cases give Rust red's 28,484 answers, and the 46,800 keys still do. Nobody else has reviewed it yet.
 - **Area E, the windows:** started in `red/terminal/windows/`. Names, prefix keys and where a new terminal goes match 4,788 recorded answers of Rust red. Next come the inputs for whole-editor recordings, then the parts in `red/editor`.
 - **Codex jobs wait** until Port core says that this Mac is free again. A film is being made on it, so all sessions together may use 8 cores: ask Port core before big runs, and use `BLOOD_JOBS=2` and `nice -n 10`.
 - **Area C:** done on macOS and read against `session.rs` by this session. The second review by Ada was stopped by OpenAI's security filter, after it had shown five differences with small tests. As the project does it, the job isn't sent again in other words. A separate Claude that doesn't know the authors' reasoning reviewed commit b7ab205e instead. It found three of the five again, and more:
@@ -28,8 +28,8 @@ For a session that starts fresh. Session Port terminals, branch `terminals`, wor
 |---|---|
 | A, library | done |
 | B, colors, keys, input queue | done: `red/terminal/{sgr,input,terminal}.blood`, `red/emulator/keys.blood` (reviewed by Ada, no difference) |
-| C, programs | done on macOS and reviewed. On Linux not yet run |
-| D, the screen | done on macOS, review and translated tests missing |
+| C, programs | done and reviewed, on macOS and Linux |
+| D, the screen | done on macOS and Linux, Ada is reviewing it (`tasks/terminal-screen-review.md`) |
 | E, the windows | started |
 | H, what may run | done: `red/terminal/approval/`. The part that talks to Codex waits for the pin |
 | F, G, I, J | not started |
