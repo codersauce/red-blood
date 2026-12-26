@@ -21,7 +21,7 @@ On the branch `catch-up` in `~/code/red-port.catch-up`. Port core owns `STATUS.m
 
 Nothing of mine. All recordings are done, `record-as-keys` and the damaged packages as well. Port core runs all tests on `pin-all`, then Port speed measures.
 
-**The commits** are on `pin-recordings` (89680d16), with the pictures on top (`pin-recordings-pictures` f51b7a33). The last one on `pin-recordings` holds what the user decides, and nothing else depends on it. They move to `next-recorder` once Port core has played and read them. Not run yet with them: `red/cli`, and the changed tests of `red/editor`.
+**The commits** are on `pin-recordings` (89680d16), with the pictures on top (`pin-recordings-pictures` f51b7a33). The last one on `pin-recordings` holds what the user decides, and nothing else depends on it. Port core has read and played them, and has everything for the pin together on `pin-final` (17cb749a). `red/cli` and the tests that play the recordings pass there. Still to run: the other tests of `red/editor`, once the second Mac has space.
 
 **What changed and why** is in the tables of `CATCHUP.md`, "When the pin moves". 
 

@@ -293,6 +293,7 @@ Expected from the code, not measured. The real list comes from recording with th
 | `red/plugin`: `calls` 44 and 127 | 2 | The plugin's name in the calls for scratch buffers (W15). **Done** on `plugin-rows`. |
 | `red/plugin`: `lifecycle` 6, 28, 40, 76, 117 | 5 | The line of a Lua wrapper in red's source. **Done** on `plugin-rows`. |
 | `red/plugin`: `lifecycle` 2, 4, 5, 10, 11, 15, 18, 19, 26, 38, 41, 43, 59, 79, 92, 94, 108, 115 | 18 | Plugin API 0.25.0 (W33). Recorded with `record-parts --without-pictures`, so they stay as they are. |
+| `red/cli`: `red/fixtures/plugins.json`, "broken manifests" command 18 | 1 | The refusal of a plugin lists the API versions, and red has 0.25.0 (W25 and W33). Keeps the old answer (d5b4a250 on `pin-final`). Port agents takes the new one over with them. |
 | `red/plugin`: `calls` 131 | 1 | `images` in the panels' snapshot (W33). Keeps the old answer. |
 | `red/providers`, all old rows | 0 | Confirmed with the real recording: all 520 conversations equal the old ones and pass. What terminals show (W26) is apart in `commands`, 119 steps with Claude and 83 with Codex, and a test counts them. |
 | `red/providers`, new rows: 60 in each of the two `_sessions`, 4 in `claude_history`, 1 in `claude_starts` | 125 | Written for pictures in the conversation (W25). 8 of the 120 conversations pass already (Claude 260, 310, 312, Codex 262, 268, 295, 300, 308), and the others differ first in a picture. The tests play all of them and name those 8. |
@@ -325,7 +326,7 @@ Expected from the code, not measured. The real list comes from recording with th
     - If a recording would go missing, its recorder names it, keeps the old file and fails (607aa778). `RED_DROP=yes` allows it, but only after a look at the reason.
     - `record-as-keys` comes last, because it changes recordings that are there. It's done: 42 of its 53 sessions change, and the four new ones.
     - The damaged packages are recorded with the pin too, with the same answers as from the newer red. `record-damaged-language-packs` is gone.
-    - **Checked by Port core:** all shared sessions and the plugins' against `pin-all`. What fails is on the lists here, and nothing is unexplained.
+    - **Checked by Port core:** all shared sessions and the plugins' against `pin-all`. What fails is on the lists here, and nothing is unexplained. `red/cli` and the tests that play the recordings pass on `pin-final` (17cb749a). The other tests of `red/editor` are still to run.
 - **Commits** (`pin-recordings`, and `pin-recordings-pictures` f51b7a33 on top), one for each group: vimlet, #573, Ctrl keys in Insert mode, Escape, windows and pictures, language servers, lists. The user has approved them.
     - 850 shared sessions change in more than their config, and each has a reason: windows 366, servers 228, one question with choices (W45, a commit of its own with `confirmations`), Ctrl keys 57, pictures 53, `as-keys` 46, lists 44, #573 28, vimlet 24, and 3 keep their old answers.
     - 385 sessions are new. Each has the commit of red that added its test. **Escape** has only new ones, 115 from #621. No old session changes because of it.
