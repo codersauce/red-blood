@@ -41,7 +41,7 @@ The user decided on 2026-12-25 how the port gets finished: first a beta without 
 | One complete run on Linux arm64 | Port core | the packages |
 | Where the releases come from, who signs them, and the second push to the public repository | the user | only once somebody else gets the beta |
 
-**Before every package:** check that Blood 0.0.22 compiled no loop wrongly (its PR #4872, fixed in 0.0.23). Done for de4e223b on macOS arm64. Port syntax makes it a script.
+**Before every package:** check that Blood 0.0.22 compiled no loop wrongly (its PR #4872, fixed in 0.0.23). Done for de4e223b on all three platforms, with none found. The script is `tools/check-loops` (1b0600cb, comes with the next PR).
 
 **The version to try is de4e223b,** with the small fixes of PR 37. Its macOS package is in `~/code/red-port.syntax/.jobs/packages/.jobs/release-de4e223b`. `tools/check-editor`, `tools/check-sessions` and the 18 recorded situations with splits pass with that package.
 
