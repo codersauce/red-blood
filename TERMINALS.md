@@ -65,7 +65,7 @@ About 9,500 lines of Rust in files of their own, 1,800 in other files (with some
 
 **A program starts a moment later than in Rust red,** where the editor waits for it. Here the worker starts it, so a slow disk can't freeze the editor. The window can open at once and collect what's typed. If the program can't start, E closes the window again and shows the same message.
 
-**Programs that end at once lose their output on macOS** with a poller alone: 50 of 50 in Ada's trial. Red keeps the program's side open until it has read everything. Then 14,000 of 14,000 arrived whole.
+**Programs that end at once keep their output.** On macOS, a trial by Ada lost all of it, 50 times of 50, but there the terminal didn't really control the program. Now that it does, macOS itself holds the program until its output is read, and 4,000 runs lost nothing even without help from red. The worker still keeps the program's side open until everything is read. That costs little, and it covers the case where macOS lets go early.
 
 **H in two parts.** What decides is pure, and is done now. What talks to Codex and Claude Code (`Gate.call`, `start`, `control`, `output`, `ended`) belongs into `red/providers`, so it waits for the pin.
 

@@ -5,14 +5,14 @@ For a session that starts fresh. Session Port terminals, branch `terminals`, wor
 **Now:** the plan is approved (section 6 of `TERMINALS.md` has the answers and what may happen before the pin).
 
 - **Linux:** the user said tomorrow morning (2026-12-26), before `merge-32`. Port core pushes `terminals-linux` (90867188) then and tells me. Don't change that branch without telling Port core the commit. Afterwards the table in section 7 of `TERMINALS.md` gets filled.
-- **Area C:** Ada's bodies are in, and this session read them against `session.rs`. `tasks/terminal-programs-2.md` has what has to change: quitting always takes half a second, trouble with one terminal ends all of them, and simpler code. Three tests in `red/terminal/programs/quitting_tests.blood` fail until then. Ada works on it, and the code comes on `job/terminal-programs-2`.
-- **Next:** read the changes, then a review by Ada with fresh eyes, because this code ends programs. Its Linux half needs a run in the CI.
+- **Area C:** done on macOS and read against `session.rs` by this session. `tasks/terminal-programs-review.md` is running: a second review by Ada in a new session, as the plan says, because this code ends programs. Its reply lands in `.jobs/terminal-programs-review`.
+- **Next:** go through the findings of that review. Then a run on Linux in the CI, through Port core. It needs glibc 2.34, like Rust red's packages.
 
 | Area | State |
 |---|---|
 | A, library | done, except Linux |
 | B, colors, keys, input queue | done: `red/terminal/{sgr,input,terminal}.blood`, `red/emulator/keys.blood` (reviewed by Ada, no difference) |
-| C, programs | recorded, bodies in, corrections running |
+| C, programs | done on macOS, second review running. Nothing has run on Linux yet |
 | H, what may run | done: `red/terminal/approval/`. The part that talks to Codex waits for the pin |
 | D to G, I, J | wait for the pin |
 
