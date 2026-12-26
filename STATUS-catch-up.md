@@ -6,15 +6,22 @@ Port core owns `STATUS.md`, `main` and all merges. Last updated 2026-12-26. What
 
 ## Now: Flare (W34)
 
-On the branch `flare`. It comes after the beta and stays off until its last step: `Guide.available` in `red/editor/guide/state.blood` is false, so Alt-g does nothing. The plan has Port core's yes.
+On the branch `flare`. It comes after the beta. It's switched on there since f584a0a6, so the branch as a whole stays out of `main` until then. The plan has Port core's yes.
 
 | Step | State |
 |---|---|
-| 1. Recordings | The parts are done. The whole sessions wait for their turn in `big`: 153 scenes, 40 random sessions, and one for each of 66 commands. |
+| 1. Recordings | 192 sessions in `flare.jsonl` and 64 in `flare_commands.jsonl` |
 | 2. Foundation | done |
-| 3. The six parts without the editor | Done and reviewed by GPT-Ada, all but the voice. That's a job for Ada, after `main` with PR 35 is merged into `flare`. |
-| 4. The editor's side | Written, `check` and `lint` are clean. **No editor test has run on it yet.** The replay understands Flare's sessions (`red/editor/flare_recordings/`). |
-| 5. Switching it on | Alt-g, the palette's entry, `flare_model`, `guide_greeted`, and the three Copilot sessions leave `later.tsv` |
+| 3. The six parts without the editor | Done. GPT-Ada wrote the program behind Flare, and I reviewed it. |
+| 4. The editor's side | 246 of the 256 sessions pass. Ada reviewed it in two parts, and its findings are repaired in dd2677f3, except those below. |
+| 5. Switching it on | Done: Alt-g, the palette's entry, `flare_model`, `guide_greeted`. The three Copilot sessions that waited for it pass and left `later.tsv`. |
+| 6. Trying it | The real editor with a stand-in for Claude Code works. The real models wait for the user. |
+
+**The ten sessions that differ:** nine show 120 commands in the palette instead of 122, until the terminals are in. In `lsp_code_action`, without a language server, Rust red draws a "loading" list in the middle of the action, so Flare's window jumps to the top and stays there. In the port it stays at the bottom. `red/editor/flare_recordings/recordings_tests.blood` counts on rows for these ten in `later.tsv`, which need the user's yes, so it isn't committed yet.
+
+**For the merge with `terminals`:** the lists of missing commands and settings get empty, `palette.jsonl` is recorded again, and the 15 `terminals` rows leave `later.tsv`. Whoever is second does it.
+
+**From Ada's reviews, still open:** an external formatter that Flare starts holds up the editor for up to 30 seconds, as in Rust red, although nothing should wait (improvement 3). And before every step Flare copies the text of all open files, which Rust red shares. After a step it doesn't any more.
 
 **To check with the recordings:** an arrow at a menu's row looks at the last painted frame, so a menu that opens in the same step isn't there yet.
 
@@ -42,6 +49,9 @@ On `flare`, none of it for `main` before the beta:
 
 ## Decided on the way
 
+- **Flare doesn't repeat Rust red's endless search** (dd2677f3). A command that ended without looking at what the search found drops the result. Rust red hangs there (`BUGS.md`), so there's no recording of it. `red/editor/detached/guide_tests.blood` checks it.
+- **Scenes left out of Flare's recordings:** joining lines in Visual mode, which ends Rust red, and the two commands that name Husk and Mermaid.
+- **Flare's program isn't a linear value.** It lives in the editor's loop beside the agent's programs, and `end_agents` stops it.
 - **vimlet 0.2.2 comes from my own clone of the public repository.** `~/code/vimlet` ends before that version, and I didn't want to change the user's folder. The clone holds the tag `v0.2.2`, the version in the newer red's `Cargo.lock`. It's in my `.rust`.
 - **The newer red has a whole project root of its own**, `.rust/next/port`, a copy of this project with `next.patch` applied (6dd12f0a). Every recorder works there as usual, and none can overwrite the shared recordings.
 - **`vimlet-lines.patch` is no longer needed, and `red-lines.patch` is a lot shorter.** I first thought that the newer red has all of improvement 32. The recordings showed that it still drops a lone `\r` at the end of a file.
