@@ -86,7 +86,7 @@ Found by reading both sides, nothing is played yet. "Missing" means that I saw t
   - All agree in `bars`, `noticed`, `requests` and `typed` with plugins, and in `actions`, `colors`, `completions`, `dialogs`, `editing`, `explores`, `found`, `lookups`, `markdown` (60 sessions), `markdown_motions`, `server_edits` and `structure`.
   - 9 in `servers` wait for W4, one each in `bundled` and `surfaces` for N15.
   - **Not compared yet,** because my recorder can't play them: 106 in `pictures`, all of which first differ at the notice, 7 in `copilot`, and 15 in `programs`, `rare`, `status`, `twins` and `waits`. They have to be compared when the pin moves.
-- **W7 and W15** by Port plugins, in 203bb763 on `phase-7-patterns`, handed to Port core. `tools/recorder/record-author --newer` records what the newer red's author commands say about the bundled plugins that we took over.
+- **W7 and W15** by Port plugins, in 203bb763 on `phase-7-patterns`, handed to Port core. Its extra recording (`record-author --newer`) is gone with the pin, because `author.jsonl` has all of its answers.
 - **By Port syntax:** W1 (PR 26), and on `syntax-after-pin` (b8b1c0c6), for the pin: W2, W3, W4 and N15. On 2026-12-25 I merged that branch at 163696a7 with this one for a trial and played the shared recordings. W4 and N15 agree with red 9ca8e4c1d in all sessions that my recorder can play.
 - **W9** by Port plugins: the first part is 6b12a78b (PR 28), the second 179a881b on `symbols-after-pin`, which starts from `pin-config` and waits for the pin.
 - **W5, W20, W21 and W22** by this session, on `main`.
@@ -267,6 +267,11 @@ Expected from the code, not measured. The real list comes from recording with th
 | `editing`, `unicode`, `test_emoji_handling` | 42 | Improvement 9, already in `as-keys.tsv` | `record-as-keys` records them again at the end |
 
     Only the four copied lines and some of the Helix sessions are new. 23 Helix sessions and the diagram were there before but aren't on the lists, because the tests don't select them. Only the player's `--all` does. Whether they need a row gets decided with the tests' own selection. The palette's five need one, and four of them passed before. The user approves the lists.
+- **#592, waits for W33:** rows that change with the pictures in the agent's conversation, which come after the pin. Until then the port stays at plugin API 0.24.0, and nothing of this goes into `later.tsv`.
+    - **How `author.jsonl` is recorded for the pin:** with red 881ac1915 without the plugin part of 627a57d87 (`tools/recorder/red-without-pictures`, then `record-author --without-pictures`). So the answers come from Rust, for exactly the plugins that the port has. `example bundled` and the 12 rows below change with the pin.
+    - **Only the pictures, 23 rows,** which stay as they were: `api list`, `api events`, `api search`, `api describe events`, `api describe unknown`, `new names`, `check calls`, `check sources`, `check traces`, `check declarations`, `check packages`, `check many tests`, `run command`, `run picker`, `run edit`, `run debounce`, `run process`, `run model`, `run agent`, `run a fixture`, `run arguments`, `run mistakes`, `sdk`.
+    - **The pictures and newer Git or symbol plugins, 12 rows,** which change now and once more with W33: `api describe 0`, `api describe 40`, `api describe 80`, `api describe 120`, `api describe 160`, `api describe 200`, `api describe 240`, `api describe 280`, `api describe 320`, `check bundled`, `run bundled`, `example modules`.
+    - **With W33,** the recording from the unchanged pin comes in, and the script and the option go.
 - **Recording:** `tools/recorder/on-main tools/recorder/record-all apart` in the side lane of the second Mac, and the same with `together` in its big lane, both on `next-recorder`. They run all recorders, say what each one changes, and keep the changed files in `.rust/on-main/.rust/recorded`.
     - `on-main` is needed because the second Mac has no branch checked out, and red shows the branch in its status line.
     - The recorders under `together` create the same folders in `/private/tmp/red` as the port's tests, so they can't run beside them.
