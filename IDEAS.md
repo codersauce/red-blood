@@ -1,6 +1,6 @@
 # Ideas from the port
 
-Simpler designs that came up while porting, for the port, red or vimlet. **None of them is approved.** Nothing here gets built until the user says so. An approved idea moves to `IMPROVEMENTS.md` and `PLAN.md`, with a number and a check of its own.
+Simpler designs that came up while porting, for the port, red or vimlet. **None of them is approved, unless its entry says so.** Nothing here gets built until the user says so. An approved idea moves to `IMPROVEMENTS.md` and `PLAN.md`, with a number and a check of its own.
 
 Bugs go in `BUGS.md`. Line numbers are those of the commits pinned in `PLAN.md`.
 
@@ -148,7 +148,7 @@ You want this one, later, as a change of its own in red.
 - **Saves:** most of the wait for the first key, so about 28 ms with a small file and 175 ms with 60 MB. That's how long the port saves before it takes the key. What would be left is an estimate: about 79 and 100 ms.
 - **Could break:** a crash in that short time loses what was typed in it. Now nothing can be typed then, and Rust red can lose up to five seconds. If the snapshot fails, the records in memory have to be handled like a journal that couldn't be opened.
 - **Effort:** medium to large, because it touches crash safety: a review by Ada and Port core, and `crash-red`.
-- **Decided on 2026-12-26: yes, after the beta.** The user knows that a crash in that moment can lose what was just typed. Conditions: a review by somebody other than the author, crash tests that hit exactly this moment, nothing that was on disk before gets lost or damaged, a later crash recovers as today, and the release notes say what changes.
+- **Decided on 2026-12-26: yes, after the beta.** The user knows that a crash in that moment can lose what was just typed. Conditions: a review by somebody other than the author, crash tests that hit exactly this moment, nothing that was on disk before gets lost or damaged, a later crash recovers as today, and the release notes say what changes. **On hold since that afternoon:** the user wants a simpler explanation first, see `QUESTIONS.md`.
 
 ## Read the plugins' source code on other threads
 
@@ -199,4 +199,4 @@ You want this one, later, as a change of its own in red.
 - **Before anybody builds it:** Rust red has to restore such a snapshot, tried and not only read. By its code it can (`from_session_snapshot` in `src/buffer.rs`).
 - **Effort:** small, but it touches crash safety: a review by Ada and Port core, `crash-red`, and a measurement in red itself.
 - **Looked at and not safe:** only pointing at the file instead of writing its text. Another program can change that file, red's own `:w` overwrites it in place, and a hash would notice this but not bring the text back. A copy-on-write clone of the file only works on the same APFS volume, and still needs a comparison with the text in memory, a sync and a file format of its own.
-- **My advice:** yes, after the beta. It doesn't depend on "Take keys while the first snapshot is written".
+- **Approved on 2026-12-26,** for after the beta. It's improvement 35 in `IMPROVEMENTS.md` now, with the user's conditions. It doesn't depend on "Take keys while the first snapshot is written".
