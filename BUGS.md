@@ -64,6 +64,14 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **Fix:** before the save, move the damaged file aside, and say so.
 - **The port** moves the damaged file to `damaged.json` next to it, before anything replaces it, and says so in red. It keeps only the last one per folder.
 
+### Port: three narrow gaps when another program writes at the same moment
+
+All three were found by Ada in the review `safe-saves-review`, by reading. None has been tried.
+
+- **A damaged workspace file that another program replaces:** red checks `latest.json` and then renames it to `damaged.json` (`move_damaged_aside` in `red/session/damaged_workspace.blood`). If something puts a good file there in between, although red holds the lock, that one gets the name `damaged.json`, and red goes on with the version before it. Nothing is deleted. Other windows of red respect the lock.
+- **A forced save that fails on a new file:** red then removes the empty file that it made (`remove_empty_file` in `red/text/buffer/disk.blood`). If another program puts a file with text there between the check and the removal, that file is deleted. Rust red doesn't have this: it leaves the empty file, and the next `:w` then takes it for somebody else's.
+- **A "save as" that's refused while an older save waits for its formatter,** in a key's own list that quits afterwards: red takes the older save for this one, and quits after it. The text is in its own file then, only the copy is missing.
+
 ### red (881ac1915): `:bd` closes a removed file without asking, and its text is gone
 
 - **Where:** `detach_backing_file` in `src/buffer.rs:838`, called at `src/editor.rs:26084`. It doesn't mark the buffer as unsaved, though the message says "Removed file kept open as an unsaved scratch buffer".
