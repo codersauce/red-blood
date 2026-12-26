@@ -45,24 +45,14 @@ Tried out for the point about linked folders: the settings folder moved while re
 
 **`speed-quit`: one last snapshot instead of two.** Port plugins and Port core have read it. `save_last_values` in `red/editor/prompt/saves.blood` saves what plugins store in `before_exit` and waits for that, for 100 ms at most. If that isn't enough, the second snapshot corrects the first, as before. If a signal or a closed terminal ends red, it doesn't wait. A signal that arrives while red is already quitting doesn't shorten the wait.
 
-**The new pin** (from Port core, 2026-12-25): red 881ac1915ccca24c3d02033f17e9506962513d3b (0.18 without #626) and vimlet 0.2.2, 4a021dc7f567e0c8c394154ba66008f018302647. The comparison of tonight, 22:30, still uses `main` and the old pin. Once the new pin is in `main`, the same comparison runs again:
+**The new pin** is in `main`: red 881ac191 and vimlet 0.2.2. On the second Mac, Rust red at this pin is `~/port/side/.rust/on-main/.rust/red-plain/target/release/red`. The old one is still in `~/port/big/.rust/red-plain`, and its sources are the files that both editors open, so the tables can be compared.
 
-- Rust red at the new pin goes into `~/port/big/.rust/red-plain` on the second Mac. The old one there has to make room, and `red-source` beside it can fetch the new commit.
-- red's `main` asks the terminal through `detty` now. Check that `tools/time_red/terminal.py` answers all of its questions at the start, or the times of starting are wrong again.
-- Then measure `wrapped` with the cursor in the middle of the window too, for Port catch-up.
+**Where to go on** (big runs only on the second Mac, `ssh m3pro port/run BRANCH COMMAND`, and measurements there with `--alone`):
 
-**Where to go on** (2026-12-25: big runs only on the second Mac, `ssh m3pro port/run BRANCH COMMAND`, and measurements there with `--alone`. No big runs on this Mac until red 0.18 is out):
-
-1. The first complete table from the quiet M3 Max is in `SPEED.md` (2026-12-26). It goes into `main` with Port core's `merge-32`.
-2. The same comparison again with the new pin, once that is in `main`. See above for what it needs.
-3. Slower than in Rust red are only quitting and the start with 60 MB. Both are about crash safety, and both have an entry in `IDEAS.md`. They need the user's approval, and a review by Ada and Port core. Until the port is done, nothing else gets faster.
-4. Catching up on skipped parses tries the newest text first, to see whether it has an error. If the tree before had one already, that try is mostly for nothing: go straight to catching up. Measure with `type-block`.
-5. The next ideas from the profile of typing in text: telling the plugins about each key (20%), and system calls in many places (24%).
-6. Port agents' `leave_out_damaged_history` in `red/session_writer.blood` (branch `phase-10-inline-sessions`): read. Run the scenarios for saving, quitting and `--resume` on it after PR 29.
-7. A scenario for keys in a long wrapped file, with the cursor in the middle of the window. On `catch-up` (573470fa, red #596), `ensure_cursor_visible` in `red/editor/selection.blood` looks through the window's rows several times per key. Rust red caches the layout there. Nobody has measured it. Compare `catch-up` with the state before, and with Rust red at the new pin.
-
-**Not mine:** the first frame of a Rust file (Port syntax, `red/editor/languages/startup_colors.blood`), and until its next PR `red/plugin/runtime/{timing,host,reload,companions}`, `red/plugin/registry/{events,commands}` and `red/editor/plugins/background.blood` (Port plugins).
-
-**When `speed-registry` meets `companion-stops`:** in `red/plugin/runtime/reload.blood`, `processes.shutdown_plugin(…)` became `stop_programs(mut runtime, …)` there, at two places. Keep that call. Port catch-up changes `Runtime.execute` after `speed-registry` is in.
-
-**Build it:** `BLOOD_PKG_CACHE=$PWD/third_party/blood-packages blood build red.main --release --lto thin -o FILE`. Without the variable it asks for `blood pkg fetch`. `--symbols` adds the function names that `sample` needs.
+1. The complete table with the new pin is in `SPEED.md` (2026-12-26, 5dffc412).
+2. Slower than in Rust red are the starts, quitting, and with 60 MB the first key. The first key and quitting are about crash safety. Both have an entry in `IDEAS.md`, and need the user's approval and a review by Ada and Port core.
+3. The small starts: the port needs less processor time, but more time by the clock. Find out what it waits for, and what could run at the same time.
+4. Search for suggestions 16 to 64 bytes at a time (`SPEED.md`, "Not tried yet"). `speed-words-2` has a small first step that isn't worth merging by itself.
+5. Measure `wrapped` with the cursor in the middle of the window too, for Port catch-up.
+6. Catching up on skipped parses tries the newest text first, to see whether it has an error. If the tree before had one already, that try is mostly for nothing: go straight to catching up. Measure with `type-block`.
+7. The next ideas from the profile of typing in text: telling the plugins about each key (20%), and system calls in many places (24%).

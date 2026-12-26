@@ -15,6 +15,8 @@ use crate::config::KeyAction;
 use crate::plugin;
 
 const WALKS: usize = 48;
+/// More walks, which start with splits. The active window is often too small then, and Follow borrows the largest one.
+const SPLIT_WALKS: usize = 16;
 const STEPS: usize = 12;
 const PANEL: &str = "agent-conversation";
 
@@ -34,7 +36,7 @@ fn files() -> Vec<(&'static str, String)> {
 
 pub async fn walks() -> anyhow::Result<Vec<Value>> {
     let mut rows = vec![];
-    for number in 0..WALKS { rows.push(walk(number).await?) }
+    for number in 0..WALKS + SPLIT_WALKS { rows.push(walk(number).await?) }
     Ok(rows)
 }
 
@@ -72,9 +74,12 @@ async fn walk(number: usize) -> anyhow::Result<Value> {
     let mut before = vec![];
     let start = Instant::now();
     let mut last = Value::Null;
-    for _ in 0..STEPS {
+    let (first, end) = if number < WALKS { (vec![], vec![]) } else { (splits(random), questions(random)) };
+    for at in 0..first.len() + STEPS + end.len() {
         // Mostly brings a preview back that the step before has hidden.
         let step = match last[0].as_str() {
+            _ if at < first.len() => first[at].clone(),
+            _ if at >= first.len() + STEPS => end[at - first.len() - STEPS].clone(),
             None => shown(random),
             Some("type") if random.below(4) > 0 => shown(random),
             Some("focus editor") if random.below(4) > 0 => json!(["focus panel"]),
@@ -120,6 +125,15 @@ fn shown(random: &mut Random) -> Value {
     let anchor = lines[0][0].as_u64().unwrap().min(count.saturating_sub(1) as u64);
     json!(["edit", file, {"created": random.below(3) == 0, "saved": random.below(3) > 0, "lines": lines, "anchor": anchor,
         "added": random.below(300), "removed": random.below(12)}, random.below(5) == 0])
+}
+
+fn splits(random: &mut Random) -> Vec<Value> {
+    (0..random.below(3) + 1).map(|_| json!([pick(random, &["split", "split", "split below"])])).collect()
+}
+
+/// The second question finds the first one in its way.
+fn questions(random: &mut Random) -> Vec<Value> {
+    vec![json!(["focus panel"]), shown(random), json!(["key", "q"]), json!(["key", "q"]), json!(["message"])]
 }
 
 fn next_step(random: &mut Random, width: usize, height: usize) -> Value {
@@ -183,6 +197,8 @@ async fn take(editor: &mut Editor, step: &Value, start: Instant) -> anyhow::Resu
         "focus editor" => editor.panel_manager.focus_editor(),
         "focus panel" => { editor.test_focus_text_panel_composer(PANEL); }
         "split" => editor.test_execute_production_action(Action::SplitVertical).await?,
+        "split below" => editor.test_execute_production_action(Action::SplitHorizontal).await?,
+        "message" => return Ok(json!(editor.last_error)),
         "only" => editor.test_execute_production_action(Action::OnlyWindow).await?,
         "go to 20" => editor.test_execute_production_action(Action::GoToLine(20)).await?,
         other => anyhow::bail!("unknown step {other}"),

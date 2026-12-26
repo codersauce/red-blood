@@ -1,7 +1,43 @@
 # Questions for the next stop
 
-1. A second push to the public repo, once there's more to fix than the newer checkout action?
-2. Where should the port's own releases come from, and who signs them? `:update` needs an address and a public key. It can wait until the port gets packaged.
+As of the morning of 2026-12-26. Six need your answer, the ones for the beta first. Everything else is below as "I'd do it like this unless you object".
+
+## Please decide
+
+For the beta:
+
+1. **Is the beta only for you for now?** Then these can wait: where releases come from, who signs them, the second push to the public repo, and where people report problems. A new version gets installed by hand until then, because `:update` needs an address and a key. I recommend yes.
+2. **May the build of the Linux packages run once in the private repo?** It's `packages.yml`, for x86-64 and arm64. It publishes nothing and stops after 30 minutes each. I recommend yes, otherwise the beta stays on macOS, whose package is there already.
+3. **May the beta for Linux x86-64 need a processor with AVX2?** Rust red doesn't. I recommend yes, and before the release we measure what it costs to go without.
+
+For later:
+
+4. **May Port catch-up try Flare with your real Claude Code and Codex?** That's a few short questions about a test file, with your accounts. So far only a stand-in answered. I recommend yes, because nothing else shows whether Flare really works.
+5. **May the port take keys while it writes its first recovery copy?** With a 60 MB file, the first key is answered 170 ms later than in Rust red, because the port saves that copy first. Rust red does it about five seconds later. A crash in that short moment could then lose what was just typed. I recommend yes, after the beta, with a review by Ada and `tools/crash-red`.
+6. **Two things in the jail:**
+    - **May I look at which credentials the Codex workers can see there?** Only at the names, never the values. Codex warns: "This command will run with unmasked credentials." I recommend yes, before the next big round of jobs. Any change there stays with you.
+    - **May I delete the leftover folder `worktrees/red-port.plugins-registry-rpc`?** A stopped job left it behind. I recommend yes, after a look inside.
+
+## I'd do it like this unless you object
+
+**The beta**
+- It comes as a package, not as a build on your Mac as `PLAN.md` says.
+- On macOS it needs version 15 and an Apple processor. Blood can't build for Intel Macs.
+- `red-blood --version` keeps saying "red 0.17.0 (red-blood, beta 1)".
+- The first start says "Install plugins and packs again". Rust red has nothing like it. The longer text was cut off in a window of 80 columns.
+
+**New differences from Rust red that would stay**
+- **Suggestions that arrive while the window changes its size** appear right below the cursor. Rust red leaves the list three rows away.
+- **`]f` after an edit in code with syntax errors** can go to a slightly different place. The port updates one syntax tree per file (improvement 15), and Rust red parses the whole file again for each jump. In a file that was just opened, both agree. You accepted the same for colors and indents.
+- **Linux: a file on another drive where you may not create a trash folder** stays, with "Permission denied". Rust red now copies it to the trash in your home folder, and a change made meanwhile can get lost.
+- **Flare, not in the beta:** after a code action without a language server, its window stays at the bottom. Rust red's jumps to the top.
+- **Terminals, not in the beta:** if red closes a terminal whose program it may not end, such as `sudo`, text that the program hasn't read yet is lost. Rust red still delivers it. That's rare, and waiting would hold up closing.
+
+**After the beta**
+- **Blood stays at 0.0.22 for the beta.** 0.0.21 and 0.0.22 can compile one kind of nested loop wrongly (Blood's PR #4872, fixed in 0.0.23). Port syntax searched all the code of the beta de4e223b on macOS, and no loop in it is compiled that way. The same check runs before every package. The move to 0.0.23 comes afterwards as work of its own, because it has other breaking changes.
+- The terminals come next. They're the largest part still missing, and only a try by hand shows what recordings can't.
+- The port fixes a bug that both have: in Markdown, text below a code block can get the color of code after scrolling up (`G` and three times Ctrl-U in a window of 80x24).
+- Quitting keeps saving the settings and then the session. Doing both at once would save up to 10 of 65 ms (estimate) and touches crash safety.
 
 ## Decided
 
