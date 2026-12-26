@@ -786,6 +786,8 @@ Each phase adds what it finds.
 - Old session folders get deleted (proposal 5).
 - If red's private folder can't be read by its owner, because its permissions were changed by hand, the port reports an error. Rust red resets the permissions.
 - `red --resume` brings back edits made after the last snapshot. Rust red loses those.
+- `red --resume` first offers sessions with unsaved work that's nowhere else. In Rust red, a text without a name that `:q` kept for the next start can hide a crashed file for good (`BUGS.md`). An older version of a kept text counts as kept, too, if undo in the newer one leads back to exactly that step. Each text needs a kept one of its own. This only changes which session comes first, and clean-ups don't look at it.
+- When a window from `red --resume` quits, the folder's saved workspace keeps its texts without a name, unless the window has the same text or went on with it. Rust red overwrites them (`BUGS.md`). If the workspace can't be read, red says so and doesn't write to it.
 - **Saving over a file** does three things that Rust red doesn't:
   - It waits until the system has written the text to the disk. On a Mac, a save of 4 KB then takes 0.4 ms instead of 0.06, and one of 5 MB takes 2.2 ms instead of 1.5. On a slow drive red stands still for that long, because it saves on the main loop: on a disk image, usually 6 to 16 ms, and 115 ms at worst. A slow USB stick or network drive can take longer (not tried). If that fails, the save has failed. Drives that can't do it count as before.
   - If another program put a new file in the same place during the save, red says so, and the text stays unsaved. Rust red says "written" (`BUGS.md`).

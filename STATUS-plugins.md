@@ -1,8 +1,10 @@
 # The third port session: phase 7, "Plugins"
 
-On the branches `find-text` and `safe-saves` in `~/code/red-port.plugins`, both from `main` ccfbb260. The first session owns `STATUS.md`, `main` and all merges. Last updated 2026-12-26.
+On the branches `find-text` and, on top of it, `safe-saves` in `~/code/red-port.plugins`. The first session owns `STATUS.md`, `main` and all merges. Last updated 2026-12-26.
 
-**Files I'm changing on `safe-saves`,** a branch of its own from `main` ccfbb260: `red/text/buffer/disk.blood`, the new `red/text/buffer/disk_safety.blood` and `red/editor/save/before_quit.blood`, and a few lines in `red/editor/input/key_actions.blood`. Saving syncs the text, notices a file that another program replaced, repairs only its own broken file, and a key that saves and quits stays if the save fails.
+**Files I'm changing on `safe-saves`,**: `red/text/buffer/disk.blood`, the new `red/text/buffer/disk_safety.blood` and `red/editor/save/before_quit.blood`, and a few lines in `red/editor/input/key_actions.blood`. Saving syncs the text, notices a file that another program replaced, repairs only its own broken file, and a key that saves and quits stays if the save fails.
+
+**Files I'm changing on `find-text`:** `red/session/kept_texts.blood`, a few lines in `red/session/old_sessions.blood`, `red/session/workspace_session.blood`, `red/text/undo/history.blood` and `red/startup.blood`, and the check `kept_notes` in `tools/check-editor`. Two ways in which `--resume` could lose sight of a text or delete one, both in Rust red too (`BUGS.md`). Ada's review `kept-texts-review` found four mistakes in it: a text could count for two, a folder listing for a note, a longer undo step for a shorter one, and a session with a damaged newest snapshot could come later. All repaired, each with a test.
 
 **In Port core's branch for the next PR: 49e957c9 (`pinned-recorder`).** 30f9aa33 on top of it only adds to a help text and can go in later. Every recorder stops if its copy of Rust red isn't the pinned one, or if its replay program is old, and Cargo builds everything again after a new pin. On the second Mac 15 recordings, one or more of each kind, came out as the same files. After the merge everybody runs `tools/recorder/setup` once.
 
