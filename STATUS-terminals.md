@@ -2,12 +2,19 @@
 
 For a session that starts fresh. Session Port terminals, branch `terminals`, worktree `/Users/fcoury/code/red-port.terminals`. Last updated 2026-12-26. The plan and the list of C functions are in `TERMINALS.md`.
 
-**Now:** the user said on 2026-12-26 not to wait for the pin in `main`, but to build the next areas on top of it (`pin-ready`, 1267b5b8). Work happens on `terminals-try`, which is ahead of `terminals`.
+**Now:** the windows (area E) are written, and 144 of their 145 recordings pass. They wait for a review by Port plugins and a pull request through Port core. The agent's commands in Follow (area F) are on branch `terminals-watch` and wait for a review by Port core. Nothing of this is connected in the finished `red` yet: `Host` in `red/program.blood` has `NoEmulator` and `NoPrograms`, because `red` may depend on Ghostty's library only after the beta.
 
+- **How the windows get checked:** Rust red plays whole sessions with stand-in programs, and the port has to do the same step by step: `red/fixtures/terminal_windows.jsonl`, 145 recordings with 6,543 steps. `tools/recorder/record-terminal-windows` makes them, in about 3 minutes with less than 8 GB.
+- **Playing them quickly:** `blood build red.terminal_recordings.play --dev -o .jobs/play-terminals` (up to 20 GB, 1 to 3 minutes), then `.jobs/play-terminals [PART OF A NAME]` (14 seconds). `blood test red/terminal_recordings` needs more than 20 GB, so it runs on the second Mac.
+- **The one that fails:** `a_dialog_over_a_terminal` counts 122 commands in the palette, and the port has 121 until Flare's `editor.guide` is in.
+- **The recorder was wrong once:** it left out that the last terminal is gone. 28 recordings failed only because of that. Recorded again on 2026-12-26, with nothing else changed.
+- **Not checked by any recording:** what the breadcrumbs show for a terminal.
+- **W37, the self-check:** done by Port plugins on `self-check-terminals` (7b4567b6). It makes `red` depend on `pkg/ghostty`, so it comes in with the connection of the windows, not before the beta.
+- **Area F, from Ada:** `red/editor/terminals/watch_{events,view,input}.blood`, over `red/terminal/watch/`. Opening, the wheel and jumping to errors wait for the next round of the terminals, where Rust red does them at once. Losing the agent also settles in the next round. The commands red runs for an agent are left for area G, with `todo.port`.
 - **Linux:** everything passes on x86-64 (run 51904747385, commit 58083a395): the library, all 87 tests of `red/terminal` twice, the 438 screens, the keys and real shells. Rust red's own recorder gives the same screens there as on macOS. Only 918 keys with Super held differ, because Ghostty sends no text for them on macOS, so `keys-linux.jsonl` is Rust red's own recording from that run. On arm64, only the library has been built.
-- **Area D, the screen:** done on macOS. All 438 recorded cases give Rust red's 28,484 answers, and the 46,800 keys still do. Nobody else has reviewed it yet.
-- **Area E, the windows:** started in `red/terminal/windows/`. Names, prefix keys and where a new terminal goes match 4,788 recorded answers of Rust red. Next come the inputs for whole-editor recordings, then the parts in `red/editor`.
-- **Codex jobs wait** until Port core says that this Mac is free again. A film is being made on it, so all sessions together may use 8 cores: ask Port core before big runs, and use `BLOOD_JOBS=2` and `nice -n 10`.
+- **Area D, the screen:** done, and reviewed by Ada. All 438 recorded cases give Rust red's 28,484 answers, and the 46,800 keys still do. Ada found that a program elsewhere has three separate ends (it exits, it says nothing more, nobody hears it), a session's first second counted from the wrong moment, and three smaller points. All are fixed, with tests in `session_tests.blood`.
+- **Differences of area D that stay:** `red/emulator/screens.blood` reads eight properties of a screen together, and a drawing that fails halfway drops the whole frame. Both only matter if Ghostty fails on a valid terminal. And `remote_output` accepts a 65th piece although `has_room()` says no, so its caller has to ask first.
+- **Codex jobs:** three at once, each with `BLOOD_JOBS=2 nice -n 10` (Port core, 2026-12-26). Runs above 10 GB need a word with Port core.
 - **Area C:** done on macOS and read against `session.rs` by this session. The second review by Ada was stopped by OpenAI's security filter, after it had shown five differences with small tests. As the project does it, the job isn't sent again in other words. A separate Claude that doesn't know the authors' reasoning reviewed commit b7ab205e instead. It found three of the five again, and more:
   - On macOS, a stubborn program in a pipeline often survived its closed terminal, because the pipeline's first program had ended but wasn't collected yet.
   - A closing window dropped what was typed but not yet written.
@@ -29,10 +36,13 @@ For a session that starts fresh. Session Port terminals, branch `terminals`, wor
 | A, library | done |
 | B, colors, keys, input queue | done: `red/terminal/{sgr,input,terminal}.blood`, `red/emulator/keys.blood` (reviewed by Ada, no difference) |
 | C, programs | done and reviewed, on macOS and Linux |
-| D, the screen | done on macOS and Linux, Ada is reviewing it (`tasks/terminal-screen-review.md`) |
-| E, the windows | started |
-| H, what may run | done: `red/terminal/approval/`. The part that talks to Codex waits for the pin |
-| F, G, I, J | not started |
+| D, the screen | done and reviewed, on macOS and Linux |
+| E, the windows | done, 144 of 145 recordings, review open |
+| F, the agent's commands in Follow | done on `terminals-watch`, review open |
+| G, the agent's terminals | Port agents, on top of E and F |
+| H, what may run | done: `red/terminal/approval/`. The part that talks to Codex is open |
+| I, terminals shared with the agent (W36) | Port syntax has started with `shared_terminals.rs` |
+| J, the end | the self-check (W37) is done on `self-check-terminals`. Connecting the windows in `red`, and with them its merge, waits for the beta |
 
 **Taken early,** newer than the pin 881ac1915:
 

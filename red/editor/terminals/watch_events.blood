@@ -1,0 +1,177 @@
+// Provider command progress and the Follow clock, from src/editor/agent_watch.rs.
+namespace red.editor
+
+/// Character limit for the window name and its completion message.
+priv const WATCH_LABEL_LENGTH: u64 = 48
+
+/// Applies progress of a command the agent runs. Red never controls it.
+priv fn agent_command_event(
+    mut editor: Editor,
+    session: str,
+    event: red.agent.CommandEvent,
+    now: u64
+) needs { red.terminal.Terminals } {
+    if !watch_available(mut editor) { return }
+    settle_watch_loss(mut editor)
+    sync_watch_preview(mut editor)
+    match event {
+        .Started { id, command, cwd } => {
+            editor.terminals.panes.watch.start(command_key(session, id), command, cwd, now)
+        },
+        .Output { id, text } => {
+            let key = command_key(session, id)
+            if editor.terminals.panes.find_agent(key) is .Some(at) {
+                editor.terminals.panes.list[at].feed(text)
+            } else if editor.terminals.panes.watch.find(key) is .Some(at) {
+                editor.terminals.panes.watch.commands[at].receive(text, now)
+            }
+        },
+        .Finished { id, output, outcome, elapsed_ms } => {
+            let key = command_key(session, id)
+            let elapsed: Option<u64> = if elapsed_ms is .Some(ms) {
+                .Some(ms.saturating_mul(NANOSECONDS_PER_MS))
+            } else { .None }
+            editor.terminals.panes.watch.finish(key, output, outcome, elapsed, now)
+            end_agent_terminals(mut editor.terminals.panes, now) { other => other == key }
+        },
+    }
+}
+
+/// The emulator has no availability query. Both installed layers can encode
+/// focus without opening a screen or sending anything to a program.
+priv fn watch_available(mut editor: Editor) -> bool needs { red.terminal.Emulator } {
+    if editor.agents.watch_available is .Some(known) { return known }
+    let available = (try red.terminal.Emulator.encode_focus(true)).is_ok()
+    editor.agents.watch_available = .Some(available)
+    available
+}
+
+priv fn command_key(session: str, id: str) -> red.terminal.windows.CommandKey {
+    red.terminal.windows.CommandKey { session: session.clone(), id: id.clone() }
+}
+
+priv fn end_agent_commands(mut editor: Editor, session: str, now: u64) needs { red.terminal.Terminals } {
+    editor.terminals.panes.watch.end_turn(.Some(session.clone()), now)
+    end_agent_terminals(mut editor.terminals.panes, now) { key => key.session == session }
+}
+
+/// Releases the window screens first, as in shutdown_services in src/editor.rs.
+priv fn shutdown_terminals(mut editor: Editor, now: u64) needs { red.terminal.Terminals } {
+    while !editor.terminals.panes.list.is_empty() {
+        let last = editor.terminals.panes.list.len() - 1
+        let id = editor.terminals.panes.list[last].buffer_id
+        editor.terminals.panes.close(id)
+    }
+    forget_agent_commands(mut editor, now)
+}
+
+/// The agent is gone. Windows opened from its commands keep what they have.
+priv fn forget_agent_commands(mut editor: Editor, now: u64) needs { red.terminal.Terminals } {
+    editor.terminals.panes.watch.end_turn(.None, now)
+    end_agent_terminals(mut editor.terminals.panes, now) { _ => true }
+    editor.terminals.panes.watch.close()
+    editor.agents.watch_frame = .None
+    editor.agents.lost_watch = .None
+}
+
+/// Prompt and loss handlers have no emulator. Finish their screens before servicing another command.
+priv fn settle_watch_loss(mut editor: Editor) needs { red.terminal.Terminals } {
+    if editor.agents.lost_watch is .Some(now) { forget_agent_commands(mut editor, now) }
+}
+
+/// Tells windows opened from a command how it ended.
+priv fn end_agent_terminals(
+    mut panes: red.terminal.windows.Panes,
+    now: u64,
+    matches: red.terminal.windows.CommandKey -> bool
+) needs { red.terminal.Terminals } {
+    for i in 0..panes.watch.commands.len() {
+        let command: view red.terminal.watch.Command = panes.watch.commands[i]
+        if !matches(command.key) { continue }
+        if command.owned { return todo.port("src/editor/agent_watch.rs:833 end_agent_commands") }
+        if command.end.is_none() { continue }
+        let .Some(at) = panes.find_agent(command.key) else { continue }
+        let message = command_ending(command, now)
+        let status = command_exit_status(command.outcome())
+        let output = std.mem.take(mut panes.watch.commands[i].pending)
+        if !output.is_empty() {
+            // The full output replaces the cut stream, including its scrollback.
+            panes.list[at].feed("\x1b[H\x1b[2J\x1b[3J")
+            panes.list[at].feed(output)
+        }
+        panes.list[at].end(status, move message)
+    }
+}
+
+priv fn command_ending(command: red.terminal.watch.Command, now: u64) -> str {
+    "${red.agent.plain_label(command.line, WATCH_LABEL_LENGTH)} · ${command.status(now)}"
+}
+
+priv fn command_exit_status(outcome: Option<red.agent.CommandOutcome>) -> red.terminal.ExitStatus {
+    let code: u32 = match outcome {
+        .Some(.Passed) => 0,
+        .Some(.Failed(.Some(code))) if code >= 0 && code <= std.u32.MAX.to_i64() => code.to_u32(),
+        _ => 1,
+    }
+    red.terminal.ExitStatus { code }
+}
+
+priv fn clear_agent_preview(mut editor: Editor, _now: u64) {
+    editor.agents.follow = Follow {}
+    sync_watch_preview(mut editor)
+}
+
+/// Pane buttons clear Follow directly. Honor that reset before another edit, command or frame.
+priv fn sync_watch_preview(mut editor: Editor) {
+    if editor.agents.follow.watching { return }
+    editor.terminals.panes.watch.step_aside()
+    editor.agents.watch_frame = .None
+    editor.agents.follow.watching = true
+}
+
+/// Shows a command once it is worth watching. Returns whether the layout changed.
+priv fn reveal_agent_command(mut editor: Editor, now: u64) -> bool {
+    sync_watch_preview(mut editor)
+    if editor.terminals.panes.watch.commands.is_empty() || !editor.settings.config.agent.follow_tool_calls
+        || editor.dialogs.current_dialog.is_some() || is_waiting_for_user(editor.agents.decisions) { return false }
+    if editor.terminals.panes.watch.commands.any({ command => command.owned }) {
+        return todo.port("src/editor/agent_watch.rs:891 reveal_agent_command_at")
+    }
+    let _ = editor.terminals.panes.watch.reveal_due(now)
+    false
+}
+
+/// An old result must not keep waking the editor after its effects and dwell end.
+priv fn watch_needs_ticks(editor: Editor, now: u64) -> bool {
+    let watch: view red.terminal.watch.Watch = editor.terminals.panes.watch
+    if watch.commands.is_empty() || agent_preview_window(editor).is_none() { return false }
+    for i in 0..watch.commands.len() {
+        let command: view red.terminal.watch.Command = watch.commands[i]
+        if command.is_running() && !command.passed_over { return true }
+    }
+    let .Some(at) = watch.current() else {
+        return watch.chip is .Some(key) && watch.find(key) is .Some(i) && watch.commands[i].is_running()
+    }
+    let command: view red.terminal.watch.Command = watch.commands[at]
+    let .Some(end) = command.end else { return true }
+    if !watch.requested && !command.has_failed() && !watch.is_over(now) { return true }
+    let since = std.num.max(end.at, command.revealed ?? end.at)
+    red.terminal.watch.effect_step(now.saturating_sub(since)) < red.terminal.watch.STEPS
+}
+
+/// Advances the command preview. Returns whether it needs a new frame.
+priv fn poll_agent_watch(mut editor: Editor, now: u64) -> bool needs { red.terminal.Emulator } {
+    if editor.terminals.panes.watch.commands.is_empty() { return false }
+    if reveal_agent_command(mut editor, now) { return true }
+    let watch: view red.terminal.watch.Watch = editor.terminals.panes.watch
+    let has_file = editor.agents.follow.current.is_some() || editor.agents.follow.primary.is_some()
+    if watch.shown.is_some() && editor.agents.work != .Some(.Running) && watch.is_over(now) && has_file {
+        editor.terminals.panes.watch.shown = .None
+        return_to_source(mut editor.agents.follow)
+        return true
+    }
+    if agent_watch_window(editor).is_some() {
+        return watch.wants_frame(now, editor.settings.config.agent.reduced_motion)
+    }
+    agent_preview(editor).is_some() && watch.chip_text(now) != watch.painted_chip
+}

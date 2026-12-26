@@ -1,0 +1,325 @@
+// One command the agent runs, as Follow shows it. From Command in src/editor/agent_watch.rs.
+namespace red.terminal.watch
+
+/// The title and the command line above the output.
+pub const HEADER_ROWS: u64 = 2
+/// Output kept for a command nobody has looked at yet.
+pub const PENDING_LIMIT: u64 = 1_048_576
+/// After a pulse for fresh output, the mark breathes while quiet.
+priv const PULSE_NS: u64 = 150_000_000
+priv const FADE_NS: u64 = 400_000_000
+priv const BREATH_NS: u64 = 900_000_000
+priv const SECOND_NS: u64 = 1_000_000_000
+
+@derive(Copy)
+pub struct End {
+    /// `None` when the turn ended first and red stopped hearing about it.
+    pub outcome: Option<red.agent.CommandOutcome>
+    pub at: u64
+    pub elapsed: u64
+    /// Failures of the same command right before this run.
+    pub failures: u64
+}
+
+/// Everything animated in a frame. Nothing is painted while it stays the same.
+@derive(Eq, Show)
+pub struct Look {
+    pub mark: str
+    pub status: str
+    /// Characters of the command typed so far.
+    pub typed: u64
+    pub marker: u64
+    pub trail: Option<u64>
+    /// Steps left for the freshest output.
+    pub ink: u8
+    /// Step of the effect for a failure that turned into a pass.
+    pub party: Option<u8>
+}
+
+pub struct Command {
+    pub key: red.terminal.windows.CommandKey
+    pub line: str
+    pub cwd: str
+    /// It runs in a terminal of red's, so it can outlast the turn.
+    pub owned: bool = false
+    /// It waits for an answer only the user can give.
+    pub asking: bool = false
+    /// When a turn ended and left it running.
+    pub left: Option<u64> = .None
+    /// The screen changed since it was painted.
+    pub dirty: bool = false
+    pub started: u64
+    /// When it took over the preview.
+    pub revealed: Option<u64> = .None
+    /// An edit or a newer command came first, so it must not take over.
+    pub passed_over: bool = false
+    /// It was due for a window when there was none to have.
+    pub had_no_room: bool = false
+    pub marker_from: Option<u64> = .None
+    pub pending: str = ""
+    pub received: u64 = 0
+    pub last_output: Option<u64> = .None
+    pub end: Option<End> = .None
+    /// Whoever takes it out or replaces it has to close it.
+    pub screen: Option<red.terminal.Session> = .None
+    /// The screen could not be created. Do not retry on every frame.
+    pub broken: bool = false
+    pub size: (u64, u64)
+    pub colors: red.terminal.TerminalColors
+    pub ink: Ink
+    /// Rows of error lines, once the command failed and its output was drawn.
+    pub errors: Option<Vec<u64>> = .None
+    pub error: u64 = 0
+    pub painted: Option<(Look, u64)> = .None
+}
+
+/// Such as `3s`, `2.1s` or `4m 07s`.
+pub fn seconds(elapsed: u64, finished: bool) -> str {
+    let total = elapsed / SECOND_NS
+    if finished && total < 10 {
+        // Duration::as_secs_f32 converts the whole seconds and the fraction separately.
+        let value = total.to_f32() + (elapsed % SECOND_NS).to_f32() / SECOND_NS.to_f32()
+        return "${std.text.fmt_f32_fixed_ties_even(value, 1)}s"
+    }
+    if total < 60 { return "${total}s" }
+    let rest = total % 60
+    let pad = if rest < 10 { "0" } else { "" }
+    "${total / 60}m $pad${rest}s"
+}
+
+pub fn Command.is_running(command: Command) -> bool { command.end.is_none() }
+
+pub fn Command.outcome(command: Command) -> Option<red.agent.CommandOutcome> { command.end?.outcome }
+
+pub fn Command.has_failed(command: Command) -> bool { command.outcome() is .Some(.Failed(_)) }
+
+pub fn Command.receive(mut command: Command, text: str, now: u64) {
+    command.pending.push(text)
+    command.received += text.len()
+    command.last_output = .Some(now)
+    if command.pending.len() <= PENDING_LIMIT { return }
+
+    let cut = command.pending.len() - PENDING_LIMIT / 2
+    while !command.pending.is_char_boundary(cut) { cut += 1 }
+    // Resume at a whole line, which is also unlikely to split an escape.
+    if (try command.pending.find_from("\n", cut)) is .Ok(at) { cut = at + 1 }
+    let tail: view str = command.pending[cut..]
+    command.pending = tail.to_owned()
+}
+
+pub fn Command.status(command: Command, now: u64) -> str {
+    let .Some(end) = command.end else {
+        let elapsed = seconds(now.saturating_sub(command.started), false)
+        if command.asking { return "Needs you · $elapsed" }
+        if command.screen is .Some(screen) && screen.progress() is .Some(percent) {
+            return "Running · $elapsed · $percent%"
+        }
+        return "Running · $elapsed"
+    }
+
+    let elapsed = seconds(end.elapsed, true)
+    match end.outcome {
+        .Some(.Passed) if end.failures > 0 => "Passed on try ${next_attempt(end.failures)} · $elapsed",
+        .Some(.Passed) => "Passed · $elapsed",
+        .Some(.Failed(.Some(code))) => "Failed with exit code $code · $elapsed",
+        .Some(.Failed(.None)) => "Failed · $elapsed",
+        .Some(.Cancelled) => "Stopped",
+        .None => "Turn ended · May still be running",
+    }
+}
+
+/// A pulse for output, a slow breath while quiet, then how it ended.
+pub fn Command.mark(command: Command, now: u64, still: bool) -> str {
+    if command.end is .Some(end) {
+        let age = if still { STEPS } else { effect_step(now.saturating_sub(end.at)) }
+        return match end.outcome {
+            .Some(.Passed) if age is 0 | 1 | 7 | 8 => "✧",
+            .Some(.Passed) if age >= 2 && age <= 6 => "✦",
+            .Some(.Passed) => "✓",
+            .Some(.Failed(_)) => "✗",
+            .Some(.Cancelled) => "–",
+            .None => "◇",
+        }
+    }
+
+    if still || command.asking { return "◆" }
+    if command.last_output is .Some(at) {
+        let quiet = now.saturating_sub(at)
+        if quiet < PULSE_NS { return "✦" }
+        if quiet < FADE_NS { return "✧" }
+    }
+    let breath = now.saturating_sub(command.started) / BREATH_NS
+    if breath % 2 == 0 { "◆" } else { "◇" }
+}
+
+pub fn Command.look(command: Command, now: u64, still: bool) -> Look needs { red.terminal.Emulator } {
+    let length = command.line.char_count()
+    let typed = if command.revealed is .Some(at) && !still && command.is_running() {
+        typed_characters(length, at, now)
+    } else {
+        length
+    }
+    let (marker, trail) = command.marker(now, still)
+    Look {
+        mark: command.mark(now, still),
+        status: command.status(now),
+        typed, marker, trail,
+        ink: command.ink.strength(now),
+        party: command.party(now, still)
+    }
+}
+
+/// Step of the effect for a failure that turned into a pass.
+pub fn Command.party(command: Command, now: u64, still: bool) -> Option<u8> {
+    let end = command.end?
+    if still || end.failures == 0 || end.outcome != .Some(.Passed) { return .None }
+    let age = effect_step(now.saturating_sub(end.at))
+    if age < STEPS { .Some(age) } else { .None }
+}
+
+/// Brings the screen up to date with its size, colors and output. Returns why there can't be one, for the log.
+pub fn Command.prepare(
+    mut command: Command,
+    options: red.terminal.ScreenOptions,
+    now: u64,
+    still: bool
+) -> Option<str> needs { red.terminal.Terminals } {
+    if command.broken { return .None }
+    let screen = command.prepare_screen(options) catch {
+        error => {
+            command.broken = true
+            return .Some("could not show the agent's command: ${error.message}")
+        }
+    }
+    command.ink.dry(now)
+    command.dirty = false
+    if !command.pending.is_empty() {
+        let before = screen.position().cursor.0
+        screen.feed(std.mem.take(mut command.pending))
+        command.mark_output(screen, before, now, still)
+    }
+
+    // Releases a synchronized frame that never ended.
+    if !command.owned { let _ = screen.pump() }
+    if command.errors.is_none() && command.has_failed() {
+        command.errors = .Some(screen.rows_where(is_error_line) ?? [])
+        command.error = 0
+        command.show_error(mut screen)
+    }
+    command.screen = .Some(move screen)
+    .None
+}
+
+/// Marks the rows written since the cursor was on row `before`.
+pub fn Command.wet_ink(
+    mut command: Command,
+    before: u64,
+    now: u64,
+    still: bool
+) needs { red.terminal.Emulator } {
+    if command.screen.take() is .Some(screen) {
+        command.mark_output(screen, before, now, still)
+        command.screen = .Some(move screen)
+    }
+}
+
+pub fn Command.next_error(mut command: Command, forward: bool) needs { red.terminal.Emulator } {
+    let .Some(errors) = command.errors else { return }
+    let count = errors.len()
+    if count == 0 { return }
+    let by = if forward { 1 } else { count - 1 }
+    command.error = (command.error + by) % count
+    if command.screen.take() is .Some(screen) {
+        let session = move screen
+        command.show_error(mut session)
+        command.screen = .Some(move session)
+    }
+}
+
+// Rust counts both failures and the successful try in a u32.
+priv fn next_attempt(failures: u64) -> u64 {
+    failures.to_u32().wrapping_add(1).to_u64()
+}
+
+/// Where the marker rests, on the error it points at or on the command.
+priv fn Command.marker_target(command: Command) -> u64 needs { red.terminal.Emulator } {
+    let top = if command.screen is .Some(screen) { screen.position().top } else { 0 }
+    let .Some(row) = command.error_row() else { return 1 }
+    if row < top || row - top >= command.size.1 { return 1 }
+    row - top + HEADER_ROWS
+}
+
+/// Row of the marker on its way to the target, and of the dot behind it.
+priv fn Command.marker(
+    command: Command,
+    now: u64,
+    still: bool
+) -> (u64, Option<u64>) needs { red.terminal.Emulator } {
+    let target = command.marker_target()
+    // It leaves for the error when the command ends, and for the prompt before.
+    let (from, since): (u64, Option<u64>) = if command.end is .Some(end) && target != 1 {
+        (1, .Some(end.at))
+    } else {
+        (command.marker_from ?? target, command.revealed)
+    }
+    let age = if since is .Some(at) && !still { effect_step(now.saturating_sub(at)) } else { STEPS }
+    glide(from, target, age)
+}
+
+priv fn Command.prepare_screen(
+    mut command: Command,
+    options: red.terminal.ScreenOptions
+) -> red.terminal.Session needs { red.terminal.Terminals } fails { red.terminal.Error } {
+    let size = (options.cols.to_u64(), options.rows.to_u64())
+    let .Some(existing) = command.screen.take() else {
+        let screen = red.terminal.Session.screen(options)?
+        command.size = size
+        command.colors = options.colors.clone()
+        return screen
+    }
+
+    let screen = move existing
+    if command.colors != options.colors {
+        screen.set_colors(options.colors)
+        command.colors = options.colors.clone()
+    }
+    if command.size != size {
+        screen.resize(options.cols, options.rows)
+        command.size = size
+        // Wrapping moved every row.
+        command.ink.clear()
+        command.errors = .None
+    }
+    screen
+}
+
+priv fn Command.mark_output(
+    mut command: Command,
+    screen: red.terminal.Session,
+    before: u64,
+    now: u64,
+    still: bool
+) needs { red.terminal.Emulator } {
+    if still {
+        command.ink.clear()
+    } else {
+        command.ink.wet(before, screen.position().cursor, command.size.1, now)
+    }
+}
+
+priv fn Command.error_row(command: Command) -> Option<u64> {
+    let .Some(errors) = command.errors else { return .None }
+    errors.get_cloned(command.error)
+}
+
+/// Scrolls to the current error unless it is already on screen.
+priv fn Command.show_error(
+    command: Command,
+    mut screen: red.terminal.Session
+) needs { red.terminal.Emulator } {
+    let .Some(row) = command.error_row() else { return }
+    let top = screen.position().top
+    if row < top || row >= top + command.size.1 {
+        screen.scroll_to_row(row.saturating_sub(command.size.1 / 3))
+    }
+}
