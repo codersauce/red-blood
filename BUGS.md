@@ -253,6 +253,7 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **Shortest test:** a file with three lines, then `vjJ.`.
 - **Status:** confirmed with the release build. The open pull request for vimlet doesn't fix it.
 - **Fix:** let dot join as many lines from the cursor as the selection had, as Neovim does.
+- **Fixed in red** with bbf225723 (#639), after 519f91520, as proposed here. Read, not tried.
 - **The port** does that. Found by `tools/crash-red`.
 
 ### red 0.17.0: `--resume` can drop the notes you left in a folder's workspace

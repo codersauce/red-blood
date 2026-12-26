@@ -87,6 +87,7 @@ Found by reading both sides, nothing is played yet. "Missing" means that I saw t
   - 9 in `servers` wait for W4, one each in `bundled` and `surfaces` for N15.
   - **Not compared yet,** because my recorder can't play them: 106 in `pictures`, all of which first differ at the notice, 7 in `copilot`, and 15 in `programs`, `rare`, `status`, `twins` and `waits`. They have to be compared when the pin moves.
 - **W10, repaired** on 2026-12-26, on `macro-quit`. Since 9b566ea9 (W10), what follows a command in a mapping also waits if an earlier command of the same plugin could still stop it. A quit that had waited like that went wrong in three ways: a macro and `.` could end red, which Rust red answers with an error, and a key with `Quit = true` did nothing if text was unsaved. Now the rest knows whether a macro or `.` still plays it, and a key's late quit counts like any other. `red/fixtures/plugins/quits.jsonl` has 31 sessions of the pin with 1,238 steps, and 10 of them fail before the repair. Port plugins read it, and found that a macro could also quit after a suspend (`[Suspend, Quit]`, older than W10). That's repaired too. The main loop goes another way than the recordings, so `quits_by_key` and `quits_after_a_suspend` in `tools/check-editor` try it in a terminal. Two rare leftovers after a suspend in a macro, found by reading and not tried: with two plugin commands before the suspend, a Ctrl-C after it doesn't stop what follows the macro (`cancel_macro_keys` would have to clear `after_macro`). And while such a macro waits for a program, a typed key that drops it can leave the macro in what `.` repeats (`resume_after_suspend` would have to call `finish_semantic_change_event`).
+    - **Corrected on 2026-12-26:** in the real editor, a missing program or one that isn't executable does the same as in Rust red. What follows was only seen in the player, whose stand-in never fails to start, and otherwise only holds for rare cases such as a program for another processor.
     - **Still open, and older than W10:** a plugin's program that can't be started. Rust red knows at once, opens the notice and goes on with the rest of the mapping. The port starts programs beside the editor, so it first says "is starting", later that the plugin was stopped, and drops the rest. Nothing quits or gets lost. Tried with the player of the recordings: `[Ask, InsertString "t"]` types the `t` only in Rust red.
 - **W7 and W15** by Port plugins, in 203bb763 on `phase-7-patterns`, handed to Port core. Its extra recording (`record-author --newer`) is gone with the pin, because `author.jsonl` has all of its answers.
 - **By Port syntax:** W1 (PR 26), and on `syntax-after-pin` (b8b1c0c6), for the pin: W2, W3, W4 and N15. On 2026-12-25 I merged that branch at 163696a7 with this one for a trial and played the shared recordings. W4 and N15 agree with red 9ca8e4c1d in all sessions that my recorder can play.
@@ -424,3 +425,31 @@ What Rust red does at 881ac1915, by place. Files are below `src/editor/`. The po
 1. M7 now, on a branch of its own.
 2. M5, M10 and M11 together on `blood-moments`, which starts from `pin-final`. They have their own recordings, so only the setting has to wait for the move. Until then, the tests of the configuration name `calm_blood` as the one difference.
 3. M6 and M9 with the terminals, M8 with Flare, M4 with the packaging.
+
+### What the move means for plugins, files and the file tree
+
+By Port plugins, on 2026-12-26, for red up to bbf225723 (#639). That's three commits more than the table above. By reading, except where it says "tried".
+
+**Plugins**
+- Nothing to port. The bundled plugins, the host's API version, the contract and the panels are the same as at the pin.
+- `src/plugin/process.rs` only changed for M2, which does nothing outside of Windows. Its answers and messages stay.
+- `red/fixtures/plugins/configs.json` and the two answers in `requests.jsonl` and `typed.jsonl` get `calm_blood`, as listed above.
+
+**Files**
+- Opening, saving and the crash journal work as before. A save also starts M5's heartbeat, which the port has.
+- The empty file `first-blood` next to `preferences.json` is new (M11). The port writes it already, in its own folder.
+
+**The file tree**
+- Nothing changes. Its Git status only differs on Windows (M2).
+
+**Already in the port:** M5, M7, M10 and M11, with PR 35. When the pin moves, `NEWER_SETTINGS` in `red/config/recordings_tests.blood` has to go, and so does the entry "Blood mode is newer than the pin" in `PLAN.md`.
+
+**The three newest commits**
+
+| | Commit | What it changes | Does the port need it? | Who |
+|---|---|---|---|---|
+| M12 | 23ff7163f (#638) | Joining selected lines ends Visual mode by itself. With a key of your own for `JoinLines`, red ended at the next key. | **No.** Tried in the real editor with `JoinLines` in all three Visual modes, and with `JoinLinesKeepSpaces` in line mode: the pin ends, the port goes back to Normal mode. | – |
+| M13 | 70695f2d3 (#640) | Red no longer hangs when Flare doesn't need its search any more. | **With Flare.** `BUGS.md` says that its branch handles the four cases already. Compare it with red's own fix. | Port catch-up |
+| M14 | bbf225723 (#639) | `.` after `J` on a selection joins as many lines again, and a count before it doesn't matter. Before, it ended red. | **No.** Tried with `VjJ.`, `VjJ3.` and Ctrl-v `jJ.`: the pin ends each time, the port joins the lines that the new red should. The port also gets `VjjJ.` and `VjjJ2.` right. | – |
+
+**Recordings:** the pin can't record M12 and M14, because it ends there. The next pin can, so a few sessions with `J`, `gJ`, `.` and a key for `JoinLines` belong into the new recordings.

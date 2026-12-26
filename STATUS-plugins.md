@@ -1,8 +1,16 @@
 # The third port session: phase 7, "Plugins"
 
-On branch `small-fixes-2` in `~/code/red-port.plugins`, on top of `small-fixes` da8188d3. The first session owns `STATUS.md`, `main` and all merges. Last updated 2026-12-26.
+On branch `helper-names` in `~/code/red-port.plugins`, on top of `main` a2183ab9. The first session owns `STATUS.md`, `main` and all merges. Last updated 2026-12-26.
 
-**In Port core's branch for the next PR: 49e957c9 (`pinned-recorder`).** 30f9aa33 on top of it only adds to a help text and can go in later. Every recorder stops if its copy of Rust red isn't the pinned one, or if its replay program is old, and Cargo builds everything again after a new pin. On the second Mac 15 recordings, one or more of each kind, came out as the same files. After the merge everybody runs `tools/recorder/setup` once.
+**Ready to merge: `helper-names`,** for one of the next PRs. The test of a plugin's helper program names the helper that didn't answer in time and goes on with the others. Only that test changes, and its limit of five seconds stays. It passes on this Mac, and with a limit of 40 ms it names seven helpers. The branch also has the rare programs that only fail when started (`PLAN.md`), and what the next pin means for plugins, files and the file tree (end of `CATCHUP.md`).
+
+**For PR 43: e48d40f5 (`removed-files`), which Port core has merged on `flare-pr` and is testing,** on top of `journal-renames` (f6c021da), with PR 42 merged in.
+
+- An open file that a plugin or a language server renames, moves or removes has its new name after a crash. Until now the old one could stay, also after a normal quit. The same goes for a "save as" that fails or gets cancelled.
+- An open file that was removed counts as unsaved, so `:bd` asks first. Rust red closes it without asking if nothing was changed before, and the text is gone (`BUGS.md`).
+- Ten new tests, which all fail without the changes. The related tests pass on this Mac: sessions, journal, saving, servers, plugins and the text buffer. No test covers one line in `finish_save`, which only runs if the current folder is gone.
+
+**In `main`:** the check that a recorder uses the pinned Rust red (`pinned-recorder`, PR 39), the repair of `setup` for a `target` folder that a Cargo cache has cleared (8f488164), and the warning of recorders if the status lines show another branch than `main` (585b2478). `setup` has run in this checkout.
 
 **In PR 35:** `blood-moments` (red #630, #635 and #636) and `tmux-title` (M7).
 
@@ -19,22 +27,18 @@ On branch `small-fixes-2` in `~/code/red-port.plugins`, on top of `small-fixes` 
 
 **Reviewed: the terminal windows (area E, e5672ca3).** Eight differences from Rust red, found by reading and not run. Port terminals has fixed theirs in f8bd1fb5, which I've read. The one in Port agents' files, terminal output in the agent's context, is fixed on `agent-terminals`, which I haven't read.
 
-**Reviewed for Port catch-up, by reading only:** `macro-quit` (c106ebcb) and Flare up to 194bfdde on `flare`. What I found is repaired, or in `CATCHUP.md` (W10 and W34d).
+**Reviewed for Port catch-up, by reading only:** `macro-quit` (c106ebcb) and Flare up to dade5118 on `flare`, with the terminals and PR 42 merged in. Nothing has to change before PR 43. Two places where Flare doesn't tell terminals from files yet still have to go into `CATCHUP.md` (W34e): `guide_file_windows`, and `file.save_all` in `outcome.blood`.
 
 **Reviewed for Port syntax, by reading only:** the editor's half of the user's shared terminals (1d402df7 on `agent-runs`). One real bug: the agent's command can still start in the same turn in which the user takes the terminal back. That and two small findings are fixed in 9a001a52, which I've read too. Port terminals reviews the editor's half of the agents' own terminals.
 
-**Next:** nothing is open here. After the beta, `self-check-terminals` goes in together with the terminal windows.
+**Answered for Port core on 2026-12-26, without code:**
 
-**My files on the second Mac,** looked up on 2026-12-26 at 09:45. Nothing is deleted, the user decides. I don't need any of them any more:
+- **A plugin's program that can't be started.** Tried in both real editors on this Mac: a program that's missing or not executable, or whose `#!` line names a missing one, fails at once in the port too, and the rest of the key runs. The port still finds out later, and drops the rest, for a program built for another processor and for a `#!` line with a relative path, a very long one, a folder or a file that isn't executable. My advice is to leave that for the beta.
+- **`a plugin hears what went wrong with its helper program`** failed once because an answer took more than the test's own five seconds. The likely reason is load, which isn't proven. The test now names the recording when that happens.
 
-| In `~/port` | Size | What it is |
-|---|---|---|
-| `big/.jobs/red-purge` | 41 MB | a build of `plugin-purge` |
-| `big/.jobs/red-blood` | 41 MB | a build of `blood-mode` |
-| `big/.jobs/purge` | 272 KB | the test homes of `tools/compare-purge` |
-| `side/.jobs/mouse.log` | 20 KB | the log of a recording |
+**Next:** nothing is waiting for me. After PR 43, a look at `terminals` if Port terminals asks. After the beta, `self-check-terminals` goes in together with the terminal windows.
 
-I still need nothing there that's only mine. I use two shared folders: `.blood/store-main` in both lanes, and `side/.rust/on-main` for recordings.
+**On the second Mac** I have no files of my own any more: Port core has cleaned up there on 2026-12-26. The shared copy for recordings, `side/.rust/on-main`, is still there, with the pinned Rust red. The one in the big lane is gone, so `tools/recorder/on-main tools/recorder/setup` has to run before anyone records there.
 
 **Measured for Port agents:** `edit_decision_tests` needs 46.1 GiB on this Mac, on `main` as well as on their branch, and each half of it 27.9. In the CI it passed under 20 GB in PR 36's run.
 
@@ -170,7 +174,7 @@ On 2026-12-24 the user let me decide some things alone until morning. Each one i
 
 ## Questions for you
 
-- **A leftover in the jail:** a stopped job left the folder `worktrees/red-port.plugins-registry-rpc` there, and `codex-job clean` doesn't see it any more. It only takes space. I renamed the task instead of going around the script. Nobody has looked inside: the script can't list a folder. Port core has it on the list for the user.
+None are open. The leftover folder in the jail, `worktrees/red-port.plugins-registry-rpc`, is deleted: Port core compared its 778 files with Git first, and all were there. The stopped job's unfinished files were already gone. Its task was done again from the start (4a5dc489, in `main`).
 
 ## Where it stands
 
