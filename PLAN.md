@@ -548,7 +548,7 @@ Everything under "Libraries to create", plus the two that red already keeps apar
   - `red.search` has no index. In red's source it's about as fast as Rust with one, but misses the 20% in 7,800 files with 60 MB: a rare word takes two to three times as long, and a frequent one 11 to 13 instead of 2 to 3 ms. Question 3 in `QUESTIONS.md` is about that.
   - `red.search` can't look into folders whose names aren't valid UTF-8, because Blood's file system calls can't list them. It says so in its result. Rust red can.
   - `red.filetype` has the same limit when it looks for Hare sources (`.ha`) in the folders around a file.
-  - `clipboard` uses helper programs on Linux, such as `wl-copy`, where Rust red talks to the desktop itself. `trash` refuses to move something to another file system, where Rust can lose changes. An invalid search pattern gets another error message.
+  - `clipboard` uses helper programs on Linux, such as `wl-copy`, where Rust red talks to the desktop itself. `trash` refuses to move something to another file system, where Rust can lose changes. So on Linux it can't delete to the trash on a drive where the user may not create a trash folder. Rust red with `trash` 5.4.0 copies the file to the trash in the home folder then. An invalid search pattern gets another error message.
   - `red.filetype` takes 7 to 8 µs for a known extension, and Rust 5. When it depends on the text, it's faster: 19 to 25 µs, and Rust 35 to 41.
 - **If we stop here,** each library is useful to other Blood programs.
 

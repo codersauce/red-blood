@@ -242,7 +242,7 @@ By Port syntax, on 2026-12-26, from `Cargo.lock` at the old pin (a9af0d1f) and a
 |---|---|---|---|---|
 | unicode-width | 0.2.1 | 0.2.3 | Unicode 18. 1,226 characters have another width: the half-width marks in `ｶﾞ` and `ﾊﾟ`, new scripts and new emoji. Lam and alef join again with two selectors between them. | done on `half-width` |
 | unicode-segmentation | 1.13.3 | 1.14.0 | Unicode 18. A joiner before a character such as Ⓜ, both letter and pictograph, no longer hides that it's a letter. Used for the changed words in a plugin's diff. For graphemes, Blood's answers are the same as in 1.14.0. | done on `half-width` |
-| trash | 5.2.6 | 5.4.0 | Only on Linux. If the trash of another drive can't be written, the file goes to the one in the home folder. Restoring reads the info files more carefully (`=` in names, encoded slashes, broken files). On macOS only the text of an error changes. | `pkg/trash`, to do before the Linux packages |
+| trash | 5.2.6 | 5.4.0 | Only on Linux. If the trash of another drive can't be written, the file goes to the one in the home folder. Restoring reads the info files more carefully (`=` in names, encoded slashes, broken files). On macOS only the text of an error changes. | Restoring is done on `trash-5.4`, with the crate's own test. The copy to the home folder isn't followed: `pkg/trash` refuses every move to another file system, because it can lose changes (`BUGS.md`). **A question for the user.** |
 | vimlet | 0.2.1 | 0.2.2 | | done, N1 |
 | arrayvec, base64, memchr, serde, smallvec, thiserror, sha2 | | | Rust's own needs. The port uses Blood's standard library. | nothing |
 | mmdflux, now merman | | | Mermaid, which the first release leaves out. | nothing |
