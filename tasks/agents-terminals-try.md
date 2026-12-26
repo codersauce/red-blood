@@ -32,8 +32,8 @@ red starts with `follow_tool_calls = true`, in a window of at least 150 by 40. W
 
 | # | Claude Code | What has to happen |
 |---|---|---|
-| 4 | The same as 1 | red asks about the exact command first. After a yes for this one time, the same as in 1 |
-| 5 | The same as 2, but I say no to the command | Nothing runs, and Claude says so |
+| 4 | "Run `sh count.sh` in red's terminal and tell me the status it ended with. Then run `sh wait.sh` in another one and leave it running." | red asks about each exact command first. After a yes to both, the same as in 1 and 2, also `:qa!` with the command still running. Here red runs the command itself, not the agent |
+| 5 | In a new red, "Run `sh count.sh` in red's terminal", and I say no | Nothing runs, and Claude says so |
 | 6 | The same as 3 | The same as in 3 |
 
 After each red: status 0, and none of the programs it started is left. I look for them by their process IDs. At the very end, both projects are unchanged except for the two scripts.
