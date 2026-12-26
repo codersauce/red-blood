@@ -8,6 +8,29 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 
 - **Five of the 12 problems in red 0.17.0** listed in [PLAN.md](PLAN.md#problems-in-rust-red-that-the-port-fixes): a stuck language server freezes the editor, a reload during a save loses that save and makes `:q` hang, a plugin that can't save ends the editor, a crash while saving can empty the settings file, and a stuck plugin helper holds up quitting. The first three are confirmed with `probes/redproblems/run.py`, the last two suspected.
 
+### red with Flare (881ac1915, 519f91520 and 23ff7163f): the editor hangs when a finished search isn't needed any more
+
+- **Where:** `carry_out` in `src/editor/guide/requests.rs:512`, and the same check in `consent.rs:492`. While `guide.search` is there, the command goes back to the front of the queue. Only `search_project` takes a finished search away. If the command ends before it gets there, the search stays, and `carry_out_steps` runs the same command again and again without ever waiting.
+- **What happens:** ask Flare to go to something that no window shows, so it looks through the project. Meanwhile click into the editor. When you come back with Alt-g and the search is over, red stands still and uses a whole core. No key works any more. Three ways lead there:
+    1. You close the window that the model named, as in `>do cursor.go_to w1 | parse_everything`.
+    2. You write or open the definition yourself.
+    3. The same as the second one, for a step that ran after your "yes".
+- **Status:** the first two are confirmed with the recorder's copy of 881ac1915 and a stand-in for the model. The runs were stopped after 20 seconds, and the same sessions without the change end normally. The session that works on Flare in red confirmed the hang on 23ff7163f and found the third way. Not tried with a real model.
+- **Fix, tried by that session:** in `run_guide_command` (`commands.rs:161`), right before `let waits = …`, drop the search if `search.found.is_some()`. All of red's Flare tests pass with it, and four new ones for this.
+- **Not this way:** our first proposal dropped the search in `requests.rs` and `consent.rs`. That ends the hang, but `waits` still counts the finished search as running, so a failed jump doesn't stop the steps after it. With `>do edit.join 2` as the next step, the join changes another file.
+- **Also:** `skip_approved` in `consent.rs` can leave a search behind. That's only untidy.
+- **The port** has no Flare yet. The branch where it is made drops the search in the same place and tests the four cases.
+
+### red 0.17.0 and newer: joining lines from Visual mode by a command ends the editor, and Flare can do it
+
+- **Where:** `join_line_range` in `src/editor.rs`. It clears `selection` and `selection_start`, but red stays in Visual mode. The next drawing sets a selection without a start, and the one after that ends at `self.selection_start.unwrap()` in `update_selection_end`.
+- **With Flare** (881ac1915, and the same code is in 519f91520): select a line with `V` or some text with `v`, press Alt-g and ask to join lines. As soon as the model answers with `edit.join 2`, red panics.
+- **Without Flare:** a key of your own for `JoinLines` or `JoinLinesKeepSpaces` in Visual mode, without `EnterMode = "Normal"` after it. red ends with the next key. The default keys `J` and `gJ` have it and are safe.
+- **Status:** confirmed. The key with the installed red 0.17.0 (`[keys.visual_line]`, `"F5" = { JoinLines = 2 }`), Flare with the recorder's copy of 881ac1915 and a stand-in for the model. Not tried with a real model, or with 519f91520.
+- **Fix:** end Visual mode in `join_line_range`, or let `update_selection_end` start at the cursor if there's no start.
+- **In red,** #638 (23ff7163f) is meant to fix it. Not tried with Flare.
+- **The port** ends Visual mode after such a command (improvement 9).
+
 ### red 0.17.0: closing the window or `kill` loses the last words and leaves the terminal broken
 
 - **Where:** there's no handler for it in `src/`.
@@ -491,11 +514,20 @@ Read in the code by Ada, not tried in red.
 ### red 0.17.0: `gv` selects one character too many after a change
 
 - **Where:** `capture_last_visual_selection` in `src/editor.rs:26177`. The end of the selection is a mark on its last character. An edit that replaces that character moves the mark behind the new text (`src/undo.rs:157`).
-- **What happens:** select the last word of a line, change it with `U`, `~`, `rx` or `c`, then press `gv`. The selection now has the line break too, so `d` joins the line with the next one.
+- **What happens:** select the last word of a line, change it with `U`, `~`, `rx` or `c`, then press `gv`. The selection now has the line break too, so `d` joins the line with the next one. It's the same after `J` if the selected line was empty behind the cursor (`V`, Escape, `Jgv` on a line with only `#`): red goes to the end of the joined line, and Neovim and the port to its start.
 - **Shortest test:** a file with the lines `one bee` and `two`, and the keys `wveUgvd`. red leaves `one two`, Neovim leaves `one ` and `two`.
 - **Status:** confirmed with the release build and with Neovim 0.12.2.
 - **Fix:** keep the mark on the last character of the new text, for example by moving a mark right behind the selection instead, and stepping back one character for `gv`.
 - **The port** does what Neovim does, also in the middle of a line, where Rust red selects one character too many (`veUgvd`). Found by `tools/compare-keys --edit`.
+
+### red 0.17.0: Markdown below a code block can lose its colors after scrolling up
+
+- **Where:** `viewport_highlight_spans` in `src/editor.rs:6322`. For its colors, red parses the window and as many lines above it. If that starts inside a code block, the block's last line looks like the start of another block, and everything below counts as code. `markdown_fence_start` is there to prevent that, but it looks from the top of the window and not from where the parse starts.
+- **What happens:** headings, bold text, links and code below the block all get the one color of a code block. Ctrl-L doesn't bring the colors back.
+- **Shortest test:** a Markdown file with 15 lines of text, a Python block of 20 lines (it ends in line 38) and 60 more lines of text, in a terminal of 80 by 24. After `G` and three times Ctrl-U, everything on the screen is green.
+- **Status:** confirmed with red's own code in the recorder. The code is the same in the newest red, 519f91520.
+- **Fix, not tried:** call `markdown_fence_start(buffer, parse_start)`.
+- **The port** does the same. Found by `tools/compare-keys --explore`, seed 170199.
 
 ### red 0.17.0: a new line above can leave the first line starting in its middle
 
@@ -623,6 +655,7 @@ None of them loses work, and the port does the same unless noted.
 | `src/editor.rs`, `--resume` | After a crash, a file that you hadn't changed comes back with its old text if another program changed it meanwhile. After a second `--resume` nothing says that it's old. `:w` refuses, so nothing gets overwritten. |
 | `src/ui/completion.rs:861` | After `co; co`, with the list of suggestions open in between, the list doesn't come back until Enter or Escape. The newer Rust red (9521de7c8) fixes that for typed characters. After Tab or a paste, the emptied list still stays (read in the code, not tried). |
 | Not searched | The first typed character removes the background of the current line. It's back after Enter or Escape. |
+| `src/editor/file_vim/bindings.rs:64` | Select text with the mouse in Insert mode, press `u`, `U` or `~`, then Escape and `.`. The dot types that letter into the text: `Gh` becomes `uGh`, `UGh` or `~Gh`. What you type after the change comes after it, as in `uYGh`. Replacing with `r` repeats correctly. Recorded in `red/fixtures/next/mouse_insert.jsonl`. The port does the same. |
 | `src/editor/mouse.rs` | The wheel over another window that can't scroll any further makes it the active one, but the status line shows that only after the next key. The port shows it at once. |
 | `src/cli.rs:172` | `red completions bash` ends with status 101 if its output is a pipe that's closed already. The port ends quietly. |
 | `src/editor/learning.rs:34` | Wrong arguments for `:tutorial` and `:learn` show nothing, because the usage text is never drawn. The port does the same. |
