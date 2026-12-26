@@ -31,6 +31,19 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **In red,** #638 (23ff7163f) is meant to fix it. Not tried with Flare.
 - **The port** ends Visual mode after such a command (improvement 9).
 
+### red (881ac1915): `:bd` closes a removed file without asking, and its text is gone
+
+- **Where:** `detach_backing_file` in `src/buffer.rs:838`, called at `src/editor.rs:26084`. It doesn't mark the buffer as unsaved, though the message says "Removed file kept open as an unsaved scratch buffer".
+- **By hand:**
+    1. In an empty folder: `echo "precious words" > a.txt; echo other > b.txt; red a.txt b.txt`
+    2. Ctrl-e opens the file tree. Type `/a.txt`, then Ctrl-Enter.
+    3. `d`, then `y`. The file is gone from the disk, and the tab says `[No Name]`.
+    4. Ctrl-w l, then `:bd`. red closes the text without a word. Neither `red` nor `red --resume` has it.
+- **Not lost:** with `:q` or `:qa`. They don't ask either, but the workspace keeps a text without a name, and `red` in the same folder shows it again. If something was changed before the removal, `:bd` asks. After `T` instead of `d`, the file should still be in the trash (not tried).
+- **Status:** confirmed with the recorder's copy of 881ac1915 and an empty home. The code for the removal is the same in v0.17.0, 519f91520 and bbf225723. Those weren't tried.
+- **Fix:** forget the saved text in `detach_backing_file` and set `dirty`, so that undo doesn't make it count as saved again.
+- **The port** still does the same. The fix is written (41f2220e), but the recording `changes_of_open_files` expects such a file to count as saved, so it waits for the user's yes.
+
 ### red 0.17.0: closing the window or `kill` loses the last words and leaves the terminal broken
 
 - **Where:** there's no handler for it in `src/`.
@@ -348,6 +361,12 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **Status:** confirmed with a recording of Rust red and a stand-in server.
 - **Fix:** end the snippet when an edit from outside reaches over the edge of one of its places.
 - **The port** does that. Found by Ada in the review `syntax-completion-review`.
+
+### red and the port: after a crash during "save as", the text can have the old name
+
+- **Where:** in the port `request_format_on_save` in `red/editor/save/format.blood`. While the formatter works, the buffer already has the new name, but the journal doesn't hear of it, because the save can still fail.
+- **What happens:** `:w new.txt` with a formatter, and a crash before it answers. `--resume` shows the text under the old name. No text gets lost.
+- **Status:** suspected, only read in the port's code. In red the last snapshot decides which name comes back.
 
 ## red and vimlet
 
