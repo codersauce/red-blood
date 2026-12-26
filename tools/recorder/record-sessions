@@ -1,19 +1,24 @@
 #!/usr/bin/env python3
 """Records the crash sessions that the unchanged Rust red writes to disk.
 
-    tools/recorder/record-sessions            writes red/session/fixtures/snapshots.jsonl
+    tools/recorder/record-sessions            writes red/session/fixtures/snapshots.jsonl and split_views.jsonl
     tools/recorder/record-sessions --check    records again, and compares everything but times and random IDs
+    tools/recorder/record-sessions --port PROGRAM   plays split_views.jsonl in the port, and compares windows and files
 
 Each scenario runs in a terminal of its own, with an empty home folder. It ends with a normal quit or, if it says
 `kill`, with SIGKILL after the first snapshot, so an insertion can still be open. A line holds the scenario's name, its
 files, its keys, and the raw text of `latest.json` and `previous.json`. The folder is always called /work in there.
+
+The scenarios of split_views.jsonl have a window that shows something else than a document of the user: a plugin's scratch
+buffer, a lesson or the tour. Their lines also hold what comes back: the session files of a second start, which only quits.
 """
 import concurrent.futures, fcntl, json, os, pty, select, shutil, signal, struct, sys, tempfile, termios, time
 from pathlib import Path
+from pinned_red import pinned_red
 
 ROOT = Path(__file__).resolve().parents[2]
-RED = ROOT / ".rust/red-plain/target/release/red"
-OUT = ROOT / "red/session/fixtures/snapshots.jsonl"
+RED = None  # set by main()
+OUT = ROOT / "red/session/fixtures"
 ESC, ENTER, REDO = "\x1b", "\r", "\x12"
 TEXT = "".join(f"line {n} of the first file\n" for n in range(1, 40))
 WIDE = "naïve café 日本語 👩‍👩‍👧 e\u0301nd\nzweite Zeile\n\tnach einem Tab\n"
@@ -34,6 +39,27 @@ SCENARIOS = [
     ("windows_line_endings", {"a.txt": "one\r\ntwo\r\nthree"}, ["jdd", "p"], "quit"),
     ("unnamed_buffer", {}, ["ino name yet" + ESC], "quit"),
     ("empty_file", {"a.txt": ""}, ["ix" + ESC, "u"], "quit"),
+]
+
+NOTE = """local red = require("red")
+red.command { name = "Note", run = function() red.buffers.scratch("[Note].txt", "a note\\n") end }
+"""
+SHORT = "one\ntwo\nthree\n"
+SPLIT, STACK, OTHER, SCRATCH = (f":{command}{ENTER}" for command in ("vsplit", "split", "e b.txt", "Note"))
+NEXT = "\x17w"
+TOUR, LESSON = ":tutorial" + ENTER, ":tutorial essentials" + ENTER
+SPLITS = [
+    ("scratch_active", [SPLIT, OTHER, "j", SCRATCH]),
+    ("scratch_beside", [SPLIT, SCRATCH, NEXT, OTHER, "j"]),
+    ("scratch_among_three", [SPLIT, OTHER, STACK, "jj", NEXT, SCRATCH, NEXT, "l"]),
+    ("scratch_before_active", [STACK, SCRATCH, NEXT, SPLIT, NEXT, "jl"]),
+    ("scratch_alone", [OTHER, "jl", SCRATCH]),
+    ("scratch_everywhere", [OTHER, "jl", SPLIT, SCRATCH, NEXT, SCRATCH]),
+    ("scratch_and_unsaved_file", [SPLIT, OTHER, "x", SCRATCH]),
+    ("scratch_and_unnamed", [SPLIT, ":enew" + ENTER, "ikeep me" + ESC, STACK, SCRATCH]),
+    ("tour_from_a_split", [SPLIT, OTHER, "jl", TOUR]),
+    ("tour_in_a_split", [SPLIT, OTHER, "jl", TOUR, SPLIT]),
+    ("lesson_from_a_split", [SPLIT, OTHER, "jl", LESSON]),
 ]
 
 
@@ -75,31 +101,44 @@ def generations(home):
     return sorted(home.glob(".config/red/**/latest.json"), key=lambda p: ("workspace-sessions" in str(p), str(p)))
 
 
+def start(folder, home, *args):
+    terminal = Terminal(folder, home, args)
+    terminal.read(1.5)
+    terminal.type(ESC)
+    terminal.type(ESC)
+    return terminal
+
+
+def end_with(terminal, end, name):
+    if end == "kill":
+        terminal.read(6.5)
+        os.kill(terminal.pid, signal.SIGKILL)
+    else:
+        terminal.type(":qa!" + ENTER)
+    if not terminal.finish(8):
+        raise SystemExit(f"{name}: red didn't end")
+
+
+def empty_home(base, files):
+    folder, home = base / "work", base / "home"
+    folder.mkdir(), home.mkdir()
+    # Otherwise red would use the Mac's real clipboard: scenarios would paste each other's text, and yours is lost.
+    (home / ".config/red").mkdir(parents=True)
+    (home / ".config/red/config.toml").write_text("[clipboard]\nenabled = false\n")
+    (home / ".config/red-blood").symlink_to("red")  # The port has a folder of its own.
+    for file, text in files.items():
+        (folder / file).write_text(text, newline="")
+    return folder, home, lambda text: text.replace(str(folder), "/work").replace(str(home), "/home")
+
+
 def record(scenario):
     name, files, keys, end = scenario
     with tempfile.TemporaryDirectory(prefix="red-session-") as temporary:
-        base = Path(temporary).resolve()
-        folder, home = base / "work", base / "home"
-        folder.mkdir(), home.mkdir()
-        # Otherwise red would use the Mac's real clipboard: scenarios would paste each other's text, and yours is lost.
-        (home / ".config/red").mkdir(parents=True)
-        (home / ".config/red/config.toml").write_text("[clipboard]\nenabled = false\n")
-        for file, text in files.items():
-            (folder / file).write_text(text, newline="")
-        terminal = Terminal(folder, home, [next(iter(files))] if files else [])
-        terminal.read(1.5)
-        terminal.type(ESC)
-        terminal.type(ESC)
+        folder, home, hide = empty_home(Path(temporary).resolve(), files)
+        terminal = start(folder, home, *list(files)[:1])
         for part in keys:
             terminal.type(part)
-        if end == "kill":
-            terminal.read(6.5)
-            os.kill(terminal.pid, signal.SIGKILL)
-        else:
-            terminal.type(":qa!" + ENTER)
-        if not terminal.finish(8):
-            raise SystemExit(f"{name}: red didn't end")
-        hide = lambda text: text.replace(str(folder), "/work").replace(str(home), "/home")
+        end_with(terminal, end, name)
         found = {}
         for latest in generations(home):
             kind = "workspace" if "workspace-sessions" in str(latest) else "crash"
@@ -111,6 +150,31 @@ def record(scenario):
         return {"name": name, "files": files, "keys": keys, "end": end, **found}
 
 
+def record_split(scenario):
+    """Starts without a file, because only then red keeps the view of the folder. Comes back as the user would: with --resume after a crash, and with nothing else after a normal end."""
+    name, keys, end = scenario
+    with tempfile.TemporaryDirectory(prefix="red-session-") as temporary:
+        files = {"a.txt": SHORT, "b.txt": SHORT}
+        folder, home, hide = empty_home(Path(temporary).resolve(), files)
+        config = home / ".config/red"
+        (config / "plugins").mkdir()
+        (config / "plugins/note.lua").write_text(NOTE)
+        with (config / "config.toml").open("a") as settings:
+            settings.write('[plugins]\nnote = "note.lua"\n')
+        first = start(folder, home)
+        for part in [":e a.txt" + ENTER, *keys]:
+            first.type(part)
+        if LESSON in keys and end == "quit":
+            first.type(":qa!" + ENTER)  # The first one only ends the lesson.
+        end_with(first, end, name)
+        [saved] = [p for p in generations(home) if ("workspace-sessions" in str(p)) == (end == "quit")]
+        saved = hide(saved.read_text())
+        end_with(start(folder, home, *["--resume"] * (end == "kill")), "quit", name)
+        crashes = [p for p in generations(home) if "workspace-sessions" not in str(p)]
+        back = hide(max(crashes, key=lambda p: p.stat().st_mtime).read_text())
+        return {"name": name, "keys": keys, "end": end, "saved": saved, "back": back}
+
+
 def comparable(value):
     """Leaves out times and random IDs, and sorts marks, which Rust red writes in any order."""
     if isinstance(value, dict):
@@ -120,25 +184,67 @@ def comparable(value):
     return [comparable(v) for v in value] if isinstance(value, list) else value
 
 
+def same_text(a, b):
+    return {**comparable(json.loads(a)), "generation": 0} == {**comparable(json.loads(b)), "generation": 0}
+
+
 def same(a, b):
     """Compares the last snapshots only. Whether an earlier one exists, and what it holds, depends on the time."""
     kinds = ("crash", "workspace")
     return all((k in a) == (k in b) for k in kinds) and all(
-        {**comparable(json.loads(a[k]["latest"])), "generation": 0}
-        == {**comparable(json.loads(b[k]["latest"])), "generation": 0} for k in kinds if k in a)
+        same_text(a[k]["latest"], b[k]["latest"]) for k in kinds if k in a)
+
+
+def same_split(a, b):
+    return all(same_text(a[k], b[k]) for k in ("saved", "back"))
+
+
+def write_or_check(name, lines, same):
+    file = OUT / name
+    if "--check" in sys.argv:
+        old = [json.loads(line) for line in file.read_text().splitlines()]
+        changed = [a["name"] for a, b in zip(lines, old) if not same(a, b)]
+        print(f"{name}: {len(lines)} scenarios, {len(changed)} differ {changed}")
+        return bool(changed) or len(lines) != len(old)
+    OUT.mkdir(exist_ok=True)
+    file.write_text("".join(json.dumps(line, ensure_ascii=False) + "\n" for line in lines))
+    print(f"{len(lines)} scenarios in {file.relative_to(ROOT)}")
+    return False
+
+
+def view(text):
+    """The windows and which files come back. The port numbers what a session holds without gaps."""
+    saved = json.loads(text)
+    return {key: saved[key] for key in ("window_layout", "current_buffer_index")} | {
+        "files": [(buffer["index"], buffer["path"], buffer["dirty"]) for buffer in saved["buffers"]]}
+
+
+def check_port():
+    recorded = [json.loads(line) for line in (OUT / "split_views.jsonl").read_text().splitlines()]
+    recorded = [line for line in recorded if TOUR not in line["keys"]]
+    failed = 0
+    with concurrent.futures.ThreadPoolExecutor(3) as pool:
+        for old, new in zip(recorded, pool.map(record_split, [(r["name"], r["keys"], r["end"]) for r in recorded])):
+            for part in ("saved", "back"):
+                rust, port = view(old[part]), view(new[part])
+                if rust != port:
+                    failed += 1
+                    print(f"{old['name']}, {old['end']}, {part}\n  Rust {json.dumps(rust)}\n  port {json.dumps(port)}")
+    print(f"{len(recorded)} scenarios in the port, {failed} differences")
+    return bool(failed)
 
 
 def main():
+    global RED
+    if "--port" in sys.argv:
+        RED = Path(sys.argv[sys.argv.index("--port") + 1]).resolve()
+        return check_port()
+    RED = pinned_red()
+    splits = [(name, keys, end) for name, keys in SPLITS for end in ("quit", "kill")]
     with concurrent.futures.ThreadPoolExecutor(5) as pool:
-        lines = list(pool.map(record, SCENARIOS))
-    if "--check" in sys.argv:
-        old = [json.loads(line) for line in OUT.read_text().splitlines()]
-        changed = [a["name"] for a, b in zip(lines, old) if not same(a, b)]
-        print(f"{len(lines)} scenarios, {len(changed)} differ {changed}")
-        return bool(changed) or len(lines) != len(old)
-    OUT.parent.mkdir(exist_ok=True)
-    OUT.write_text("".join(json.dumps(line, ensure_ascii=False) + "\n" for line in lines))
-    print(f"{len(lines)} scenarios in {OUT.relative_to(ROOT)}")
+        lines, views = list(pool.map(record, SCENARIOS)), list(pool.map(record_split, splits))
+    failed = write_or_check("snapshots.jsonl", lines, same)
+    return write_or_check("split_views.jsonl", views, same_split) or failed
 
 
 if __name__ == "__main__":

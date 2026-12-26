@@ -2,15 +2,24 @@
 // Improvement 7. Commands start when the notes are delivered, so a number links the rest of the key to its command.
 namespace red.editor
 
+/// Whether a macro or `.` still plays the key that the tails before its own come from. Then they can't quit red. After
+/// a program's answer they can: Rust red's macro has ended by then.
+@derive(Copy, Eq)
+priv enum HeldReplay {
+    Plays
+    Answered
+}
+
 /// Work that depends on the answer, in the order in which it goes on.
 priv enum WaitingTail {
     Keys(tty.Event, red.config.KeyAction)
     Actions(Vec<red.config.Action>)
     Mapping(MacroMapping)
     Commands(Vec<red.config.Action>)
-    Repeat(Vec<SemanticChangeStep>)
+    /// The steps that are left of `.`. Without any, this only ends it.
+    Repeat(Vec<SemanticChangeStep>, HeldReplay)
     /// The rest of the macro that the sequence holds.
-    Macro
+    Macro(HeldReplay)
 }
 
 priv enum WaitingFor {
@@ -52,7 +61,7 @@ priv fn wait_for_program(mut editor: Editor, move tail: WaitingTail) {
 
 /// The main loop may have more to do after a macro. That waits as well.
 priv fn hold_tail(mut editor: Editor, mut sequence: WaitingSequence, move tail: WaitingTail) {
-    let holds_macro = tail is .Macro
+    let holds_macro = tail is .Macro(_)
     sequence.tails.push_back(move tail)
     if !holds_macro { return }
     if editor.input.macro_playback.take() is .Some(playback) {
@@ -78,7 +87,7 @@ priv fn drop_waiting_tails(mut plugins: Plugins, event: tty.Event) {
     if interrupts { plugins.waiting.clear() }
 }
 
-/// Go on where no program took the command, in the same turn as the key. True ends red.
+/// Go on where no program took the command, in the same turn as the key. True ends red, as if the key itself had quit.
 priv fn resume_refused_commands(
     mut editor: Editor,
     mut runtime: red.plugin.Runtime,
@@ -132,7 +141,9 @@ priv fn resume_sequence(
     move sequence: WaitingSequence,
     services: Services
 ) -> bool needs { PluginTurn } fails { Error } {
-    let WaitingSequence { tails, playback, repeats, .. } = move sequence
+    let WaitingSequence { until, tails, playback, repeats } = move sequence
+    if until is .Answer(_) { note_answer(mut tails) }
+    let resumes_macro = playback.is_some()
     if move playback is .Some((version, stopped)) {
         if version != file_version(editor.documents) {
             set_legacy_message(
@@ -147,11 +158,67 @@ priv fn resume_sequence(
     editor.input.replaying_semantic_change = repeats
     let result = try run_waiting_tails(mut editor, move tails, services)
     editor.input.replaying_semantic_change = false
+    if resumes_macro && editor.input.live_macro_input && result is .Err(error) {
+        // The main loop reports what fails in a macro and goes on.
+        stop_macro(mut editor, error.message.clone(), services.now.monotonic)
+        close_macro(mut editor, true, services)?
+        result = .Ok(false)
+    }
     if !editor.input.live_macro_input || result.is_err() { drop_macro(mut editor.input) }
     let delivered = try deliver_plugin_notes(mut editor, mut runtime, services)
     let quit = (move result)?
     (move delivered)?
     quit
+}
+
+/// The macro and `.` of these tails no longer play a key.
+priv fn note_answer(mut tails: std.VecDeque<WaitingTail>) {
+    for _ in 0..tails.len() {
+        let assert .Some(tail) = tails.pop_front()
+        match move tail {
+            .Repeat(steps, _) => tails.push_back(.Repeat(move steps, .Answered)),
+            .Macro(_) => tails.push_back(.Macro(.Answered)),
+            other => tails.push_back(move other),
+        }
+    }
+}
+
+/// Red is back after a suspend, and the key that stopped it goes on. If a macro of the main loop plays that key, its
+/// other keys come after it, and it can't quit red. The macro's next turn closes its batch. True ends red.
+priv fn resume_after_suspend(
+    mut editor: Editor,
+    move rest: Vec<red.config.Action>,
+    services: Services
+) -> bool needs { ActionServices } fails { Error } {
+    if editor.input.macro_playback.is_none() {
+        let tails: std.VecDeque<WaitingTail> = std.VecDeque.new()
+        tails.push_back(.Actions(move rest))
+        return run_waiting_tails(mut editor, move tails, services)?
+    }
+    let before = editor.plugins.asked
+    let cancelled = false
+    match try run_waiting_tail(mut editor, .Actions(move rest), services, mut cancelled) {
+        .Ok(true) => stop_macro(mut editor, MACRO_QUITS.clone(), services.now.monotonic),
+        .Err(error) => stop_macro(mut editor, error.message.clone(), services.now.monotonic),
+        .Ok(false) => {
+            if cancelled { cancel_macro_keys(mut editor.input) }
+            else if asked_program(editor.plugins, before) {
+                // No turn follows until the program has answered.
+                wait_for_program(mut editor, .Macro(.Plays))
+                settle_batch(mut editor)
+                return finish_replay_scope(mut editor, .Idle, .Ok(false), services)?
+            }
+        },
+    }
+    false
+}
+
+priv fn cancel_macro_keys(mut input: Input) {
+    if input.macro_playback.take() is .Some(playback) {
+        let playback = move playback
+        playback.keys.cancel()
+        input.macro_playback = .Some(move playback)
+    }
 }
 
 priv fn drop_macro(mut input: Input) {
@@ -168,14 +235,17 @@ priv fn run_waiting_tails(
     while !tails.is_empty() {
         if main_loop_plays_first(editor.input, tails) {
             while tails.pop_front() is .Some(tail) {
-                if !(tail is .Macro) { editor.input.after_macro.push_back(move tail) }
+                if !(tail is .Macro(_)) { editor.input.after_macro.push_back(move tail) }
             }
             return false
         }
         let assert .Some(tail) = tails.pop_front()
         let before = editor.plugins.asked
         let cancelled = false
-        if run_waiting_tail(mut editor, move tail, services, mut cancelled)? { return true }
+        if run_waiting_tail(mut editor, move tail, services, mut cancelled)? {
+            refuse_quit_in_replay(tails)?
+            return true
+        }
         if cancelled || editor.notifications.unported {
             drop_macro(mut editor.input)
             return false
@@ -190,11 +260,19 @@ priv fn run_waiting_tails(
     false
 }
 
+/// Fails if the tail that quits is still a part of a macro or `.`, the innermost one first. `tails` are the ones after it.
+priv fn refuse_quit_in_replay(tails: std.VecDeque<WaitingTail>) fails { Error } {
+    for i in 0..tails.len() {
+        if tails.get(i) is .Some(.Repeat(_, .Plays)) { fail Error { message: REPEAT_QUITS } }
+        if tails.get(i) is .Some(.Macro(.Plays)) { fail Error { message: MACRO_QUITS } }
+    }
+}
+
 /// A macro of the main loop plays between turns. Tails before `Macro` still belong to the key that stopped it.
 priv fn main_loop_plays_first(input: Input, tails: std.VecDeque<WaitingTail>) -> bool {
     if !input.live_macro_input || input.macro_playback.is_none() { return false }
     for i in 1..tails.len() {
-        if tails.get(i) is .Some(.Macro) { return false }
+        if tails.get(i) is .Some(.Macro(_)) { return false }
     }
     true
 }
@@ -220,7 +298,7 @@ priv fn run_waiting_tail(
     let parent = editor.changes.replay
     if parent is .Idle { editor.changes.replay = .Active(ReplaySlice { started: services.now.monotonic }) }
     // Edits of a macro become one undo step. The macro itself takes care of that key by key.
-    let joined: Option<red.text.buffer.BufferId> = if editor.input.macro_playback.is_some() && !(tail is .Macro) {
+    let joined: Option<red.text.buffer.BufferId> = if editor.input.macro_playback.is_some() && !(tail is .Macro(_)) {
         .Some(join_macro_edit(mut editor))
     } else { .None }
     let result = try execute_waiting_tail(mut editor, move tail, services)
@@ -245,14 +323,14 @@ priv fn execute_waiting_tail(
         },
         .Mapping(mapping) => resume_macro_mapping(mut editor, move mapping, services)?,
         .Commands(actions) => execute_command_actions(mut editor, move actions, services)?,
-        .Repeat(steps) => {
+        .Repeat(steps, _) => {
             let result = try replay_semantic_change(mut editor, .Recipe(move steps), services)
             // What follows `.` isn't a part of it.
             editor.input.replaying_semantic_change = false
             (move result)?
             false
         },
-        .Macro => {
+        .Macro(_) => {
             drain_macro_replay(mut editor, services)?
             false
         },

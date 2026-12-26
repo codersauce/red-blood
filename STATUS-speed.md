@@ -1,6 +1,6 @@
 # Where the speed work stands
 
-For a session that starts fresh. Branch `speed-next`, worktree `/Users/fcoury/code/red-port.audit/.jobs/speed/probe`. Everything from the older branches (`speed`, `speed-memory`, `speed-registry`, `speed-typing`, `speed-limit`, `speed-28`) is in `main`. `SPEED.md` has the goal, the table and what was tried.
+For a session that starts fresh. Branch `speed-start-map` (documents only), on top of `speed-select`, worktree `/Users/fcoury/code/red-port.audit/.jobs/speed/probe`. Everything from the older branches (`speed`, `speed-memory`, `speed-registry`, `speed-typing`, `speed-limit`, `speed-28`) is in `main`. `SPEED.md` has the goal, the table and what was tried.
 
 **Files I'm changing:** `tools/time-red`, `tools/time_red/`, `SPEED.md`, `red/speed-board.json`, `pkg/rope/scan.blood`, `red/session/`, `red/session_writer.blood`, `red/editor/turn.blood`, `red/editor/run_loop.blood`, `red/editor/perf_trace.blood`, `red/editor/prompt/saves.blood`, `red/onboarding/preferences/saving.blood`, `red/editor/markdown/`, and on a branch of its own, `speed-registry`, on top of Port plugins' work: `red/plugin/registry`, `red/plugin/runtime`, `red/plugin/lua`, `red/editor/display_layout/lines.blood`.
 
@@ -47,12 +47,27 @@ Tried out for the point about linked folders: the settings folder moved while re
 
 **The new pin** is in `main`: red 881ac191 and vimlet 0.2.2. On the second Mac, Rust red at this pin is `~/port/side/.rust/on-main/.rust/red-plain/target/release/red`. The old one is still in `~/port/big/.rust/red-plain`, and its sources are the files that both editors open, so the tables can be compared.
 
+**Which Rust red gets measured:** `tools/time-red` says which commit it's from, and `--save` only takes the pinned one. A copy needs a note beside it, such as `rust.commit` next to `rust`. The tables until now are right: my script checked the pin before it copied Rust red.
+
+**My folders on the second Mac** (2026-12-26, 09:50). Nothing is deleted, the user decides about all of them at once.
+
+| Under `~/port` | Size | |
+|---|---|---|
+| `big/.rust/red-plain/target` | 2.0 GB | Not needed. It's the build of the old pin (a9af0d1f). Ask the others first, because it lies where tools look for Rust red. |
+| `big/.blood/speed`: `old`, `main`, `words`, `letter`, `bind`, `base`, `select-base`, `words2`, `words2.dSYM` and the `.commit` files | 0.3 GB | Not needed. Old builds of the port. |
+| `big/.blood/speed-rust` | 98 MB | Not needed, the same file as `speed/rust`. |
+| `big/.rust/red-source` | 17 MB | Not needed. The Git objects that `red-plain` came from. |
+| `big/.jobs/plugin-tests.log`, `words.log`, `words.new` | 16 KB | Not needed. |
+| `big/.blood/speed`: `rust`, `rust.commit`, `search`, `select`, `symbols`, `symbols.dSYM` | 0.2 GB | **Needed.** Rust red at the new pin, and the port to compare it with. |
+| `big/.rust/red-plain` without `target` | 0.1 GB | **Needed.** The files that both editors open in every measurement. |
+
 **Where to go on** (big runs only on the second Mac, `ssh m3pro port/run BRANCH COMMAND`, and measurements there with `--alone`):
 
 1. The complete table with the new pin is in `SPEED.md` (2026-12-26, 5dffc412).
 2. Slower than in Rust red are the starts, quitting, and with 60 MB the first key. The first key and quitting are about crash safety. Both have an entry in `IDEAS.md`, and need the user's approval and a review by Ada and Port core.
-3. The small starts: the port needs less processor time, but more time by the clock. Find out what it waits for, and what could run at the same time.
-4. Search for suggestions 16 to 64 bytes at a time (`SPEED.md`, "Not tried yet"). `speed-words-2` has a small first step that isn't worth merging by itself.
+3. The small starts are explained in `SPEED.md`, "Where 2x can't be reached": 8 ms for the plugins, because Rust red prepares them on several threads, and 4.5 for the new session's folder and its sync, which stays without the user's word. The only harmless idea left is in "Not tried yet": read the plugins' source code on other threads. `start-again-empty` and `start-again-text` measure an everyday start.
+4. The search for suggestions looks at 64 bytes at a time (`speed-search`, 3352b2a3). Typing in text is at 1.17 of Rust red's speed, and long wrapped lines are at 1.38.
 5. Measure `wrapped` with the cursor in the middle of the window too, for Port catch-up.
 6. Catching up on skipped parses tries the newest text first, to see whether it has an error. If the tree before had one already, that try is mostly for nothing: go straight to catching up. Measure with `type-block`.
-7. The next ideas from the profile of typing in text: telling the plugins about each key (20%), and system calls in many places (24%).
+7. Selecting lines and words is at 1.34 of Rust red's speed (`speed-select`, dbdc0ee5), before that at 0.92. Of what's kept aside, only the start with a Lua file is still slower (0.67), for the same reasons as the other starts.
+8. After the port is done, because typing is already faster than in Rust red: telling the plugins about each key (19% while typing in text), and repeated system calls. For each typed key, the port asks 11.2 times for a file's details, and Rust red 5.3 times (881ac191). Many of these belong to the journal and stay. The others are mostly the check of the file's folder for Git, which runs in several turns per key. The terminal's size is asked for 1.9 times (`service_pictures`), and in Rust red 0.4 times. While scrolling, the port asks less often than Rust red: 2.7 times against 4.7, and Rust red also resolves 5.6 paths per key.
