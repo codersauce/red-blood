@@ -28,11 +28,12 @@ def start(*arguments, plugins=True):
 
 
 def start_and_move(file):
-    """Presses `j` as soon as the text is there. An editor that's still busy with its start answers later."""
+    """Presses `j` as soon as the text is there, and counts from the start until that's answered, as one time."""
     def play(editor):
         editor.measure()
         editor.open(file, wait=0)
         editor.press("j", quiet=0.4)
+        editor.first, editor.done = [sum(editor.first)], [sum(editor.done)]
     return play
 
 
