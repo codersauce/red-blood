@@ -2,13 +2,14 @@
 
 On branch `blood-mode` in `~/code/red-port.plugins`, from `next-pin`. The first session owns `STATUS.md`, `main` and all merges. Last updated 2026-12-25.
 
-**In work, belongs to the pin: `:blood`** (W42, red #619, 98d2961a6):
+**Ready to merge: `:blood`, branch `blood-mode`** (W42, red #619, 98d2961a6):
 
 - **The spill** is in a package of its own, `red/blood_mode`. All 20,481 recorded cells have Rust's text and colors. The recording has a sample every 23 steps, and each sample starts from Rust's own state, because Blood and Rust round `exp`, `sin` and `pow` differently in the last bit.
 - **The command,** its palette entry, the theme and the drawing are connected. Rust's tests are ported, also pictures in Kitty inside tmux.
-- **Still open:** the run in a real terminal (`blood_mode` in `tools/check-editor`) on the second Mac.
+- **Checked at f6b0dbcf on the second Mac:** all 41 checks of `tools/check-editor`, with `blood_mode` as a new one (39 frames a second, ends by itself, gives every cell back). 13 test areas fail only where `next-pin` does, apart from the lists below.
+- **After `pictures-next`:** `red/editor/blood_mode_tests.blood` reads picture fields that Port syntax has moved. I adapt the test before the second of the two branches goes in.
 - **Left out:** the line in `guide/undo.rs`, which belongs to Flare.
-- **Changes with the pin:** the lists of themes, actions, commands and palette entries in the recordings.
+- **To record again:** the lists of themes (135 instead of 134, in `colors`, `dialogs`, `lib` and `rare`), actions, commands and palette entries. Without `blood.json`, the theme tests pass to the end, and `rare` differs in the same three sessions as `next-pin`.
 
 **On their own branches:** `plugin-purge` (merged into `merge-32`), and `panel-copies` (W16 to W18, ready for the pin).
 
