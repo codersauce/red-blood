@@ -1,0 +1,404 @@
+// The commands of the agent that Follow knows, and which one it shows. From Watch in src/editor/agent_watch.rs.
+namespace red.terminal.watch
+
+/// How many commands are kept.
+pub const COMMANDS_KEPT: u64 = 8
+/// Failure streaks remembered across commands.
+priv const FAILURES_KEPT: u64 = 64
+/// Shorter commands stay in Activity, so listing files does not move the view.
+pub const REVEAL_AFTER_NS: u64 = 300_000_000
+/// How long a result stays before an edited file returns at the end of a turn.
+priv const DWELL_NS: u64 = 2_500_000_000
+/// Output is painted at most this often.
+priv const OUTPUT_FRAME_NS: u64 = 33_000_000
+/// Character limits for the command itself, the busy list and the title of an edited file.
+priv const COMMAND_LENGTH: u64 = 1024
+priv const BUSY_LENGTH: u64 = 48
+priv const CHIP_LENGTH: u64 = 24
+
+/// The same command line in the same folder and conversation.
+@derive(Eq, Hash)
+priv struct Attempt {
+    priv session: str
+    priv cwd: str
+    priv line: str
+}
+
+pub struct Watch {
+    /// Oldest first.
+    pub commands: Vec<Command> = []
+    /// The command Follow shows in place of an edited file.
+    pub shown: Option<red.terminal.windows.CommandKey> = .None
+    /// The user asked for it, so it stays until the agent does something else.
+    pub requested: bool = false
+    /// Failures in a row.
+    priv failures: Map<Attempt, u64> = []
+    /// Row of the marker when it was last painted, so it can glide from there.
+    pub marker: Option<u64> = .None
+    /// Running command mentioned in the title of an edited file.
+    pub chip: Option<red.terminal.windows.CommandKey> = .None
+    pub painted_chip: Option<str> = .None
+}
+
+/// What the window of a command needs for its effects.
+pub struct Ending {
+    pub line: str
+    pub at: Option<u64>
+    pub failed: bool
+    pub party: Option<u8>
+}
+
+pub fn Watch.new() -> Watch { Watch { commands: [], failures: [] } }
+
+/// Forgets everything and closes the screens.
+pub fn Watch.close(mut watch: Watch) needs { red.terminal.Terminals } {
+    for command in mut watch.commands { close_screen(mut command) }
+    watch = Watch.new()
+}
+
+/// Position in `commands`.
+pub fn Watch.find(watch: Watch, key: red.terminal.windows.CommandKey) -> Option<u64> {
+    watch.commands.find_index { command => command.key == key }
+}
+
+/// Position of the command that is shown.
+pub fn Watch.current(watch: Watch) -> Option<u64> {
+    let .Some(key) = watch.shown else { return .None }
+    watch.find(key)
+}
+
+/// Returns the preview to files. Commands stay available, but none that already
+/// started will take the preview over again.
+pub fn Watch.step_aside(mut watch: Watch) {
+    watch.shown = .None
+    watch.requested = false
+    watch.chip = .None
+    for command in mut watch.commands { command.passed_over = true }
+}
+
+/// An edit takes over. A command that still runs shrinks into its title.
+pub fn Watch.yield_to_edit(mut watch: Watch) {
+    watch.step_aside()
+    let at = watch.commands.len()
+    while at > 0 {
+        at -= 1
+        if watch.commands[at].is_running() {
+            watch.chip = .Some(watch.commands[at].key.clone())
+            break
+        }
+    }
+}
+
+pub fn Watch.start(
+    mut watch: Watch,
+    key: red.terminal.windows.CommandKey,
+    command: str,
+    cwd: str,
+    now: u64
+) needs { red.terminal.Terminals } {
+    if watch.find(key).is_some() { return }
+    if watch.commands.len() >= COMMANDS_KEPT && watch.disposable() is .Some(at) {
+        watch.remove_command(at)
+    }
+    watch.commands.push(Command {
+        key: key.clone(),
+        line: red.agent.plain_label(command, COMMAND_LENGTH),
+        cwd: cwd.clone(),
+        started: now,
+        size: (0, 0),
+        colors: red.terminal.TerminalColors {},
+        ink: Ink.default()
+    })
+}
+
+/// Starts a command in a terminal of red's own, in place of the last one there.
+/// Without a screen, a window shows it already.
+pub fn Watch.start_owned(
+    mut watch: Watch,
+    key: red.terminal.windows.CommandKey,
+    command: str,
+    cwd: str,
+    move screen: Option<(red.terminal.Session, red.terminal.TerminalColors)>,
+    now: u64
+) needs { red.terminal.Terminals } {
+    let was_shown = watch.shown is .Some(shown) && shown == key
+    while watch.find(key) is .Some(at) { watch.remove_command(at) }
+    watch.start(key, command, cwd, now)
+    let at = watch.commands.len() - 1
+    watch.commands[at].owned = true
+    watch.commands[at].passed_over = screen.is_none()
+
+    if move screen is .Some(pair) {
+        let (cols, rows) = pair.0.size()
+        watch.commands[at].size = (cols.to_u64(), rows.to_u64())
+        watch.commands[at].screen = .Some(move pair.0)
+        watch.commands[at].colors = move pair.1
+        // The preview is on this terminal already, so it shows the next one at once.
+        if was_shown { watch.commands[at].revealed = .Some(now) }
+    } else if was_shown {
+        watch.shown = .None
+    }
+}
+
+/// The screen of a terminal between two commands.
+pub fn Watch.take_owned(
+    mut watch: Watch,
+    key: red.terminal.windows.CommandKey
+) -> Option<red.terminal.Session> {
+    let at = watch.find(key)?
+    if !watch.commands[at].owned { return .None }
+    watch.commands[at].screen.take()
+}
+
+/// How a command is doing, in one still character.
+pub fn Watch.sign(watch: Watch, key: red.terminal.windows.CommandKey) -> str {
+    let .Some(at) = watch.find(key) else { return "–" }
+    let command: view Command = watch.commands[at]
+    if command.asking { return "?" }
+    if command.is_running() { return "●" }
+    match command.outcome() {
+        .Some(.Passed) => "✓",
+        .Some(.Failed(_)) => "✗",
+        .Some(.Cancelled) | .None => "–",
+    }
+}
+
+/// Gives a terminal another name.
+pub fn Watch.rename(
+    mut watch: Watch,
+    from: red.terminal.windows.CommandKey,
+    to: red.terminal.windows.CommandKey
+) {
+    if watch.find(from) is .Some(at) { watch.commands[at].key = to.clone() }
+    if watch.shown is .Some(key) && key == from { watch.shown = .Some(to.clone()) }
+    if watch.chip is .Some(key) && key == from { watch.chip = .Some(to.clone()) }
+}
+
+/// Reads what a command printed. Returns its exit and the time of its last output,
+/// or `None` if its terminal is gone.
+pub fn Watch.pump_owned(
+    mut watch: Watch,
+    key: red.terminal.windows.CommandKey,
+    now: u64,
+    still: bool
+) -> Option<(Option<red.terminal.ExitStatus>, Option<u64>)> needs { red.terminal.Terminals } {
+    let at = watch.find(key)?
+    if !watch.commands[at].owned { return .None }
+    let screen = watch.commands[at].screen.take()?
+    let before = screen.position().cursor.0
+    let pumped = screen.pump()
+    watch.commands[at].screen = .Some(move screen)
+    if pumped.changed {
+        watch.commands[at].dirty = true
+        watch.commands[at].last_output = .Some(now)
+        watch.commands[at].wet_ink(before, now, still)
+    }
+    .Some((pumped.exited, watch.commands[at].last_output))
+}
+
+/// Running commands of red's own that no window has taken over.
+pub fn Watch.busy_commands(watch: Watch) -> Vec<str> {
+    let busy: Vec<str> = []
+    for at in 0..watch.commands.len() {
+        let command: view Command = watch.commands[at]
+        if command.owned && command.is_running() && command.screen.is_some() {
+            busy.push(red.agent.plain_label(command.line, BUSY_LENGTH))
+        }
+    }
+    busy
+}
+
+/// The command line, and how it ended if it did.
+pub fn Watch.ending(
+    watch: Watch,
+    key: red.terminal.windows.CommandKey,
+    now: u64,
+    still: bool
+) -> Option<Ending> {
+    let at = watch.find(key)?
+    let command: view Command = watch.commands[at]
+    .Some(Ending {
+        line: command.line.clone(),
+        at: command.end.map { move end => end.at },
+        failed: command.has_failed(),
+        party: command.party(now, still)
+    })
+}
+
+pub fn Watch.finish(
+    mut watch: Watch,
+    key: red.terminal.windows.CommandKey,
+    output: Option<str>,
+    outcome: red.agent.CommandOutcome,
+    elapsed: Option<u64>,
+    now: u64
+) needs { red.terminal.Terminals } {
+    let .Some(at) = watch.find(key) else { return }
+    if !watch.commands[at].is_running() { return }
+
+    // Providers limit how much they stream, but repeat the end of it here.
+    if output is .Some(text) && text.len() > watch.commands[at].received {
+        watch.commands[at].pending = ""
+        close_screen(mut watch.commands[at])
+        watch.commands[at].ink.clear()
+        watch.commands[at].receive(text, now)
+    }
+
+    let attempt = Attempt {
+        session: key.session.clone(),
+        cwd: watch.commands[at].cwd.clone(),
+        line: watch.commands[at].line.clone()
+    }
+    let failures = watch.record_outcome(move attempt, outcome)
+    watch.commands[at].end = .Some(End {
+        outcome: .Some(outcome),
+        at: now,
+        elapsed: elapsed ?? now.saturating_sub(watch.commands[at].started),
+        failures
+    })
+}
+
+/// The provider stops reporting on commands once their turn is over. Without a
+/// session, all of them are, and nothing it ran for red is left.
+pub fn Watch.end_turn(mut watch: Watch, session: Option<str>, now: u64) {
+    for command in mut watch.commands {
+        if session is .Some(name) && name != command.key.session { continue }
+        if command.owned && session.is_some() {
+            command.left = .Some(now)
+        } else if command.end.is_none() {
+            command.end = .Some(End {
+                outcome: if command.owned { .Some(.Cancelled) } else { .None },
+                at: now,
+                elapsed: now.saturating_sub(command.started),
+                failures: 0
+            })
+        }
+    }
+}
+
+/// Time spent on an approval is not running time.
+pub fn Watch.approved(mut watch: Watch, session: str, now: u64) {
+    for command in mut watch.commands {
+        if command.key.session == session && command.end.is_none() && command.received == 0 {
+            command.started = now
+            if command.revealed.is_some() { command.revealed = .Some(now) }
+        }
+    }
+}
+
+pub fn Watch.reveal(mut watch: Watch, key: red.terminal.windows.CommandKey, now: u64) {
+    watch.step_aside()
+    if watch.find(key) is .Some(at) {
+        watch.commands[at].revealed = .Some(now)
+        watch.commands[at].marker_from = watch.marker
+        watch.commands[at].painted = .None
+        watch.shown = .Some(key.clone())
+    }
+}
+
+/// Lets a command take over once it has run long enough to be worth watching.
+pub fn Watch.reveal_due(mut watch: Watch, now: u64) -> bool {
+    let at = watch.commands.len()
+    while at > 0 {
+        at -= 1
+        let command: view Command = watch.commands[at]
+        if command.passed_over || command.revealed.is_some() { continue }
+        let due = match command.end {
+            .None => now.saturating_sub(command.started) >= REVEAL_AFTER_NS,
+            // However quick, a fix is worth seeing.
+            .Some(end) => end.failures > 0,
+        }
+        if due {
+            let key = command.key.clone()
+            watch.reveal(key, now)
+            return true
+        }
+    }
+    false
+}
+
+/// Whether a command that is done, or left running, should make way for the edited file. A failure stays.
+pub fn Watch.is_over(watch: Watch, now: u64) -> bool {
+    let .Some(at) = watch.current() else { return true }
+    let command: view Command = watch.commands[at]
+    if watch.requested || command.has_failed() { return false }
+    let since: Option<u64> = if command.end is .Some(end) { .Some(end.at) } else { command.left }
+    since is .Some(time) && now.saturating_sub(time) >= DWELL_NS
+}
+
+pub fn Watch.wants_frame(
+    watch: Watch,
+    now: u64,
+    still: bool
+) -> bool needs { red.terminal.Emulator } {
+    let .Some(at) = watch.current() else { return false }
+    let command: view Command = watch.commands[at]
+    let .Some((look, painted)) = command.painted else { return true }
+    let output = (command.dirty || !command.pending.is_empty())
+        && !command.broken && now.saturating_sub(painted) >= OUTPUT_FRAME_NS
+    output || look != command.look(now, still)
+}
+
+/// The command an edit took over from, for the title of the edited file.
+pub fn Watch.chip_text(watch: Watch, now: u64) -> Option<str> {
+    let .Some(key) = watch.chip else { return .None }
+    let at = watch.find(key)?
+    let command: view Command = watch.commands[at]
+    let name = red.agent.plain_label(command.line, CHIP_LENGTH)
+    match command.outcome() {
+        .Some(.Passed) => .Some(" · ✓ $name"),
+        .Some(.Failed(_)) => .Some(" · ✗ $name"),
+        .Some(.Cancelled) => .None,
+        .None if command.end.is_some() => .None,
+        .None => {
+            let elapsed = now.saturating_sub(command.started)
+            .Some(" · ◇ $name ${seconds(elapsed, false)}")
+        },
+    }
+}
+
+// A command in red's own terminal keeps it for the next. Their number has a limit.
+priv fn Watch.disposable(watch: Watch) -> Option<u64> {
+    let first: Option<u64> = .None
+    for at in 0..watch.commands.len() {
+        let command: view Command = watch.commands[at]
+        if command.owned { continue }
+        if first.is_none() { first = .Some(at) }
+        if command.is_running() { continue }
+        if watch.shown is .Some(key) && key == command.key { continue }
+        return .Some(at)
+    }
+    first
+}
+
+priv fn Watch.remove_command(mut watch: Watch, at: u64) needs { red.terminal.Terminals } {
+    close_screen(mut watch.commands[at])
+    let _ = watch.commands.try_remove(at)
+}
+
+priv fn close_screen(mut command: Command) needs { red.terminal.Terminals } {
+    if command.screen.take() is .Some(screen) {
+        let session = move screen
+        session.close()
+    }
+}
+
+// Only a pass reports the preceding streak. Cancellation leaves the streak in place.
+priv fn Watch.record_outcome(
+    mut watch: Watch,
+    move attempt: Attempt,
+    outcome: red.agent.CommandOutcome
+) -> u64 {
+    match outcome {
+        .Passed => watch.failures.remove(attempt) ?? 0,
+        .Failed(_) => {
+            if watch.failures.len() >= FAILURES_KEPT && !watch.failures.contains(attempt) {
+                watch.failures.clear()
+            }
+            let count = watch.failures.lookup(attempt) ?? 0
+            watch.failures.insert(move attempt, next_attempt(count))
+            0
+        },
+        .Cancelled => 0,
+    }
+}

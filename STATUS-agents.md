@@ -1,13 +1,74 @@
 # The fourth port session: phase 10, "Agents"
 
-On branches `agent-pictures` and `agent-conversation-pictures` in `~/code/red-port.agents`, on top of `next-pin` 9e4fecad (red 881ac191). The first session owns `STATUS.md`, `main` and all merges. Last updated 2026-12-25.
+On branch `agent-runs`, in the worktree `.jobs/g` of `~/code/red-port.agents`, with `main` 4f1e8cae (PR 38) and `terminals` 009cc521 merged in. The first session owns `STATUS.md`, `main` and all merges. Last updated 2026-12-26.
 
-**Ready to merge:** nothing yet.
+**Ready to merge:** `agent-runs` at 7a45f961, plus this file. `main` is merged in up to PR 41 (9114c835). The agents' terminals stay switched off until `terminals-connect`. See "Terminals (W26)". Checks on 12-26:
+
+| Check | Result |
+|---|---|
+| `blood check`, `blood lint` at 7a45f961 | fine, two known pieces of advice in files of others |
+| Package tests `red/shared_terminals`, `red/agent_terminals`, `red/terminal`, `red/agent`, `red/providers` at 7a45f961 | 306 of 306 |
+| Six groups of the editor's tests at 61959c4b, second Mac, `--release`: all of `red/editor/agent` and `red/editor/terminals`, sessions, previews, macros, quitting, suggestions | **325 of 325**, 316 of them different, at most 23.5 GB |
+| The whole main loop with `detached/input_tests` at 6bf4e691, on Linux (arm64 container, by Port syntax) | 42 of 42, 22.8 GB, without `turns_tests` 19.9 |
+| `tools/check-loops` at 61959c4b | none on all three platforms, among about 174,700 functions each |
+| `tools/test-parts` with the new run (7a45f961), read by Port syntax | 1,521 tests, each exactly once, 12 runs on each of the two machines |
+
+After 61959c4b, only tools, documents and flags for the Linux packages have changed. If the run of `turns_tests` ever gets 8 or more tests, all from `red/editor/agent`, Blood also builds their neighbors: then add a file from another folder.
+
+**Memory:** a real test run of these files needs 31 GB or more without `--release`, and about half with it (found by Port syntax). Add a test file from another folder, or run at most 7 tests of `red/editor/agent`: otherwise Blood compiles the neighbors too.
+
 
 - **W19 is finished** and in `pin-final`. The jump targets of the inline history match the new recordings: all 64 tests of `red/agent` pass on 12-26, with the three changed rows of `change_summaries`.
-- **W25 and the providers' half of W33 (`agent-pictures`, 8bdb2082):** written, on `preview-row` a0bfc0e0. See "Pictures" below.
-- **The other half of W33 (`agent-conversation-pictures`, c423ec10 and later, on top of W25):** written, with its recordings. `blood check red` passes.
+- **W25 and W33 (`agent-conversation-pictures`):** finished: written, with their recordings, read by Port core, tested, and tried with the real agent programs. In PR 35. See "Pictures" and "The live test" below. `agent-pictures` (8bdb2082) is W25 without the last fixes, only for reading.
 - The trust of worktrees (red #622) is in `next-pin` (de9aa1df). For `main`, 815be8c5 is in Port core's `merge-32`. PR 32 has part 20, Claude Code's own question about trust, W19's check, and "agents" no longer missing. Parts 1 to 19 are on `main` (PR 30).
+
+## Before I record again
+
+Run `tools/recorder/setup` once, after merging `main` (9284ad1e or later). It replaces `.rust/red`. Checked on 12-26: nothing of mine is only there. The copy in `.jobs/g` has only what `red.patch` and the copy scripts put in, and the one in the main folder is the same as 1bde618f.
+
+If `setup` ends with `FileExistsError`, `mbx` has cleared the folder that `.rust/red/target` links to. 8f488164 on `small-fixes-2` repairs that (Port plugins).
+
+## My files on the second Mac
+
+Seen on 2026-12-26 at 09:45. Nothing is deleted: the user decides. I have no folder of my own directly in `~/port`, only these in the shared checkout `~/port/big/.jobs`, and I need none of them any more:
+
+| File or folder | Size | What it was for |
+|---|---|---|
+| `red-splits` | 42 MB | red built from `saved-splits` |
+| `w33-red` | 42 MB | red built for W33's checks |
+| `red-claude-trust` | 41 MB | red built for the question about trust |
+| `agent-parts`, `plugin-parts`, `test-parts-rest`, `m3groups` scripts (`x.sh`, `pr.py`, `part.txt`) | under 1 MB | output and scripts of test runs. My queued run writes the last three again |
+
+My test runs also fill Blood's store, `~/port/big/.blood/store-main` (71 GB), which all sessions share. Nobody can tell there whose data is whose.
+
+## Terminals (W26)
+
+Agreed with Port terminals: they write `red/terminal/`, `red/emulator/`, `pkg/ghostty` and `red/editor/terminals/` (parts E, F, I and J). I write the agent's side: the rest of H, then G.
+
+| Part | State |
+|---|---|
+| `command` and `lasting` in an approval, `$ command`, the button "Allow" | done (b62eaf26). Its 13 tests in `red/ui/confirmation` pass. So do the 12 of `edit_decision_tests` (8cc20c69) |
+| The commands that agents run themselves, with their output, as events for Follow | done (8645d794), equal to the recordings in 202 steps |
+| Recorder and recordings | done (05521a2b, 11a3baa5). W26 explains every difference: 19 error texts that list the tools, one new row of definitions, one instruction text, two new files, and 202 steps whose commands are among the events now |
+| The five tools, how they read, their titles and definitions | done (8d65e167) |
+| Who decides about a command: the user's rules and Codex's settings, or the user, once for each command of Claude | done (8d65e167), reviewed |
+| Codex runs commands in its sandbox: output, keys, size, end | done (8d65e167), reviewed |
+| What red reads in the output for the agent: questions, addresses, long results, the line below a finished command | done (3241b71b) |
+| G: which terminal a command gets, how it ends, what the agent hears | done in `red/agent_terminals`. All 208 recorded walks pass, and 2,048 more that aren't in the repository. Reviewed by Port syntax, who found one gap: a program whose screen couldn't open ran on (baff69ef) |
+| G: the five calls in the editor, control, titles, keys, mouse, splits, glow | done (57d24c49), in `red/editor/agent/agent_terminals/`, `red/editor/terminals/control.blood` and `title.blood`. All 23 tests pass as real tests at ee08187c. The first real run found a bug, now fixed. Port terminals reviewed it and found five differences, all fixed |
+| G: the user's own terminals, shared with an agent (`shared_terminals.rs`) | by Port syntax, in `red/shared_terminals` and `red/editor/agent/shared_terminals`, merged in. All its editor tests pass as real tests at 8a2ee89b |
+
+- **Switched off:** agents get the five tools only after `AgentProvider.offer_terminals()`. The tests call it, the editor doesn't yet. That's one line in `agent_provider_of` (`red/editor/agent/service.blood`). Port terminals has that line on `terminals-connect` (4f053fac), which goes into `main` after `agent-runs`. This branch stays switched off.
+- **Memory of the editor's tests, 12-26, this Mac, `BLOOD_JOBS=2`, with the terminals merged in:** `context_tests` (3 tests) passes with a peak of 30.0 GB. `preview_tests` and `agent_terminals/calls_tests` need more than 32 GB, the second one also with `--dev`. Port syntax measured that most of it comes at once, probably when machine code is generated, also for one test alone.
+- **Checks on 12-26:** `blood check` of the whole workspace, lint without findings for the branch's files in `red/`, and 199 tests of `red/agent`, `red/providers` and `red/terminal/approval`. The four mistakes that the review said no test would notice each fail one now: I tried them.
+- **`red/editor/agent` on the second Mac, on 8d65e167:** 57 of 57 in the first half. The other 44, with `edit_decision_tests`, stopped at the memory limit while compiling. On the merge with PR 36 (8cc20c69), the other 89 run there in four parts, with at most 38 GB.
+- **`edit_decision_tests` on this Mac, 12-26, on 8cc20c69:** 12 of 12 in 271 s, peak 49.4 GB. In one run it's too big for the second Mac.
+- **The memory of `edit_decision_tests`, measured by Port plugins on 12-26:** this branch isn't the cause. `main` 5dffc412 and 8cc20c69 both peak at 46.1 GiB for the whole file, and at 27.8 and 27.9 GiB for one test alone (this Mac, 4 jobs, fresh caches). Most of it comes when Blood writes the machine code. Each half of the file needs 27.9 GiB, and why the whole file needs more isn't known.
+  - **In the CI** the file passed in PR 36's run (51915747401) under the 20 GB limit. On this branch its part gets 9 sets of stand-ins instead of 7, so it needs somewhat more there. If the CI stops that part, raise `BUNDLES` for the editor's jobs. The file stays as it is.
+  - **On the second Mac** it fits in two runs:
+    - `-k "an expired" -k "a stopped turn" -k "a held agent" -k "reopening a file" -k "agent edits to"`
+    - `-k "waits for a typing pause" -k "reports the write" -k "agent's own tools" -k "a decline holds" -k "a command is shown" -k "only a lasting"`
+- **Never done yet:** a try with the real Codex and Claude. The approved live test is used up, so I'd ask the user first.
 
 ## Pictures (W25 and W33)
 
@@ -26,8 +87,11 @@ On branches `agent-pictures` and `agent-conversation-pictures` in `~/code/red-po
 - **`red/images`** has decoding, scaling and `prepare_uploads`, because the providers need them too. `pictures-next` is merged.
 - **Memory:** compiling the tests of one file of `red/editor` takes 35 GB and more on this Mac, and my two files more than 42. So here they need `tools/limited --gb 60`, one at a time.
 - **Test runs on this Mac, 12-26, on c423ec10:** no failures in `red/providers` (91), `red/agent` (66), `red/images` (7), `red/ui` (431), `red/system` (207, one more is only for Linux) and `pkg/clipboard` (9). Lint has four pieces of advice, none for my files. `red/plugin`: 733 of 734. "a plugin hears what went wrong with its helper program" failed in the whole package on a very busy Mac and passes alone. It waits five seconds for a real program, so the load is the likely reason, but not a proven one.
-- **On 13d0f278:** `blood check red` is clean. `pkg/clipboard` (11), `red/images` (9) and `red/providers` (91) pass, and lint has no advice for the changed files.
-- **Still to run on 13d0f278:** on the second Mac `red/editor/markdown`, the two new small test files of `red/editor/agent` and four test files next to changed code, then the build with `check-editor` and `check-sessions`. All of `red/editor/agent` waits for the end of the film. The complete set runs in the CI with the PR, which Port core opens (agreed on 12-26).
+- **On 13d0f278:** `blood check red` is clean. `pkg/clipboard` (11), `red/images` (9) and `red/providers` (91) pass, and lint has one piece of advice, which I had missed: `clipboard_pictures_tests.blood:32` really sleeps. Port core fixes it with PR 35.
+- **On the second Mac, 12-26, on 16bf1270 (code of 13d0f278):** `red/editor/markdown` 244 of 244 (peak 34.8 GB), the four files next to changed code 38 of 38, quitting during a paste 1 of 1, pasted paths 2 of 2. The release build passes `check-editor` and `check-sessions`, also as a client of Rust red. With Rust red as the client one check fails, `client_ended_from_outside`, but that Rust red is 0.17.0 and fails it with itself too: its signal handling came later (#588, #593, #605).
+- **`red/editor/agent` on this Mac, 12-26, on `next-pr` a0a5dd7b:** 99 of 99 (peak 46.1 GB).
+- **`check-sessions` with the pin's Rust red (881ac191), second Mac, 12-26, port of 16bf1270:** all 17 checks pass in both pairings. Rust red with itself fails "quit ends the session", because of its known bug with `Broken pipe` after `:qa!` (`BUGS.md`). In 15 more runs of each pair, it ended with status 1 every time when Rust red owned the session, and never when the port did. For mixed pairs the check doesn't look at the status.
+- **Still to run:** the complete set, in the CI of PR 35.
 - **Markdown (12-25):** 239 of 244 tests of `red/editor/markdown` passed on the second Mac. The other five are in `questions_tests.blood` and fail only with the old recording: with the one from f51b7a33, which is in `pin-final`, all 12 tests of that file pass.
 - **For the merge:** W33 raises the plugin API to 0.25.0 and takes the bundled agent of red 0.18. Its recordings (`w33-recordings`, 47997d66) are merged into the branch, because both only work together. After a merge, write `red/assets/files.c` anew with `pkg/embed/make-embed`.
 - **Recorded conversations with pictures:** 60 with Codex, 60 with Claude, the transcripts, 400 texts with names of pictures, and 28 pastes. They found a bug: a picture that Claude reads wasn't shown if Claude had refused to stop before (2ff838af).
@@ -103,6 +167,8 @@ The limit is 16 ms. In the last case red searches the whole text for each reques
 Before each area I read the same list in `STATUS.md`, `STATUS-syntax.md` and `STATUS-plugins.md`.
 
 - `red/agent/` and `red/providers/`
+- **For W26:** `red/ui/confirmation/`, `red/editor/agent/{edit_decision,tool_calls,events}.blood`, `tools/recorder/red_parts/{providers,agents}/`. In Port terminals' files, agreed: `red/terminal/approval/rules.blood` with its tests, and one `pub` in `red/terminal/windows/words.blood`
+- **For G:** `red/agent_terminals/` (new), `red/editor/agent/agent_terminals/` (new), `red/editor/terminals/{control,title}.blood` (new), and in Port terminals' files the marked places for agents: `red/terminal/windows/panes.blood`, `red/terminal/plain_screens.blood`, and `keys`, `mouse`, `draw`, `place`, `open`, `toggle`, `service` and `watch_*` in `red/editor/terminals/`. In Port syntax's: `SharedTerminals.shared_access`
 - **For W25:** `red/ui/{draft_images,agent_composer}.blood`, `red/ui/prompt_buffer/buffer.blood` and `red/editing/textarea/area.blood` (two functions each), `pkg/clipboard`, `red/plugin/panel/` (the draft, on top of `panel-copies`), later `red/images` (new)
 - **For W25 in the editor:** `red/editor/agent/{draft_paste,draft_pictures,clipboard_pictures,pasted_path}.blood` (new), `red/editor/markdown/images/` (a picture can be in a window, a panel or a dialog; agreed with Port syntax), and a few lines each in `red/editor/{service_background,interactive_turns,keyboard_shortcuts}.blood`, `events/{process,runtime}.blood`, `plugins/{background,panel_keys,surface_drawing}.blood`, `rendering/frame.blood`, `detached/turn.blood`, `edit/system_clipboard.blood` and `state/{children,editor,services}.blood`
 - **For W33:** `red/images/cells.blood` (new), `red/ui/markdown/{pictures,renderer,lines,types}.blood`, `red/ui/render_buffer/cells.blood`, `red/plugin/panel/{pictures,text_panel/,render/}`, `red/editor/agent/conversation_pictures.blood` (new), `red/editor/plugins/{requests,panel_requests}.blood`, the bundled agent's `activity.lua` and `transcript.lua` with `red/assets/files.c`, the plugin API's version (0.25.0), and one line each in `red/plugin/overlay.blood`, `red/plugin/workspace/render_frame.blood` and `red/ui/onboarding/`
@@ -170,7 +236,7 @@ Approved by the user on 2026-12-25, with limits: no changes to logins or setting
 | Going on with the conversation | Codex still knew its first story |
 | `:wqa` | Clean exit, both programs ended |
 
-Not tested: native Codex, which is the default. It asks for trust, and Codex may keep that in its settings.
+Native Codex, which is the default, was tried on 12-26 (below).
 
 **Claude Code (2.1.358, default model, low effort): finished its task too.** Six messages, in the main checkout, because the user has trusted that folder. The files were in a throwaway folder below `.blood/`, which is gone again.
 
@@ -197,37 +263,36 @@ Inline requests go to Codex with this setting too, so they weren't tried again.
 
 **A dead end in worktrees, in Rust red as well.** In a folder below this worktree, Claude Code ran `/exit` without a question, because it goes by the main checkout. red looks from the folder up to the first `.git`, finds no entry in the worktree, and refuses. So nobody gets past that inside red. Claude has an entry for the main checkout only. **Decided on 2026-12-25:** Rust red gets the fix in codersauce/red#622 (`src/claude/trust.rs`), and the port takes it over with the pin, with its tests for foreign projects. A worktree then has the trust of its main checkout, but only if the repository's own `worktrees/NAME/gitdir` leads back to exactly this folder. Until then the port keeps the old rule.
 
-### What's left, prepared but not started
+### Pictures, worktrees and native Codex (2026-12-26)
 
-**Approved by the user on 2026-12-26, through the adviser's session,** for when the tests and the build of `agent-conversation-pictures` are through:
+Approved by the user through the adviser's session, with the limits of 12-25. Run with the release build of `next-pr` a0a5dd7b, which has W25 and W33, in a real terminal of 150 by 40. **Six messages in total:** two to Codex with red's tools, one to native Codex, three to Claude Code. Default models, all with low effort. The two test pictures have nothing personal in them.
 
-- **Part A:** about six short messages in total, with the two test pictures.
-- **Native Codex:** one message, in a new, empty project. Codex may note in `~/.codex` that this one folder is trusted, and nothing else there may change. Write down here exactly what was added, so that the user can take it out. Don't remove it.
-- **Not approved:** more messages (ask the adviser first if something fails), a yes to Claude Code's question about trust, and Ctrl-V. The last two stay with the user.
-- The adviser gets the result, also if something looks wrong.
-
-Everything is in `.blood/live-agents`, which Git ignores: `live.py` holds red in a terminal of 150 by 40 and takes orders, `config` is red's own configuration folder, `project` has two pictures. The program will be the finished build of `agent-conversation-pictures`. The limits of 12-25 apply again: default models, low effort, no changes to logins or settings, and nothing gets committed that names an account or a path.
-
-**Part A, pictures and worktrees. About six messages, and no settings of the agent programs change:**
-
-| Program | Step | Right if |
+| Program | Step | Result |
 |---|---|---|
-| Codex, `native_codex = false` | Paste the path of `shot.png`, ask how many bars there are, which is the tallest, and what is in the corner | A small picture above the draft. Five green bars, the third, a red disc |
-| Codex | Ask for a reply that shows `shot.png` with Markdown | The picture is below the reply |
-| Codex | Paste both paths, delete one name, send nothing | The deleted picture is gone from above the draft, and the other keeps its number |
-| Codex | `kill -9`, then `red --resume` | The pictures are back in the conversation, and no program is left |
-| Claude Code | Start in this worktree, without a `.git` in `project` | No question about trust, because the main checkout has it (red #622) |
-| Claude Code | Paste the path of `wide.png` (2600 by 1300, so red scales it down), ask for the shapes from left to right | Square, disc, square, square, in orange and purple |
-| Claude Code | Ask it to open `shot.png` itself and describe it | The picture is below that step |
-| Claude Code | `kill -9`, then `red --resume`, and one question about the first picture | The pictures are back, and Claude still knows them |
+| Codex, `native_codex = false` | Pasted path of `shot.png`, with a question about it (message 1) | `[Image #1]`, a small picture above the draft, the picture in the conversation. Right answer: five green bars, the third is the tallest, a red circle at the top right |
+| Codex | A reply that shows the picture with Markdown (message 2) | The picture is below the reply |
+| Codex | Two pictures in a draft, delete the last or first name, undo, clear. Nothing sent | The deleted picture is gone, the other keeps its number |
+| Codex | `kill -9`, then `red --resume` | Conversation, pictures and the draft with its picture are back. No program was left behind |
+| Claude Code | Start in this worktree | No question about trust, because the main checkout has it (red #622) |
+| Claude Code | Pasted path of `wide.png`, which red scales down (message 3) | Right: orange square, purple circle, orange square, orange square |
+| Claude Code | Reads `shot.png` itself (message 4) | The picture is below that step, right description |
+| Claude Code | `kill -9`, `red --resume`, a question about the first picture from memory (message 5) | Right. The user's picture is back. The picture of Claude's own step isn't (below). No program was left behind |
+| Claude Code | The same conversation from the list of sessions | Both pictures are there |
+| Native Codex, in a new, empty project | red's question about trust, then one read-only command (message 6) | "Cancel" is selected first. After "Trust workspace" Codex ran `ls -la` with its own tool, red showed the command with its exit status, right answer |
+| All | `:qa!` | Status 0, no program left, the projects unchanged |
 
-The two pictures have nothing personal in them. They do go to OpenAI and Anthropic with the messages.
+**Noticed, and the same in Rust red by its code (not tried there):**
 
-**Part B. Only the first is approved:**
+- After `red --resume` the picture and the activity line of an agent's own step are missing, although the conversation is connected again. red first shows its own copy, which has only the texts, and then keeps it. Opening the conversation from the list shows them. See `BUGS.md`.
+- A conversation opened from the list gets Claude's default effort (high), not the one chosen for it before. After `red --resume` it keeps the choice.
+- The small picture above the draft is only one row high, though three are reserved: a wide picture gets 1.9 rows by red's formula, rounded down.
 
-1. **Native Codex, red's default.** red asks for trust and remembers a yes in its own test folder. But Codex may remember it as well, in the user's `~/.codex`, for the repository and its worktrees (red's `docs/AGENT_WORKFLOW.md`), and it may run commands by the user's own rules. In a new, empty project outside of the port's folders the entry only covers that folder. One message. To find the entry, look in `~/.codex/config.toml` for the name of that folder only, and show nothing else of the file.
-2. **Ctrl-V with the real clipboard.** It would replace what the user has on the clipboard. The tests of `pkg/clipboard` read a real picture on the Mac, but from a clipboard of their own. The whole way from a copied picture to the message can only be tried by hand: copy a picture, then Ctrl-V in the message.
-3. **Yes to Claude's own question about trust.** Only the user can give that, by hand. It leaves an entry for one new folder in Claude Code's record.
+**What Codex added to the user's `~/.codex/config.toml`:** one entry with two lines, `[projects."FOLDER"]` and `trust_level = "trusted"`, plus an empty line. No other line changed. FOLDER is the empty test project, whose name ends in `codex-native-test`. The exact text is in `.blood/live-agents/codex-entry.txt`, which Git ignores. It's still there, for the user to take out. Codex also keeps the test's conversations in its history, like any other.
+
+**What only the user can try, by hand:**
+
+1. **Ctrl-V with the real clipboard.** It would have replaced what is on the user's clipboard. Copy a picture, then Ctrl-V in the message.
+2. **Yes to Claude's own question about trust.** It leaves an entry for one folder in Claude Code's record.
 
 ## The split
 
@@ -265,6 +330,9 @@ Parts 6 and 7 run on the program service, against scripted stand-ins with a home
 
 | What | Why | Commit |
 |---|---|---|
+| Two editor tests of the terminals look at something else than before, with the same expectations. "control changes hands only when the user says so" checks the hint right after the key, as `control_changes_hands_only_when_the_user_says_so` does in `agent_terminals_tests.rs:1003`. "closing the terminal answers a call that waits for it" reads the error from the object that the agent gets (`shared_terminals.rs:72-78`, no Rust test). | The first looked after the refresh, which deletes the hint in Rust red too (see `BUGS.md`). The second expected plain text, but the provider wraps errors. | 7052126d |
+| red wakes ten times a second as long as an agent's command runs in a shared terminal, also after the user took it back | The command may ask something, and its end decides when the user's own commands copy again. Rust red wakes a hundred times a second all the time (`editor.rs:9706`). | 9a001a52 |
+| `tools/run-bodies` runs the bodies of tests as a program | Some test files need more memory than a Mac here may use. It only helps to find mistakes and replaces no test run. | this one |
 | The ledger is a plain value that gets told what the backend did. In Rust it owns the backend. | Improvement 27. It can be tested without a program, and the editor never waits for one. | 00619a26 |
 | No error for a backend without inline assist or commit messages | Both providers offer them, so nothing could raise it. | 00619a26 |
 | No log lines for events that come too late | Nobody could act on them. | 00619a26 |
@@ -319,7 +387,15 @@ Parts 6 and 7 run on the program service, against scripted stand-ins with a home
 | An answer to a paste that red gave up on is ignored | Its picture could otherwise land in place of a later one. In Rust each paste has a channel of its own. | 43462d50 |
 | `CellPixels`, `image_cell_grid` and `MAX_IMAGE_ROWS` are in `red.images`, and `percent_decode` in `red.system.utils` | The text of a conversation needs both to leave room for its pictures, and `red.ui` can't use `red.editor` | 18b7ab6f |
 | A panel finds the files behind its pictures before it lays out its text, once per changed block | Rust asks for the home folder while it lays out. Here the layout stays a calculation without any services. | 18b7ab6f |
+| One gate for the commands of both providers. A command is held in the runner, and only its question can get out before a yes | Improvement 25. In Rust each provider has its own. | 8d65e167 |
+| After a yes, the command goes to the editor under a new ticket | A second answer to the same question can't reach it. | 8d65e167 |
+| A worker of its own checks the user's rules, one command after the other, and a stopped turn ends that at once | It can take 30 seconds. Rust uses a task per check, so there two can run side by side. | 8d65e167, 7b130f5c |
+| `Lost` waits until the editor has taken what Codex's programs printed | In Rust the output is already in the screens' channels. | 7b130f5c |
+| Output for all screens is in one queue. With 64 entries waiting, red stops reading from Codex | In Rust each screen has a channel of its own, and a full one holds up the same loop. | 8d65e167 |
 | Rust's test for a plugin's text above a picture uses an overlay | `BufferText` is left out of the port (PLAN.md) | 18b7ab6f |
+| What a provider's program printed reaches its screen in the agents' turn, before the provider's events | Rust red connects both with channels. A lost provider waits for these news, so they come first. | cbb473b4 |
+| The answer to an agent that asks for a terminal of the user's is an errand for the agent. Taking one back happens at the key, and only the agent's answer waits for the next turn | The answer needs the provider, which a key can't reach. Taking back was an errand at first too, and then the agent's command could still start. | cbb473b4, 9a001a52 |
+| While a command of an agent runs, the editor takes a turn every 100 ms | Rust red's main loop does so anyway. Here nothing else would wake it for an answer that's due, or for a question. | fe1f8a64 |
 
 ## Rules for the editor's part
 
@@ -354,6 +430,7 @@ In the two agent programs:
 - A program that only closes its input is reported after 250 ms, with "Broken pipe (os error 32)".
 - JSON errors inside a broken text or number use simpler words. A `.claude.json` that's damaged says "Claude workspace trust isn't valid JSON" instead of the JSON library's words. Both refuse to start.
 - When Claude calls a tool, its arguments have to be the ones it announced. `1.50` and `1.5` count as different here, and as the same in Rust red. Claude writes both in the same way, and the port only errs on the safe side.
+- **An agent's terminal whose screen can't be created:** the last program of that terminal gets its stop a moment earlier than in Rust red. It only happens if the terminal library fails.
 
 ## Questions
 
@@ -386,3 +463,5 @@ The first four areas overlap: I worked on them side by side.
 | 20. Claude Code's own question about trust | 110 | 12-25, afternoon | me | None in the port. That it never asked: the live test. The new check took red's lookup of the models for a conversation: the second Mac |
 | 21. Pictures in drafts (W25) | about 700 without tests | 12-25, evening | me | A changed file was only noticed while a Markdown file was open: a new test. Pasted paths kept some white space: the review by another Claude model. The tests themselves had no home folder and sent nothing to the terminal, so they had never proved anything before |
 | 22. Pictures in the conversation (W33) | about 450 without tests | 12-25, evening | me | Three found by the review: a damaged picture made the text jump and was read over and over, a picker in front made red load the pictures again, and every frame looked at every file. The version in `host_api.json` and the new field in `types.lua` were missing: the existing tests |
+| 23. The agent's side of the terminals (W26), without the editor | about 900 without tests | 12-26, 03:50 to 04:30 | me | A stopped call still moved one step on when the rules answered at that moment, without reaching the editor: a new test. Three found by the review of another Claude model, none of them a way around the decision: Codex's rows never showed how a command ended, a hanging check of the rules held up an agent's reads, and the last output got lost if Codex died. Four important mistakes would have passed my tests. The first review, by Codex, didn't happen: its safety filter stopped it |
+| 24. The agent's own terminals (W26): the package and the editor's half | about 2,300 without tests (`agent_terminals.rs`, `terminal_control.rs`, parts of `agent_watch.rs` and `terminal_windows.rs`) | 12-26, 05:00 to 07:15 | me | A program whose screen can't open ran on: Port syntax's review, and me. I wrote the title a second time, although it was in `red/agent` already: my own status file. Nothing woke the editor for a silent command, so an answer could be late: reading the main loop again. Port terminals' review found five: output and errors that could wait until something else woke red, the way back after an answer that ended at the wrong moments, a changed title that wasn't painted, and a needless wake-up. Port plugins found three more on 12-26, in the half for the user's own terminals, fixed in 9a001a52 and read again by them and by Port syntax, without findings: the agent's command could still start after the user took the terminal back, red could sleep through a question, and a closed terminal could have stood for another one |

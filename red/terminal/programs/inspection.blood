@@ -1,0 +1,161 @@
+// Live shell queries from src/embedded_terminal/session.rs. Shell recognition belongs to the screen.
+namespace red.terminal.programs
+
+/// Authority for live PTY queries and signal keys. No stream I/O or wait.
+pub bundle Control = { Pty, std.os.Libc, std.sys.ProcSys, std.sys.Clock }
+
+/// The foreground process group, when the system can identify it.
+@derive(Copy, Eq, Show)
+pub struct Foreground {
+    /// For identification only. Never authority to signal.
+    pub group: i32
+    /// Whether this is the terminal's first process group.
+    pub first: bool
+}
+
+@derive(Copy)
+priv struct Live {
+    priv master: i32
+    priv pid: Option<i32>
+}
+
+/// Platform operations behind live process name and working directory lookups.
+pub bundle Inspect = { std.os.Libc, ProcessInfo }
+
+/// Darwin's libproc. Linux uses the exe and cwd links under /proc.
+pub shareable extern service ProcessInfo {
+    /// Raw Linux procfs link. A full buffer may be truncated.
+    @target(os: "linux")
+    fn link(path: std.ffi.CStr, @ptr mut out: [u8], size: u64) -> i64 = "readlink"
+    /// Executable path of the process.
+    @target(os: "macos")
+    fn path(pid: i32, @ptr mut out: [u8], size: u32) -> i32 = "proc_pidpath"
+    /// PROC_PIDVNODEPATHINFO, accepted only on a full-size reply.
+    @target(os: "macos")
+    fn info(pid: i32, flavor: i32, arg: u64, @ptr mut out: [u8], size: i32) -> i32 = "proc_pidinfo"
+}
+
+/// Ask after taking output. An unknown foreground or noninteractive command
+/// counts as busy while running. The screen also checks for an exec in place.
+pub fn Service.foreground(service: Service, id: Id) -> Option<Foreground> needs { Pty } {
+    service.state.with { state =>
+        let .Some(i) = attached(state, id) else { return Option<Foreground>.None }
+        if !(state.runs[i].launch is .Started) { return Option<Foreground>.None }
+        let .Some(live) = state.runs[i].live else { return Option<Foreground>.None }
+        let .Some(pid) = live.pid else { return Option<Foreground>.None }
+        let group = Pty.foreground(live.master) ?? -1
+        if group <= 0 { return Option<Foreground>.None }
+        Option.Some(Foreground { group, first: group == pid })
+    }
+}
+
+/// Whether the program edits its line itself, as a shell does at its prompt.
+/// While a plain read waits, the system does that. Unknown modes mean false.
+pub fn Service.edits_line(service: Service, id: Id) -> bool needs { Pty } {
+    service.state.with { state =>
+        let .Some(i) = attached(state, id) else { return false }
+        if !(state.runs[i].launch is .Started) { return false }
+        let .Some(live) = state.runs[i].live else { return false }
+        let .Some(modes) = terminal_modes(live.master) else { return false }
+        local_flags(modes) & ICANON == 0
+    }
+}
+
+/// Name of the program that runs in the first process, where the system tells.
+/// Query afresh to see exec. Preserve Darwin bytes. On Linux require UTF-8
+/// and strip trailing " (deleted)" suffixes from the executable basename.
+pub fn Service.program(service: Service, id: Id) -> Option<std.path.OsPath> needs { Inspect } {
+    let pid = live_pid(service, id)?
+    let path = process_path(pid, false)?
+    if live_pid(service, id) != .Some(pid) { return .None }
+    let name = path.file_name()?
+    if std.os.target() is .Linux {
+        let text = (try std.text.from_utf8_slice(name)).ok()?
+        let end = text.len()
+        while text[..end].ends_with(" (deleted)") { end -= " (deleted)".len() }
+        return .Some(std.path.OsPath.from_str(text[..end]))
+    }
+    .Some(std.path.OsPath.from_bytes(name))
+}
+
+/// Folder the first process is in now, where the system tells. Preserve raw path bytes.
+/// Discard a lookup if the worker retired the leader in the meantime.
+pub fn Service.directory(service: Service, id: Id) -> Option<std.path.OsPath> needs { Inspect } {
+    let pid = live_pid(service, id)?
+    let directory = process_path(pid, true)?
+    if live_pid(service, id) != .Some(pid) { return .None }
+    .Some(move directory)
+}
+
+priv fn live_pid(service: Service, id: Id) -> Option<i32> {
+    service.state.with { state =>
+        let .Some(i) = attached(state, id) else { return Option<i32>.None }
+        if !(state.runs[i].launch is .Started) { return Option<i32>.None }
+        let .Some(live) = state.runs[i].live else { return Option<i32>.None }
+        live.pid
+    }
+}
+
+// Darwin proc_info.h: two vnode_info_path records, each with a 152-byte
+// vnode_info followed by MAXPATHLEN bytes. proc_pidpath allows four times that length.
+priv const VNODE_INFO: u64 = 152
+priv const MAX_PATH: u64 = 1024
+priv const VNODE_PATH_INFO: i32 = 9
+
+priv fn process_path(pid: i32, directory: bool) -> Option<std.path.OsPath> needs { Inspect } {
+    if std.os.target() is .Linux {
+        let file = if directory { "cwd" } else { "exe" }
+        let size: u64 = 4096
+        loop {
+            let bytes = Vec.filled(size, 0u8)
+            let count = provide { std.mem.Arena } {
+                let name = (try std.ffi.CStr.from_str("/proc/$pid/$file")).ok()?
+                ProcessInfo.link(name, mut bytes, size)
+            }
+            if count <= 0 { return .None }
+            if count.to_u64() < size { return .Some(std.path.OsPath.from_bytes(bytes[..count.to_u64()])) }
+            size *= 2
+        }
+    }
+    if std.os.target() is .MacOs {
+        if directory {
+            let size = 2 * (VNODE_INFO + MAX_PATH)
+            let bytes = Vec.filled(size, 0u8)
+            if ProcessInfo.info(pid, VNODE_PATH_INFO, 0, mut bytes, size.to_i32()) != size.to_i32() {
+                return .None
+            }
+            let end = std.bytes.find_byte(bytes, VNODE_INFO, VNODE_INFO + MAX_PATH, 0)
+            if end == VNODE_INFO { return .None }
+            return .Some(std.path.OsPath.from_bytes(bytes[VNODE_INFO..end]))
+        }
+        let bytes = Vec.filled(MAX_PATH * 4, 0u8)
+        let count = ProcessInfo.path(pid, mut bytes, (MAX_PATH * 4).to_u32())
+        if count > 0 { return .Some(std.path.OsPath.from_bytes(bytes[..count.to_u64()])) }
+    }
+    .None
+}
+
+// termios.h on the supported little-endian targets. Linux uses 32-bit
+// tcflag_t and a line discipline byte before c_cc. Darwin uses 64-bit flags.
+priv const ICANON: u64 = if std.os.linux() { 2 } else { 0x100 }
+priv const ISIG: u64 = if std.os.linux() { 1 } else { 0x80 }
+priv const VINTR: u64 = if std.os.linux() { 0 } else { 8 }
+priv const VQUIT: u64 = if std.os.linux() { 1 } else { 9 }
+priv const VSUSP: u64 = 10
+priv const VEOF: u64 = if std.os.linux() { 4 } else { 0 }
+
+priv fn terminal_modes(fd: i32) -> Option<Modes> needs { Pty } {
+    let modes = Modes { words: [0u64; 9] }
+    if (try Pty.modes(fd, mut modes)).is_err() { return .None }
+    .Some(modes)
+}
+
+priv fn local_flags(modes: Modes) -> u64 {
+    if std.os.linux() { modes.words[1] >> 32 } else { modes.words[3] }
+}
+
+priv fn control_char(modes: Modes, index: u64) -> u8 {
+    let start: u64 = if std.os.linux() { 17 } else { 32 }
+    let offset = start + index
+    (modes.words[offset / 8] >> (8 * (offset % 8))).to_u8()
+}

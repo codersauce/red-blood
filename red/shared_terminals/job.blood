@@ -1,0 +1,147 @@
+// The agent's command in a terminal of the user's, from src/editor/shared_terminals.rs.
+//
+// Red types only whole lines, only at an idle prompt, and presses Enter once the prompt shows exactly the line that was
+// asked for. While the agent may run commands, the user's keys stay out, so the two never type over each other.
+namespace red.shared_terminals
+
+/// Time for a line to appear at the prompt letter by letter, before Enter.
+pub const TYPING_NS: u64 = 400_000_000
+/// Time a shell gets to show the line that was put at its prompt.
+priv const ECHO_WAIT_NS: u64 = 2_000_000_000
+/// A prompt redraws after Ctrl-C.
+pub const CLEARING_NS: u64 = 150_000_000
+/// Further time for a slow one. Some shells show nothing new, if their line was empty.
+priv const SLOW_PROMPT_NS: u64 = 1_000_000_000
+/// Quiet time after which a shell that does not report the end of a command is done.
+pub const SETTLED_NS: u64 = 500_000_000
+/// A program can print the mark that ends a command. The shell's own comes right after.
+priv const LAST_MARK_NS: u64 = 30_000_000
+/// Quiet time after which text that reads like a question counts as one.
+pub const ASKS_AFTER_NS: u64 = 2_000_000_000
+
+/// The latest command an agent ran in a terminal of the user's. Times are those of `std.sys.Clock`.
+pub struct Job {
+    pub line: str
+    /// What the prompt said before the line.
+    priv prompt: Option<str> = .None
+    /// Row and text of the prompt when Ctrl-C cleared it.
+    priv cleared: Option<(u64, str)> = .None
+    pub step: Step
+    pub started: u64
+    /// Since when it seems to wait for an answer.
+    pub asking: Option<u64> = .None
+}
+
+@derive(Copy, Eq, Show)
+pub enum Step {
+    /// Until then, the shell clears what the user left at its prompt.
+    Clearing(u64)
+    /// The line is at the prompt since then. The prompt ends at this row and column.
+    Typed { at: u64, from: (u64, u64) }
+    /// Runs since then. The shell had reported this many ended commands before.
+    Running { at: u64, ended_before: u64 }
+    Ended { code: Option<u32>, elapsed: u64 }
+}
+
+pub fn Job.is_running(job: Job) -> bool { !(job.step is .Ended { .. }) }
+
+pub fn Job.has_started(job: Job) -> bool { !(job.step is .Clearing(_) | .Typed { .. }) }
+
+/// Puts a command at the prompt soon. First Ctrl-C clears what the user may have left there. It stays in sight, above
+/// the new prompt.
+priv fn begin_job(mut session: red.terminal.Session, line: str, now: u64) -> Job
+    needs { red.terminal.Emulator, red.terminal.TerminalPrograms } {
+    let job = Job { line: line.clone(), step: .Clearing(now), started: now }
+    // A `read` of the shell's own would take the command as its answer.
+    if session.was_typed_in() || !session.edits_line() {
+        job.cleared = .Some((session.position().cursor.0, session.prompt() ?? ""))
+        job.step = .Clearing(now + CLEARING_NS)
+        session.interrupt()
+    }
+    job
+}
+
+/// Moves the command along. `still` leaves out the letter by letter. Fails if the shell didn't take the line.
+priv fn step_job(mut job: Job, mut pane: red.terminal.windows.Pane, mut agent_ran: bool, now: u64, still: bool)
+    needs { red.terminal.Emulator, red.terminal.TerminalPrograms } fails { red.terminal.Error } {
+    match job.step {
+        .Clearing(until) => clear_prompt(mut job, mut pane.session, until, now),
+        .Typed { at, from } => press_enter(mut job, mut pane.session, mut agent_ran, at, from, now, still)?,
+        .Running { at, ended_before } => watch(mut job, pane, at, ended_before, now),
+        .Ended { .. } => {},
+    }
+}
+
+priv fn clear_prompt(mut job: Job, mut session: red.terminal.Session, until: u64, now: u64)
+    needs { red.terminal.Emulator, red.terminal.TerminalPrograms } {
+    let from = session.position().cursor
+    let is_clear = match job.cleared {
+        .None => true,
+        .Some((row, text)) => session.prompt() is .Some(prompt) && (from.0 != row || !prompt.starts_with(text)),
+    }
+    if now < until || !is_clear && now < until + SLOW_PROMPT_NS { return }
+    job.prompt = session.prompt()
+    session.enter_command(job.line)
+    job.step = .Typed { at: now, from }
+}
+
+priv fn press_enter(
+    mut job: Job, mut session: red.terminal.Session, mut agent_ran: bool, at: u64, from: (u64, u64), now: u64, still: bool
+) needs { red.terminal.Emulator, red.terminal.TerminalPrograms } fails { red.terminal.Error } {
+    let is_there = session.text_since(from)? == job.line
+    let waited = now.saturating_sub(at)
+    if is_there && (still || waited >= TYPING_NS) {
+        let ended_before = session.commands_done().0
+        session.submit_command()?
+        agent_ran = true
+        job.step = .Running { at: now, ended_before }
+    } else if !is_there && waited >= ECHO_WAIT_NS {
+        // Whatever the shell made of it is not what was asked for.
+        session.interrupt()
+        fail red.terminal.Error { message: "the user's shell did not take the command as written, so nothing ran" }
+    }
+}
+
+priv fn watch(mut job: Job, pane: red.terminal.windows.Pane, at: u64, ended_before: u64, now: u64)
+    needs { red.terminal.Emulator, red.terminal.TerminalPrograms } {
+    let session: view red.terminal.Session = pane.session
+    let (ended, code) = session.commands_done()
+    let quiet = now.saturating_sub(std.num.max(pane.last_output ?? at, at))
+    let is_shell_free = !session.is_busy()
+    if ended > ended_before && is_shell_free
+        && session.last_done() is .Some(last) && now.saturating_sub(last) >= LAST_MARK_NS {
+        job.end(code, now)
+        return
+    }
+    let text = session.prompt()
+    let asks = text is .Some(shown) && red.agent.is_question(shown)
+    if quiet >= SETTLED_NS && is_shell_free && job.is_prompt_back(session, text, asks) {
+        job.end(.None, now)
+        return
+    }
+    job.asking = if asks && quiet >= ASKS_AFTER_NS { .Some(job.asking ?? now) } else { .None }
+}
+
+/// A shell can ask by itself, with `read`, and only its marks tell for sure that it waits for a command. Without them it
+/// has to look like it: the same prompt, or one that ends alike while the shell edits its line.
+priv fn Job.is_prompt_back(job: Job, session: red.terminal.Session, text: Option<str>, asks: bool) -> bool
+    needs { red.terminal.TerminalPrograms } {
+    let .Some(shown) = text else { return false }
+    if session.has_marks() { return false }
+    if job.prompt is .Some(before) && before == shown { return true }
+    if asks || !session.edits_line() { return false }
+    red.agent.prompt_sign(shown) == red.agent.prompt_sign(job.prompt ?? "")
+}
+
+priv fn Job.end(mut job: Job, code: Option<u32>, now: u64) {
+    job.step = .Ended { code, elapsed: now.saturating_sub(job.started) }
+    job.asking = .None
+}
+
+/// Where the line at the prompt starts, and how many of its columns to show yet.
+pub fn Job.typing(job: Job, now: u64, still: bool) -> Option<((u64, u64), u64)> {
+    if still { return .None }
+    let .Typed { at, from } = job.step else { return .None }
+    let spent = std.num.min(now.saturating_sub(at), TYPING_NS) / 1_000_000
+    .Some((from, red.text.unicode_utils.display_width(job.line) * spent / (TYPING_NS / 1_000_000)))
+}

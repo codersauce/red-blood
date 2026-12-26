@@ -1,0 +1,240 @@
+// The keys of a terminal, from src/editor/terminal_windows.rs.
+// The guide has no keyboard state here yet.
+namespace red.editor
+
+/// Whether keys reach the active window rather than a prompt, dialog or pane.
+priv fn active_window_has_keyboard(editor: Editor) -> bool {
+    editor.dialogs.keyboard_shortcuts.is_none()
+        && editor.search.substitute_confirmation.is_none()
+        && editor.screen.pane_resize_mode.is_none()
+        && !has_term(editor.input.mode)
+        && !workspace_active(editor)
+        && !has_focused_panel(editor)
+        && dialog_accepts_passthrough(editor.dialogs)
+}
+
+/// The live terminal that receives keys right now.
+priv fn focused_terminal(editor: Editor) -> Option<red.text.buffer.BufferId> {
+    let id = active_live_terminal(editor)?
+    if active_window_has_keyboard(editor) { .Some(id) } else { .None }
+}
+
+/// Routes keys and pastes. `None` leaves the event to the rest of the editor.
+priv fn terminal_key_event(
+    mut editor: Editor,
+    event: tty.Event,
+    now: u64
+) -> Option<Option<red.config.KeyAction>> needs { red.terminal.Terminals } {
+    // The key after the prefix. A paste cancels it and is typed.
+    if editor.input.waiting_key_action.is_some() && !(event is .Paste(_)) { return .None }
+    let pressed = event is .Key(key) && !(key.kind is .Release)
+    if pressed && editor.screen.pane_resize_mode.is_some() { return .None }
+
+    let .Some(id) = focused_terminal(editor) else { return frozen_terminal_key(editor, event) }
+    let at = editor.terminals.panes.find(id)?
+    match event {
+        .Paste(text) => {
+            clear_key_sequence(mut editor.input)
+            if editor.terminals.panes.list[at].session.is_read_only() {
+                explain_read_only(mut editor, at, now)
+                return .Some(.Some(.Single(.App(.Refresh))))
+            }
+            paste_into_terminal(mut editor.terminals, at, text)
+            .Some(.None)
+        },
+        .Key(key) => {
+            if key.kind is .Release { return .Some(.None) }
+            clear_keymap_hints(mut editor.input)
+            .Some(live_terminal_key(mut editor, at, key, now))
+        },
+        _ => .None,
+    }
+}
+
+priv fn paste_into_terminal(mut terminals: Terminals, at: u64, text: str) needs { red.terminal.Terminals } {
+    // A bracketed paste only puts the text into the shell's line.
+    if (text.contains("\r") || text.contains("\n")) && !terminals.panes.list[at].session.brackets_pastes() {
+        terminals.sharing.shared.note_enter(terminals.panes.list[at])
+    }
+    terminals.panes.list[at].session.paste(text)
+}
+
+priv fn live_terminal_key(
+    mut editor: Editor,
+    at: u64,
+    key: tty.KeyEvent,
+    now: u64
+) -> Option<red.config.KeyAction> needs { red.terminal.Terminals } {
+    let settings: view Settings = editor.settings
+    let pane: view red.terminal.windows.Pane = editor.terminals.panes.list[at]
+    let (prefix, _) = terminal_prefix(settings)
+    if key_string_for_event(.Key(key)) is .Some(name) {
+        if name == prefix {
+            return .Some(.Nested(terminal_prefix_keys(editor, prefix)))
+        }
+        if toggles_terminal(settings.config.keys.normal, name, key) {
+            return .Some(.Single(.Windows(.ToggleTerminal)))
+        }
+    }
+    let is_read_only = pane.session.is_read_only()
+    if active_terminal_control(editor) == .Some(.Idle) && chapter_keys(editor, .Key(key)) is .Some(keys) {
+        return .Some(.Nested(keys.clone()))
+    }
+    if is_read_only { return read_only_key(mut editor, at, key, now) }
+
+    let control = key.modifiers == tty.KeyModifiers.CONTROL
+    if key.code is .Enter || control && key.code is .Char('j' | 'm') {
+        editor.terminals.sharing.shared.note_enter(editor.terminals.panes.list[at])
+    }
+    editor.terminals.panes.list[at].session.send_key(key)
+    .None
+}
+
+/// Nothing can be typed into the agent's commands, so keys read the output instead. Where the user could take control,
+/// typing says how.
+priv fn read_only_key(mut editor: Editor, at: u64, key: tty.KeyEvent, now: u64) -> Option<red.config.KeyAction> {
+    let name = key_string_for_event(.Key(key)) ?? ""
+    let modifiers = tty.KeyModifiers.CONTROL.union(tty.KeyModifiers.ALT).union(tty.KeyModifiers.SUPER)
+    let types = key.code is .Char(_) | .Backspace | .Tab && !key.modifiers.intersects(modifiers)
+    if name is "i" | "a" | "I" | "A" | "Enter" || types && active_terminal_control(editor) == .Some(.Agent) {
+        explain_read_only(mut editor, at, now)
+        return .Some(.Single(.App(.Refresh)))
+    }
+    let actions: Vec<red.config.Action> = [.Windows(.FreezeTerminal)]
+    match editor.settings.config.keys.normal.get_view(name)? {
+        .Single(action) => actions.push(action.clone()),
+        .Multiple(more) => actions.append_cloned(more),
+        // The rest of a sequence works once the output is frozen.
+        .Nested(_) | .Repeating(_, _) | .None => {},
+    }
+    .Some(.Multiple(move actions))
+}
+
+priv fn explain_read_only(mut editor: Editor, at: u64, now: u64) {
+    let prefix = terminal_prefix(editor.settings).0
+    let is_shared = editor.terminals.sharing.shared.shared_access(editor.terminals.panes.list[at].buffer_id).is_some()
+    let message = match active_terminal_control(editor) {
+        .Some(.Agent) if is_shared => "The agent has your shell · $prefix Enter takes it back",
+        .Some(.Idle) => "Nothing runs here · $prefix Enter opens your shell in it",
+        .Some(_) => "The agent has control · $prefix Enter takes it · $prefix [ copies output",
+        .None => "The agent runs this command · Move, search and yank its output",
+    }
+    set_legacy_message(mut editor.notifications, .Some(message), now)
+}
+
+/// In frozen output, the keys that would start typing return to the program.
+priv fn frozen_terminal_key(editor: Editor, event: tty.Event) -> Option<Option<red.config.KeyAction>> {
+    if editor.documents.buffers.is_empty() { return .None }
+    let buffer = current_buffer(editor.documents)
+    if !buffer.terminal { return .None }
+    if active_terminal_control(editor).is_some() && is_normal(editor.input.mode) && active_window_has_keyboard(editor)
+        && !is_waiting_for_key_sequence(editor.input, editor.marks) {
+        // Control can change hands while the user reads frozen output.
+        let (prefix, _) = terminal_prefix(editor.settings)
+        if key_string_for_event(event) == .Some(prefix.clone()) {
+            let keys = window_keys(editor.settings.config.keys.normal, prefix)
+            add_control_keys(mut keys, editor)
+            return .Some(.Some(.Nested(keys)))
+        }
+    }
+    if chapter_keys(editor, event) is .Some(keys) { return .Some(.Some(.Nested(keys.clone()))) }
+
+    let .Key(key) = event else { return .None }
+    if !(key.kind is .Press) || !(key.code is .Char('i' | 'a' | 'I' | 'A' | 'q') | .Enter) {
+        return .None
+    }
+    if !plain_or_shift(key.modifiers) { return .None }
+    if !is_normal(editor.input.mode) || !active_window_has_keyboard(editor)
+        || is_waiting_for_key_sequence(editor.input, editor.marks) {
+        return .None
+    }
+    .Some(.Some(.Single(.Windows(.ResumeTerminal))))
+}
+
+/// A key bound directly to the toggle works from inside a terminal too, as long
+/// as it is not a character the program needs.
+priv fn toggles_terminal(
+    normal: std.BTreeMap<str, red.config.KeyAction>,
+    name: str,
+    key: tty.KeyEvent
+) -> bool {
+    let modifiers = tty.KeyModifiers.CONTROL.union(tty.KeyModifiers.ALT).union(tty.KeyModifiers.SUPER)
+    let typed = key.code is .Char(_) && !key.modifiers.intersects(modifiers)
+    !typed && normal.get_view(name) is .Some(.Single(.Windows(.ToggleTerminal)))
+}
+
+/// The configured prefix, or the default when it would lock the user in.
+priv fn terminal_prefix(settings: Settings) -> (str, tty.KeyEvent) {
+    let key = red.terminal.windows.parse_prefix(settings.config.terminal.prefix)
+        ?? tty.KeyEvent { code: .Char(std.text.Char('w')), modifiers: tty.KeyModifiers.CONTROL }
+    (key_string_for_event(.Key(key)) ?? red.terminal.windows.DEFAULT_PREFIX, key)
+}
+
+priv fn send_terminal_prefix(mut editor: Editor) needs { ActionServices } {
+    let (_, key) = terminal_prefix(editor.settings)
+    let .Some(id) = active_live_terminal(editor) else { return }
+    if editor.terminals.panes.find(id) is .Some(at) { editor.terminals.panes.list[at].session.send_key(key) }
+}
+
+/// Window commands plus the few keys that only make sense in a terminal.
+priv fn terminal_prefix_keys(editor: Editor, prefix: str) -> std.BTreeMap<str, red.config.KeyAction> {
+    let keys = window_keys(editor.settings.config.keys.normal, prefix)
+    add_control_keys(mut keys, editor)
+    keys.insert(prefix.clone(), .Single(.Windows(.SendTerminalPrefix)))
+    keys.insert(".", .Single(.Windows(.SendTerminalPrefix)))
+    keys.insert("[", .Single(.Windows(.FreezeTerminal)))
+    keys.insert(":", .Single(.App(.EnterMode(.Command))))
+    move keys
+}
+
+priv fn window_keys(
+    normal: std.BTreeMap<str, red.config.KeyAction>,
+    prefix: str
+) -> std.BTreeMap<str, red.config.KeyAction> {
+    if normal.get_view(prefix) is .Some(.Nested(keys)) { return keys.clone() }
+    if normal.get_view(red.terminal.windows.DEFAULT_PREFIX) is .Some(.Nested(keys)) { return keys.clone() }
+    std.BTreeMap.new()
+}
+
+/// Keys for terminals, and for one that can change hands.
+priv fn add_control_keys(mut keys: std.BTreeMap<str, red.config.KeyAction>, editor: Editor) {
+    // Only a focused terminal opens this prefix map.
+    keys.insert("Tab", .Single(.Windows(.NextTerminal)))
+    if active_terminal_control(editor).is_some() { keys.insert("Enter", .Single(.Windows(.ToggleTerminalControl))) }
+}
+
+/// `[[` and `]]` move between the commands of an agent's terminal.
+priv fn chapter_keys(editor: Editor, event: tty.Event) -> Option<std.BTreeMap<str, red.config.KeyAction>> {
+    let at = editor.terminals.panes.find(current_buffer(editor.documents).id())?
+    if !editor.terminals.panes.list[at].owned || !is_normal(editor.input.mode) || !active_window_has_keyboard(editor)
+        || is_waiting_for_key_sequence(editor.input, editor.marks) { return .None }
+    let name = key_string_for_event(event)?
+    if name != "[" && name != "]" { return .None }
+    let keys: std.BTreeMap<str, red.config.KeyAction> = std.BTreeMap.new()
+    if editor.settings.config.keys.normal.get_view(name) is .Some(.Nested(known)) { keys = known.clone() }
+    let chapter: red.config.Action = .Windows(.TerminalChapter(name == "]"))
+    let action: red.config.KeyAction = if active_live_terminal(editor).is_some() {
+        .Multiple([.Windows(.FreezeTerminal), chapter])
+    } else { .Single(chapter) }
+    keys.insert(name, action)
+    .Some(keys)
+}
+
+/// Moves to where the previous or next command in frozen output ended.
+priv fn go_to_terminal_chapter(mut editor: Editor, forward: bool, now: u64) needs { ActionServices } {
+    let line = window(editor.screen).vtop + window(editor.screen).cy
+    let target: Option<u64> = .None
+    let at: u64 = 0
+    for text in current_buffer(editor.documents).contents().lines() {
+        if red.agent.is_chapter_end(text) {
+            if forward && at > line {
+                target = .Some(at)
+                break
+            }
+            if !forward && at < line { target = .Some(at) }
+        }
+        at += 1
+    }
+    if target is .Some(end) { return position_at_line(mut editor, end + 1, .Center) }
+    set_legacy_message(mut editor.notifications, .Some("No more commands here"), now)
+}

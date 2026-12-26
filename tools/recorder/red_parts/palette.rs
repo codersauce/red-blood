@@ -32,9 +32,9 @@ pub fn run(root: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Red's commands that the port doesn't have yet: Flare (W34 in CATCHUP.md) and terminals (W26). The palette is asked
-/// without them and their keys, and the test compares everything else.
-const LATER: [&str; 3] = ["editor.guide", "terminal.new", "terminal.toggle"];
+/// Red's command that the port doesn't have yet: Flare (W34 in CATCHUP.md). The palette is asked without it and its keys,
+/// and the test compares everything else.
+const LATER: [&str; 1] = ["editor.guide"];
 
 fn here(keys: &Keys, plugins: &[RegisteredPluginCommand]) -> Vec<CommandPaletteEntry> {
     let mut found = entries(keys, plugins);
@@ -88,7 +88,9 @@ fn action(action: &Action) -> Value {
 
 /// Settings with a few key bindings on top of red's own, as text, so that the port reads them itself.
 fn settings(random: &mut Random, plugins: &[RegisteredPluginCommand]) -> String {
-    let mut actions: Vec<Action> = here(&Keys::default(), plugins).into_iter().map(|entry| entry.action).collect();
+    // Without the commands of terminals, which came later. They would move all the other choices.
+    let mut actions: Vec<Action> = here(&Keys::default(), plugins).into_iter()
+        .filter(|entry| !entry.id.starts_with("terminal.")).map(|entry| entry.action).collect();
     actions.extend([Action::MoveDown, Action::Undo, Action::EnterMode(Mode::Normal), Action::MoveToTop]);
     let one = |random: &mut Random| loop {
         let value = action(&actions[random.below(actions.len())]);
@@ -157,8 +159,6 @@ fn palette(seed: u64) -> Value {
     };
     let normal = &mut config.keys.normal;
     assert_eq!(normal.remove("Alt-g"), Some(KeyAction::Single(Action::Guide)));
-    let Some(KeyAction::Nested(windows)) = normal.get_mut("Ctrl-w") else { panic!("Ctrl-w has no keys") };
-    assert_eq!(windows.remove("t"), Some(KeyAction::Single(Action::ToggleTerminal)));
     let found = here(&config.keys, &plugins);
     let items = picker_items(&found);
     let scores: Vec<Value> = QUERIES.iter().map(|query| {
@@ -175,7 +175,7 @@ fn palette(seed: u64) -> Value {
         "entries": found.iter().map(|entry| json!([entry.id, entry.title, entry.category, entry.description, entry.colon, entry.aliases, entry.shortcuts, action(&entry.action)])).collect::<Vec<_>>(),
         "items": items, "scores": scores, "hints": after,
         "shortcuts": modes.map(|mode| json!([mode.map(|mode| format!("{mode:?}")), shortcut_entries(&config.keys, &plugins, mode).iter().map(shortcut).collect::<Vec<_>>()])),
-        "names": colon_completion_names(&plugins, EditingModel::default()).into_iter().filter(|name| *name != "terminal").collect::<Vec<_>>(),
+        "names": colon_completion_names(&plugins, EditingModel::default()),
     })
 }
 

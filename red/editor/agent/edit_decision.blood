@@ -130,9 +130,10 @@ priv fn hold_approval(
 /// Asks what's waiting once the user pauses, and lets go of a call that nobody waits for anymore.
 /// True if the screen changed.
 priv fn service_agent_questions(
-    mut editor: Editor, mut provider: red.providers.AgentProvider, now: u64
-) -> bool needs { std.sys.Fs } {
-    if editor.agents.decisions.approval.is_some() { return service_approval(mut editor, mut provider, now) }
+    mut editor: Editor, mut provider: red.providers.AgentProvider, services: Services
+) -> bool needs { ActionServices } {
+    let now = services.now.monotonic
+    if editor.agents.decisions.approval.is_some() { return service_approval(mut editor, mut provider, services) }
     let was_open = edit_question_is_open(editor)
     if held_edit_generation(mut editor, mut provider).is_none() { return was_open }
     let may_open = editor.dialogs.current_dialog.is_none() && user_pauses(editor.agents.decisions, now)
@@ -150,21 +151,52 @@ priv fn service_agent_questions(
 }
 
 priv fn service_approval(
-    mut editor: Editor, mut provider: red.providers.AgentProvider, now: u64
-) -> bool {
+    mut editor: Editor, mut provider: red.providers.AgentProvider, services: Services
+) -> bool needs { ActionServices } {
+    let now = services.now.monotonic
     let .Some(held) = editor.agents.decisions.approval else { return false }
     let id = held.id
+    let asked = held.request.call.clone()
     if !provider.is_tool_live(held.ticket, held.request) {
-        answer_approval(mut editor.agents.decisions, mut provider, id, false)
+        if asked is .RequestTerminal { .. } {
+            // Nobody waits for the answer, so it is not one to remember.
+            editor.agents.decisions.approval = .None
+        } else {
+            answer_approval(mut editor.agents.decisions, mut provider, id, false)
+        }
         if !dialog_is_titled(editor.dialogs, APPROVAL_TITLE) { return false }
         editor.dialogs.current_dialog = .None
         return true
     }
     if editor.dialogs.current_dialog.is_some() || !user_pauses(editor.agents.decisions, now) { return false }
-    let .ApproveNative { message } = held.request.call else { return false }
-    let dialog = approval_question(full_surface(editor.screen), id, message, now)
+    if asked is .RequestTerminal { terminal, access } {
+        if own_terminal_question(editor, provider.kind, id, terminal, access, now) is .Some(dialog) {
+            editor.dialogs.current_dialog = .Some(.Confirmation(dialog.clone()))
+        } else {
+            // The user closed it before the question came up.
+            answer_terminal_request(mut editor, mut provider, id, .None, services)
+        }
+        return true
+    }
+    let .ApproveNative { message, command, lasting } = asked else { return false }
+    let dialog = approval_question(full_surface(editor.screen), id, message, command, lasting, now)
     editor.dialogs.current_dialog = .Some(.Confirmation(move dialog))
     true
+}
+
+/// Time spent waiting for a live approval is not running time.
+priv fn answer_watch_approval(
+    mut editor: Editor,
+    mut provider: red.providers.AgentProvider,
+    id: [u8; 16],
+    accept: bool,
+    now: u64
+) {
+    if accept && editor.agents.decisions.approval is .Some(held) && held.id == id
+        && provider.is_tool_live(held.ticket, held.request) {
+        editor.terminals.panes.watch.approved(held.request.session.raw, now)
+    }
+    answer_approval(mut editor.agents.decisions, mut provider, id, accept)
 }
 
 /// A "yes" only counts while the agent still waits for it. The ID keeps an old dialog from answering a new question.
@@ -176,6 +208,22 @@ priv fn answer_approval(
     let .Some(held) = decisions.approval.take() else { return }
     let approved = accept && provider.is_tool_live(held.ticket, held.request)
     provider.answer_tool(held.ticket, .Ok(plugin_object([("approved", .Bool(approved))])))
+}
+
+/// What the agent may do in a terminal of the user's. A "yes" only counts while the agent still waits for it.
+priv fn answer_terminal_request(
+    mut editor: Editor, mut provider: red.providers.AgentProvider, id: [u8; 16],
+    access: Option<red.agent.TerminalAccess>, services: Services
+) needs { ActionServices } {
+    let .Some(waiting) = editor.agents.decisions.approval else { return }
+    if waiting.id != id { return }
+    let .Some(held) = editor.agents.decisions.approval.take() else { return }
+    let .RequestTerminal { terminal, .. } = held.request.call else { return }
+    let given: Option<red.agent.TerminalAccess> = if provider.is_tool_live(held.ticket, held.request) { access } else { .None }
+    let answer = answer_own_terminal(
+        mut editor, services.window_ids, provider.kind, held.request.session.raw, terminal, given, services.now.monotonic
+    )
+    provider.answer_tool(held.ticket, move answer)
 }
 
 /// Takes the write that the user has just decided about. None if it can't happen anymore.
@@ -291,17 +339,35 @@ priv fn edit_question(surface: red.ui.SurfaceView, name: str, now: u64) -> red.u
     )
 }
 
-priv fn approval_question(surface: red.ui.SurfaceView, id: [u8; 16], message: str, now: u64) -> red.ui.Confirmation {
+priv fn approval_question(
+    surface: red.ui.SurfaceView, id: [u8; 16], message: str, command: Option<str>, lasting: bool, now: u64
+) -> red.ui.Confirmation {
+    let (text, shown) = approval_text(message, command)
     red.ui.Confirmation.new_choices(
-        surface, move APPROVAL_TITLE.clone(), message.clone(),
+        surface, move APPROVAL_TITLE.clone(), move text,
         [
             red.ui.ConfirmationChoice.new(
                 "Decline", .Some(std.text.Char('n')), .Agent(.AgentNativeApproval { id, accept: false })
             ),
-            red.ui.ConfirmationChoice.new("Allow once", .None, .Agent(.AgentNativeApproval { id, accept: true })),
+            red.ui.ConfirmationChoice.new(
+                if lasting { "Allow" } else { "Allow once" }, .None, .Agent(.AgentNativeApproval { id, accept: true })
+            ),
         ],
         0, 0, now
-    ).must_be_read()
+    ).with_emphasis(shown).must_be_read()
+}
+
+/// Puts the command below the question, and says which graphemes of the text it takes up.
+priv fn approval_text(message: str, command: Option<str>) -> (str, Option<(u64, u64)>) {
+    let .Some(line) = command else { return (message.clone(), .None) }
+    let (question, detail) = if (try message.split_once("\n")) is .Ok(parts) {
+        (parts.before.clone(), parts.after.clone())
+    } else {
+        (message.clone(), "")
+    }
+    let start = red.text.unicode_utils.grapheme_len(question) + 2
+    let end = start + red.text.unicode_utils.grapheme_len(line) + 2
+    ("$question\n\n$$ $line\n\n$detail", .Some((start, end)))
 }
 
 priv fn json_is_true(value: std.json.Value, name: str) -> bool {

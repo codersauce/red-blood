@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Runs all tests of a big package in parts, side by side, which is faster and needs less memory at a time.
 
-    tools/test-parts [FOLDER] [--at-once 4] [--bundles 16] [--share 1/2] [--gb 20] [--logs FOLDER]
+    tools/test-parts [FOLDER] [--at-once 4] [--bundles 16] [--share 1/2] [--gb 20] [--stores 2] [--logs FOLDER]
 
 A part is a subfolder, or a file right in the folder, red/editor by default. Compiling one part of it takes up to 17 GB, so
 two sessions can each run four at once on this Mac. The user's own commands go first (`nice`).
@@ -9,15 +9,26 @@ two sessions can each run four at once on this Mac. The user's own commands go f
 Nearly all the time goes into compiling the same code for every part. With --bundles, that many runs share the parts, with
 about as much work in each. Blood compiles the whole editor once more for each different set of stand-ins (`provide`) in a
 run. So a set counts as ten tests, and a folder is cut into smaller parts if it has more tests than an average run or many
-sets: half of red/editor/agent needed over 20 GB. With --share 1/2, only the first half of the runs starts, and another
-machine does 2/2. The parts of all shares have to add up to every test that Blood lists, and this share has to run all of
-its own.
+sets: half of red/editor/agent needed over 20 GB. Tests of the whole main loop need the most code, 14 GB for a single one on
+Linux, but nearly the same code. So they stay together in a run of their own: 15.6 GB, instead of three runs with 16.4 to
+17.8. Only those that also have red's terminals get another one: their stand-ins make Blood compile all of it once more, and
+together it was 22.8 GB instead of 19.9.
+
+With --share 1/2, only the first half of the runs starts, and another machine does 2/2. The parts of all shares have to add
+up to every test that Blood lists, and this share has to run all of its own.
 
 red/terminal_recordings plays recordings through the whole editor, so building it takes as long as a part of red/editor. It
 comes along with red/editor, in a run of its own, and tools/linux/check leaves it to this script.
 
-Blood 0.0.22 locks the store while it tests (k2-test.lock), so runs that share one mostly wait for each other. More of them
-at once hardly need more memory, but don't save much time either.
+Blood 0.0.22 locks the store while it tests (k2-test.lock), and all its programs on a machine share their workers (its job
+server). So runs mostly wait for each other. More of them at once hardly need more memory, but don't save much time either.
+
+With --stores 2, two runs really go side by side: each has a copy of the store, made after the check, and workers of its own.
+Then --at-once doesn't count. Two runs need twice the memory, so with less than that free, they go one after the other. They
+also do if a store can't be copied, but then this script fails in the end, so that somebody looks into it. Only for Linux.
+
+The CI allows 24 GB for a run, the Macs 20. If one needs more, look for the cause first, instead of raising the limit again.
+All runs that go at the same time have to fit into the machine's memory together.
 
 On a Mac, the tests are built with --release, or one run would take up to 38 GB: for each function, Blood 0.0.22 keeps the
 layout of every type that the function can reach, and whoever gets the Editor reaches nearly all of them. With --release it
@@ -26,7 +37,10 @@ unexpected errors end a test in both. 62 tests in one run took 14.6 GB and 6 min
 BLOOD_JOBS=2.
 """
 import argparse
+import os
+import queue
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -39,7 +53,10 @@ SECONDS = 600  # the limit of one part
 MODE = ["--release"] if sys.platform == "darwin" else []
 # Not in a run with others: it's another package, so Blood would build the editor for it once more anyway.
 ALONE = "red/terminal_recordings"
-MOST_STAND_INS = 6  # An agent part with 11 sets needed over 20 GB (PR 37).
+WHOLE_LOOP = "DetachedEditorCore"  # what tests of the whole main loop have in them
+TERMINALS = "red.terminal.PlainEmulator"  # and those that also have red's terminals
+STORE = ROOT / ".blood/store-main"
+MOST_STAND_INS = 4  # An agent part with 11 sets needed over 20 GB (PR 37).
 
 
 def main():
@@ -49,6 +66,7 @@ def main():
     parser.add_argument("--bundles", type=int, help="without it, each part has a run of its own")
     parser.add_argument("--share", default="1/1")
     parser.add_argument("--gb", type=int, default=20, help="the most memory for one part")
+    parser.add_argument("--stores", type=int, default=1, help="so many runs side by side, each with a store of its own")
     parser.add_argument("--logs", type=Path)
     args = parser.parse_args()
     logs = args.logs or Path(tempfile.mkdtemp(prefix="test-parts-"))
@@ -68,17 +86,83 @@ def main():
     if not 1 <= share <= shares:
         parser.error("--share is one of 1/N to N/N")
     if args.bundles:
+        loop = {file for file in (ROOT / args.folder).rglob("*_tests.blood") if WHOLE_LOOP in file.read_text()}
+        parts = without(ROOT / args.folder, loop)
+        terminals = {file for file in loop if TERMINALS in file.read_text()}
+        for files in (loop - terminals, terminals):
+            tests = {name: count for file in sorted(files) for name, count in count_tests(file).items() if count}
+            if tests:
+                alone[" ".join(tests)] = sum(tests.values())
         parts = divide(parts, sum(parts.values()) // args.bundles)
     runs = [[name] for name in alone] + bundle(parts, args.bundles or len(parts))
     runs, parts = runs[share - 1::shares], parts | alone
     expected = sum(parts[name] for names in runs for name in names)
     began = time.monotonic()
-    with ThreadPoolExecutor(args.at_once) as pool:
-        results = list(pool.map(lambda names: run(names, logs, args.gb), runs))
+    with tempfile.TemporaryDirectory(prefix="test-parts-stores-") as folder:
+        stores, copied = [STORE], True
+        if args.stores > 1 and enough_memory(args.stores, args.gb):
+            copied = copy_stores(stores, args.stores, Path(folder))
+        at_once = args.at_once if args.stores == 1 else len(stores)
+        results = run_all(runs, stores, at_once, logs, args.gb)
     picked, passed = (sum(result[at] for result in results) for at in (0, 1))
     print(f"{sum(map(len, runs))} parts in {len(runs)} runs, share {args.share}, {picked} of {expected} tests run, "
           f"{picked - passed} failed, {time.monotonic() - began:.0f} s, logs in {logs}")
-    sys.exit(0 if picked == passed == expected and all(result[2] for result in results) else 1)
+    if not copied:
+        print("FAILED to copy the store, so the runs went one after the other")
+    sys.exit(0 if copied and picked == passed == expected and all(result[2] for result in results) else 1)
+
+
+def enough_memory(stores, gb):
+    """Whether so many runs fit side by side if each takes all that it may."""
+    try:
+        free = int(re.search(r"^MemAvailable:\s+(\d+) kB", Path("/proc/meminfo").read_text(), re.M)[1]) * 1024 / 1e9
+    except FileNotFoundError:
+        print("can't tell how much memory is free here, so the runs go one after the other", flush=True)
+        return False
+    fits = free >= stores * gb
+    print(f"{free:.1f} GB of memory are free, and {stores} runs may take {stores * gb}: "
+          + ("side by side" if fits else "one after the other"), flush=True)
+    return fits
+
+
+def copy_stores(stores, count, folder):
+    """Adds copies until there are `count` stores. If one fails, only the first stays, and this returns False."""
+    began = time.monotonic()
+    try:
+        for number in range(2, count + 1):
+            stores.append(folder / str(number))
+            shutil.copytree(STORE, stores[-1], symlinks=True)
+    except OSError as error:
+        # copytree goes on after a file that it can't copy, and ends with a list of (from, to, reason).
+        reason = error.args[0][0][2] if isinstance(error, shutil.Error) else error
+        print(f"can't copy the store: {reason}", flush=True)
+        del stores[1:]
+        shutil.rmtree(folder, ignore_errors=True)  # it may have filled the disk
+        folder.mkdir(exist_ok=True)
+        return False
+    print(f"copied the store in {time.monotonic() - began:.0f} s", flush=True)
+    return True
+
+
+def run_all(runs, stores, at_once, logs, gb):
+    """Starts each run as soon as there's room for it. With several stores, no two runs share one."""
+    free = queue.SimpleQueue()
+    for at in range(at_once):
+        free.put(stores[at % len(stores)])
+    environment = dict(os.environ)
+    if len(stores) > 1:
+        # Otherwise the runs would share the workers of one, and mostly wait for each other.
+        environment["BLOOD_JOBSERVER"] = "off"
+
+    def one(names):
+        store = free.get()
+        try:
+            return run(names, logs, gb, store, environment)
+        finally:
+            free.put(store)
+
+    with ThreadPoolExecutor(at_once) as pool:
+        return list(pool.map(one, runs))
 
 
 def count_tests(folder):
@@ -90,6 +174,17 @@ def count_tests(folder):
         if file.is_file() and (count := len(re.findall(r'^test "', file.read_text(), re.M))):
             name = str((folder / file.relative_to(folder).parts[0]).relative_to(ROOT))
             parts[name] = parts.get(name, 0) + count
+    return parts
+
+
+def without(folder, files):
+    """The parts of a folder without these files. A folder that has some of them is taken apart."""
+    parts = {}
+    for name, count in count_tests(folder).items():
+        if any(file.is_relative_to(ROOT / name) for file in files):
+            parts |= without(ROOT / name, files) if (ROOT / name).is_dir() else {}
+        else:
+            parts[name] = count
     return parts
 
 
@@ -154,11 +249,18 @@ def folders(names):
 
 
 def stand_ins(name):
-    """The sets of stand-ins that the tests of a part give to the whole editor. The names of these all have Host in them."""
+    """The sets of stand-ins that the tests of a part use, without the values in them. One set inside of another counts too,
+    because Blood compiles what's below it once more as well."""
     paths = [ROOT / each for each in name.split()]
     files = [file for path in paths for file in ([path] if path.is_file() else path.rglob("*_tests.blood"))]
-    provided = [each.strip() for file in files for each in re.findall(r"provide \{([^{}]*)\} \{", file.read_text())]
-    return {each for each in provided if "Host" in each}
+    return {bare(each) for file in files for each in re.findall(r"provide \{([^{}]*)\}\s*\{", file.read_text())}
+
+
+def bare(stand_ins):
+    """Without what's in parentheses."""
+    while (shorter := re.sub(r"\([^()]*\)", "", stand_ins)) != stand_ins:
+        stand_ins = shorter
+    return " ".join(stand_ins.split())
 
 
 def blood(*arguments):
@@ -170,12 +272,14 @@ def selected(output):
     return int(counts[-1]) if counts else 0
 
 
-def run(names, logs, gb):
+def run(names, logs, gb, store, environment):
     more = f"_and_{len(names) - 1}_more" if len(names) > 1 else ""
     log, began = logs / f"{names[0].split()[0].replace('/', '-')}{more}.log", time.monotonic()
-    command = ["nice", "-n", "10", "tools/limited", "--gb", str(gb), "--seconds", str(SECONDS), "--report", "--", "blood", "test", *MODE, *" ".join(names).split(), "--timeout", "120"]
+    command = ["nice", "-n", "10", "tools/limited", "--gb", str(gb), "--seconds", str(SECONDS), "--report", "--",
+               "blood", "--db", str(store), "test", *MODE, *" ".join(names).split(),
+               "--timeout", "120"]
     with open(log, "w") as file:
-        status = subprocess.run(command, cwd=ROOT, stdout=file, stderr=subprocess.STDOUT).returncode
+        status = subprocess.run(command, cwd=ROOT, env=environment, stdout=file, stderr=subprocess.STDOUT).returncode
     text = log.read_text()
     passed = [int(count) for count in re.findall(r"passed=(\d+)", text)][-1:] or [0]
     most = re.findall(r"^limited: at most ([\d.]+) GB$", text, re.M)[-1:] or ["?"]

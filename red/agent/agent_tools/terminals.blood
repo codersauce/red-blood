@@ -1,0 +1,165 @@
+// The tools that run an agent's commands in a terminal which the user can watch. From src/agent_tools/terminal.rs.
+// Only a provider that applies its own rules to a command offers them, so they're apart from the tools that every
+// conversation gets. What decides whether a command may run is in red/terminal/approval.
+namespace red.agent
+
+/// How long a command may keep the agent waiting before it goes on in the background, and the longest wait.
+pub const TERMINAL_RUN_WAIT_SECONDS: u64 = 30
+pub const TERMINAL_MAX_WAIT_SECONDS: u64 = 300
+
+/// Lines that read_terminal returns unless asked for more, and the most it returns.
+pub const TERMINAL_READ_LINES: u64 = 200
+pub const TERMINAL_MAX_READ_LINES: u64 = 2000
+
+priv const TERMINAL_TOOL_NAMES: [str; 5] = [
+    "run_in_terminal", "read_terminal", "stop_terminal", "list_terminals", "request_terminal",
+]
+
+/// What the user lets an agent do with a terminal of their own.
+@derive(Copy, Eq, Ord)
+pub enum TerminalAccess {
+    Read
+    Run
+}
+
+pub fn is_terminal_tool(name: str) -> bool { TERMINAL_TOOL_NAMES.any({ known => known == name }) }
+
+/// How long to wait for a command, with what the agent asked for.
+pub fn terminal_wait_seconds(asked: Option<u64>, otherwise: u64) -> u64 {
+    std.num.min(asked ?? otherwise, TERMINAL_MAX_WAIT_SECONDS)
+}
+
+/// Calls about terminals, which can wait for a command without blocking others.
+pub fn EditorToolCall.is_terminal(call: EditorToolCall) -> bool {
+    call is .RunInTerminal { .. } | .ReadTerminal { .. } | .StopTerminal { .. } | .ListTerminals | .RequestTerminal { .. }
+}
+
+/// How the command behind a call is doing. Its output stays in the terminal.
+pub fn ToolActivity.show_terminal_outcome(mut activity: ToolActivity, result: std.json.Value) {
+    if json_is(result, "declined", true) {
+        activity.status = .Cancelled
+        activity.detail = "Declined"
+        return
+    }
+    let .Some(status) = json_text(result, "status") else { return }
+    let outcome = "Stopped"
+    if status == "running" { outcome = "Still running" }
+    if status == "exited" && result.get_view("exit_code") is .Some(given) && given.as_i64() is .Some(code) {
+        if code != 0 && activity.full_title.starts_with("$$ ") { activity.status = .Failed }
+        outcome = "Exit $code"
+    }
+    activity.full_title = "$outcome · ${activity.full_title}"
+    activity.title = plain_label(activity.full_title, MAX_TITLE_CHARACTERS)
+    activity.detail = move outcome
+}
+
+priv fn read_run_in_terminal(arguments: std.json.Value) -> EditorToolCall fails { ArgumentError } {
+    let command = ""
+    let terminal: Option<str> = .None
+    let directory: Option<str> = .None
+    let wait_seconds: Option<u64> = .None
+    let optional: Vec<str> = ["terminal", "directory", "wait_seconds"]
+    read_shape(arguments, tool_shape(["command", "terminal", "directory", "wait_seconds"], move optional)) { name, field =>
+        match name {
+            "command" => command = read_text(field)?,
+            "terminal" => terminal = read_optional(field, read_text)?,
+            "directory" => directory = read_optional(field, read_text)?,
+            _ => wait_seconds = read_optional(field, read_u64)?,
+        }
+    }?
+    .RunInTerminal { command: move command, terminal: move terminal, directory: move directory, wait_seconds }
+}
+
+priv fn read_read_terminal(arguments: std.json.Value) -> EditorToolCall fails { ArgumentError } {
+    let terminal = ""
+    let wait_seconds: Option<u64> = .None
+    let lines: Option<u64> = .None
+    let optional: Vec<str> = ["wait_seconds", "lines"]
+    read_shape(arguments, tool_shape(["terminal", "wait_seconds", "lines"], move optional)) { name, field =>
+        match name {
+            "terminal" => terminal = read_text(field)?,
+            "wait_seconds" => wait_seconds = read_optional(field, read_u64)?,
+            _ => lines = read_optional(field, read_usize)?,
+        }
+    }?
+    .ReadTerminal { terminal: move terminal, wait_seconds, lines }
+}
+
+priv fn read_request_terminal(arguments: std.json.Value) -> EditorToolCall fails { ArgumentError } {
+    let terminal = ""
+    let access: TerminalAccess = .Read
+    read_shape(arguments, tool_shape(["terminal", "access"], [])) { name, field =>
+        if name == "terminal" { terminal = read_text(field)? } else { access = read_terminal_access(field)? }
+    }?
+    .RequestTerminal { terminal: move terminal, access }
+}
+
+priv fn read_terminal_access(value: std.json.Value) -> TerminalAccess fails { ArgumentError } {
+    if read_choice(value, ["read", "run"])? == 0 { .Read } else { .Run }
+}
+
+/// The tools of a conversation in the agent pane, with those for terminals if it can use them.
+pub fn conversation_tools(terminals: bool) -> std.json.Value {
+    let .List(tools) = tool_definitions() else { return .Null }
+    let all = [tool.clone() for tool in tools.view_of()]
+    if terminals && terminal_tool_definitions() is .List(more) {
+        for tool in more.view_of() { all.push(tool.clone()) }
+    }
+    .List(move all.items)
+}
+
+/// The tools for terminals, as a JSON list. The descriptions are the Rust's word for word.
+pub fn terminal_tool_definitions() -> std.json.Value {
+    let tools: Vec<std.json.Value> = []
+    push_command_tools(mut tools)
+    push_shared_terminal_tools(mut tools)
+    .List(move tools.items)
+}
+
+priv fn push_command_tools(mut tools: Vec<std.json.Value>) {
+    tools.push(tool_definition(
+        "run_in_terminal",
+        "Run a shell command in a terminal the user watches live in Red. Use it for builds, tests, linters, scripts and dev servers. Name the terminal after its job, such as tests or server, and use the same name again for the next command of that kind: it runs in the same terminal once the last one has ended. You get only this command's output. Each command is a new shell in the given directory, so cd and variables do not carry over. It runs on files as saved on disk. If the command is still going after wait_seconds, the result has status running and the command keeps going: use read_terminal to follow it and stop_terminal to end it. Leave a server running only when the user needs it. You cannot type into a program; waiting_for_input means it asks something only the user can answer, so prefer flags that avoid questions. A non-zero exit_code is a result, not a tool failure. unsaved_files lists open files whose latest text the command could not see.",
+        """
+        {"command": {"type": "string", "minLength": 1, "description": "One shell command line."},
+         "terminal": {"type": "string", "maxLength": 20, "description": "Short name of the terminal, in letters, digits and dashes. It is opened if there is none. A conversation keeps a few."},
+         "directory": {"type": "string", "description": "Workspace directory to run in. Defaults to the workspace root."},
+         "wait_seconds": {"type": "integer", "minimum": 0, "maximum": $TERMINAL_MAX_WAIT_SECONDS, "default": $TERMINAL_RUN_WAIT_SECONDS}}
+        """,
+        .Some(["command"])
+    ))
+    tools.push(tool_definition(
+        "read_terminal",
+        "Read the end of the output of the latest command in one of your terminals, as it looks on screen. With wait_seconds it returns when the command ends or the time is up, so wait instead of reading repeatedly.",
+        """
+        {"terminal": {"type": "string"},
+         "wait_seconds": {"type": "integer", "minimum": 0, "maximum": $TERMINAL_MAX_WAIT_SECONDS, "default": 0},
+         "lines": {"type": "integer", "minimum": 1, "maximum": $TERMINAL_MAX_READ_LINES, "default": $TERMINAL_READ_LINES}}
+        """,
+        .Some(["terminal"])
+    ))
+    tools.push(tool_definition(
+        "stop_terminal",
+        "Stop the command that runs in one of your terminals and return the end of its output. The terminal stays for the next one.",
+        "{\"terminal\": {\"type\": \"string\"}}",
+        .Some(["terminal"])
+    ))
+}
+
+priv fn push_shared_terminal_tools(mut tools: Vec<std.json.Value>) {
+    tools.push(tool_definition(
+        "list_terminals",
+        "List your terminals and the ones the user has open. The user's own have names that start with @, such as @shell. You see their folder and whether they are busy, but not what is in them. Use this only when the user refers to a terminal of theirs.",
+        "{}",
+        .Some([])
+    ))
+    tools.push(tool_definition(
+        "request_terminal",
+        "Ask the user to share a terminal of their own. Use it only when they mean that terminal, as in \"look at my shell\" or \"take over my terminal\". With access read you may use read_terminal on it. With access run you may also use run_in_terminal with its name: the command runs in their shell, as them and without a sandbox, one line at a time and only while the shell waits at its prompt. They can take it back at any time. If they decline, go on without it.",
+        """
+        {"terminal": {"type": "string", "description": "Name from list_terminals, such as @shell."},
+         "access": {"type": "string", "enum": ["read", "run"]}}
+        """,
+        .Some(["terminal", "access"])
+    ))
+}

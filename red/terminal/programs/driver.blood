@@ -1,0 +1,346 @@
+// The single local PTY worker replacing the threads in src/embedded_terminal/session.rs.
+namespace red.terminal.programs
+
+/// Host calls used by the worker. The environment is already captured by open.
+pub bundle Worker = { red.system.children.Host, std.sys.Fs, Pty, LaunchSystem }
+
+/// Check ending groups, missing exit watches and delayed reaps every 10 ms.
+priv const PROBE_NS: u64 = 10_000_000
+
+priv struct Driver {
+    priv poller: std.sys.Poller
+    priv ready: Vec<std.sys.PollEvent>
+    priv processes: Vec<Process>
+    priv ending: Vec<Ending>
+    // Programs that red couldn't end, such as sudo. Their terminal is closed. Once they end, they get collected the
+    // next time the worker has something to do.
+    priv unreaped: Vec<i32> = []
+    priv first: u64
+}
+
+priv struct Process {
+    priv id: Id
+    priv for_agent: bool
+    priv pair: Pair
+    priv leader: Option<Leader>
+    priv session: i32
+    priv watch_token: u64
+    priv watch: Option<Descriptor>
+    priv probe_at: u64 = 0
+    priv stopping: bool
+    priv interest: std.sys.Interest
+    // The system refused to watch this terminal, so the worker looks every PROBE_NS.
+    priv unwatched: bool = false
+    priv revoked: bool = false
+    priv flush_at: Option<u64> = .None
+    priv suffix: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv read_end: bool = false
+    // When SIGKILL was tried.
+    priv killed_at: Option<u64> = .None
+    priv eof: Option<u8>
+    priv eof_sent: u64
+}
+
+/// Serve exactly once. Call notify outside the lock after publishing launch,
+/// output, disconnection or status. Poll failure or cancellation seals admission
+/// and runs cleanup before returning. Join before closing the service.
+pub fn Service.serve(service: Service, notify: () -> ()) needs { Worker } fails { Error } {
+    let driver = open_driver(service)?
+    defer finish_driver(service, move driver)?
+    loop {
+        if std.tasks.scope_cancelled() { fail Error { message: "Terminal worker cancelled" } }
+        if turn(service, mut driver) { notify() }
+        if service.state.with({ state => state.quitting }) { break }
+        poll_programs(service, mut driver, .None)?
+    }
+}
+
+/// Take the poller once and reserve token zero for wakeups.
+priv fn open_driver(service: Service) -> Driver needs { Worker } fails { Error } {
+    let queue = service.state.with { state => state.poller.take() }
+    let .Some(poller) = move queue else { fail Error { message: "Terminal worker already running" } }
+    Driver { poller: move poller, ready: [], processes: Vec.new_linear(), ending: [], first: 0 }
+}
+
+/// Process controls and deadlines, rotate through ready runs and launch at most
+/// one queued command outside the lock. Return whether the editor needs waking.
+priv fn turn(service: Service, mut driver: Driver) -> bool needs { Worker } {
+    let now = std.sys.Clock.now()
+    let count = driver.processes.len()
+    for n in 0..count {
+        let i = (driver.first + n) % count
+        advance(service, mut driver, i, now)
+    }
+    if count > 0 { driver.first = (driver.first + 1) % count }
+    driver.ready.clear()
+
+    let _ = kill_the_rest(mut driver, now)
+    if pending(service) is .Some(id) { start_program(service, mut driver, id) }
+    retire(service, mut driver, now)
+    driver.unreaped.retain { pid => (try child_exit(pid, 0)) is .Ok(.None) }
+    collect_windows(service, mut driver)
+
+    service.state.with { state =>
+        let changed = false
+        for run in mut state.runs {
+            if run.notify && !run.discarded { changed = true }
+            run.notify = false
+        }
+        changed
+    }
+}
+
+/// Combine read and write interest in one registration. Deregister when neither
+/// can progress. Bound the wait by the next deadline, runnable work and the
+/// optional maximum wait in nanoseconds. The ordinary worker passes None.
+priv fn poll_programs(service: Service, mut driver: Driver, limit: Option<u64>)
+    needs { Worker } fails { Error } {
+    let now = std.sys.Clock.now()
+    let at = if limit is .Some(duration) { now.saturating_add(duration) } else { std.u64.MAX }
+    if pending(service).is_some() { at = 0 }
+    for process in mut driver.processes {
+        let interest = desired(service, process)
+        if interest.contains(.Writable) && !process.interest.contains(.Writable) {
+            write_input(service, mut process, now)
+            interest = desired(service, process)
+        }
+        if process.flush_at is .Some(deadline) { at = std.num.min(at, deadline) }
+        update_interest(mut driver.poller, mut process, interest)
+        if process.unwatched && !process.read_end { at = std.num.min(at, now + PROBE_NS) }
+        if process.killed_at is .Some(tried) && now < tried + REAP_NS { at = std.num.min(at, tried + REAP_NS) }
+        if needs_probe(process) { at = std.num.min(at, process.probe_at) }
+        if drain_ready(service, process) { at = 0 }
+    }
+    for item in driver.ending {
+        let deadline = std.num.min(now + PROBE_NS, item.since + HANGUP_GRACE_NS)
+        at = std.num.min(at, deadline)
+    }
+    let timeout: Option<u64> = if at == std.u64.MAX { .None } else { .Some(at.saturating_sub(std.sys.Clock.now())) }
+    let _ = std.sys.Poll.wait(mut driver.poller, mut driver.ready, timeout) catch {
+        error => fail Error { message: "$error" }
+    }
+}
+
+/// Publish a registered master with the latest size. A concurrent stop,
+/// release or quit still leaves the worker responsible for the child.
+priv fn start_program(service: Service, mut driver: Driver, id: Id) needs { Worker } {
+    let request = service.state.with { state =>
+        let i = run_index(state, id)
+        (state.runs[i].size, state.runs[i].request.take())
+    }
+    let (size, options) = move request
+    let .Some(spec) = move options else { return }
+    let process = launch_process(service, id, size, spec) catch { error => {
+        service.state.with { state =>
+            let i = run_index(state, id)
+            launch_failed(mut state.runs[i], error)
+        }
+        return
+    } }
+    adopt(service, mut driver, move process, size)
+}
+
+/// From here on the worker looks after the program, even if its window closed during the start.
+priv fn adopt(service: Service, mut driver: Driver, move started: Process, size: (u16, u16)) needs { Worker } {
+    let process = move started
+    let id = process.id
+    if std.os.target() is .Linux { close_descriptor(process.pair.slave.take()) }
+    update_interest(mut driver.poller, mut process, std.sys.Interest.of(.Readable))
+    watch_leader(mut driver.poller, mut process)
+    service.state.with { state =>
+        let i = run_index(state, id)
+        state.runs[i].owned = true
+        publish_launch(mut state.runs[i], process, size)
+    }
+    driver.processes.push(move process)
+    let index = driver.processes.len() - 1
+    check_leader(service, mut driver, index, std.sys.Clock.now())
+}
+
+/// Finish pending stops, reaps and agent groups even if polling failed. Remove
+/// registrations before closing ends and restore the service's poller.
+priv fn finish_driver(service: Service, move driver: Driver) needs { Worker } fails { Error } {
+    service.end_programs()
+    let active = move driver
+    let result = try shutdown(service, mut active)
+    let Driver { poller, processes, .. } = move active
+    let queue = move poller
+    Vec.drain_with(move processes) { move process => dispose(service, mut queue, move process) }
+    let saved = Option.Some(move queue)
+    service.state.with { state => std.mem.swap(mut state.poller, mut saved) }
+    assert saved.is_none()
+    if result is .Err(cause) { fail cause.clone() }
+}
+
+priv fn pending(service: Service) -> Option<Id> {
+    service.state.with { state =>
+        for i in 0..state.runs.len() {
+            if !state.runs[i].discarded && state.runs[i].request.is_some() {
+                return Option.Some(state.runs[i].id)
+            }
+        }
+        Option<Id>.None
+    }
+}
+
+priv fn launch_process(
+    service: Service,
+    id: Id,
+    size: (u16, u16),
+    options: red.terminal.SpawnOptions
+) -> Process needs { Worker } fails { Error } {
+    // The first try hangs up its terminal, so a script that doesn't name its program needs a new one.
+    for script in [false, true] {
+        if move launch_once(service, size, options, script)? is .Some(owned) {
+            let (pair, leader) = move owned
+            let session = leader.pid
+            return Process {
+                id, for_agent: options.for_agent, pair: move pair, session, leader: .Some(move leader),
+                watch_token: std.sync.next_unique_id(), watch: .None,
+                stopping: false, interest: std.sys.Interest.empty(), eof: .None, eof_sent: 0
+            }
+        }
+    }
+    fail Error { message: "Could not start ${options.shell}: ${system_error(std.os.Errno { code: ENOEXEC }).message}" }
+}
+
+priv fn launch_once(service: Service, size: (u16, u16), options: red.terminal.SpawnOptions, script: bool)
+    -> Option<(Pair, Leader)> needs { Worker } fails { Error } {
+    let pair = open_pty(size) catch { error => fail Error { message: "Could not open a terminal: ${error.message}" } }
+    errdefer close_pair(move pair)
+    let leader = try {
+        let spec = command(service, options)?
+        if script { run_with_shell(mut spec) }
+        spawn_command(pair, spec)?
+    } catch { error => fail Error { message: "Could not start ${options.shell}: ${error.message}" } }
+    let .Some(token) = move leader else {
+        close_pair(move pair)
+        return .None
+    }
+    .Some((move pair, move token))
+}
+
+priv fn publish_launch(mut run: Mailbox, process: Process, size: (u16, u16)) needs { Worker } {
+    if run.discarded { return }
+    let master = process.pair.master.raw
+    if run.size != size {
+        let result = try resize_pty(master, run.size)
+        if result is .Err(error) { return launch_failed(mut run, error) }
+    }
+    run.live = .Some(Live { master, pid: .Some(process.session) })
+    run.launch = .Started
+    run.notify = true
+}
+
+priv fn launch_failed(mut run: Mailbox, error: Error) {
+    run.live = .None
+    run.launch = .Failed(error.clone())
+    run.stop = true
+    run.drained = true
+    run.input.fail_writing()
+    run.notify = true
+}
+
+priv fn advance(service: Service, mut driver: Driver, i: u64, now: u64) needs { Worker } {
+    let id = driver.processes[i].id
+    let readable = driver.processes[i].unwatched
+    let writable = readable
+    for event in driver.ready {
+        if event.token.raw == driver.processes[i].watch_token {
+            unwatch(mut driver.poller, mut driver.processes[i])
+        }
+        if event.token.raw == id.number {
+            readable = readable || event.readable || event.hangup || event.error
+            writable = writable || event.writable || event.hangup || event.error
+        }
+    }
+    check_leader(service, mut driver, i, now)
+    let interrupts = service.state.with { state =>
+        let index = run_index(state, id)
+        std.mem.take(mut state.runs[index].interrupts)
+    }
+    for key in interrupts { interrupt(driver, i, key.0, key.1) }
+
+    let flush = driver.processes[i].flush_at is .Some(at) && now >= at
+    if flush || readable || drain_ready(service, driver.processes[i]) {
+        read_output(service, mut driver.processes[i])
+    }
+    if writable || !driver.processes[i].interest.contains(.Writable) {
+        write_input(service, mut driver.processes[i], now)
+    }
+}
+
+// A stop accepted before publication also applies to a surviving group.
+priv fn check_leader(service: Service, mut driver: Driver, i: u64, now: u64) needs { Worker } {
+    let id = driver.processes[i].id
+    if needs_probe(driver.processes[i]) && now >= driver.processes[i].probe_at {
+        probe_leader(service, mut driver, i)
+    }
+    if service.state.with({ state => state.runs[run_index(state, id)].stop }) {
+        hang_up(mut driver, i)
+    }
+}
+
+/// The hangup goes first, as in Rust red. Otherwise the end of the input would run a half-typed command.
+priv fn awaits_hangup(run: Mailbox, process: Process) -> bool {
+    run.stop && !process.stopping
+}
+
+priv fn desired(service: Service, process: Process) -> std.sys.Interest {
+    let id = process.id
+    service.state.with { state =>
+        let run: view Mailbox = state.runs[run_index(state, id)]
+        let interest = std.sys.Interest.empty()
+        if process.revoked || process.read_end { return interest }
+        if run.discarded || run.drained || run.output.len() < QUEUED_CHUNKS || needs_drain(process) {
+            interest = interest.with(.Readable)
+        }
+        let waits = !run.input.is_empty() || (run.input.is_finished() && process.eof_sent < 2)
+        if waits && !awaits_hangup(run, process) {
+            interest = interest.with(.Writable)
+        }
+        interest
+    }
+}
+
+priv fn update_interest(
+    mut poller: std.sys.Poller,
+    mut process: Process,
+    interest: std.sys.Interest
+) needs { Worker } {
+    if interest == process.interest || process.unwatched { return }
+    let token = std.sys.Token { raw: process.id.number }
+    let fd = process.pair.master.raw
+    let before = process.interest
+    process.interest = interest
+    try {
+        if interest == std.sys.Interest.empty() {
+            std.sys.Poll.deregister(mut poller, fd)?
+        } else if before == std.sys.Interest.empty() {
+            std.sys.Poll.register(mut poller, fd, token, interest)?
+        } else {
+            std.sys.Poll.modify(mut poller, fd, token, interest)?
+        }
+    } catch { std.sys.IoError { .. } => {
+        // Whatever is still registered must not wake the worker again and again.
+        deregister_closing(mut poller, fd)
+        process.unwatched = true
+    } }
+}
+
+// A Darwin session leader cannot complete exit until ttywait has emptied
+// the kernel buffer. After escalation allow one in-flight read, just as
+// Rust's reader can hold a chunk while waiting for room in the channel.
+priv fn needs_drain(process: Process) -> bool {
+    std.os.macos() && process.killed_at.is_some() && process.leader.is_some() &&
+        !process.revoked && !process.read_end && process.suffix.len() < READ_CHUNK
+}
+
+priv fn drain_ready(service: Service, process: Process) -> bool {
+    if !process.read_end && (process.suffix.is_empty() || process.flush_at.is_some()) &&
+        !(process.leader.is_none() && process.pair.slave.is_some()) { return false }
+    service.state.with { state =>
+        let run: view Mailbox = state.runs[run_index(state, process.id)]
+        !run.discarded && !run.drained && run.output.len() < QUEUED_CHUNKS
+    }
+}
