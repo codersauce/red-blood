@@ -2,7 +2,6 @@
 //! Part of `tools/recorder`, not of red. `setup` puts it at `src/recorder/ui.rs`, where it can ask private code.
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
-use std::time::Duration;
 
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use serde_json::{json, Value};
@@ -11,6 +10,7 @@ use super::{lines, Random};
 use crate::action::Action;
 use crate::color::Color;
 use crate::config::CursorShape;
+use crate::editor::recorder::plugins;
 use crate::plugin_contract::dialogs::PickerHandle;
 use crate::terminal_output::CursorState;
 use crate::theme::{SelectionForegroundPriority, Style, Theme};
@@ -245,24 +245,28 @@ fn dialog(kind: &str, view: &SurfaceView, message: &str) -> Confirmation {
                 ConfirmationChoice::new("Load theirs", None, Action::Undo),
                 ConfirmationChoice::new("Decide later", None, Action::CloseDialog),
             ];
-            Confirmation::new_choices(view, "Changed", message, choices, 2, 2)
+            let question = Confirmation::new_choices(view, "Changed", message, choices, 2, 2);
+            if kind == "to be read" { question.must_be_read() } else { question }
         }
     }
 }
 
-/// Keys and clicks on every kind of confirmation, in several sizes. Choices ignore keys for 350 ms, so wait once each.
+/// Keys and clicks on every kind of confirmation, in several sizes. Choices ignore keys that come too early or are held
+/// down, so each step also says how many milliseconds passed before it. The clock stands still otherwise.
 fn confirmations(theme: &Theme) -> Vec<Value> {
     let mut answers = Vec::new();
     let mut random = Random(5);
-    for kind in ["callback", "actions", "destructive", "prompt", "choices"] {
+    let mut pauses = Random(6);
+    plugins::begin(true);
+    for kind in ["callback", "actions", "destructive", "prompt", "choices", "to be read"] {
         for message in MESSAGES {
             for (width, height) in [(80, 22), (34, 12), (24, 7), (7, 4)] {
                 let view = SurfaceView { theme, width, height };
                 let mut confirmation = dialog(kind, &view, message);
                 let mut early = None;
-                if kind == "choices" {
+                if matches!(kind, "choices" | "to be read") {
                     early = Some(json!(confirmation.handle_event(&key(KeyCode::Char('k'), KeyModifiers::NONE))));
-                    std::thread::sleep(Duration::from_millis(360));
+                    plugins::wait(360);
                 }
                 let mut size = (width, height);
                 let draw = |confirmation: &Confirmation, size: (usize, usize)| {
@@ -273,6 +277,8 @@ fn confirmations(theme: &Theme) -> Vec<Value> {
                 let first = draw(&confirmation, size);
                 let mut steps = Vec::new();
                 for step in 0..14 {
+                    let pause = [20, 280, 400, 720][pauses.below(4)];
+                    plugins::wait(pause);
                     let codes = [KeyCode::Tab, KeyCode::Left, KeyCode::Right, KeyCode::Char('l'), KeyCode::Char('h'), KeyCode::Down, KeyCode::Up, KeyCode::PageDown, KeyCode::Char('j'),
                         KeyCode::Char('G'), KeyCode::BackTab, KeyCode::Enter, KeyCode::Esc, KeyCode::Char('y'), KeyCode::Char('n'), KeyCode::Char('k'), KeyCode::Char(' '), KeyCode::Char('q')];
                     let choice = random.below(codes.len() + 4);
@@ -290,7 +296,7 @@ fn confirmations(theme: &Theme) -> Vec<Value> {
                         (json!(["mouse", format!("{kind:?}"), x, y]), json!(confirmation.handle_event(&event)))
                     };
                     let drawn = if step % 5 == 4 { draw(&confirmation, size) } else { Value::Null };
-                    steps.push(json!([name, answer, drawn]));
+                    steps.push(json!([name, answer, drawn, pause]));
                 }
                 answers.push(json!({
                     "kind": kind, "message": message, "size": [width, height], "early": early, "screen": first, "steps": steps,
@@ -299,6 +305,7 @@ fn confirmations(theme: &Theme) -> Vec<Value> {
             }
         }
     }
+    plugins::begin(false);
     answers
 }
 

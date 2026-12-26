@@ -1,8 +1,8 @@
 # The fourth port session: phase 10, "Agents"
 
-On branch `phase-10-inline-sessions` in `~/code/red-port.agents`, with `main` d5decc15 (PR 29) merged in. The first session owns `STATUS.md`, `main` and all merges. Last updated 2026-12-25, 15:15.
+On branch `agents-next` in `~/code/red-port.agents`, on top of `next-pin` de9aa1df. The first session owns `STATUS.md`, `main` and all merges. Last updated 2026-12-25.
 
-**Ready to merge:** nothing right now. Parts 1 to 18 are on `main` (PR 28 came with PR 27, 3ab63958). Part 19 comes with PR 30. `main` is merged in (7150ccc7), and a few checks are still missing: see "Where to continue".
+**Ready to merge:** nothing. The trust of worktrees (red #622) is in `next-pin` (de9aa1df). For `main`, 815be8c5 is in Port core's `merge-32`. PR 32 has part 20, Claude Code's own question about trust, W19's check, and "agents" no longer missing. Parts 1 to 19 are on `main` (PR 30).
 
 **What it has:**
 
@@ -10,7 +10,7 @@ On branch `phase-10-inline-sessions` in `~/code/red-port.agents`, with `main` d5
 - **Part 18, asking the agent about a few lines:** prompts, answers as notes or edits, wider proposals, going on with a question, undo and review, the history, and what an agent did for a request. Compared with Rust red in 91 walks with more than 5,600 steps. Four tests go through the real side of Codex with a scripted program.
 - **In the language servers for agents (Port syntax's part):** a rename by an agent is in the history of its request too.
 
-**Written, comes with PR 30:** the history of inline requests in a saved session (part 19).
+**On `main` since PR 30:** the history of inline requests in a saved session (part 19).
 
 - `red.session` uses the type and the checks of `red.agent`, and its own copies are gone. Both refused the same 13,384 of 19,290 histories, most of them damaged on purpose.
 - A session without a history loads. A damaged history still takes its whole generation with it, as in Rust red, and red falls back to the one before.
@@ -30,7 +30,7 @@ On branch `phase-10-inline-sessions` in `~/code/red-port.agents`, with `main` d5
 
 The limit is 16 ms. In the last case red searches the whole text for each request after every edit, as Rust red does. Rust red isn't measured. If it ever matters, one search per pause in typing would do.
 
-**Next:** the live test with the real programs, which needs the user's OK. Until that has passed, red says "Not ported yet: agents" at the start.
+**Next:** PR 32. Both programs have finished their task in the live test, so red no longer says "Not ported yet: agents" at the start.
 
 **On this Mac:** the recordings run into their own time limit when all sessions work at once (load 40 to 75), and pass when each group runs alone. `check-editor` needs `tools/limited --gb 26`. `blood test --dev` made no difference for a small file of `red/editor` (63 seconds, and 62 optimized). For `red/system` it takes 3 to 5 seconds.
 
@@ -65,23 +65,72 @@ Before each area I read the same list in `STATUS.md`, `STATUS-syntax.md` and `ST
 
 ## Where to continue
 
-Since 15:05, red's release has priority on this Mac again. No big builds, `check-editor` or complete test runs here until the adviser writes that Flare is merged. `main` with PR 29 is merged in (7150ccc7), `check` and `lint` pass, and so do 408 of 409 tests around the merge. Then:
+The big runs happen on the second Mac now: `ssh m3pro port/run BRANCH COMMAND`, after `tools/push BRANCH`. On this Mac only `check`, `lint` and the tests of single files.
 
-1. Run "requests go through prompts, answers, edits and the history as in Rust, 45 to 67" alone. It ran into its time limit (signal 14) at a load of 61 to 76.
-2. The finished program of 7150ccc7 is built: `.blood/check-editor/red`. With `tools/limited --gb 26`, run
-   - `tools/check-editor .blood/check-editor/red last_session agent agent_check no_room_for_recovery ended_from_outside ignored_hangup interrupted_resume stuck_save one_last_snapshot failed_start typed_at_start deleted_values git_message`
-   - `tools/check-sessions .blood/check-editor/red --only leave_and_return client_killed client_ended_from_outside stop owner_killed quit_ends_the_session owner_killed_and_started_again`
-3. Send Port core the commit for PR 30, and Port speed the same one for its scenarios. Port core runs both tools completely on PR 30.
+1. PR 32: one new test failed on Linux, because it counted files that the CI runner left open. Repaired in c4ab8b66, and `main` with PR 31 is merged in. The checks of that state run on the second Mac (branch `agents-check`, without a PR). Linux itself is only in the CI: the jail is a Mac too, and Docker is off here. **Don't push to PR 32 any more:** Port core merges 815be8c5 through `merge-32`, together with `plugin-purge` and `speed-next`, so that it costs one run. `pictures` in `check-sessions` failed because the check took `COLORTERM` from whoever started it. PR 31 has the repair (00b1aad4).
+2. Claude's real question was shown and cancelled. Never answer it with yes. For another try, take a new repository outside of the port's folders, send one key at a time, and look before Enter.
+3. `red/config/later.blood` is gone, because "Agents" was the last entry.
+4. Keys beside many notes are measured (2 MB file, 41,000 lines, with drawing, median of 60, optimized, on a very busy Mac): about 4 µs more per note, because red computes the lines of all notes several times for a key, as Rust red does. A file can have 256 notes.
 
-## Waits for the user: the live test
+   | Notes | `j` | `x` |
+   |---|---|---|
+   | 0 | 0.03 ms | 0.1 ms |
+   | 16 | 0.1 ms | 0.2 ms |
+   | 64 | 0.3 ms | 0.5 ms |
+   | 256 | 1.1 ms | 2.0 ms |
+   | 256, all near the cursor and long | 2.5 ms | 3.4 ms |
 
-The last step of the phase (`PLAN.md`: "both real programs finish a task in a live test"). Not started. The plan:
+   **Decided:** nothing gets remembered between keys. It would save at most 3 ms that nobody notices, and add code that can go stale.
+5. From `CATCHUP.md`:
+   - **W19:** the check is on `phase-10-claude-trust` (3d31afe4). The corrected jump targets wait for the pin on the branch `agents-after-pin` (26834718), because they change a recorded change summary, `["b\né\r\nc\rend", …]`. It has to be recorded again with the pin.
+   - **red#622,** the trust of worktrees: done in 0ee92c79.
+   - **W25, W33** and my part of **W11** wait for the pin and aren't started. Port plugins takes W16, W17 and W18.
 
-- The finished port in a new Git folder with two small files under `.blood/`, once with Codex and once with Claude Code. red gets settings and a folder for sessions of its own.
-- With each: a task in the agent pane that changes one file while the other has unsaved text, a question about it, and quitting and going on with the conversation. With Codex also an inline request, a crash with `--resume` afterwards, and a commit message. Inline requests need Codex. About ten short prompts in all.
-- **It uses the user's accounts.** Both programs run with the real home folder, because they find their logins there. I neither read nor copy those.
-- **What stays behind in `~/.codex` and `~/.claude`:** the conversations of the test, written by the programs themselves. Both may also record the test folder as trusted, Codex in its settings and Claude Code after its own question. red itself reads Claude Code's file to see whether the folder is trusted.
-- I only stop processes that the test started, by their ID, and keep nothing from the home folder in recordings.
+## The live test with the real programs
+
+Approved by the user on 2026-12-25, with limits: no changes to logins or settings, low effort, a throwaway project. Run with the finished program of 7150ccc7, in a real terminal of 150 by 40.
+
+**Codex (0.180.0-alpha.8, default model, low effort, `native_codex = false`): finished its task.** Eight messages in the pane and two inline requests.
+
+| What | Result |
+|---|---|
+| Choose model and effort | Works, for this conversation only |
+| A question | Right answer, nothing changed |
+| An edit to a saved file | Only the one line changed, and saved |
+| An edit beside unsaved text | red asks first. "Apply, keep unsaved": the change is in the buffer, the file on disk stays the same |
+| Stopping an answer | "Stopped at your request" within a moment, the text so far stays |
+| An inline request that doesn't fit its lines | "Needs a broader edit", nothing changed |
+| An inline request that fits | Applied to the buffer, with its note |
+| `kill -9`, then `red --resume` | Unsaved text, both changes, the note and the conversation are back. No program was left behind |
+| Going on with the conversation | Codex still knew its first story |
+| `:wqa` | Clean exit, both programs ended |
+
+Not tested: native Codex, which is the default. It asks for trust, and Codex may keep that in its settings.
+
+**Claude Code (2.1.358, default model, low effort): finished its task too.** Six messages, in the main checkout, because the user has trusted that folder. The files were in a throwaway folder below `.blood/`, which is gone again.
+
+| What | Result |
+|---|---|
+| Choose model and effort | Works, for this conversation only |
+| A question | Right answer after 3 seconds, nothing changed |
+| An edit to a file that Git ignores | red's tools refuse it, as in Rust red. Claude said so and asked before it used its own tool |
+| An edit with Claude's own tool | Done on disk, and red showed the new text at once. No question from red: the user's own settings of Claude Code decide that, as in Rust red |
+| An edit beside unsaved text | red asks first. "Apply, keep unsaved": the change is in the buffer, the file on disk stays the same |
+| Stopping an answer | "Stopped at your request" within a moment, the text so far stays |
+| `kill -9`, then `red --resume` | Unsaved text, the change and the conversation are back. No program was left behind |
+| Going on with the conversation | Claude still knew its story and the line it had changed |
+| `:wqa` | Clean exit, all programs ended |
+
+Inline requests go to Codex with this setting too, so they weren't tried again.
+
+**Claude's own question about trust (part 20, tried with the program of 863f5528).** It was missing in the port until the live test. Tried in a new repository in a temporary folder, for a conversation that goes on and for a new one:
+
+- "Trust this folder?" appears on red's terminal, with "No, exit" selected. After Escape red is back, and nothing was sent.
+- **The message is another one than expected.** Claude Code 2.1.358 ends with status 0 after Escape. So red looks at the record again and says "Claude Code has not trusted this workspace. No prompt was sent." The text "Claude Code setup cancelled. No prompt was sent." only comes if Claude ends with an error. Rust red decides by the same status.
+- Nobody has answered yes with the real program. `claude_setup` in `tools/check-editor` does that with a stand-in.
+- With an empty record, red asks in a folder outside of any repository too, so its check doesn't say yes too easily. With the user's record it didn't ask there, in two new folders. Something above them must be trusted.
+
+**A dead end in worktrees, in Rust red as well.** In a folder below this worktree, Claude Code ran `/exit` without a question, because it goes by the main checkout. red looks from the folder up to the first `.git`, finds no entry in the worktree, and refuses. So nobody gets past that inside red. Claude has an entry for the main checkout only. **Decided on 2026-12-25:** Rust red gets the fix in codersauce/red#622 (`src/claude/trust.rs`), and the port takes it over with the pin, with its tests for foreign projects. A worktree then has the trust of its main checkout, but only if the repository's own `worktrees/NAME/gitdir` leads back to exactly this folder. Until then the port keeps the old rule.
 
 ## The split
 
@@ -164,9 +213,13 @@ Parts 6 and 7 run on the program service, against scripted stand-ins with a home
 | A session has the history with the type of `red.agent`, frozen only when it or its setting has changed | One set of checks. Rust red writes it each time. | this PR |
 | If the history breaks a rule, the snapshot keeps the last good one, or an empty one if there's none. The log says so once | The check runs on the writer's thread when the history has changed: 0.16 ms for 20 conversations, 57 ms for 28 MB, close to the limit. The writer checks what it has written, so it would refuse the whole snapshot. Nothing is known that breaks a rule. Found by the review; keeping the last good one is Port speed's idea. | this PR |
 | A place that follows an edit remembers its request | Port core's review: with a changed list, an index could have moved the wrong one. | this PR |
+| Claude Code's question runs between two turns of the main loop, not in the middle of a request | Only the loop can give the terminal away, as for Ctrl-Z. Nothing else happens between the two. | 85378962 |
+| If several conversations wait, one yes counts for all in that folder | red looks again before each. In Rust red the requests come one after the other, so it's the same. | 85378962 |
+| The history of a saved session may have other jump targets than red computes, only not another number of them | W19, from red 4821cc381. Ahead of the pin, because otherwise the corrected version would refuse sessions of the beta. No recording changes. | 3d31afe4 |
 
 ## Rules for the editor's part
 
+- Only the main loop can give the terminal away. What needs it goes into `editor.agents.setups`, and `set_up_agents` runs it.
 - Call `advance` after `run` and `answer_tool`, before the next tool call starts, and before the loop sleeps. `deadline` says how long it may sleep.
 - Ask `is_tool_live` before a call starts, after the user approved it, and right before an edit.
 - When red ends: `finish`, then `advance` until `is_finished`, at most two seconds, then `shutdown`.
@@ -200,7 +253,7 @@ In the two agent programs:
 
 ## Questions
 
-None.
+- **Does the user want to answer Claude's question with yes once, by hand?** The adviser asks. Until then only a stand-in has shown that the conversation goes on after a yes (`claude_setup` in `tools/check-editor`).
 
 ## Who wrote what
 
@@ -226,3 +279,4 @@ The first four areas overlap: I worked on them side by side.
 | 17. The two windows of inline requests | 1,420 without tests | 12-25, 06:55 to 07:44 | me | None yet |
 | 18. Inline requests in the editor | 5,400 with some tests | 12-25, 07:00 to 10:30 | me | The first run of the 90 walks showed 36 differences: the selection after a request, a missing line in a popup, the popup's place under a dialog, and the length of a last line. The check of the whole project found a worker without the user's environment. The review of another Claude model found one: undoing from the popup could bring back notes of an older turn |
 | 19. The history of inline requests in a saved session | 60, with the 230 of the copied checks gone | 12-25, 11:40 to 12:55 | me | No bug. A damaged history could have kept unsaved text out of a snapshot, and four tests were too weak: the review by another Claude model |
+| 20. Claude Code's own question about trust | 110 | 12-25, afternoon | me | None in the port. That it never asked: the live test. The new check took red's lookup of the models for a conversation: the second Mac |

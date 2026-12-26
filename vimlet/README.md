@@ -4,7 +4,7 @@ Vimlet adds Vim editing to a Blood application. It interprets keys, tracks modes
 and registers, and asks your editor to make changes. You keep your text, undo
 history and UI.
 
-This Blood port of vimlet 0.2.1 preserves its behavior.
+This Blood port of vimlet 0.2.2 preserves its behavior.
 
 ```blood
 test "change a word and repeat" {

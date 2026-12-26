@@ -96,6 +96,7 @@ pub struct LspManager<C> {
     priv reconsider: Vec<i64>
     priv pending_bytes: u64
     priv next_client_poll: u64
+    priv progress: Vec<ActiveProgress>
     priv closing: bool
 }
 
@@ -114,7 +115,7 @@ pub fn LspManager.new<C>(move config: ManagerConfig, move setup: Initialization)
         clients: Map.new(), poll_order: [], retiring: [], failed_clients: [],
         requests: move requests, delivery: [],
         pending: std.BTreeMap.new(), reconsider: [], pending_bytes: 0,
-        next_client_poll: 0, closing: false
+        next_client_poll: 0, progress: [], closing: false
     }
 }
 
@@ -259,35 +260,13 @@ pub fn LspManager.reconfigure<C>(
             invalidate_route(mut manager, file, config, replaced)
         }
     }
-    for key in replaced.items_view() { retire_key(mut manager, key, now) }
+    for key in replaced.items_view() { retire_key(mut manager, key, .Some(.ServerReloaded), now) }
     manager.failed_clients = []
     manager.documents.failed.clear()
     discard_startup_failures(mut manager.requests.outcomes)
     discard_startup_failures(mut manager.delivery)
     manager.config = move config
     manager.next_client_poll = 0
-    affected.sort()
-    move affected
-}
-
-/// Clear the failure and queue retirement. Return affected files without joining.
-pub fn LspManager.restart<C>(
-    mut manager: LspManager<C>,
-    key: str
-) -> Vec<str> needs { std.sys.Clock } {
-    let affected = manager.documents.discovering.keys_cloned()
-    manager.documents.discovering.clear()
-    manager.documents.rechecking.clear()
-    end_all_undiscovered(mut manager)
-    let files = manager.documents.routes.keys_cloned()
-    for file in files {
-        if candidate_keys_for_file(manager.documents, file).contains(key) {
-            affected.push(file.clone())
-            invalidate_file(mut manager, file)
-        }
-    }
-    retire_key(mut manager, key, std.sys.Clock.now())
-    manager.failed_clients.remove(key)
     affected.sort()
     move affected
 }
@@ -301,7 +280,7 @@ pub fn LspManager.shutdown<C>(mut manager: LspManager<C>) needs { std.sys.Clock 
     end_all_undiscovered(mut manager)
     let now = std.sys.Clock.now()
     let keys = manager.poll_order.clone()
-    for key in keys { retire_key(mut manager, key, now) }
+    for key in keys { retire_key(mut manager, key, .None, now) }
     manager.documents.routes.clear()
     manager.documents.open.clear()
 }
@@ -319,23 +298,53 @@ priv fn client_for_document<C>(
     now: u64
 ) {
     let key = client_key(launch.document)
-    if manager.clients.contains(key) || manager.failed_clients.contains(key) { return }
+    if manager.clients.index_of_opt(key) is .Some(index) {
+        let clients = manager.clients.values_view_mut()
+        // One with too much waiting has failed already.
+        if !clients[index].held || clients[index].state is .Failed(_) { return }
+        renew_settings(mut clients[index], move launch)
+        return begin_client(mut manager, key, now)
+    }
+    if manager.failed_clients.contains(key) { return }
+    admit_client(mut manager, key, move launch, false)
+    begin_client(mut manager, key, now)
+}
+
+priv fn admit_client<C>(mut manager: LspManager<C>, key: str, move launch: ServerLaunch, held: bool) {
     let instance = manager.requests.sequence.next_number()
-    let source = LspRequestSource { key: key.clone(), instance }
-    let client = new_client(source.clone(), move launch)
-    initialize(mut client, mut manager.requests, manager.setup, now) catch {
+    let client = new_client(LspRequestSource { key: key.clone(), instance }, move launch)
+    client.held = held
+    manager.clients.insert(key.clone(), move client)
+    manager.poll_order.push(key.clone())
+    manager.poll_order.sort()
+}
+
+/// Its settings are final. Queue initialize, which goes before all that already waits.
+priv fn begin_client<C>(mut manager: LspManager<C>, key: str, now: u64) {
+    let assert .Some(index) = manager.clients.index_of_opt(key)
+    let clients = manager.clients.values_view_mut()
+    clients[index].held = false
+    let source = clients[index].source.clone()
+    let root = clients[index].workspace_root.clone()
+    let config = clients[index].config.clone()
+    initialize(mut clients[index], mut manager.requests, manager.setup, now) catch {
         error => {
             let (name, _) = client_source_from_key(key, manager.config)
-            let message = startup_message(name, client.config.command, client.workspace_root, true, error)
+            let message = startup_message(name, config.command, root, true, error)
             startup_failure(mut manager, key, move message)
+            retire_source(mut manager, source, .Some(error), now)
             return
         }
     }
-    let change = WatchCommand.Start { root: client.workspace_root.clone(), config: client.config.clone() }
-    manager.requests.outcomes.push(.Watch { source, change: move change })
-    manager.clients.insert(key.clone(), move client)
-    manager.poll_order.push(move key)
-    manager.poll_order.sort()
+    manager.requests.outcomes.push(.Watch { source: source.clone(), change: .Start { root, config } })
+    // Files that it got while it was held back. The watch has to know the server first.
+    manager.documents.routes.for_each { _, routes =>
+        for route in routes {
+            if client_key(route) == key && is_client_document(manager.documents, source, route.uri) {
+                manager.requests.outcomes.push(.Watch { source: source.clone(), change: .Document(route.path.clone()) })
+            }
+        }
+    }
 }
 
 priv fn startup_failure<C>(mut manager: LspManager<C>, key: str, move message: str) {
@@ -373,10 +382,10 @@ priv fn update_failed_document<C>(mut manager: LspManager<C>, file: str) {
     }
 }
 
-priv fn retire_key<C>(mut manager: LspManager<C>, key: str, now: u64) {
+priv fn retire_key<C>(mut manager: LspManager<C>, key: str, reason: Option<LspError>, now: u64) {
     let .Some(client) = manager.clients.get_view(key) else { return }
     let source = client.source.clone()
-    retire_source(mut manager, source, .None, now)
+    retire_source(mut manager, source, reason, now)
 }
 
 // Only selectors and configured profiles are available until the worker resolves roots again.

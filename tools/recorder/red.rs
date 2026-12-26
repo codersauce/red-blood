@@ -408,6 +408,16 @@ impl Editor {
         if width == 0 || self.render(&mut screen).is_err() {
             return Vec::new();
         }
+        // Pictures of one frame don't drop each other, so a few rounds are enough.
+        let mut rounds = 0;
+        while graphics::wait_for_pictures(self) {
+            rounds += 1;
+            assert!(rounds < 20, "the pictures on the screen never stop loading");
+            screen = RenderBuffer::new(width, height, &Style::default());
+            if self.render(&mut screen).is_err() {
+                return Vec::new();
+            }
+        }
         let Some(recording) = &mut self.recorder.recording else {
             return Vec::new();
         };

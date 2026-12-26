@@ -865,6 +865,7 @@ From phase 6:
 - A server that broke is gone. Rust red may report a second error of the same server.
 - **`:languages reload`:** servers that go say goodbye in the background, while Rust red waits for each, up to a second. If a server can't be told of an open file, the new settings stay and the error shows. Rust red goes back to the old ones. A save that waits for a formatter gets written without it (improvement 16).
 - When a detached session ends, its language servers are told. Rust red just kills them.
+- **`:LspRestart`** (newer Rust red) doesn't stop the editor. It shows "Restarting NAME lsp", and the result follows once it's known. Rust red waits, with a stuck server for some seconds. In both, a new process only starts once the old one is gone. If you type while a save waits for a formatter that gets restarted, the port writes the file as it is by then.
 - **A language server that stops reading** gets given up once more than 512 messages or 16 MiB wait, on top of what its pipe's writer already holds (as much again), and it has taken nothing for ten seconds: "… stopped reading messages". One that still takes a message now and then stays, however much is waiting. Rust red never keeps more than its limit. The editor goes on meanwhile. The pinned Rust red freezes. The newer one freezes for a second and then gives the server up.
 - Each start of a detached session has a recovery folder of its own. In the newer Rust red, all starts share one until it holds unsaved work. The message about `red --resume` is the same. The owner takes 32 connections at once, and any more wait. Rust red has no limit.
 - In Markdown, the message of a problem starts behind the label of an alert (`> [!NOTE]`). Rust red draws it over the label (B23).
@@ -893,6 +894,14 @@ From phase 10, language servers for agents:
 - If red can't tell a server about several files that a rename has changed, the agent hears of the first one only. Rust red lists all.
 - When an agent's question gets cancelled before red has written it to the server, the server never hears of it.
 - **Still to port, together with the history of inline requests:** `check_inline_agent_receipts_capacity`, `record_inline_agent_edit` and `sync_inline_change_summaries` in `apply_rename`.
+
+From the pictures of 0.18:
+
+- In tmux, red finds out which terminal shows it from tmux's list and from the programs around it. For three rare cases Rust red looks further, and the port shows block characters or text instead of pictures: if the variables of the pane are gone, for example after `sudo`, if somebody attaches through ssh to the same computer, and if the terminal of a client is only known from that client's variables. `markdown_images = "kitty"` still draws them.
+- At most eight pictures are downloaded at once. Rust red has no limit.
+- What you paste while red starts stays a paste, even if the connection cuts it right after its first byte. Rust red then takes the rest for keys.
+- The owner of a detached session only looks at the variables, not at the programs that started it. It draws no pictures itself, only block characters.
+- The numbers of Kitty pictures start at a place that comes from red's process ID. Rust red picks it at random.
 
 ## Which Blood files each big Rust file becomes
 
@@ -1172,7 +1181,7 @@ The files are inside `red/editor/`. This table goes by function and type, becaus
 | `editor/inline_jobs.rs` | 886 | `red/editor/inline/jobs/` | `sessions` 1, `answers` 334, `open` 680 | 10 | 26 |
 | `editor/markdown_blocks.rs` | 753 | `red/editor/markdown/blocks/` | `layout` 1, `view` 411 | 8 | 19 |
 | `editor/markdown_conceal.rs` | 1,302 | `red/editor/markdown/conceal/` | `types` 1, `parse` 181, `html_map` 519, `html_tags` 724, `view` 994 | 8 | 19 |
-| `editor/markdown_images.rs` | 2,721 | `red/editor/markdown/images/` | `hints` 1, `types` 188, `runtime` 381, `commit` 715, `fetch` 1044, `probe` 1086, `parse` 1363, `grid` 1696, `decode` 2027, `overlap` 2055, `kitty` 2216, `iterm` 2372, `resample` 2389, `sixel` 2488, `view` 2587 | 8 | 19 |
+| `editor/markdown_images.rs`, and since 0.18 also `editor/image_frame.rs` and `images/` | 2,721 | `red/editor/markdown/images/` | `parse`, `document` and `view` from `markdown_images.rs`; `commit`, `frame` and `interactive` from `image_frame.rs`; `store`, `fetch` and `decode` from `images/store.rs`; `grid` and `resample` from `images/raster.rs`; `kitty`, `iterm`, `sixel` and `text_cells` from `images/encode.rs`; `detection` from `images/terminal/`. `surroundings`, `terminal_names`, `answers`, `probe` and `viewers` are what red uses of its library detty | 8 | 19 |
 | `editor/markdown_links.rs` | 501 | `red/editor/markdown/links/` | `index` 1, `follow` 214 | 8 | 19 |
 | `editor/markdown_tables.rs` | 1,129 | `red/editor/markdown/tables/` | `types` 1, `view` 167, `scroll` 344, `parse` 487, `project` 827 | 8 | 8, 19 |
 | `editor/mouse.rs` | 660 | `red/editor/mouse/` | `selection` 1 and 585, `gestures` 269 | 4 | 7 |
@@ -1207,6 +1216,7 @@ Each keeps its name, except that a shared prefix becomes a folder, a `mod.rs` ta
 | 3 | `red/lsp/` | `config` |
 | 3 | `red/onboarding/` | `splash` |
 | 3 | `red/session/` | `generation`\*, `workspace`\* |
+| next pin | `red/local_paths/` | `local_paths` (with the Git functions of `utils.rs`), a package of its own, because `red.search` needs it too |
 | 3 | `red/system/` | `clipboard`, `file_io`\*, `framing`, `logger`, `perf`, `private_storage`\*, `publication`\*, `utils`, `workspace_access`\* |
 | 3 | `red/system/clipboard/` | `transport` |
 | 3 | `red/text/` | `indent`, `tab_stops`, `text_layout`, `text_position`, `unicode_utils` |

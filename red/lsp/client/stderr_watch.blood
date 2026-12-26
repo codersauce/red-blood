@@ -1,0 +1,235 @@
+// Notices when a server answers edit after edit with the same problem on stderr. From src/lsp/stderr_watch.rs in the
+// newer Rust red (17a2279de).
+//
+// Healthy servers write to stderr too, so this stays quiet unless all of it holds:
+// - The server doesn't write a log there. A log repeats lines by design, and some servers log errors that don't affect
+//   their answers.
+// - The line names a problem.
+// - It came back after REPEATED_EDITS edits, over at least REPEATED_FOR_NS. A problem with half-typed code is gone sooner.
+namespace red.lsp
+
+priv const REPEATED_EDITS: u32 = 10
+priv const REPEATED_FOR_NS: u64 = 20_000_000_000
+/// An edit without the line for this long means that the server recovered.
+priv const RECOVERY_NS: u64 = 5_000_000_000
+/// A stuck server repeats few lines. Others aren't worth the memory.
+priv const MAX_WATCHED_LINES: u64 = 8
+priv const MAX_WATCHED_CHARS: u64 = 4_096
+
+priv const PROBLEM_WORDS: [str; 20] = [
+    "error", "fail", "refus", "reject", "cannot", "can't", "could not", "couldn't", "unable", "denied", "invalid",
+    "missing", "not found", "corrupt", "mismatch", "panic", "unavailable", "unsupported", "exception", "timed out"
+]
+
+/// A change in what a server keeps writing to stderr.
+@derive(Eq, Show)
+pub struct StderrProblem {
+    /// The line without its numbers, so that it stays the same between edits.
+    pub id: str
+    /// The latest full line, or None once the server recovered.
+    pub line: Option<str>
+}
+
+priv struct WatchedLine {
+    priv id: str
+    priv text: str
+    priv edits: u32
+    priv last_edit: u64
+    priv first_seen: u64
+    /// The first edit that the server hasn't answered with this line yet.
+    priv unanswered: Option<u64>
+    priv reported: bool
+}
+
+priv struct StderrWatch {
+    priv edits: u64 = 0
+    priv writes_log: bool = false
+    priv lines: Vec<WatchedLine> = []
+    priv changes: Vec<StderrProblem> = []
+}
+
+priv fn watch_edit(mut watch: StderrWatch, now: u64) {
+    watch.edits += 1
+    for line in mut watch.lines {
+        if line.unanswered.is_none() { line.unanswered = .Some(now) }
+    }
+}
+
+priv fn watch_line(mut watch: StderrWatch, raw: str, now: u64) {
+    // Rust red looks all the time. Here the line itself may be what wakes red up.
+    forget_recovered(mut watch, now)
+    let text = without_escapes(raw)
+    if watch.writes_log || is_log_line(text) {
+        // A log may start before the first edit.
+        watch.writes_log = true
+        for line in move std.mem.take(mut watch.lines) { note_recovery(mut watch, move line) }
+        return
+    }
+    if watch.edits == 0 || !names_problem(text) { return }
+    let text = red.text.unicode_utils.truncate_chars(std.text.trim(text), MAX_WATCHED_CHARS).to_owned()
+    let id = without_numbers(text)
+    let edit = watch.edits
+    for line in mut watch.lines {
+        if line.id != id { continue }
+        line.unanswered = .None
+        line.text = move text
+        if line.last_edit == edit { return }
+        line.last_edit = edit
+        line.edits = line.edits.saturating_add(1)
+        if !line.reported && line.edits >= REPEATED_EDITS && now.saturating_sub(line.first_seen) >= REPEATED_FOR_NS {
+            line.reported = true
+            watch.changes.push(StderrProblem { id: line.id.clone(), line: .Some(line.text.clone()) })
+        }
+        return
+    }
+    if watch.lines.len() == MAX_WATCHED_LINES {
+        let old: u64 = 0
+        while old < MAX_WATCHED_LINES && watch.lines[old].reported { old += 1 }
+        if old == MAX_WATCHED_LINES { return }
+        let assert .Ok(_) = try watch.lines.remove(old)
+    }
+    watch.lines.push(WatchedLine {
+        id: move id, text: move text, edits: 1, last_edit: edit, first_seen: now, unanswered: .None, reported: false
+    })
+}
+
+/// The next change to tell the user about.
+priv fn next_problem(mut watch: StderrWatch, now: u64) -> Option<StderrProblem> {
+    forget_recovered(mut watch, now)
+    if watch.changes.is_empty() { .None } else { (try watch.changes.remove(0)).ok() }
+}
+
+/// When a reported problem counts as gone, unless its line comes back.
+priv fn problem_deadline(watch: StderrWatch) -> Option<u64> {
+    let next: Option<u64> = .None
+    for line in watch.lines {
+        if line.reported && line.unanswered is .Some(edited) { earlier(mut next, edited.saturating_add(RECOVERY_NS)) }
+    }
+    next
+}
+
+priv fn forget_recovered(mut watch: StderrWatch, now: u64) {
+    let at: u64 = 0
+    while at < watch.lines.len() {
+        if watch.lines[at].unanswered is .Some(edited) && now.saturating_sub(edited) >= RECOVERY_NS {
+            let assert .Ok(line) = try watch.lines.remove(at)
+            note_recovery(mut watch, move line)
+        } else { at += 1 }
+    }
+}
+
+priv fn note_recovery(mut watch: StderrWatch, move line: WatchedLine) {
+    if line.reported { watch.changes.push(StderrProblem { id: move line.id, line: .None }) }
+}
+
+/// Whether a line starts like a log entry: a date, a time or a level.
+priv fn is_log_line(whole: str) -> bool {
+    let line: view str = std.text.trim_start(whole)
+    let bracketed = !line.is_empty() && line.byte(0) is '[' | '(' | '<'
+    let at: u64 = 0
+    while at < line.len() && line.byte(at) is '[' | '(' | '<' | ' ' { at += 1 }
+    let start: view str = line[at..]
+    let digits: u64 = 0
+    while digits < start.len() && std.text.is_ascii_digit(start.byte(digits)) { digits += 1 }
+    if digits < start.len() {
+        let after = start.byte(digits)
+        if (digits == 4 && after is '-' | '/') || (digits is 1 | 2 && after == ':') { return true }
+    }
+    let end: u64 = 0
+    while end < start.len() && std.text.is_ascii_alpha(start.byte(end)) { end += 1 }
+    let word: view str = start[..end]
+    let rest: view str = start[end..]
+    // `I[10:15:00.123]` and `E1224 10:15:00`
+    if word is "T" | "D" | "V" | "I" | "W" | "E" | "F" {
+        let first: u64 = if rest.starts_with("[") { 1 } else { 0 }
+        return first < rest.len() && std.text.is_ascii_digit(rest.byte(first))
+    }
+    names_level(std.text.ascii_lower_str(word.to_owned()), rest, bracketed)
+}
+
+priv fn names_level(word: str, rest: str, bracketed: bool) -> bool {
+    match word {
+        "trace" | "debug" | "info" | "log" | "notice" | "warn" | "warning" =>
+            rest.is_empty() || !(rest.byte(0) is '_' | '-' | '/' | '.'),
+        // "error: ..." is also how a program without a log reports a problem.
+        "error" | "fatal" | "critical" => bracketed,
+        _ => false,
+    }
+}
+
+priv fn names_problem(line: str) -> bool {
+    let small = red.system.lowercase(line)
+    PROBLEM_WORDS.any { problem => starts_a_word(small, problem) }
+}
+
+priv fn starts_a_word(line: str, part: str) -> bool {
+    let from: u64 = 0
+    while (try line[from..].find(part)) is .Ok(found) {
+        let at = from + found
+        if at == 0 || !unicode.is_alphanumeric(std.text.decode_char(line, line.floor_char_boundary(at - 1)).c) { return true }
+        from = at + part.len()
+    }
+    false
+}
+
+/// Without the colors and the like that a program gives its lines.
+priv fn without_escapes(line: str) -> str {
+    let text = ""
+    let at: u64 = 0
+    while at < line.len() {
+        if line.byte(at) != '\x1b' {
+            let end = at + 1
+            while end < line.len() && line.byte(end) != '\x1b' { end += 1 }
+            text.push(line[at..end])
+            at = end
+            continue
+        }
+        at += 1
+        if at < line.len() && line.byte(at) == '[' {
+            at += 1
+            while at < line.len() && !std.text.is_ascii_alpha(line.byte(at)) { at += 1 }
+            if at < line.len() { at += 1 }
+        }
+    }
+    text
+}
+
+/// Replaces counters, times, addresses and hashes.
+priv fn without_numbers(line: str) -> str {
+    let id = ""
+    let at: u64 = 0
+    while at < line.len() {
+        let first = std.text.decode_char(line, at)
+        let in_word = unicode.is_alphanumeric(first.c)
+        let end = at + first.len
+        while end < line.len() {
+            let next = std.text.decode_char(line, end)
+            if unicode.is_alphanumeric(next.c) != in_word { break }
+            end += next.len
+        }
+        push_without_numbers(mut id, line[at..end])
+        at = end
+    }
+    id
+}
+
+priv fn push_without_numbers(mut id: str, part: str) {
+    let digits: u64 = 0
+    let hexadecimal = part.len() >= 4
+    for i in 0..part.len() {
+        if std.text.is_ascii_digit(part.byte(i)) { digits += 1 }
+        if !std.text.is_ascii_hexdigit(part.byte(i)) { hexadecimal = false }
+    }
+    if digits > 0 && (hexadecimal || part.starts_with("0x")) {
+        id.push("#")
+        return
+    }
+    let at: u64 = 0
+    while at < part.len() {
+        let end = at
+        let number = std.text.is_ascii_digit(part.byte(at))
+        while end < part.len() && std.text.is_ascii_digit(part.byte(end)) == number { end += 1 }
+        id.push(if number { "#" } else { part[at..end] })
+        at = end
+    }
+}
