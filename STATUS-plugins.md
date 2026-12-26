@@ -4,7 +4,21 @@ On branch `first-use` in `~/code/red-port.plugins`, on top of `next-pr` 2085e95a
 
 **In PR 35:** `blood-moments` (red #630, #635 and #636) and `tmux-title` (M7).
 
-**Ready to merge: 3e6f9d65 (`first-use`),** checked with its 130 tests and tried as a release program. It's what a first user of the beta would stumble over in panels, plugins, onboarding and `:blood`. I walked through both editors side by side, each with an empty home of its own: first start, tour, Learn Red, help, tree, Git screen, pickers, agent pane, language packs, blood mode, small windows, mouse, and the commands in the shell.
+**Ready to merge: de7c2569 (`long-socket`).** A detached session whose socket path is too long gets a message with the path and the limit, before anything starts. Rust red only says "run red --self-check". `install/README.md` has a line about downloads with a browser. Tried with a release build at 103, 104 and more bytes.
+
+**For after the beta: 7b4567b6 (`self-check-terminals`, on top of `terminals`).** W37: `red --self-check` runs a command in a real terminal and says whether that works, and Ghostty's six licenses come along. It stays off `main` until red may depend on Ghostty's library.
+
+**Reviewed: the terminal windows (area E, e5672ca3).** Eight differences from Rust red, found by reading and not run. Port terminals has them all. Three should be fixed before the windows get connected: the main loop has no deadline for terminals, `:qa` in a terminal only closes its window, and the agent's context includes terminal output (Port agents' files).
+
+**Next:** looking at the fixes for that review, then the editor's half of the agents' terminals, once Port agents names the commit.
+
+**Measured for Port agents:** `edit_decision_tests` needs 46.1 GiB on this Mac, on `main` as well as on their branch, and each half of it 27.9. In the CI it passed under 20 GB in PR 36's run.
+
+`first-use` is in `main` with PR 36.
+
+**The beta package of 5dffc412,** installed as a user would and tried next to Rust red on 2026-12-26: `kill -9`, a crash of red itself, detached sessions with a killed window and a killed owner, a full disk (a small image), files that can't be saved, and the whole first walk again. Nothing lost work. Open: macOS may refuse to start the program if the archive was downloaded with a browser, because it isn't notarized. Not tried: that, Linux, real agents, and terminals other than tmux.
+
+**What `first-use` was:** what a first user of the beta would stumble over in panels, plugins, onboarding and `:blood`. I walked through both editors side by side, each with an empty home of its own: first start, tour, Learn Red, help, tree, Git screen, pickers, agent pane, language packs, blood mode, small windows, mouse, and the commands in the shell.
 
 - **The file name above the text was gone after the tour.** Fixed. After a lesson of Learn Red, Rust red loses it too (`BUGS.md`).
 - **A click on "Follow" in the agent's header did nothing,** and "new", "clear" and "sessions" left the preview of an edit open. Fixed. `Alt-f` always worked.
