@@ -1,0 +1,125 @@
+// "Written" has to be true: the text is on the disk, in the file with that name, and not on top of somebody else's.
+// Rust red has the last two problems too (BUGS.md).
+namespace red.text.buffer
+
+/// Fails the first syncs of a file with this error.
+priv layer Fs.Unsynced(code: i32, times: u64, asked: Atomic<u64>): std.sys.Fs needs { std.sys.Fs } {
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+        if asked.fetch_add(1, .Relaxed) < times { fail std.sys.io_of(code, "") }
+        std.sys.Fs.sync(fd, how)?
+    }
+    ..
+}
+
+/// Another program puts a new file in the place of the old one, right after red has compared it. Or it only moves it.
+priv layer Fs.Replaced(path: str, text: Option<str>, writes: Atomic<u64>): std.sys.Fs needs { std.sys.Fs } {
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        if writes.fetch_add(1, .Relaxed) == 0 {
+            std.sys.Fs.rename(path, "$path~")?
+            if text is .Some(new) { std.sys.write_text(path, new)? }
+        }
+        std.sys.Fs.write_at(fd, at, bytes)?
+    }
+    ..
+}
+
+test "a text that doesn't reach the disk stays unsaved" {
+    provide { HalfwayFiles } {
+        let dir = buffer_directory()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("file.txt")?
+        for text in new_texts() {
+            for force in [false, true] {
+                let buffer = edited_buffer(path, text)?
+                let once = provide { Fs.Unsynced(std.os.EIO, 1, Atomic.new(0)), std.sys.Env.Empty } {
+                    try buffer.write(.None, force)
+                }
+                let .Err(error) = once else { assert false }
+                assert error.message.starts_with("Input/output error (os error 5)") && buffer.is_dirty()
+                // A forced save doesn't read the end that it cuts off, so it can't put that back.
+                assert buffer.has_damaged_file() == (force && text.len() < old_text().len())
+                if !buffer.has_damaged_file() { assert std.sys.Fs.read_text(path)? == old_text() }
+
+                // Nobody knows what's on the disk if the old text can't be synced either.
+                let twice = provide { Fs.Unsynced(std.os.EIO, 2, Atomic.new(0)), std.sys.Env.Empty } {
+                    try buffer.write(.None, force)
+                }
+                let .Err(second) = twice else { assert false }
+                assert second.message.contains("is damaged now") && buffer.is_dirty()
+                let _ = save_with(mut buffer, .Never, .Nothing, false)?
+                assert !buffer.is_dirty() && std.sys.Fs.read_text(path)? == text
+            }
+        }
+    }
+}
+
+test "a drive that can't sync is no failure" {
+    provide { HalfwayFiles } {
+        let dir = buffer_directory()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("file.txt")?
+        for code in [std.os.EINVAL, std.os.ENOTSUP, std.os.ENOTTY, std.os.ENOSYS] {
+            let buffer = edited_buffer(path, "new\n")?
+            provide { Fs.Unsynced(code, 9, Atomic.new(0)), std.sys.Env.Empty } { let _ = buffer.write(.None, false)? }
+            assert !buffer.is_dirty() && std.sys.Fs.read_text(path)? == "new\n"
+        }
+    }
+}
+
+test "a file that another program replaces during the save leaves the text unsaved" {
+    provide { HalfwayFiles } {
+        let dir = buffer_directory()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("mine.txt")?
+        for theirs in [Option.Some("theirs\n"), .None] {
+            for force in [false, true] {
+                let buffer = edited_buffer(path, "mine\n")?
+                let result = provide { Fs.Replaced(path, theirs.clone(), Atomic.new(0)), std.sys.Env.Empty } {
+                    try buffer.write(.None, force)
+                }
+                assert result is .Err(error) && error.message.contains("Another program replaced")
+                assert buffer.is_dirty() && !buffer.has_damaged_file() && buffer.has_external_file_conflict()
+                // Red doesn't write a second time by itself, and the next save asks.
+                if theirs is .Some(text) { assert std.sys.Fs.read_text(path)? == text }
+                else { assert !std.sys.Fs.exists(path)? }
+                assert save_with(mut buffer, .Never, .Nothing, false).is_err()
+                let _ = save_with(mut buffer, .Never, .Nothing, true)?
+                assert std.sys.Fs.read_text(path)? == "mine\n" && !buffer.is_dirty()
+            }
+        }
+    }
+}
+
+test "the same text in a new file counts as saved" {
+    provide { HalfwayFiles } {
+        let dir = buffer_directory()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("mine.txt")?
+        let buffer = edited_buffer(path, "mine\n")?
+        provide { Fs.Replaced(path, .Some("mine\n"), Atomic.new(0)), std.sys.Env.Empty } {
+            let _ = buffer.write(.None, false)?
+        }
+        assert !buffer.is_dirty()
+    }
+}
+
+test "only this window's own broken save gets repaired without asking" {
+    provide { HalfwayFiles } {
+        let dir = buffer_directory()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("mine.txt")?
+        for other in [dir.join("other.txt")?, path.clone()] {
+            for theirs in [Option.Some("their newer text\n"), .None] {
+                let buffer = edited_buffer(path, "mine\n")?
+                if other != path { std.sys.write_text(other, "their text\n")? }
+                assert break_other(mut buffer, other).is_err() && buffer.has_damaged_file()
+                if theirs is .Some(text) { std.sys.write_text(other, text)? }
+                let again = provide { std.sys.Env.Empty } { try buffer.write(.Some(other), false) }
+                assert again.is_err() == theirs.is_some()
+                let expected = if theirs is .Some(text) { text.clone() } else { "mine\n" }
+                assert std.sys.Fs.read_text(other)? == expected
+                assert buffer.is_dirty() == theirs.is_some()
+            }
+        }
+    }
+}

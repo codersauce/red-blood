@@ -745,7 +745,7 @@ None of them loses work, and the port does the same unless noted.
 | `src/editor/rendering.rs:1670` | If the last line is taller than the window and there's a `scrolloff`, `G` shows it from its start, and the next full paint moves the view up by the margin. In red 119a2d73e, a window of 4 rows then draws from one line earlier than it says it does, so the cursor sits on the wrong line until the view moves (a trial recording: `G`, Ctrl-w `s`, `gg`, Ctrl-w `j`). The port draws the cursor on its line. |
 | `src/editor.rs`, motions | A movement that goes nowhere, such as `3k` on the first line, takes away the cursor that red draws and shows the terminal's instead, until the next key. |
 | `src/main.rs:319` | If red ends with a panic, the terminal keeps sending mouse and color reports, because the panic hook forgets those two. |
-| `src/editor/save.rs:969` | A binding such as `["Save", { Quit = true }]` quits even if the save failed, and the changes are lost. It takes a binding of your own. `:wq` waits for the save. |
+| `src/editor/save.rs:969` | A binding such as `["Save", { Quit = true }]` quits even if the save failed, and the changes are lost. It takes a binding of your own. `:wq` waits for the save. The port runs nothing after the failed save. |
 | `src/editor.rs:17342` | Two backticks don't jump back to the last position, although two apostrophes do. red asks for a letter instead. |
 | `src/editor.rs:19548` | A jump to a mark in a closed file that can't be opened any more puts the mark into the file on the screen. |
 | `src/editor.rs:15469` | A digit of another script, such as `٣`, starts a count and then adds nothing to it. |
@@ -758,9 +758,10 @@ None of them loses work, and the port does the same unless noted.
 | `src/ui/statusline_layout.rs:190` | In the status line's layout, `x` on a field that isn't used jumps to the last field in that list and changes nothing. |
 | `src/ui/confirmation.rs:633` | If a plugin's question has a choice with the key `k`, that key moves the selection up instead. |
 | `src/utils.rs:22` | Without `HOME`, even an absolute path in the settings is refused. |
-| `src/buffer.rs:884` | If another program replaces the file while red saves it, red writes to the old, now unreachable file and still says "written". The moment is very short. The port does the same: a test that replaced the file right after red had opened it confirmed it. |
+| `src/buffer.rs:884` | If another program replaces the file while red saves it, red writes to the old, now unreachable file and still says "written". The moment is very short. A test that replaced the file right after the port had opened it confirmed it there. The port now looks at the path again after writing, and keeps the text unsaved. |
+| `src/buffer.rs`, saving over a file | red doesn't ask the system to write the text to the disk (`fsync`). If the whole computer crashes seconds after "written", the text can be gone, and `--resume` doesn't have it either, because it counted as saved. Only read, not tried. The port syncs, which takes half a millisecond on a Mac. |
 | `src/editor.rs:27206` | `:q` closes a file that was deleted on disk without asking, if it has no changes. The text on the screen was the last copy. |
-| `src/editor/save.rs:969` | The binding `["ForceSave", { Quit = true }]` on a new buffer without a name quits, although the save failed. Same cause as the binding with `Save` above. |
+| `src/editor/save.rs:969` | The binding `["ForceSave", { Quit = true }]` on a new buffer without a name quits, although the save failed. Same cause as the binding with `Save` above, and also fixed in the port. |
 | `src/editor.rs:23803` | Pasting a block of one row into an empty buffer adds a line. |
 | `src/editor.rs:9345` | If a plugin's or language server's notification fails while red reverts a change in another file, that file stays on the screen. |
 | `src/editor.rs:27922` | A crash session with fields that red doesn't know, for example from an older plugin, may lose them the next time it's saved. |

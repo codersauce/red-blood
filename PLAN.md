@@ -786,6 +786,12 @@ Each phase adds what it finds.
 - Old session folders get deleted (proposal 5).
 - If red's private folder can't be read by its owner, because its permissions were changed by hand, the port reports an error. Rust red resets the permissions.
 - `red --resume` brings back edits made after the last snapshot. Rust red loses those.
+- **Saving over a file** does three things that Rust red doesn't:
+  - It waits until the system has written the text to the disk, about 0.5 ms for a small file and 1.2 ms for 5 MB on a Mac. If that fails, the save has failed. Drives that can't do it count as before.
+  - If another program put a new file in the same place during the save, red says so, and the text stays unsaved. Rust red says "written" (`BUGS.md`).
+  - After a save that broke the file, the next one repairs it without asking, but only if the file is still as that save left it. If somebody else has changed it since, red asks as always.
+- **A key with a list of your own that saves and then quits,** such as `["Save", { Quit = true }]`, stops if the save fails, and waits for a formatter. Rust red quits and loses the text (`BUGS.md`). `:q!` and a key that only quits stay as they are.
+- In a folder where you may write but not list the files, `:w new.txt` works in Rust red. The port says "Permission denied", because it holds on to the folder while it saves.
 - If only the panes in a session file are damaged, `red --resume` leaves them out and still brings back the text. Rust red takes the snapshot before that.
 - Downloads need `curl`.
 - At most 64 shell commands run at the same time. The next one shows "shell command queue is full" (B3 in the audit).
