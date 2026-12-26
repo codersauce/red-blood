@@ -70,7 +70,7 @@ On `flare`, none of it for `main` before the beta:
 
 - **Trying Flare with the real Claude Code and Codex** needs your yes, because it uses your accounts.
 - **Rows in `later.tsv`** for the ten sessions of Flare that differ. Nine of them go away with the terminals. The tenth is `lsp_code_action`, where I'd keep the port's way: Flare's window stays at the bottom.
-- **Deleting my leftovers on the second Mac:** the list is below. `~/port/side/.rust/on-main` isn't one of them, as I first wrote: Port speed measures with the Rust red in it.
+- **Deleting my leftovers on the second Mac:** the list is below. `~/port/side/.rust/on-main` isn't one of them, as I first wrote: Port plugins records there.
 
 - **`YankCurrentLine` copies like `yy` in the port,** so it also fills register `0`. Rust red only fills the unnamed one. That follows from improvement 9, and no default key uses the action. My recommendation: keep it.
 
@@ -85,6 +85,8 @@ Measured on 2026-12-26 at about 09:45, under `~/port`. Nothing gets deleted befo
 | `big/.jobs/pin-all` | 42 MB | no |
 | `big/.jobs/trial-room` | 5.8 MB | no |
 | `big/.jobs/flare` | 1.7 MB | no |
-| `side/.rust/on-main` | 13 GB | **Keep.** I made it, but Port speed measures with `.rust/red-plain` in it (2.2 GB), and others have recorded there since. The biggest part is `.rust/red/target` (8.9 GB), which only saves time at the next recording. |
+| `side/.rust/on-main` | 13 GB | **Keep.** I made it, but Port plugins records there. Port speed has a copy of its own of the Rust red in it. The biggest part is `.rust/red/target` (8.9 GB), which only saves time at the next recording. |
 
 `big/.jobs/red` and `big/.jobs/m3.sh` get written by every run. The biggest folder is `big/.blood` with 76 GB, Blood's store and cache for all sessions.
+
+**The ten rows for `later.tsv`** are prepared, but not in Git: nine for the palette's number of commands, and `lsp_code_action`. They wait for the user's answer to my question. If only the nine are allowed, `lsp_code_action` stays out, and its test fails until there's a decision.
