@@ -88,8 +88,11 @@ class Starts:
         if older:
             window = self.opened(home, str(file))
             window.type(f"i{OLDER}\x1b[27u")
-            journal, = (config / "sessions").glob("*/journal")
-            length, end = 0, time.time() + 10
+            end = time.time() + 10
+            while not (journals := list((config / "sessions").glob("*/journal"))):  # A big file's first snapshot takes a while.
+                assert time.time() < end and window.read(0.02), "the older session never got its journal"
+            journal, = journals
+            length = 0
             while length < FRAME * len(OLDER) or journal.stat().st_size != length:  # It has a record for each key.
                 assert time.time() < end, "the older session never got its text"
                 length = journal.stat().st_size
