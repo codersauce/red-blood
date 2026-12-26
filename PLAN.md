@@ -25,7 +25,7 @@ Sections: Strategy, Decisions, Scope and versions, How we know it's right, How a
 |---|---|
 | What does the first release include? | The core, plus Markdown view, images and AI agents. Helix mode and Revide come later. Mermaid diagrams wait too. |
 | Which platforms? | macOS arm64, Linux x86-64 and Linux arm64. Windows and Intel Macs stay on Rust red. |
-| Where does Linux x86-64 get tested? | In GitHub Actions. The libraries run in a public repo, and I ask you before every push to it. Since 2026-12-24 everything also runs in the private `codersauce/red-port`, on machines of WarpBuild that you pay for. |
+| Where does Linux x86-64 get tested? | In GitHub Actions. The libraries run in a public repo, and I ask you before every push to it. Since 2026-12-24 everything also runs in the private `codersauce/red-blood`, on machines of WarpBuild that you pay for. |
 | How does unsaved work survive a crash? | A journal of every edit, on top of snapshots every five seconds |
 | Which red commit do we port? | `main` as of 2026-12-23, ignoring Husk |
 | Does work on Rust red pause? | No |
@@ -61,7 +61,7 @@ These came up while planning. You accepted 1, 2 and 4 as they were, and 5 with a
 ### What approving this plan allows
 
 - I run Codex jobs in the jail on your account, repeat its setup when a pin moves, and commit to this repo as described here.
-- I push `main` to your private repo, `codersauce/red-port`, after each merge and at the end of each step. Since 2026-12-24 every session may also push its branches there and open PRs. `tools/push [BRANCH]` first checks the new commits for credentials with `gitleaks`. Nobody forces a push, changes the repo's settings or makes anything public. It used to be `fcoury/red-port`, which redirects. A new repo with that name would end the redirect, so nobody creates one.
+- I push `main` to your private repo, `codersauce/red-blood`, after each merge and at the end of each step. Since 2026-12-24 every session may also push its branches there and open PRs. `tools/push [BRANCH]` first checks the new commits for credentials with `gitleaks`. Nobody forces a push, changes the repo's settings or makes anything public. It used to be `fcoury/red-port`, which redirects. A new repo with that name would end the redirect, so nobody creates one.
 - **The complete test runs happen in the CI, not on this Mac** (approved on 2026-12-24). Before a hand-over, a session pushes its branch with `tools/push BRANCH` and opens a PR to `main`, or pushes to the one that's open. The hand-over in its status file names the PR. The first session reviews and merges it. GitHub doesn't enforce that for private repos on your plan, so it's our own rule.
   - **On this Mac** there's only `check`, `lint` and the tests of the files that changed, one heavy command at a time. What only runs on macOS stays here too: `tools/check-editor`, `tools/check-sessions`, `tools/crash-red` and the build.
   - **Every push to an open PR starts a run, and each costs about half a dollar.** All sessions together have about 15 a day, so each plans with three. Collect commits, and push when a hand-over is ready. If one job failed for a reason outside the code, repeat only that one. A draft PR and changes that only touch documents don't start a run. Push the last commit before `gh pr ready` and wait a few seconds in between, because otherwise the push cancels the run.
