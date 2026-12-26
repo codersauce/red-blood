@@ -263,8 +263,8 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **Where:** `list` in `src/freedesktop.rs:140` of the crate `trash` 5.2.6. It expects a `=` in every line of an info file but the first, and panics if there's none. red calls it on the editor's thread (`restore_paths` in `src/plugin/filesystem.rs:300`).
 - **What happens:** if any info file in any of your trash folders has such a line, even an empty one at the end, undoing a deletion in the file tree ends red. The file in question doesn't have to be the damaged one.
 - **Shortest test:** on Linux, an info file with an empty line at its end, then `trash::os_limited::list()`.
-- **Status:** read in the code, not run, because the function doesn't exist on macOS. Macs aren't affected.
-- **The port** skips damaged info files. Found by Astra in the job `trash`.
+- **Status:** read in the code, not run, because the function doesn't exist on macOS. Macs aren't affected. Fixed in `trash` 5.4.0, which red uses since the pin 881ac1915: lines without a `=` don't matter, and a damaged file is skipped.
+- **The port** does the same. Found by Astra in the job `trash`.
 
 ### red 0.17.0: a misspelled action in a key group stops red from starting
 
@@ -972,8 +972,8 @@ None of them loses work, and the port does the same unless noted.
 - **Where:** `move_items_no_replace` in `src/freedesktop.rs:560` of the crate, on Linux only. When a rename isn't possible, it copies and then deletes the original.
 - **What happens:** what another program writes to a folder between the copy and the deletion is gone. For a link it copies the file behind it, so the link itself is lost.
 - **When:** rarely, because red picks a trash on the same mounted folder. It can still happen with btrfs subvolumes and in Docker.
-- **Status:** suspected, from the code.
-- **The port** refuses such a move and leaves the file where it is. Found by Astra in the job `trash`.
+- **Status:** suspected, from the code. In 5.4.0, a link inside a folder stays a link, but the rest is the same. It also happens more often there: if you may not create a trash folder at the top of another drive, the file now goes to the trash in your home folder, so it gets copied.
+- **The port** refuses such a move and leaves the file where it is. So on such a drive it can't delete to the trash, and says "Permission denied". Found by Astra in the job `trash`.
 
 ### trash 5.2.6: a failed move leaves an empty file behind
 
@@ -986,8 +986,8 @@ None of them loses work, and the port does the same unless noted.
 
 - **Where:** `list` in `src/freedesktop.rs:136`, on Linux only. It splits the line at every `=` and takes the second part.
 - **What happens:** the crate writes `=` as `%3D`, so its own files are fine. A file that another program put into the trash as `Path=/a=b.txt` shows up as `/a`, and red can't undo that deletion.
-- **Status:** suspected, from the code.
-- **The port** keeps it.
+- **Status:** suspected, from the code. Fixed in 5.4.0.
+- **The port** has the fix since it follows 5.4.0.
 
 ### ignore 0.4.26: a global ignore file with a space in its path is overlooked
 
