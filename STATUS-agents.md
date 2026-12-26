@@ -21,7 +21,8 @@ Agreed with Port terminals: they write `red/terminal/`, `red/emulator/`, `pkg/gh
 | Who decides about a command: the user's rules and Codex's settings, or the user, once for each command of Claude | done (8d65e167), reviewed |
 | Codex runs commands in its sandbox: output, keys, size, end | done (8d65e167), reviewed |
 | What red reads in the output for the agent: questions, addresses, long results, the line below a finished command | done (3241b71b) |
-| G: the editor runs the five calls in its terminals | waits for Port terminals' part E |
+| G: the editor runs the five calls in its terminals (`agent_terminals.rs`, `terminal_control.rs`) | mine, waits for Port terminals' parts E and F in one commit |
+| G: the user's own terminals, shared with an agent (`shared_terminals.rs`) | offered to Port syntax from about 6:15: `red/agent/terminal_mentions.blood` and `red/editor/agent/shared_terminals/`, recordings first |
 
 - **Switched off:** `terminals: bool = false` in `CodexLaunch` and `ClaudeLaunch`. Until G, the editor also refuses the five calls.
 - **Checks on 12-26:** `blood check` of the whole workspace, lint without findings for the branch's files in `red/`, and 199 tests of `red/agent`, `red/providers` and `red/terminal/approval`. The four mistakes that the review said no test would notice each fail one now: I tried them.
