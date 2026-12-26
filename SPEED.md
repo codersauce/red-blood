@@ -61,6 +61,7 @@ How fast the Blood port is next to Rust red, step by step. **The goal is twice a
 
 **What the table says.** It's from the quiet M3 Max (2026-12-26, from 5:00 to 5:21), with the port at 5dffc412 and Rust red at the new pin, 881ac191. **2x isn't reached yet:** the time is 1.04 times as fast. With the old pin it was 1.30. The port didn't get slower, Rust red got faster:
 
+- **Since this table, typing in text is no longer slower than in Rust red:** 1.17 in time with 3352b2a3 ("What was tried"). The next complete table will have it.
 - **Starting:** Rust red no longer waits 60 ms for the terminal. The port before the new pin and after it start equally fast (1.01 to 1.05, five pairs), with the same instructions. Both editors ask the terminal the same questions, and neither waits for a missing answer. Of the nine scenarios that are slower by the clock, seven are starts.
 - **Typing in a text file** is at 0.94, which is within what counts as "the same". Since the new pin, both editors look for suggestions at each new word, also after a word that had none left. The port was at 0.86, and long wrapped lines at 0.84, until it drew the letter before the search, see "What was tried".
 - **Processor time** is 1.55 times less than Rust red's, instructions are 1.49 times fewer.
@@ -77,6 +78,17 @@ How fast the Blood port is next to Rust red, step by step. **The goal is twice a
 | Text file | 49 → 70 | 67 → 105 | 59 → 102 |
 | Rust file | 57 → 70 | 76 → 103 | - |
 | 60 MB of text | 78 → 82 | 97 → 260 | 85 → 258 |
+
+**That's the first start in a new home,** because the scoreboard gives each run an empty one. In a home already in use, the difference is smaller (medians of 11 or 12 starts each, 2026-12-26, three editors in turns, load 3 to 5, M3 Max):
+
+| Start, until the first picture | New home, Rust red → port | Home already in use |
+|---|---|---|
+| Without a file | 54 → 86 | 53 → 70 |
+| Text file | 53 → 75 | 54 → 70 |
+| Without a file, no plugins | 44 → 64 | 42 → 47 |
+| Text file, no plugins | 43 → 52 | 41 → 47 |
+
+`start-again-empty` and `start-again-text` measure that from now on. By the last picture, they're at 0.67 and 0.64 of Rust red's speed, with 1.25 and 1.29 times fewer instructions.
 
 **Sessions** (`tools/time-sessions`, medians, the same night), Rust red → port: a letter 4.5 → 5.4 ms, the wheel 8.4 → 7.7, a whole redraw 9.6 → 9.0, a paste of 1.5 MB 187 → 183, coming back 68 → 66. An hour before, the wheel was at 1.5 → 1.6 and the redraw at 15.0 → 15.4, so only the difference between the two says something. The paste is settled: in both runs of this night the port was slightly faster.
 
@@ -106,11 +118,18 @@ How fast the Blood port is next to Rust red, step by step. **The goal is twice a
 | **A faster hash than SHA-256** to recognize a snapshot that was copied | 30 ms less for each 60 MB | Trial: 43 → 13 ms, but only 4% fewer instructions, and all of it in the background. Not worth a weaker check | no |
 | **Suggestions: look at plain ASCII byte by byte** (2a24b4a2), instead of decoding each character | Most of the search, which I took for 20 million instructions at each new word | Instructions: typing text 1.10, wrapped lines 1.14. Time 1.02 and 1.05. Less than expected | yes |
 | **Suggestions: the typed letter is drawn first,** then comes the search, as in Rust red (4934aaea, 700ca4cc) | The first letter of a word after 2 ms instead of 8 to 11 | Time: typing text 1.06, wrapped lines 1.30. Instructions 0.97 and 0.99, because there's one picture more | yes |
-| **Suggestions: look at a word's first letter before cutting it out of the text** (`speed-words-2`, 9bba7f91) | Most of what the search still costs | Instructions 1.03 and 1.05, time 1.05 and 1.00. The profile shows why: the loop looks at one byte after the other, and that's still 60% of the work for a letter that starts a search | not by itself, see "Not tried yet" |
+| **Suggestions: look at a word's first letter before cutting it out of the text** (`speed-words-2`, 9bba7f91) | Most of what the search still costs | Instructions 1.03 and 1.05, time 1.05 and 1.00. The profile shows why: the loop looks at one byte after the other, and that's still 60% of the work for a letter that starts a search | not by itself, but it led to the block search below |
+| **Plugins: hand over their 160 editor calls at once** when they load, instead of one by one (`speed-plugins`, fdc7051b) | 3 ms per start: in a timing test, these calls took 4.2 of the 31 ms that a first round of loading takes | Instructions 1.00, time 0.97 to 1.01 in four kinds of start, five rounds each. Building the list costs as much as the calls it saves | no |
+| **Suggestions: look for the beginnings of words 64 bytes at a time** (3352b2a3), and read only the words that begin with the right letter | Clearly faster typing in text, because the search was about 60% of the work at the letters that start one | Five rounds against the same code without it: typing text 1.39 in instructions and 1.19 in time, wrapped lines 1.75 and 1.24, Rust 1.13 and 1.11, whole blocks 1.07 and 1.04, Markdown 1.02 and 1.00. **Against Rust red: typing text 1.17 in time, wrapped lines 1.38.** Before that they were at 0.94 and 1.07 | yes |
 
 ## Where 2x can't be reached
 
-- **Starting.** The port is slower by the clock (0.58 to 0.79), though it needs fewer instructions (1.13 to 1.34) and less processor time. Rust red works in several threads at the start: 103 ms of processor time in 67 ms with a text file. The port takes 62 ms of it in 105, so it's waiting for part of that time. With the old pin the port was ahead, only because Rust red waited 60 ms for the terminal. macOS alone takes 42 million instructions before the port does anything, and 59 for Rust red (measured with `--version`). An empty start takes 278 against 331 in all. For 2x, everything else would have to take half as long as now. The biggest parts are loading the plugins (18%), compiling the color queries (13%) and reading the settings (9%).
+- **Starting.** The port is slower by the clock (0.58 to 0.79), though it needs fewer instructions (1.13 to 1.34) and less processor time. It has three reasons:
+  - **Plugins, about 10 ms of each start.** Each of the 13 has its own Lua interpreter and reads its source, 23 ms in the port and 14 in Rust red (time trace of one start each). Rust red does that on several threads. In the port an interpreter belongs to the thread that opened it (`pkg/lua`), so they load one after the other. A timing test shows that most of it is running and reading the plugins and their modules, and that a first round takes about three times as long as a later one.
+  - **A new home, up to 16 ms, only at the first start.** By the profile, that is the port syncing each session folder that it creates, which Rust red doesn't do. That's crash safety.
+  - **The first snapshot, about 30 ms between the first and the last picture.** See the next point.
+
+  Without plugins and in a home already in use, 5 to 6 ms are left. With the old pin the port was ahead, only because Rust red waited 60 ms for the terminal. macOS alone takes 42 million instructions before the port does anything, and 59 for Rust red (measured with `--version`). An empty start takes 278 against 331 in all. For 2x, everything else would have to take half as long as now. The biggest parts are loading the plugins (18%), compiling the color queries (13%) and reading the settings (9%).
 - **Starting with 60 MB of text.** The port writes its first snapshot right after the first picture, because the crash journal builds on it, and Rust red writes its first one about five seconds later. **Until that snapshot is on the disk, the port takes no key.** The text is there sooner than in Rust red (51 against 104 ms), but a `j` pressed at that moment is answered after 126 ms, and after 7 in Rust red. So with 60 MB one can work after about 177 ms, and after 111 in Rust red. On the M3 Max it's 258 and 85. **Where that time goes** (a profile on the M3 Max, 2026-12-26): the snapshot takes 122 ms in a thread of its own. 47 are for writing the file, nearly all of it waiting until the disk really has it, 17 for bringing the text into the snapshot's format, and 58 for reading the file back and checking it, mostly SHA-256. With a small file it's 63 against 84 ms, though the `j` itself takes 29 against 5 (M5 Max, seven starts each, 2026-12-25). This page said before that nobody waits for this snapshot, which was wrong. The two scenarios that move at once show it now. A way out is in `IDEAS.md`. It touches crash safety, so it isn't built.
 - **Quitting.** The terminal is free again after about 0.5 ms, but the shell's prompt only comes once red has ended. That takes about 50 ms, in Rust red 21 to 25. On the M3 Max it's 65 and 44. Most of the time is waiting for the disk: with a 100 KB file, the port asks it 10 times to write everything down, which takes 39 to 46 ms, and Rust red twice, for 13 to 16 ms (M5 Max, 2026-12-25). Four of the ten are for the preferences, which the port saves before the plugins' last word and again after it, and Rust red doesn't sync them at all. The others are for the snapshot, the one before it, and the journal. With a 1.4 MB file it was 8 in an earlier version. After that, up to 18 ms go into freeing memory that macOS would take back anyway: the index of `:explore` and the syntax trees. Blood has no way to skip that. That's what crash safety costs, and it stays.
 
@@ -136,7 +155,6 @@ The highest amount in each scenario, in MB, medians of three runs each on 2026-1
 
 ## Not tried yet
 
-- **Suggestions: find the ends of words 16 to 64 bytes at a time,** as `pkg/rope/scan.blood` does for line breaks. Typing in text would get clearly faster than in Rust red, because the search is about 60% of the work at the letters that start one.
 - **Starting: take keys while the first snapshot is written.** See `IDEAS.md`.
 - **Quitting: save the preferences and the last snapshot at the same time.** See `IDEAS.md`.
 - **No SHA-256 for snapshots that the writer still has.** It could compare the file with the bytes it holds. A quarter of the time of a start with 60 MB is hashing, all of it in the background.
