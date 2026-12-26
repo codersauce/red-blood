@@ -211,7 +211,7 @@ fn completion_session(seed: u64) -> Option<Value> {
         let direction = if forward { CompletionDirection::Next } else { CompletionDirection::Previous };
         complete(&mut state, &mut line, direction, &plugins, EditingModel::default(), |fragment| {
             ["rust", "ruby", "yaml", "auto"].into_iter().filter(|name| name.starts_with(fragment)).map(str::to_string).collect()
-        });
+        }, || ["rust-analyzer", "ruff"].map(str::to_string).into());
         // A bare `w` lists files too.
         let rest = line.replace(FOLDER, "");
         if [" src/", " red/", " .rust/"].iter().any(|own| rest.contains(own)) {

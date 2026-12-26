@@ -115,7 +115,7 @@ impl<'a> Walk<'a> {
             "focused": manager.focused_panel_id(), "cursor": manager.focused_text_panel_cursor_position(self.width, self.height),
             "mode": manager.focused_text_panel_cursor_mode().map(|mode| format!("{mode:?}")), "context": manager.shortcut_context(),
             "actions": manager.surface_actions().iter().map(|action| json!([action.id, action.key, action.label])).collect::<Vec<_>>(),
-            "reserved": [manager.reserved_left_width(self.width), manager.reserved_right_width(self.width), manager.reserved_top_height(), manager.reserved_bottom_height()],
+            "reserved": [manager.reserved_left_width(self.width), manager.reserved_right_width(self.width), manager.reserved_top_height(self.height), manager.reserved_bottom_height(self.height)],
             "input": manager.focused_text_input_active(), "searching": manager.focused_row_search_active(),
             "link": manager.focused_text_link_target(self.width).map(|link| format!("{link:?}")),
             "turn": manager.selected_text_turn(self.width).map(|turn| json!([turn.panel_id, turn.prompt_id, turn.number, turn.preview, turn.has_answer, turn.can_reuse])),
@@ -264,8 +264,8 @@ impl<'a> Walk<'a> {
             1 => json!({"do": "focus_composer", "id": id, "answer": self.panels.focus_text_panel_composer(id)}),
             2 => json!({"do": "focus_scrollback", "answer": self.panels.focus_focused_text_scrollback(self.width)}),
             3 => json!({"do": "toggle_region", "answer": self.panels.toggle_focused_text_region(self.width)}),
-            4 => json!({"do": "restore_focus", "id": id, "answer": self.panels.restore_panel_focus(id)}),
-            _ => json!({"do": "focus", "id": id, "answer": self.panels.focus_panel(id)}),
+            4 => json!({"do": "restore_focus", "id": id, "answer": self.panels.restore_panel_focus(id, self.width)}),
+            _ => json!({"do": "focus", "id": id, "answer": self.panels.focus_panel(id, self.width)}),
         }
     }
 
