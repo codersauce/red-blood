@@ -18,6 +18,19 @@ On branch `agent-runs`, in the worktree `.jobs/g` of `~/code/red-port.agents`, w
 - **W25 and W33 (`agent-conversation-pictures`):** finished: written, with their recordings, read by Port core, tested, and tried with the real agent programs. In PR 35. See "Pictures" and "The live test" below. `agent-pictures` (8bdb2082) is W25 without the last fixes, only for reading.
 - The trust of worktrees (red #622) is in `next-pin` (de9aa1df). For `main`, 815be8c5 is in Port core's `merge-32`. PR 32 has part 20, Claude Code's own question about trust, W19's check, and "agents" no longer missing. Parts 1 to 19 are on `main` (PR 30).
 
+## My files on the second Mac
+
+Seen on 2026-12-26 at 09:45. Nothing is deleted: the user decides. I have no folder of my own directly in `~/port`, only these in the shared checkout `~/port/big/.jobs`, and I need none of them any more:
+
+| File or folder | Size | What it was for |
+|---|---|---|
+| `red-splits` | 42 MB | red built from `saved-splits` |
+| `w33-red` | 42 MB | red built for W33's checks |
+| `red-claude-trust` | 41 MB | red built for the question about trust |
+| `agent-parts`, `plugin-parts`, `test-parts-rest`, `m3groups` scripts (`x.sh`, `pr.py`, `part.txt`) | under 1 MB | output and scripts of test runs. My queued run writes the last three again |
+
+My test runs also fill Blood's store, `~/port/big/.blood/store-main` (71 GB), which all sessions share. Nobody can tell there whose data is whose.
+
 ## Terminals (W26)
 
 Agreed with Port terminals: they write `red/terminal/`, `red/emulator/`, `pkg/ghostty` and `red/editor/terminals/` (parts E, F, I and J). I write the agent's side: the rest of H, then G.
