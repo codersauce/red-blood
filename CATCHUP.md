@@ -318,8 +318,9 @@ Expected from the code, not measured. The real list comes from recording with th
     2. **Six new sessions with Helix,** which the port leaves out: `both_windows_of_a_split_keep_the_cursor-5` to `-8`, and two in `lib`. They go into `later.tsv`.
     3. **Three Copilot sessions** with `guide_greeted` go into `later.tsv` until Flare.
     4. **Four copied lines** (`a_line_copied_at_the_end_of_a_file_is_pasted_whole`) are played as keys, so they go into `as-keys.tsv` (improvement 9).
-    5. **Three single cases that fail:** `random_10` in `markdown`, `indent_guides_dashboard_lua` in `bundled`, and step 9 of `undo_and_change_case_of_a_block_that_is_gone` in `found`.
-    6. The 53 sessions with pictures, only if `pictures-next` isn't ready.
+    5. **Three single cases** where the port keeps its own answer: `random_10` in `markdown` (improvement 14), `indent_guides_dashboard_lua` in `bundled` (`BUGS.md`), and step 9 of `undo_and_change_case_of_a_block_that_is_gone` in `found`.
+    6. **Rows that keep their old answers** until the port has the change: pictures for the agent (W25 and W33) and what terminals show (W26). They're in the tables above.
+    - The 53 sessions with pictures are no question any more, because their code is in `pin-ready`.
 - **Recording:** `tools/recorder/on-main tools/recorder/record-all apart` in the side lane of the second Mac, and the same with `together` in its big lane, both on `next-recorder`. They run all recorders, say what each one changes, and keep the changed files in `.rust/on-main/.rust/recorded`.
     - `on-main` is needed because the second Mac has no branch checked out, and red shows the branch in its status line.
     - The recorders under `together` create the same folders in `/private/tmp/red` as the port's tests, so they can't run beside them.

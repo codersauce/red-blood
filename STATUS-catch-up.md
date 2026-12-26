@@ -17,6 +17,10 @@ On the branch `catch-up` in `~/code/red-port.catch-up`. Port core owns `STATUS.m
 
 **Reviews:** GPT-Ada has read the line endings (N26, N28, N29). Two findings were right and are repaired in 9f6ee998 on `insert-keys`: an arrow key that couldn't move changed where redo puts the cursor, and leftover indentation stayed if no undo step was open. The other two are fine: one follows from improvement 9, and the newer red already repaired the other. So nothing on `catch-up` waits for a review.
 
+## Now: Flare (W34)
+
+On the branch `flare`, from `pin-ready` fe8e961d. Port core said yes to steps 1 and 2 of the plan on 2026-12-26: the recordings, then types, signatures and state. It comes after the beta, stays off until its last step, and nothing of it goes into the pin's PR. Failures of the editor tests come first.
+
 ## What runs on the second Mac
 
 Nothing of mine. All recordings are done, `record-as-keys` and the damaged packages as well. Port core runs all tests on `pin-all`, then Port speed measures.
