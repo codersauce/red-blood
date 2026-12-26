@@ -115,17 +115,21 @@ How fast the Blood port is next to Rust red, step by step. **The goal is twice a
 
 ## Terminals inside of red
 
-The port gets its terminals after the beta, so there's nothing to compare yet. `tools/time-red --terminals RUST PORT` has five scenarios ready for that. Both programs need a build with terminals: for Rust red, `cargo build --release --features terminal` at the pin. The normal board stays without them.
+The port gets its terminals after the beta. **A trial program of the port already keeps up with Rust red, or is faster** (`terminals-trial`, 7c85ba58, against 881ac191 with terminals, M3 Max, alone, 2026-12-26, load 2 to 3). The ratios come from five rounds in turns, and above 1.00 the port is better. The other numbers are medians of five more runs of each editor:
 
-**Rust red's numbers** (881ac191 with terminals, M3 Max, alone, 2026-12-26, medians of five runs, load 1 to 2):
+| Scenario | Time | Instructions | Processor time | Time, Rust red → port | Pictures | Most memory, MB |
+|---|---|---|---|---|---|---|
+| Open a terminal with a short command | 1.97 (1.79 to 2.26) | 2.51 | 1.52 | 37 → 16 ms | 29 → 2 | 18 → 19 |
+| Print 20 MB | 59 (58 to 65) | 2.13 | 8.44 | 11.0 → 0.2 s | 532 → 12 | 32 → 29 |
+| Type beside a program that prints | 0.97 (0.91 to 1.11) | **0.80** | **0.94** | 2.6 → 2.9 ms | 211 → 292 | 32 → 33 |
+| Scroll with `j` beside it | 0.97 (0.95 to 1.01) | **0.67** | **0.86** | 4.3 → 4.2 ms | 229 → 306 | 31 → 31 |
+| Four seconds without a key beside 10,000 lines | - | **0.61** | **0.71** | - | 0 → 1 | 32 → 31 |
 
-| Scenario | Time | Processor | Instructions | Most memory |
-|---|---|---|---|---|
-| Open a terminal with a short command (`printf`), until its output shows | 41 ms (28 to 48) | 9 ms | 116 million | 18 MB |
-| Print 20 MB, until the end shows | 11.2 s (11.1 to 11.7) | 1.2 s | 3.1 billion | 32 MB |
-| Type beside a program that prints | 2.6 ms per letter, p95 4.8 | 625 ms in 4 s | 1.5 billion | 31 MB |
-| Scroll with `j` beside it | 4.2 ms per line, p95 4.9 | 696 ms in 4 s | 1.7 billion | 31 MB |
-| Four seconds without a key beside 10,000 lines | - | 44 ms | 46 million | 32 MB |
+- **Printing isn't the same work:** the port draws only 12 pictures on the way, and Rust red 532. Nobody can read along at that speed. Nothing gets lost: Port terminals printed 200,000 numbered lines in both editors, saved the history, and all of them were there, whole and in order. Rust red is slow there because it takes in at most 16 KB per round, see "Ideas that would also help Rust red".
+- **Typing and scrolling need more instructions because the port draws about 35% more pictures.** It keeps the 15 ms between two pictures exactly, and Rust red draws a little later. A picture for a key also takes along what the program has printed since, where Rust red draws only the letter. So the port shows newer output. A normal picture has the same size in both, about 1,510 bytes.
+- **Idling:** an open terminal doesn't wake the port more often, 338 times in four seconds with and without one. Rust red does much less while the keyboard is in the terminal, and only then does the port need more: 43 → 59 ms of processor time with 10,000 lines. With the keyboard in the text it's 211 → 64.
+
+`tools/time-red --terminals RUST PORT` plays the five scenarios. Both programs need a build with terminals: for Rust red, `cargo build --release --features terminal` at the pin. The normal board stays without them.
 
 - **How the time is measured there:** a program that keeps printing has no last picture. So each key brings something to the screen that nothing else can show, a letter that's typed or a new line's first letter, and the clock stops at the end of the first picture with it.
 - **The program** (`tools/time_red/printer.py`) prints 3,000 colored lines a second. That's less than half of what Rust red can take in, so both editors get the same amount in the same four seconds.
@@ -226,6 +230,6 @@ From profiles of Rust red at the old pin, a9af0d1f. None of them has been tried 
 - **Typing: the parse for the indentation** runs for each letter of a line's first word. In the bundled languages a word like `let` can never close a block, so it could be skipped.
 - **Markdown tables** are all laid out again after each key, and that's about 40% of the time for a key in a file with many tables. The port now moves the rows of unchanged tables over.
 - **Selecting: the readable color** is looked for again in each selected cell (`apply_selection_for_points`), though most cells have the same style as the one before. In the port that was most of a key's work with several lines selected. Rust red has the same loop, but I haven't measured its share there.
-- **Terminals inside of red take in at most about 1.7 MB a second** on macOS, so a program that prints a lot has to wait for red. 20 MB take 11.6 s, and only 1.3 s of that is work. macOS hands out a terminal's output in pieces of 1,024 bytes, also if the reader offers 64 KB (tried on the M3 Max). The queue holds 16 pieces (`QUEUED_CHUNKS` in `embedded_terminal/session.rs`), so a round of about 10 ms takes in 16 KB at most, long before its limit of 6 ms. Counting bytes instead of pieces, such as 1 MB, would let the 6 ms decide. Not tried. The port's terminals collect small pieces into bigger ones before they count them (`red/terminal/programs/streams.blood`), so by reading they shouldn't have this limit. `terminal-print` will show it once they're connected.
+- **Terminals inside of red take in at most about 1.7 MB a second** on macOS, so a program that prints a lot has to wait for red. 20 MB take 11.6 s, and only 1.3 s of that is work. macOS hands out a terminal's output in pieces of 1,024 bytes, also if the reader offers 64 KB (tried on the M3 Max). The queue holds 16 pieces (`QUEUED_CHUNKS` in `embedded_terminal/session.rs`), so a round of about 10 ms takes in 16 KB at most, long before its limit of 6 ms. Counting bytes instead of pieces, such as 1 MB, would let the 6 ms decide. Not tried. The port's terminals collect small pieces into bigger ones before they count them (`red/terminal/programs/streams.blood`), and don't have this limit: 20 MB take 0.2 s in the trial program.
 - **A build with profile data (PGO)**, for the release only.
 
