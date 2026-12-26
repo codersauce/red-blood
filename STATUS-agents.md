@@ -26,7 +26,8 @@ On branches `agent-pictures` and `agent-conversation-pictures` in `~/code/red-po
 - **`red/images`** has decoding, scaling and `prepare_uploads`, because the providers need them too. `pictures-next` is merged.
 - **Memory:** compiling the tests of one file of `red/editor` takes 35 GB and more on this Mac, and my two files more than 42. So here they need `tools/limited --gb 60`, one at a time.
 - **Test runs on this Mac, 12-26, on c423ec10:** no failures in `red/providers` (91), `red/agent` (66), `red/images` (7), `red/ui` (431), `red/system` (207, one more is only for Linux) and `pkg/clipboard` (9). Lint has four pieces of advice, none for my files. `red/plugin`: 733 of 734. "a plugin hears what went wrong with its helper program" failed in the whole package on a very busy Mac and passes alone. It waits five seconds for a real program, so the load is the likely reason, but not a proven one.
-- **Still to run on c423ec10:** `red/editor/agent`, `red/editor/markdown`, and the test files of `red/editor/plugins` and `red/editor/state` next to changed code, then the build with `check-editor` and `check-sessions`. The editor's other parts run in the CI with the PR (agreed with Port core on 12-26).
+- **On 13d0f278:** `blood check red` is clean. `pkg/clipboard` (11), `red/images` (9) and `red/providers` (91) pass, and lint has no advice for the changed files.
+- **Still to run on 13d0f278:** on the second Mac `red/editor/markdown`, the two new small test files of `red/editor/agent` and four test files next to changed code, then the build with `check-editor` and `check-sessions`. All of `red/editor/agent` waits for the end of the film. The complete set runs in the CI with the PR, which Port core opens (agreed on 12-26).
 - **Markdown (12-25):** 239 of 244 tests of `red/editor/markdown` passed on the second Mac. The other five are in `questions_tests.blood` and fail only with the old recording: with the one from f51b7a33, which is in `pin-final`, all 12 tests of that file pass.
 - **For the merge:** W33 raises the plugin API to 0.25.0 and takes the bundled agent of red 0.18. Its recordings (`w33-recordings`, 47997d66) are merged into the branch, because both only work together. After a merge, write `red/assets/files.c` anew with `pkg/embed/make-embed`.
 - **Recorded conversations with pictures:** 60 with Codex, 60 with Claude, the transcripts, 400 texts with names of pictures, and 28 pastes. They found a bug: a picture that Claude reads wasn't shown if Claude had refused to stop before (2ff838af).
@@ -51,6 +52,8 @@ On branches `agent-pictures` and `agent-conversation-pictures` in `~/code/red-po
 | 43462d50 | The editor: Ctrl-V with its worker, pasted paths, and the small pictures. **The one to read most carefully,** with `draft_paste.blood` |
 | 507ce561 | Fix: changed files are noticed without an open Markdown file |
 | 2ff838af | Fix: a picture that Claude reads is shown after a refused stop. All recorded conversations with pictures count |
+| b87ccc6e | Fix: quitting doesn't wait for a program that is slow to deliver its picture. Found by Port core |
+| 13d0f278 | Fixes from the second review: pasted paths of pictures over 8 MB, wide screenshots on Linux, a transcript with one line, data after the end of a 16-bit PNG |
 | **W33** | |
 | 18b7ab6f | Pictures below the text that names them, in the panel and on the screen. **Also one to read carefully,** with `conversation_pictures.blood` |
 | b156e87e | Plugin API 0.25.0 with the picture of a step |
@@ -59,9 +62,9 @@ On branches `agent-pictures` and `agent-conversation-pictures` in `~/code/red-po
 | bf4787fd, 8c5278c9 | Recordings with the whole red |
 | 47997d66 | The recorders' switch for a red without pictures is gone (Port catch-up) |
 
-The rest are merges and changes of this file. A review agent without my reasons has read 43462d50 and 18b7ab6f. What it found is fixed in 507ce561 and d14a452c. A second one is reading the other commits now, on 12-26.
+The rest are merges and changes of this file. Review agents without my reasons have read all of it up to f7c6fda6: the first one 43462d50 and 18b7ab6f, the second one the rest. Port core has read all code outside tests, also of b87ccc6e and 13d0f278.
 
-**For the PR:** the last commit must not say `[skip ci]`, or no run starts. `CATCHUP.md` still says in lines 126, 134, 270 and 322 that pictures come later. That file is Port catch-up's.
+**For the PR:** Port core opens it, together with other branches, after the pin is in `main`. `CATCHUP.md` still says in lines 126, 134, 270 and 322 that pictures come later. That file is Port catch-up's.
 
 **What it has:**
 
