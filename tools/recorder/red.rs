@@ -614,6 +614,10 @@ fn changed_state(before: &Value, now: &Value) -> Value {
     if !removed.is_empty() {
         changed["storage_removed"] = json!(removed);
     }
+    // Without terminals, the state doesn't name them at all.
+    if !before["terminals"].is_null() && now["terminals"].is_null() {
+        changed["terminals"] = Value::Null;
+    }
     changed
 }
 
