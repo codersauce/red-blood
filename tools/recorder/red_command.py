@@ -8,7 +8,6 @@ import contextlib, json, os, pathlib, pty, select, shutil, signal, subprocess, s
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 RED = ROOT / ".rust/red-plain/target/release/red"
-NEXT = ROOT / ".rust/red-next/target/release/red"  # newer than the pin, see CATCHUP.md
 
 
 def step(*args, answer=None, write=None, **more):
@@ -74,7 +73,7 @@ def on_terminal(command, home, path, answer, ci):
             os.killpg(process.pid, signal.SIGKILL)  # what it left behind
 
 
-def record(verb, name, files, steps, mode, tools=None, red=RED):
+def record(verb, name, files, steps, mode, tools=None):
     """`tools` names the only folder in PATH, such as {home}/bin, so that the programs of this Mac don't count."""
     home = pathlib.Path(tempfile.mkdtemp(prefix="red-command-")).resolve()
     try:
@@ -86,7 +85,7 @@ def record(verb, name, files, steps, mode, tools=None, red=RED):
                 path = home / gone
                 shutil.rmtree(path) if path.is_dir() else path.unlink()
             args = [arg.replace("{home}", str(home)) for arg in one["args"]]
-            command = [str(red), one.get("verb", verb), *args]
+            command = [str(RED), one.get("verb", verb), *args]
             path = tools.replace("{home}", str(home)) if tools else os.environ["PATH"]
             seen = piped(command, home, path, one.get("input")) if mode == "piped" \
                 else on_terminal(command, home, path, one["answer"], mode == "ci")
