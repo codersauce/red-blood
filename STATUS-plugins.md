@@ -172,7 +172,7 @@ On 2026-12-24 the user let me decide some things alone until morning. Each one i
 
 ## Questions for you
 
-- **A leftover in the jail:** a stopped job left the folder `worktrees/red-port.plugins-registry-rpc` there. The user allows deleting it if everything in it is in Git, and Port core looks and deletes. By the job's log it isn't: the worker had begun eight files in `red/plugin/registry` and committed nothing. The next job wrote the same files from the start (4a5dc489, in `main`), so the first attempt isn't needed. Until the user has answered, the folder stays. My earlier note that the job had changed nothing was wrong.
+None are open. The leftover folder in the jail, `worktrees/red-port.plugins-registry-rpc`, is deleted: Port core compared its 778 files with Git first, and all were there. The stopped job's unfinished files were already gone. Its task was done again from the start (4a5dc489, in `main`).
 
 ## Where it stands
 
