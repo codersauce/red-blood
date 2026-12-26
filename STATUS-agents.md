@@ -27,6 +27,8 @@ On branch `agent-runs`, in the worktree `.jobs/g` of `~/code/red-port.agents`, w
 
 Run `tools/recorder/setup` once, after merging `main` (9284ad1e or later). It replaces `.rust/red`. Checked on 12-26: nothing of mine is only there. The copy in `.jobs/g` has only what `red.patch` and the copy scripts put in, and the one in the main folder is the same as 1bde618f.
 
+If `setup` ends with `FileExistsError`, `mbx` has cleared the folder that `.rust/red/target` links to. 8f488164 on `small-fixes-2` repairs that (Port plugins).
+
 ## My files on the second Mac
 
 Seen on 2026-12-26 at 09:45. Nothing is deleted: the user decides. I have no folder of my own directly in `~/port`, only these in the shared checkout `~/port/big/.jobs`, and I need none of them any more:
@@ -54,10 +56,10 @@ Agreed with Port terminals: they write `red/terminal/`, `red/emulator/`, `pkg/gh
 | Codex runs commands in its sandbox: output, keys, size, end | done (8d65e167), reviewed |
 | What red reads in the output for the agent: questions, addresses, long results, the line below a finished command | done (3241b71b) |
 | G: which terminal a command gets, how it ends, what the agent hears | done in `red/agent_terminals`. All 208 recorded walks pass, and 2,048 more that aren't in the repository. Reviewed by Port syntax, who found one gap: a program whose screen couldn't open ran on (baff69ef) |
-| G: the five calls in the editor, control, titles, keys, mouse, splits, glow | written (57d24c49), in `red/editor/agent/agent_terminals/`, `red/editor/terminals/control.blood` and `title.blood`. All 23 tests pass as real tests at ee08187c. The first real run found a bug, now fixed. Port terminals reviewed it and found five differences, all fixed |
-| G: the user's own terminals, shared with an agent (`shared_terminals.rs`) | by Port syntax, in `red/shared_terminals` and `red/editor/agent/shared_terminals`, merged in. Its 8 editor tests don't fit into 38 GB. Their bodies pass as a normal program |
+| G: the five calls in the editor, control, titles, keys, mouse, splits, glow | done (57d24c49), in `red/editor/agent/agent_terminals/`, `red/editor/terminals/control.blood` and `title.blood`. All 23 tests pass as real tests at ee08187c. The first real run found a bug, now fixed. Port terminals reviewed it and found five differences, all fixed |
+| G: the user's own terminals, shared with an agent (`shared_terminals.rs`) | by Port syntax, in `red/shared_terminals` and `red/editor/agent/shared_terminals`, merged in. All its editor tests pass as real tests at 8a2ee89b |
 
-- **Switched off:** agents get the five tools only after `AgentProvider.offer_terminals()`. The tests call it, the editor doesn't yet. That's one line in `agent_provider_of` (`red/editor/agent/service.blood`).
+- **Switched off:** agents get the five tools only after `AgentProvider.offer_terminals()`. The tests call it, the editor doesn't yet. That's one line in `agent_provider_of` (`red/editor/agent/service.blood`). Port terminals has that line on `terminals-connect` (4f053fac), which goes into `main` after `agent-runs`. This branch stays switched off.
 - **Memory of the editor's tests, 12-26, this Mac, `BLOOD_JOBS=2`, with the terminals merged in:** `context_tests` (3 tests) passes with a peak of 30.0 GB. `preview_tests` and `agent_terminals/calls_tests` need more than 32 GB, the second one also with `--dev`. Port syntax measured that most of it comes at once, probably when machine code is generated, also for one test alone.
 - **Checks on 12-26:** `blood check` of the whole workspace, lint without findings for the branch's files in `red/`, and 199 tests of `red/agent`, `red/providers` and `red/terminal/approval`. The four mistakes that the review said no test would notice each fail one now: I tried them.
 - **`red/editor/agent` on the second Mac, on 8d65e167:** 57 of 57 in the first half. The other 44, with `edit_decision_tests`, stopped at the memory limit while compiling. On the merge with PR 36 (8cc20c69), the other 89 run there in four parts, with at most 38 GB.
@@ -393,7 +395,7 @@ Parts 6 and 7 run on the program service, against scripted stand-ins with a home
 | Output for all screens is in one queue. With 64 entries waiting, red stops reading from Codex | In Rust each screen has a channel of its own, and a full one holds up the same loop. | 8d65e167 |
 | Rust's test for a plugin's text above a picture uses an overlay | `BufferText` is left out of the port (PLAN.md) | 18b7ab6f |
 | What a provider's program printed reaches its screen in the agents' turn, before the provider's events | Rust red connects both with channels. A lost provider waits for these news, so they come first. | cbb473b4 |
-| Taking back a terminal of the user's, and the answer to an agent that asks for one, are errands for the agent | They need the provider, which a key can't reach. | cbb473b4 |
+| The answer to an agent that asks for a terminal of the user's is an errand for the agent. Taking one back happens at the key, and only the agent's answer waits for the next turn | The answer needs the provider, which a key can't reach. Taking back was an errand at first too, and then the agent's command could still start. | cbb473b4, 9a001a52 |
 | While a command of an agent runs, the editor takes a turn every 100 ms | Rust red's main loop does so anyway. Here nothing else would wake it for an answer that's due, or for a question. | fe1f8a64 |
 
 ## Rules for the editor's part
