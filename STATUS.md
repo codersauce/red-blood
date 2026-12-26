@@ -34,11 +34,10 @@ The user decided on 2026-12-25 how the port gets finished: first a beta without 
 
 | What | Who | Waits for |
 |---|---|---|
-| 300 more random runs with the new pin. In the first 300, one difference was the port's, and it's fixed | Port syntax | – |
+| Random keys for colors, `:explore` and language servers. 557 runs with ordinary keys are compared with the new pin, and the one difference that was the port's is fixed | Port syntax | – |
 | The comparison of the speed with the new pin | Port speed | the runs for the next PR on the second Mac |
 | Packages for Linux x86-64 and Linux arm64. The one for macOS arm64 is built and tried: `tools/package` took under 3 minutes on the second Mac, and `install/install.sh` puts it into an empty home, where it starts, says what's missing, saves a file and quits | Port syntax | the user's yes to packages, then `.github/workflows/packages.yml` |
 | Does the port need AVX2 on Linux x86-64, as Rust red doesn't? For the beta yes, and the installer says so. `BLOOD_CPU=generic` builds without it, but Blood's guide only mentions that for arm64. Before the release, measure what it costs | Port syntax, then the user | the beta |
-| The notes and the check of what they say (`install/NOTES.md` on `beta-notes`) | Port catch-up, then the user | – |
 | One complete run on Linux arm64 | Port core | the packages |
 | Where the releases come from, who signs them, and the second push to the public repository | the user | – |
 

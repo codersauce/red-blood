@@ -7,7 +7,7 @@ Each with my recommendation, as of the morning of 2026-12-26.
 3. **May the beta for Linux x86-64 need a processor with AVX2?** Rust red doesn't. Yes for the beta, and before the release we measure what it costs to go without.
 4. **Is macOS 15 or newer enough, and only Apple's processors?** Yes. Blood can't build for Intel Macs.
 5. **`red-blood --version` says "red 0.17.0 (red-blood, beta 1)".** Keep it.
-6. **Where do the releases come from, and who signs them?** `:update` needs an address and a public key. For a beta that only you use, it can wait. Until then, a new beta is installed by hand.
+6. **Where do the releases come from, and who signs them?** `:update` needs an address and a public key. For a beta that only you use, it can wait. Until then, a new beta is installed by hand. If somebody else downloads the macOS package with a browser, macOS may refuse to start it, because it isn't signed by a registered Apple developer. Nobody has tried that. A signature and Apple's approval (notarization) would settle it. Your own copy isn't affected.
 7. **A second push to the public repo?** Only together with the release.
 8. **Where should people report problems with the beta?** Only matters once somebody else gets it.
 9. **The text "Install plugins and packs again"** at the first start is new, Rust red has nothing like it. The longer "Install your plugins and language packs again" was cut off in a window of 80 columns. Keep the short one.
