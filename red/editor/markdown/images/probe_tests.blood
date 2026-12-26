@@ -1,130 +1,64 @@
-// Probe replies from src/editor/markdown_images.rs and fixtures/questions.jsonl.
-// Only the descriptor operations are scripted. The deadline uses a test clock.
+// Reading the terminal's answers. Only the descriptor is scripted, and the deadline uses a test clock.
 namespace red.editor
 
 @derive(Copy, Eq)
-priv enum ProbeScenario {
-    Pipe
-    WriteError
-    TimedOut
-    Split
-}
+priv enum ReplyScript { Silent, Split, Interrupted, Closed }
 
-priv layer ProbeDevice.Script(scenario: ProbeScenario): ProbeDevice, Terminal
-    needs { ProbeInput, std.sys.Clock } {
-    let writes: Atomic<u64> = Atomic.new(0)
-    fn stdin_is_terminal() -> bool { scenario != .Pipe }
-
-    fn write(bytes: [u8]) fails { Error } {
-        assert scenario != .Pipe
-        assert writes.fetch_add(1, .Relaxed) == 0
-        if scenario == .WriteError { fail Error { message: "stdout closed" } }
-        if scenario == .Split {
-            assert bytes.eq(probe_query(true))
-        } else {
-            assert bytes.eq(probe_query(false))
-        }
-    }
-
-    fn response(timeout: u64) -> Vec<u8> {
-        assert scenario is .TimedOut | .Split
-        assert writes.load(.Relaxed) == 1
-        assert timeout == 60
-        collect_probe_response(timeout, { _ => false })
-    }
-
-    fn cell_pixels() -> Option<(u16, u16)> {
-        assert scenario == .TimedOut
-        // Use the 10 × 22 cell from multiplexers_use_kitty_when_the_query_succeeds.
-        probe_cell_pixels(std.sys.Winsize { cols: 80, rows: 24, x_pixels: 800, y_pixels: 528 })
-    }
-
-    fn size() -> (u16, u16) fails { Error } { fail Error { message: "unexpected terminal size" } }
-    fn enter() -> red.editing.keyboard.KeyboardProtocol fails { Error } {
-        fail Error { message: "unexpected terminal entry" }
-    }
-    fn leave(protocol: red.editing.keyboard.KeyboardProtocol) fails { Error } {
-        fail Error { message: "unexpected terminal exit" }
-    }
-}
-
-priv layer ProbeInput.Script(split: bool): ProbeInput needs { std.sys.Clock.TestControl } {
-    fn read(millis: i32, mut bytes: [u8]) -> u64 {
+priv layer ProbeInput.Script(script: ReplyScript): ProbeInput needs { std.sys.Clock.TestControl } {
+    fn read(millis: i32, mut bytes: [u8]) -> Option<u64> {
         let elapsed = std.sys.Clock.Test.reading()
-        if !split {
+        if script == .Closed { return .None }
+        if script == .Silent {
             assert millis == 60 && elapsed == 0
             std.sys.Clock.Test.advance(std.time.millis(60))
-            return 0
+            return .Some(0)
         }
-
-        // Split the recorded Kitty response inside its marker. The second read
-        // uses up the deadline, so no third poll may follow it.
+        // The window changed its size meanwhile.
+        if script == .Interrupted {
+            std.sys.Clock.Test.advance(std.time.millis(20))
+            return .Some(if elapsed == 0 { 0 } else { std.slice.copy_bytes(mut bytes, b"\x1b[?62;4c") })
+        }
+        // The second read uses up the deadline, so no third poll may follow it.
         if elapsed == 0 {
             assert millis == 60
             std.sys.Clock.Test.advance(std.time.millis(20))
-            return std.slice.copy_bytes(mut bytes, b"\x1b_Gi=31;")
+            return .Some(std.slice.copy_bytes(mut bytes, b"i\x1b_Gi=42"))
         }
         assert millis == 40 && elapsed == 20_000_000
         std.sys.Clock.Test.advance(std.time.millis(40))
-        std.slice.copy_bytes(mut bytes, b"OK\x1b\\\x1b[?62;4;22c\x1b[6;20;10t")
+        .Some(std.slice.copy_bytes(mut bytes, b"07;OK\x1b\\j\x1b[6;20;10t"))
     }
 }
 
-test "probe_response_detects_kitty_ok_and_sixel_attribute" {
-    let both = parse_probe_response(b"\x1b_Gi=31;OK\x1b\\\x1b[?64;1;2;4;6c")
-    assert both.kitty && both.sixel
-    let vt100 = parse_probe_response(b"\x1b[?1;2c")
-    assert !vt100.kitty && !vt100.sixel
-    assert da1_has_sixel(b"\x1b[?4c")
-    assert !da1_has_sixel(b"\x1b[?62;22c")
-    let rejected = parse_probe_response(b"\x1b_Gi=31;EINVAL\x1b\\")
-    assert !rejected.kitty
-}
-
-test "graphics probe skips pipes and stops on a write error" {
-    provide { std.sys.Clock.Test, std.sys.Env.Empty, ProbeInput.Script(false) } {
-        provide { ProbeDevice.Script(.Pipe) } { assert probe_graphics() == Probe.default() }
-        provide { ProbeDevice.Script(.WriteError) } { assert probe_graphics() == Probe.default() }
-        assert std.sys.Clock.Test.reading() == 0
+test "answers are read under one deadline" {
+    provide { std.sys.Clock.Test, ProbeInput.Script(.Split) } {
+        let reply = collect_reply(60, has_last_answer)
+        assert read_answers(reply.bytes, []).answers == [.KittyGraphics(true), .CellSize { width: 10, height: 20 }]
+        assert TerminalReply.typed(reply) == [b"i".to_vec(), b"j".to_vec()]
     }
-}
-
-test "graphics probe reads split tmux replies under one deadline" {
-    provide { std.sys.Clock.Test, std.sys.Env.Test, ProbeInput.Script(true), ProbeDevice.Script(.Split) } {
-        std.sys.Env.Test.set("TMUX", "/tmp/tmux-1")
-        assert probe_graphics() == Probe { kitty: true, sixel: true, cell_width: 10, cell_height: 20 }
-    }
-}
-
-test "graphics probe uses stdout pixels on timeout" {
-    provide { std.sys.Clock.Test, std.sys.Env.Empty, ProbeInput.Script(false), ProbeDevice.Script(.TimedOut) } {
-        assert probe_graphics() == Probe { cell_width: 10, cell_height: 22, ..Probe.default() }
+    provide { std.sys.Clock.Test, ProbeInput.Script(.Silent) } {
+        assert collect_reply(60, has_last_answer).bytes.is_empty()
         assert std.sys.Clock.Test.reading() == 60_000_000
     }
+    provide { std.sys.Clock.Test, ProbeInput.Script(.Interrupted) } {
+        assert collect_reply(60, has_last_answer).bytes == b"\x1b[?62;4c".to_vec()
+    }
+    provide { std.sys.Clock.Test, ProbeInput.Script(.Closed) } {
+        assert collect_reply(60, has_last_answer).bytes.is_empty()
+    }
 }
 
-test "the questions at the start end with the last answer and leave what was typed" {
-    assert start_query(false) == "${probe_query(false)}$DA1_QUERY"
-    assert start_query(true) == probe_query(true)
+test "the last answer ends the questions" {
+    assert terminal_questions().ends_with("\x1b[c")
+    assert has_last_answer(b"\x1b_Gi=4207;OK\x1b\\\x1b[?62;4c")
+    // An arrow key with a question mark behind it is none.
+    assert !has_last_answer(b"\x1b[A?1c\x1b[?62;4") && !has_last_answer(b"")
+    // The Windows console in between answers first, and the terminal's own answers follow.
+    assert !has_last_answer(b"\x1b[?61;6;7;22c") && has_last_answer(b"\x1b[?61;6;7;22c\x1b[4;600;800t")
+}
 
-    let answers = b"\x1b_Gi=31;OK\x1b\\\x1b[?62;4c\x1b[6;20;10t"
-    let reply = std.bytes.Bytes.new()
-    reply.push_bytes(answers)
-    // One DA1 isn't the last one, and an arrow key with a question mark behind it is none.
-    assert !has_last_answer(reply)
-    reply.push_bytes(b"\x1b[A?1c\x1b[?62;4")
-    assert !has_last_answer(reply)
-    reply.push_bytes(b"c")
-    assert has_last_answer(reply)
-    assert typed_bytes(reply) == b"\x1b[A?1c".to_vec()
-    assert has_last_answer(b"\x1b[?1;2c\x1b[?1;2c") && !has_last_answer(b"")
-
-    // The cut-off end of a key or a paste stays for the reader.
-    let cut_off: Vec<Vec<u8>> = [b"i\xc3".to_vec(), b"\x1b[".to_vec(), b"\x1b[200~:q".to_vec(), b"\x1b".to_vec()]
-    for typed in cut_off {
-        let mixed = std.bytes.Bytes.new()
-        mixed.push_bytes(b"\x1b[?62;4c")
-        mixed.push_bytes(typed)
-        assert typed_bytes(mixed) == typed
-    }
+test "the system's cell size needs pixels" {
+    assert probe_cell_pixels(.{ cols: 80, rows: 24, x_pixels: 800, y_pixels: 528 }) == .Some((10, 22))
+    assert probe_cell_pixels(.{ cols: 80, rows: 24, x_pixels: 0, y_pixels: 0 }).is_none()
+    assert probe_cell_pixels(.{ cols: 0, rows: 24, x_pixels: 800, y_pixels: 528 }).is_none()
 }

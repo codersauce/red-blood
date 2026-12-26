@@ -17,6 +17,16 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **Fixed in red** with 3e11bc81d (#588) and dcd769fe7 (#593), except for the next entry.
 - **The port** puts the terminal back, stops its programs and keeps every word. It has five seconds for that. After that it gives the terminal back without waiting for anything, as the newer red does.
 
+### red after 0.17.0 (61a8e0b51, #617): two ways around the check for repositories on another computer
+
+#617 keeps red from reading a repository on a network share by itself. Two cases still do. Only Windows has such paths, so there it matters.
+
+- **A folder that's opened through a link.** `git_stays_local` in `src/utils.rs` checks the folders above the path as it's written. Git and the crate `ignore` start from the real place. If `link` leads to `checkout/src`, nobody checks `checkout/.git`, which can name a share.
+- **A `.git` file with a relative path.** red's check resolves it from the checkout, but `resolve_git_commondir` in `ignore` 0.4.26 does it from the working directory. With `sub/.git` naming `decoy`, red looks at `sub/decoy` and the crate reads `decoy/commondir` in the project's folder. That one can name a share.
+- **Status:** confirmed on macOS with red's own functions from 61a8e0b51 and `ignore` 0.4.26, where `//tmp/x` stands for a share. In both cases the exclude list "on the share" was read and hid a file. Not tried on Windows. Git itself wasn't tried either, only the walk.
+- **Fix:** also check the ancestors of the canonical path, and make the crate's reading of `.git` files unnecessary: switch `git_exclude` off when a `.git` file has a relative path, or add the checked list by hand.
+- **The port** checks both places, and all three walks get the path of the exclude list from the check (`git_exclude_list`).
+
 ### red after 0.17.0 (9ca8e4c1d): closing the window can still lose the last words
 
 - **Where:** `watch` in `src/termination.rs`. It takes any second signal for "don't wait any longer". When a window closes, the system and the shell both send a hangup, right after each other. So red ends before it has written its snapshot.
@@ -24,6 +34,18 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **Always with a paused red in bash:** press `Ctrl-Z`, then close the window. Bash sends a hangup and a `kill` within the same millisecond, and red writes no snapshot at all.
 - **Fix:** don't count a second hangup, and give red a second to save after the first signal in any case. After that, a second `kill` or Ctrl-C can still end the wait.
 - **The port** does it that way. The cases `hangups` and `hangup and kill` of `ended_from_outside` in `tools/check-editor` check it.
+
+### red 0.18 (1fee481a7): a paste during the start can run as keys
+
+- **Where:** `give_back` in `src/images/terminal/asked.rs`, together with `scanner.rs` in detty 0.2.0. What's typed while red asks the terminal is given back read by read. If a read ends right after the first byte of a paste, Escape, then Escape counts as a key, and everything after it too: `ESC`, then `[200~x ESC[201~`.
+- **Why it matters:** in Normal mode, pasted text that runs as commands can change the file. It takes a paste within the first half second and a connection that cuts it at exactly this byte.
+- **Status:** suspected in red. Ada showed that detty keeps this cut, and that the port's parser, which works like crossterm's, makes keys of it. The newer red itself didn't run.
+- **The port** forgets a cut inside the two marks around a paste.
+
+### red 0.18 (1fee481a7): two rare cases where pictures are sent although they can't be shown
+
+- **An old `TMUX_PANE`:** detty finds the pane by its process, but `tmux_colors.rs` takes the variable. If they name different panes, one can count for Kitty and the other for the exact colors. Suspected, the port does the same.
+- **`LC_TERMINAL=iTerm2` that came through ssh into Zellij:** iTerm2 pictures stay on after Zellij has said its name. Suspected, the port does the same.
 
 ### red 0.17.0: Ctrl-O and Ctrl-I stop working after "Go to definition" without a language server
 
@@ -76,7 +98,8 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **Where:** `open_disk_conflict_dialog` in `src/editor/file_watch.rs:357`. The answer is a forced save, which doesn't look at the file again.
 - **What happens:** `:diffdisk` shows how the file on disk differs from yours. While you read, another program saves it once more. The dialog keeps showing the old difference, and `y` overwrites the newer text without a word.
 - **Status:** confirmed in both editors by the same session.
-- **The port** asks again, with the new difference.
+- **Fixed in red** with 3e11bc81d (#588).
+- **The port** asks again, with the new difference. It compares while it holds the file's lock, as the newer red does.
 
 ### red 0.17.0: `:s foo` saves the text to a new file
 
@@ -114,7 +137,7 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **Where:** `InlineChangeSummary::new` in `src/inline_history.rs:156`. It counts the lines of the new text by `\n` only. The diff from `similar` also ends a line at a `\r` without `\n`, so its line numbers can go past the end of the list: index out of bounds.
 - **What happens:** you ask for an inline edit, and the new text contains a `\r` that isn't part of `\r\n`. The agent can write one, or keep one that was already in the selected lines. red applies the edit and then ends while it notes which lines changed (`complete_inline_history_turn_at`, `src/editor/inline_history.rs:1473`). What you changed since the last snapshot of the session is lost. If there's no crash, the marks can be on the wrong lines.
 - **Shortest test:** `InlineChangeSummary::new("a\nend", "\nb\nc\rc\r")`.
-- **Status:** the crash in that function is confirmed: 74 of 300 generated texts in `red/agent/fixtures/change_summaries.jsonl`. That an applied edit gets there was only read in the code, not tried in a running editor.
+- **Status:** the crash in that function is confirmed: 74 of 300 generated texts in `red/agent/fixtures/change_summaries.jsonl`. That an applied edit gets there was only read in the code, not tried in a running editor. In red 881ac1915, the pin for 0.18, the function still counts by `\n` only, and `Cargo.lock` still has `similar` 2.6.0 (read in the code, not run).
 - **Until it's fixed:** save before an inline edit in a file with lone carriage returns.
 - **Fix:** take the positions from the diff's own lines.
 - **The port** does that. Found by the recorder for inline history.
@@ -147,7 +170,7 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **How likely:** rare, because it takes single flag letters next to markup.
 - **Status:** confirmed with the release build, by opening and by pasting.
 - **Fix:** once the pieces are used up, take the last one again.
-- **The port** does that. Found by the worker for the tables.
+- **The port** did that until branch `catch-up`, which follows red 77c52609: there each displayed character knows its own part of the source. Found by the worker for the tables.
 
 ### red 0.17.0: a plugin that closes its own buffer can throw away your unsaved file
 
@@ -298,6 +321,16 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 
 - **The other seven of the 12 problems** are in the same table.
 
+### red 0.17.0: what you type at the end of a long paragraph isn't visible
+
+- **Where:** `ensure_cursor_visible`, `check_bounds` and `buffer_line_visible_from` in `src/editor.rs`. To follow the cursor, red is content if any row of its line is visible. The margin of three lines (`scrolloff`) then moves the window up, also if the cursor's own row leaves it.
+- **What happens:** with red's default settings in a window of 80 x 24, a paragraph is one long line that takes about ten rows or more. At its end, press `A` and type. Once the text starts a new row, it lands below the window, and nothing shows. The text itself is right.
+- **Shortest test:** 20 paragraphs of 749 letters and a dot, with empty lines between them, then `21GA` and a few letters. In Markdown with links it already happens after `A`, because the links show in full there.
+- **Status:** confirmed with the installed red in an empty home: plain text with 750, 900 and 1,200 letters, Markdown from 600 letters on.
+- **In the newest red** (9ca8e4c1d), #596 repairs it for typing. **What's left:** right after `A` in a Markdown paragraph with links (tried with 1,200 and 1,500 letters), the cursor's row is still hidden until you type a letter.
+- **Repaired completely** on red's `main` in 119a2d73e (#616): the check now looks for the row with the cursor, not for any row of the line. Read in its code, not tried in the real program.
+- **The port** on `main` has it too. On `catch-up` it's repaired, also right after `A` (`red/editor/scroll/wrapped_tests.blood`), and gets to `main` with the new pin.
+
 ### red 0.17.0: a line number of another file shows below an agent's edit
 
 - **Where:** `paint_agent_preview` in `src/editor/rendering.rs:2288`. If the window has no bar at the top, red makes room for the title and lowers the height by one. Then it clears the area from the old first row with the new height, so it misses the last row.
@@ -430,6 +463,15 @@ Read in the code by Ada, not tried in red.
 - **Fix:** `tools/recorder/red-suggestions.patch`. Opening and closing suggestions leaves the engine alone, and an arrow key or Delete gives Insert back to it. That's about 15 lines.
 - **The port** does the same as the patch. After an accepted suggestion, the count is still lost, as in Rust red. Found by `tools/compare-sessions` and random sessions with completions.
 
+### red's `main`, since b6baa4b75 (#601): after an arrow key, the next letter replaces the selected place of a snippet
+
+- **Where:** `execute_file_or_native_action` in `src/editor/file_vim.rs:355`. An arrow key in Insert mode goes to the Vim engine and returns before `finish_snippet_after_action` runs (`src/editor.rs:23088`). So the snippet's place stays selected, also when the cursor is elsewhere. Red 0.17.0 doesn't have this, because the arrow keys did nothing there (see above).
+- **What happens:** you accept `turn(left, right)`, and `left` is selected. Left, then `x` gives `turn(x, right)` instead of `turnx(left, right)`: a word disappears that isn't at the cursor. `u` brings it back. Also, after Up to another line, Tab jumps back into the snippet.
+- **Shortest test:** the recording `leaving_a_snippet` in `red/fixtures/completions.jsonl`, from step 10.
+- **Status:** confirmed by playing that recording with red 119a2d73e, with and without the line below. The code is the same in e139aa0c2.
+- **Fix:** call `finish_snippet_after_action` after such a key, too, with a motion if it was an arrow, Home or End. `tools/recorder/red-suggestions.patch` on `next-recorder` does that.
+- **The port** has always done it right.
+
 ### red 0.17.0: `gv` selects one character too many after a change
 
 - **Where:** `capture_last_visual_selection` in `src/editor.rs:26177`. The end of the selection is a mark on its last character. An edit that replaces that character moves the mark behind the new text (`src/undo.rs:157`).
@@ -489,7 +531,7 @@ Read in the code by Ada, not tried in red.
 
 - **Where:** `parse_rgb` in `src/color.rs:117`. It cuts the text after "#" at fixed places, and `#1éé1` or `#€€` have a letter there that takes several bytes.
 - **Status:** confirmed by calling the function. A typing mistake like that in a theme of your own is unlikely.
-- **The port** reports the color as invalid, with the same "invalid digit" error as for other wrong colors.
+- **The port** reports the color as invalid. So does red 77c52609, for every wrong digit.
 
 ### red 0.17.0: saving a setting could double carriage returns
 
@@ -641,7 +683,7 @@ None of them loses work, and the port does the same unless noted.
 | `src/editor.rs:5860`, `horizontal_scroll_settings` | The same happens sideways if `sidescrolloff` is about half the window's width. |
 | `src/editor.rs:22613` | After `0` or `^` in a first line that's partly scrolled out, with a `scrolloff`, an empty row appears on top, until the view moves again. |
 | `src/editor.rs:5546`, `layout_for_window` | In Markdown, the last line of the window can stay empty until the view moves. It happens if the window starts with a table row or picture that `skipcol` hides, for example with `wrap = false` after moving past a picture. red reads as many lines as the window has rows, and the hidden one counts too. The port does the same (`hidden_row_1` in `markdown_motions.jsonl`). |
-| `src/editor/rendering.rs:1670` | If the last line is taller than the window and there's a `scrolloff`, `G` shows it from its start, and the next full paint moves the view up by the margin. |
+| `src/editor/rendering.rs:1670` | If the last line is taller than the window and there's a `scrolloff`, `G` shows it from its start, and the next full paint moves the view up by the margin. In red 119a2d73e, a window of 4 rows then draws from one line earlier than it says it does, so the cursor sits on the wrong line until the view moves (a trial recording: `G`, Ctrl-w `s`, `gg`, Ctrl-w `j`). The port draws the cursor on its line. |
 | `src/editor.rs`, motions | A movement that goes nowhere, such as `3k` on the first line, takes away the cursor that red draws and shows the terminal's instead, until the next key. |
 | `src/main.rs:319` | If red ends with a panic, the terminal keeps sending mouse and color reports, because the panic hook forgets those two. |
 | `src/editor/save.rs:969` | A binding such as `["Save", { Quit = true }]` quits even if the save failed, and the changes are lost. It takes a binding of your own. `:wq` waits for the save. |
@@ -657,7 +699,7 @@ None of them loses work, and the port does the same unless noted.
 | `src/ui/statusline_layout.rs:190` | In the status line's layout, `x` on a field that isn't used jumps to the last field in that list and changes nothing. |
 | `src/ui/confirmation.rs:633` | If a plugin's question has a choice with the key `k`, that key moves the selection up instead. |
 | `src/utils.rs:22` | Without `HOME`, even an absolute path in the settings is refused. |
-| `src/buffer.rs:884` | If another program replaces the file while red saves it, red writes to the old, now unreachable file and still says "written". The moment is very short. |
+| `src/buffer.rs:884` | If another program replaces the file while red saves it, red writes to the old, now unreachable file and still says "written". The moment is very short. The port does the same: a test that replaced the file right after red had opened it confirmed it. |
 | `src/editor.rs:27206` | `:q` closes a file that was deleted on disk without asking, if it has no changes. The text on the screen was the last copy. |
 | `src/editor/save.rs:969` | The binding `["ForceSave", { Quit = true }]` on a new buffer without a name quits, although the save failed. Same cause as the binding with `Save` above. |
 | `src/editor.rs:23803` | Pasting a block of one row into an empty buffer adds a line. |
@@ -769,6 +811,12 @@ None of them loses work, and the port does the same unless noted.
 | `src/editor.rs:9837`, `src/plugin/registry.rs:1716`, `src/plugin/rpc_commands.rs:86` | A JSON-RPC plugin starts a command in file A, and you switch to file B, which has the same revision number. If the plugin's edit without a target and the command's result arrive together, B can get the edit. Read in the code, not tried. The port keeps the order. |
 | `src/file_io.rs:191` | On macOS, `openat` can answer "No such file" if somebody else creates the same file at that moment. red opens the locks of session folders that way, without a second attempt, so a red that shares such a folder could fail to start its snapshots. It's unlikely, because every editor has a folder of its own. In a C program with two threads it happened in 97% of the rounds. The port tries again. |
 
+### red: pasting through the terminal mixes line endings in a Windows file
+
+- **Where:** `Action::InsertPastedText` in `src/editor.rs`. The text gets plain line breaks (`normalize_newlines`), and nothing turns them into the file's own.
+- **What happens:** in a file with `\r\n`, press `o` and paste two lines with the terminal's own paste. The new lines end with `\n`.
+- **Status:** read in the code of 9ca8e4c1d, not tried there. Port plugins saw it in the port, which does the same.
+
 ### vimlet 0.2.1: `o` mixes line endings in a Windows file
 
 - **Where:** `o!` on the first line of `x\r\ny`. The text becomes `x\n!\r\ny`, so the first line loses its `\r`.
@@ -787,7 +835,7 @@ None of them loses work, and the port does the same unless noted.
 - **What happens:** with `((a)(b))` and the cursor on the `b`, `d2i(` and `d2a(` do nothing. Neovim deletes the contents of the outer pair, or all of it. The same goes for `[`, `{` and `<`.
 - **Shortest test:** the text above. With a space between the pairs it works.
 - **Status:** confirmed in vimlet, compared with Neovim.
-- **The port** keeps it. Found by Astra in the job `vimlet-objects`.
+- **The port** had it until branch `catch-up`, which follows vimlet 0.2.2. Found by Astra in the job `vimlet-objects`.
 
 ### red 0.17.0: a last line without a line break has no syntax colors
 
@@ -820,7 +868,7 @@ None of them loses work, and the port does the same unless noted.
 - **What should happen:** in Vim it goes to the first letter.
 - **Shortest test:** the text `  one\ntwo` and `yyp`. The cursor is at 6 in vimlet and at 8 in Neovim. `ddp` and `P` do the same.
 - **Status:** confirmed in vimlet, compared with Neovim. red corrects the cursor itself, except when it also indents the pasted lines: `P` with an unindented line in a Rust function leaves the cursor in column 0.
-- **The port** keeps it. Found while recording pastes for improvement 31.
+- **The port** had it until branch `catch-up`, which follows vimlet 0.2.2. Found while recording pastes for improvement 31.
 
 ### vimlet 0.2.1: `<C-v>P` at the end of a line pastes lines above instead of below
 
@@ -828,14 +876,14 @@ None of them loses work, and the port does the same unless noted.
 - **What should happen:** when the selection contains the last character of a line and the register holds whole lines, Neovim pastes them below, also for `P`.
 - **Shortest test:** the text `one\ntwo\n` and `yyj$<C-v>P`. vimlet gives `one\none\ntw`, Neovim `one\ntw\none`.
 - **Status:** confirmed in vimlet, compared with Neovim. Not tried in red.
-- **The port** keeps it. Found while recording pastes for improvement 31.
+- **The port** had it until branch `catch-up`, which follows vimlet 0.2.2. Found while recording pastes for improvement 31.
 
 ### vimlet 0.2.1: `~` can leave the cursor in the wrong place
 
 - **Where:** `edit_operator` in vimlet's `src/engine/edits.rs:275`. The cursor goes to where the old character ended, also when the new one is longer.
 - **What happens:** `~` on `ŉ` gives `ʼN` with the cursor on the `N`, not after it. On `İ` it asks for a place in the middle of a character. red corrects that, so nothing crashes.
 - **Status:** confirmed in vimlet and in red. Only a few rare letters change their length.
-- **The port** keeps it. Found by Astra in the job `vimlet-edits-operator`.
+- **The port** had it until branch `catch-up`, which follows vimlet 0.2.2. Found by Astra in the job `vimlet-edits-operator`.
 
 ### red: eight small ones in plugins, read in the code
 
@@ -908,7 +956,7 @@ None of them loses work, and the port does the same unless noted.
 - **Where:** `src/event.rs:650`: Caps Lock and Num Lock have the same bit. `src/event/sys/unix/parse.rs`, `parse_csi_keyboard_enhancement_flags`: only the first digit of the terminal's answer is read, so 15 counts as 1. `src/terminal/sys/unix.rs:148`: the question to the terminal is written to `/dev/tty`, which was opened only for reading. That always fails, and stdout gets it instead.
 - **What happens:** nothing in red today. It doesn't look at the lock keys, and only checks whether an answer came.
 - **Status:** confirmed by reading the code and by the recordings. Found by Ada in the jobs `tty-signatures` and `tty-reader`.
-- **The port** keeps the first two, and writes the question to stdout right away.
+- **The port** kept the first two until branch `catch-up`, which follows red 77c52609. It writes the question to stdout right away.
 
 ### crossterm 0.27 on macOS: no input when stdin isn't the terminal
 
@@ -951,14 +999,14 @@ None of them loses work, and the port does the same unless noted.
 - **Where:** `crates/red-filetype/src/generated.rs`, the row with `rmpnew`. RPM's files end in `rpmnew`. The table comes from Neovim, so the mistake may be there too.
 - **What happens:** `a.json.rpmnew` gets no file type. `a.json.rpmsave` gets `json`, and so does the misspelled `a.json.rmpnew`.
 - **Status:** confirmed by running Rust. Found by Astra in the job `filetype-tables`.
-- **The port** keeps it.
+- **The port** kept it until branch `catch-up`, which follows red 77c52609.
 
 ### red 0.17.0: XHTML documents without an extension count as HTML
 
 - **Where:** `crates/red-filetype/src/generated.rs`, table `TEXT`, the row for `xhtml`. Its pattern has twice as many backslashes as it should, so it looks for real ones.
 - **What happens:** a file named `page` that starts with the doctype of XHTML 1.0 becomes `html`, from the next row, instead of `xhtml`.
 - **Status:** confirmed by running Rust. Found by Astra in the job `filetype-tables`.
-- **The port** keeps it.
+- **The port** kept it until branch `catch-up`, which follows red 77c52609.
 
 ### pulldown-cmark 0.13.6: the last line of a code block can lose a carriage return
 

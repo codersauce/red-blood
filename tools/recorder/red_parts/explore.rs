@@ -35,7 +35,16 @@ pub fn run(folder: &Path) -> anyhow::Result<()> {
 
 fn analyze(registry: &LanguageRegistry, language: &str, source: &str) -> Analysis {
     let language = Some(language.to_string());
-    spawn_buffer_parse("file".to_string(), 1, language, source.to_string(), registry.clone()).recv().expect("an answer").analysis
+    let answer = spawn_buffer_parse(
+        "file".to_string(),
+        1,
+        language,
+        source.to_string(),
+        registry.clone(),
+        #[cfg(test)]
+        None,
+    );
+    answer.recv().expect("an answer").analysis
 }
 
 fn span(span: Span) -> Value {

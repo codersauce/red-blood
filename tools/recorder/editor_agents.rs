@@ -122,6 +122,7 @@ fn named_events(text: &str) -> Vec<(String, Event)> {
                 full_title: format!("{text} in full"),
                 status,
                 detail: text.into(),
+                picture: String::new(),
             };
             let name = format!("{} {}", json!(kind).as_str().unwrap(), json!(status).as_str().unwrap());
             turns.push((format!("started {name}"), TurnEventKind::Activity(Activity::ToolStarted(tool.clone()))));
@@ -301,6 +302,8 @@ fn contexts() -> anyhow::Result<Vec<Value>> {
             let end = random.below(length(&editor, other).min(30) + 1);
             let ((y0, x0), (y1, x1)) = if (line, column) <= (other, end) { ((line, column), (other, end)) } else { ((other, end), (line, column)) };
             editor.selection = Some(Rect::new(x0, y0, x1, y1));
+            // Red reads a block from the place where it began to the cursor.
+            editor.selection_start = Some(super::super::Point::new(end, other));
         }
         let problems: Vec<Value> = (0..[0, 0, 3, 30][random.below(4)]).map(|at| {
             let start = random.below(last + 2);

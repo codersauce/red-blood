@@ -1,8 +1,8 @@
 # The fourth port session: phase 10, "Agents"
 
-On branch `phase-10-claude-trust` in `~/code/red-port.agents`, with `main` ad4052f6 (PR 30) merged in. The first session owns `STATUS.md`, `main` and all merges. Last updated 2026-12-25.
+On branch `agents-next` in `~/code/red-port.agents`, on top of `next-pin` de9aa1df. The first session owns `STATUS.md`, `main` and all merges. Last updated 2026-12-25.
 
-**Ready to merge:** not yet. PR 32 has part 20, Claude Code's own question about trust, W19's check, and "agents" no longer missing. Parts 1 to 19 are on `main` (PR 30).
+**Ready to merge:** nothing. The trust of worktrees (red #622) is in `next-pin` (de9aa1df). For `main`, 815be8c5 is in Port core's `merge-32`. PR 32 has part 20, Claude Code's own question about trust, W19's check, and "agents" no longer missing. Parts 1 to 19 are on `main` (PR 30).
 
 **What it has:**
 
@@ -67,13 +67,23 @@ Before each area I read the same list in `STATUS.md`, `STATUS-syntax.md` and `ST
 
 The big runs happen on the second Mac now: `ssh m3pro port/run BRANCH COMMAND`, after `tools/push BRANCH`. On this Mac only `check`, `lint` and the tests of single files.
 
-1. PR 32: one new test failed on Linux, because it counted files that the CI runner left open. Repaired in c4ab8b66, and `main` with PR 31 is merged in. The checks of that state run on the second Mac (branch `agents-check`, without a PR). Linux itself is only in the CI: the jail is a Mac too, and Docker is off here. **Push to the PR once on 2026-12-26, not before:** the runs of 2026-12-25 are used up. The pushed commit's message must not say `[skip ci]`. `pictures` in `check-sessions` sometimes fails on the second Mac, also without this change (2 of 4 runs). Port core knows.
+1. PR 32: one new test failed on Linux, because it counted files that the CI runner left open. Repaired in c4ab8b66, and `main` with PR 31 is merged in. The checks of that state run on the second Mac (branch `agents-check`, without a PR). Linux itself is only in the CI: the jail is a Mac too, and Docker is off here. **Don't push to PR 32 any more:** Port core merges 815be8c5 through `merge-32`, together with `plugin-purge` and `speed-next`, so that it costs one run. `pictures` in `check-sessions` failed because the check took `COLORTERM` from whoever started it. PR 31 has the repair (00b1aad4).
 2. Claude's real question was shown and cancelled. Never answer it with yes. For another try, take a new repository outside of the port's folders, send one key at a time, and look before Enter.
 3. `red/config/later.blood` is gone, because "Agents" was the last entry.
-4. Measure keys with drawing in a file with many notes (`ssh m3pro port/run --alone`). For every key red computes the lines of all notes several times, as Rust red does. The walk 61 needs 0.9 seconds of CPU for that, the others 0.1 to 0.4.
+4. Keys beside many notes are measured (2 MB file, 41,000 lines, with drawing, median of 60, optimized, on a very busy Mac): about 4 µs more per note, because red computes the lines of all notes several times for a key, as Rust red does. A file can have 256 notes.
+
+   | Notes | `j` | `x` |
+   |---|---|---|
+   | 0 | 0.03 ms | 0.1 ms |
+   | 16 | 0.1 ms | 0.2 ms |
+   | 64 | 0.3 ms | 0.5 ms |
+   | 256 | 1.1 ms | 2.0 ms |
+   | 256, all near the cursor and long | 2.5 ms | 3.4 ms |
+
+   **Decided:** nothing gets remembered between keys. It would save at most 3 ms that nobody notices, and add code that can go stale.
 5. From `CATCHUP.md`:
    - **W19:** the check is on `phase-10-claude-trust` (3d31afe4). The corrected jump targets wait for the pin on the branch `agents-after-pin` (26834718), because they change a recorded change summary, `["b\né\r\nc\rend", …]`. It has to be recorded again with the pin.
-   - **red#622,** the trust of worktrees, with the pin.
+   - **red#622,** the trust of worktrees: done in 0ee92c79.
    - **W25, W33** and my part of **W11** wait for the pin and aren't started. Port plugins takes W16, W17 and W18.
 
 ## The live test with the real programs

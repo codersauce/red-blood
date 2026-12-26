@@ -71,6 +71,8 @@ defer manager.adjust_views(mut buffer, move views)
 
 **`&mut self` on the editor.** `Editor` is split into groups such as `Documents`, `Screen` and `Layout`. A function takes the groups it needs, with `mut` only for those it changes. Then text can be read while the screen changes, and nobody copies a buffer to please the compiler. Only what can run any other action takes the whole `Editor`. Pass a group's own field, `mut editor.screen`, not a copy.
 
+**A feature of a later phase** is asked about in one place. The function that owns the question says `if red.config.disabled(.Plugins) { return false }`, with `todo.port` behind it. Callers never check the list themselves.
+
 **Where Rust draws, it also settles the view:** `render` fixes the scroll position before it paints. The port paints once per round, so a place where Rust draws between two keys needs `settle_editor_view`, or the next key starts from an old view. The order matters too: a bounds check before or after the cursor fix can give different views.
 
 **A test double for a trait object** is a service with two layers, one for the program and one for tests.

@@ -85,8 +85,8 @@ These came up while planning. You accepted 1, 2 and 4 as they were, and 5 with a
 
 | | Version |
 |---|---|
-| red | `a9af0d1feee8557da3e30a3a2dbe9032c2eae77c`, which is v0.17.0 plus one change (#563) |
-| vimlet | v0.2.1, `d497793177bdb3f5a42c8de7d81111009598e827`, the version red builds with |
+| red | `881ac1915ccca24c3d02033f17e9506962513d3b`, close to 0.18, since 2026-12-26. Recorded without its Cargo feature `terminal`, because agent terminals come after the beta. Until then the pin was `a9af0d1f`, v0.17.0 plus one change (#563) |
+| vimlet | v0.2.2, `4a021dc7f567e0c8c394154ba66008f018302647`, the version red builds with |
 | Blood | 0.0.22, since 2026-12-24. Phases 0 to 2 were built with 0.0.19, and 0.0.20 came after that. |
 | Neovim | 0.12.1, for vimlet's test cases. This Mac has 0.12.2. |
 | C code we keep | Lua 5.5.1, tree-sitter 0.25.10 and red's bundled grammars, at the versions in red's `Cargo.lock` |
@@ -800,10 +800,6 @@ Each phase adds what it finds.
 - The actions `ClearDiagnostics`, `BufferText`, `ShowProgress` and `DoPing` are left out and say so. Nothing in Rust red uses the first three, and `DoPing` only sends the language server an empty search.
 - Ctrl-C during a counted repeat such as `50000.` stops after the current round. Rust red types the first key of every round that's left.
 - Text from the shell, as in `red <(git diff)`, never counts as changed on disk, because it can be read only once. Rust red can load an empty text instead (`BUGS.md`). `:w` refuses to write back to where it came from, also for a terminal behind `/dev/stdin`, where Rust red hangs. That includes `red /dev/stdin < /dev/null` on Linux, which Rust red should save. `:w!` still writes, except into a pipe that red got for reading. `:e!` and `:diffdisk` say that it can't be read again, where Rust red shows an empty text or hangs in a terminal. In a running editor, `:e /dev/stdin` refuses a terminal. red reads and writes through the descriptor that it was given, so on Linux nothing waits for a program at the other end of the path.
-- Pipes and sockets are refused, except for the shell's own, as in `red <(git diff)`. `:w!` writes into a pipe that a program is reading. The pinned Rust red waits until another program opens the pipe, and freezes until then. The next one does the same as the port (#588).
-- The current line keeps its background while suggestions or a hover preview are open. The pinned Rust red takes it away. The next one doesn't (#589).
-- Two names of the same file count as one, also if you may not read it. The pinned Rust red opens such files to compare them, so it takes them for two. The next one doesn't (#588).
-- "Overwrite" in the dialog of `:diffdisk` asks once more if the file changed again meanwhile. Rust red overwrites the version that nobody saw.
 - `:update` finds no releases, because the port has none yet, and so nothing checks for them once a day.
 - Quitting during `:update` also stops the update. It either hasn't touched the installed program by then or has already replaced it. In Rust red the update goes on after red has ended.
 
@@ -859,13 +855,13 @@ From phase 6:
 - **`:explore`:** one worker reads projects and another one long files, where Rust red starts a thread for each. red doesn't wait for a project when it quits, only for the parse of a long file. A click on a file whose language server is gone shows a warning, where Rust red passes the error on. A long file without a grammar shows its note at once, not after a parse in the background. The trail and the index look the same.
 - A rename or a code action is refused if one of its files was closed, or closed and opened again, since red asked. Rust red puts the edit into whatever text is there now (BUGS.md).
 - When a server's edit renames one file and changes another, the server hears of the change first and of the new name a moment later, because red looks for the new file's servers in the background. For each file, the order is right.
-- `Ctrl-O` and `Ctrl-I` keep working after "Go to definition" in a file without a language server, or after the server answered with an error. In Rust red, they do nothing from then on (`BUGS.md`). The recorder patches Rust red for that (`red-jumps.patch`).
 - Arrow keys and Delete keep working in Insert mode after a list was open, such as suggestions or the palette, and so does a count after suggestions. In Rust red, the keys do nothing until you leave Insert, and `2ob` adds only one line (`BUGS.md`). The recorder patches Rust red for that (`red-suggestions.patch`).
 - When a server changes the text while a snippet or the list of suggestions is open, the port doesn't replace text that it no longer knows the place of. Two edits of an item that start at the same place come out in the right order (`BUGS.md`).
 - A server that broke is gone. Rust red may report a second error of the same server.
 - **`:languages reload`:** servers that go say goodbye in the background, while Rust red waits for each, up to a second. If a server can't be told of an open file, the new settings stay and the error shows. Rust red goes back to the old ones. A save that waits for a formatter gets written without it (improvement 16).
 - When a detached session ends, its language servers are told. Rust red just kills them.
-- **A language server that stops reading** gets given up once more than 512 messages or 16 MiB wait, on top of what its pipe's writer already holds (as much again), and it has taken nothing for ten seconds: "… stopped reading messages". One that still takes a message now and then stays, however much is waiting. Rust red never keeps more than its limit. The editor goes on meanwhile. The pinned Rust red freezes. The newer one freezes for a second and then gives the server up.
+- **`:LspRestart`** (newer Rust red) doesn't stop the editor. It shows "Restarting NAME lsp", and the result follows once it's known. Rust red waits, with a stuck server for some seconds. In both, a new process only starts once the old one is gone. If you type while a save waits for a formatter that gets restarted, the port writes the file as it is by then.
+- **A language server that stops reading** gets given up once more than 512 messages or 16 MiB wait, on top of what its pipe's writer already holds (as much again), and it has taken nothing for ten seconds: "… stopped reading messages". One that still takes a message now and then stays, however much is waiting. Rust red never keeps more than its limit. The editor goes on meanwhile. Rust red freezes for a second and then gives the server up.
 - Each start of a detached session has a recovery folder of its own. In the newer Rust red, all starts share one until it holds unsaved work. The message about `red --resume` is the same. The owner takes 32 connections at once, and any more wait. Rust red has no limit.
 - In Markdown, the message of a problem starts behind the label of an alert (`> [!NOTE]`). Rust red draws it over the label (B23).
 - The log names the server in each line about language servers, and says how each one ended. `:di` writes the problems as JSON, sorted by file, where Rust red prints its own data types in any order.
@@ -881,9 +877,8 @@ From phase 7:
 - **Limits for plugins that are programs of their own:** 100 documents without a name, 8 MB of stored values, 64 messages per plugin (also for Lua), and 16 MB of progress reports for one call of a companion. Rust red has none.
 - **`red plugin remove --purge`** also removes what the plugin has stored in `preferences.json`, as in the next Rust red (#574). The pinned one leaves that behind, although it says "purged its saved data". If the file has a value of the wrong kind, the port only names the place ("expected value at line 1 column 20"). Rust red also says what it found and expected. Messages of the system come without their number, as elsewhere.
 - **A killed red and its plugins:** the worker of `red plugin check`, `test` and `try` ends after 20 seconds by itself. In the pinned Rust red it can go on forever (`BUGS.md`). The next one does the same as the port (#614). A companion ends when its input does, in both. One that never reads again goes on in both, and so does a program that a plugin started. If red was the terminal's first program, without a shell, Rust red's go down with the terminal, but the port's have process groups of their own and stay.
-- **Slow text patterns:** `string.find`, `match`, `gmatch` and `gsub` count towards the limit of a plugin, as in the next Rust red (2805ba88b). In the pinned one they can freeze the editor. The messages for wrong patterns stay those of Lua, with the line in front, which the next one leaves out.
-- **Closing a scratch buffer:** a plugin can only close one that it opened itself, and the Git commands for a commit message only take the message, as in the next Rust red (ee5bda74f). The pinned one commits the text of whatever file is open.
-- **Companions:** what a companion says without being asked isn't taken as the next answer, and one that closed its output starts again (`BUGS.md`). A companion ends with its plugin, also when the plugin loads again, and `$cancel` ends a running call at once. In the pinned Rust red it goes on, and `$cancel` waits its turn. The next one does the same as the port (03064d0e2).
+- **Wrong text patterns** in `string.find`, `match`, `gmatch` and `gsub` of a plugin get Lua's own message, with the line in front. Rust red leaves the line out.
+- **Companions:** what a companion says without being asked isn't taken as the next answer, and one that closed its output starts again (`BUGS.md`). A companion ends with its plugin, also when the plugin loads again, and `$cancel` ends a running call at once, both as in Rust red.
 
 From phase 10, language servers for agents:
 
@@ -894,6 +889,14 @@ From phase 10, language servers for agents:
 - If red can't tell a server about several files that a rename has changed, the agent hears of the first one only. Rust red lists all.
 - When an agent's question gets cancelled before red has written it to the server, the server never hears of it.
 - **Still to port, together with the history of inline requests:** `check_inline_agent_receipts_capacity`, `record_inline_agent_edit` and `sync_inline_change_summaries` in `apply_rename`.
+
+From the pictures of 0.18:
+
+- In tmux, red finds out which terminal shows it from tmux's list and from the programs around it. For three rare cases Rust red looks further, and the port shows block characters or text instead of pictures: if the variables of the pane are gone, for example after `sudo`, if somebody attaches through ssh to the same computer, and if the terminal of a client is only known from that client's variables. `markdown_images = "kitty"` still draws them.
+- At most eight pictures are downloaded at once. Rust red has no limit.
+- What you paste while red starts stays a paste, even if the connection cuts it right after its first byte. Rust red then takes the rest for keys.
+- The owner of a detached session only looks at the variables, not at the programs that started it. It draws no pictures itself, only block characters.
+- The numbers of Kitty pictures start at a place that comes from red's process ID. Rust red picks it at random.
 
 ## Which Blood files each big Rust file becomes
 
@@ -1173,7 +1176,7 @@ The files are inside `red/editor/`. This table goes by function and type, becaus
 | `editor/inline_jobs.rs` | 886 | `red/editor/inline/jobs/` | `sessions` 1, `answers` 334, `open` 680 | 10 | 26 |
 | `editor/markdown_blocks.rs` | 753 | `red/editor/markdown/blocks/` | `layout` 1, `view` 411 | 8 | 19 |
 | `editor/markdown_conceal.rs` | 1,302 | `red/editor/markdown/conceal/` | `types` 1, `parse` 181, `html_map` 519, `html_tags` 724, `view` 994 | 8 | 19 |
-| `editor/markdown_images.rs` | 2,721 | `red/editor/markdown/images/` | `hints` 1, `types` 188, `runtime` 381, `commit` 715, `fetch` 1044, `probe` 1086, `parse` 1363, `grid` 1696, `decode` 2027, `overlap` 2055, `kitty` 2216, `iterm` 2372, `resample` 2389, `sixel` 2488, `view` 2587 | 8 | 19 |
+| `editor/markdown_images.rs`, and since 0.18 also `editor/image_frame.rs` and `images/` | 2,721 | `red/editor/markdown/images/` | `parse`, `document` and `view` from `markdown_images.rs`; `commit`, `frame` and `interactive` from `image_frame.rs`; `store`, `fetch` and `decode` from `images/store.rs`; `grid` and `resample` from `images/raster.rs`; `kitty`, `iterm`, `sixel` and `text_cells` from `images/encode.rs`; `detection` from `images/terminal/`. `surroundings`, `terminal_names`, `answers`, `probe` and `viewers` are what red uses of its library detty | 8 | 19 |
 | `editor/markdown_links.rs` | 501 | `red/editor/markdown/links/` | `index` 1, `follow` 214 | 8 | 19 |
 | `editor/markdown_tables.rs` | 1,129 | `red/editor/markdown/tables/` | `types` 1, `view` 167, `scroll` 344, `parse` 487, `project` 827 | 8 | 8, 19 |
 | `editor/mouse.rs` | 660 | `red/editor/mouse/` | `selection` 1 and 585, `gestures` 269 | 4 | 7 |
@@ -1208,6 +1211,7 @@ Each keeps its name, except that a shared prefix becomes a folder, a `mod.rs` ta
 | 3 | `red/lsp/` | `config` |
 | 3 | `red/onboarding/` | `splash` |
 | 3 | `red/session/` | `generation`\*, `workspace`\* |
+| next pin | `red/local_paths/` | `local_paths` (with the Git functions of `utils.rs`), a package of its own, because `red.search` needs it too |
 | 3 | `red/system/` | `clipboard`, `file_io`\*, `framing`, `logger`, `perf`, `private_storage`\*, `publication`\*, `utils`, `workspace_access`\* |
 | 3 | `red/system/clipboard/` | `transport` |
 | 3 | `red/text/` | `indent`, `tab_stops`, `text_layout`, `text_position`, `unicode_utils` |

@@ -34,11 +34,7 @@ priv fn apply_file_operation(
                 let text = FileText { rope: current_buffer(editor.documents).contents_snapshot() }
                 let document = file_view(editor.documents, editor.screen, editor.input.mode,
                     editor.selection, text, geometry)
-                if step.drawn is .Some(own) && own.block is .Some(drawn) {
-                    drawn_block_target(editor.documents, drawn)
-                } else {
-                    file_block_target(document, selection)
-                }
+                file_block_target(document, selection)
             },
             .Syntax(id) => {
                 file_syntax_target(mut editor, services.now, request, id, count)
@@ -232,7 +228,8 @@ priv fn apply_file_edit(
         }
         return acknowledge_file_edit(editor, op, hold, [], false)
     }
-    if is_visual(editor.input.mode) {
+    let visual = is_visual(editor.input.mode)
+    if visual {
         let _ = editor.execute(.App(.EnterMode(.Normal)), services)?
         if command is .Some(c) && c.action is .Host(host) && host.id == ADJUST_NUMBER
             && current_buffer(editor.documents).byte_idx_to_position(cursor.value) is .Some(pos) {
@@ -240,24 +237,35 @@ priv fn apply_file_edit(
         }
     }
     if transaction == .BreakInsert {
-        if editor.input.generated_indent.is_some() {
-            leave_generated_indent(mut editor, id, cursor, native, services, mut step)?
-        } else {
-            let _ = commit_transaction(mut editor.documents.buffers[index], cursor_snapshot(editor.screen))
-            move_broken_insert(mut editor, cursor, native, services, mut step)?
-        }
+        break_insertion(mut editor, id, cursor, native, services, mut step)?
         return acknowledge_file_edit(editor, op, hold, [], false)
     }
+    let splits = !visual && command is .Some(c) && c.action is .ReplaceChar('\n')
+    let paste = command is .Some(c) && c.action is .Paste(_)
+    // After an arrow key, for example, typed text begins a change of its own.
+    if is_insert(editor.input.mode) || transaction is .Continue | .End || splits {
+        cursor = adopt_line_endings(current_buffer(editor.documents), mut edits, cursor)
+    } else if paste {
+        let ending = put_ending_of_edits(current_buffer(editor.documents), edits)
+        if ending.is_some() { cursor = adopt_line_endings(current_buffer(editor.documents), mut edits, cursor, ending) }
+    }
+    let from: Option<red.text.undo.TextPosition> = if is_insert(editor.input.mode) {
+        .Some(cursor_text_position(editor.documents, editor.screen))
+    } else { .None }
+    if from.is_some() { insertion_edit_starts(editor.documents, editor.screen, mut editor.input) }
     if native is .Some(action) && is_insert(editor.input.mode) && transaction is .Begin | .Continue {
         if transaction == .Begin { begin_transaction(mut editor.documents.buffers[index], editor.screen, "insert") }
         let _ = editor.execute(action, services)?
+        if from is .Some(place) { insertion_edited(editor.documents, editor.screen, mut editor.input, place) }
         let exact = edits.len() == 1 && file_version(editor.documents).revision == op.expected.revision.wrapping_add(1)
             && file_cursor_byte(editor.documents, editor.screen) == cursor
         return acknowledge_file_edit(editor, op, hold, move edits, exact)
     }
 
-    let paste = command is .Some(c) && c.action is .Paste(_)
     replace_file_edits(mut editor, edits, cursor, transaction, paste, services, mut step)?
+    if from is .Some(place) && transaction is .Begin | .Continue {
+        insertion_edited(editor.documents, editor.screen, mut editor.input, place)
+    }
     if paste && file_version(editor.documents) != op.expected {
         let index = active_index(editor.documents)
         let wanted = wanted_paste_format(
@@ -323,9 +331,17 @@ priv fn file_preimages(
     .Some(move edits)
 }
 
-/// Ends the undo step after the move. Untouched indentation on the line it
-/// left disappears with it, as in Neovim. Rust red keeps it.
-priv fn leave_generated_indent(
+/// The ending for all edits comes from the first one with a line break.
+priv fn put_ending_of_edits(buffer: red.text.buffer.Buffer, edits: [vimlet.AppliedEdit]) -> Option<str> {
+    for edit in edits {
+        if put_line_ending(buffer, edit.inserted) is .Some(ending) { return .Some(move ending) }
+    }
+    .None
+}
+
+/// An arrow key ends the undo step after its move, so untouched indentation on the line that it left disappears with the
+/// step. A key that had nowhere to go leaves the insertion running.
+priv fn break_insertion(
     mut editor: Editor,
     id: red.text.buffer.BufferId,
     cursor: vimlet.ByteOffset,
@@ -333,14 +349,21 @@ priv fn leave_generated_indent(
     services: Services,
     mut step: ActionStep
 ) needs { ActionServices } fails { Error } {
+    let from = cursor_text_position(editor.documents, editor.screen)
     let after = cursor_snapshot(editor.screen)
     let moved = try move_broken_insert(mut editor, cursor, native, services, mut step)
-    clean_left_indent(mut editor, services)
+    let same = current_buffer(editor.documents).id() == id
+    let to = cursor_text_position(editor.documents, editor.screen)
+    if moved.is_ok() && same && to == from { return }
+    // Moving inside a new line's indentation keeps it.
+    if same && to.line == from.line { editor.input.generated_indent = .None }
+    remove_left_indent(mut editor, services)
     let index = held_buffer_index(editor.documents, id)
     let length = coordinate_line_length(editor.documents.buffers[index], after.y)
     after.x = std.num.min(after.x, length)
     let _ = commit_transaction(mut editor.documents.buffers[index], after)
     (move moved)?
+    if !editor.notifications.unported { insertion_cursor_moved(editor.screen, mut editor.input) }
 }
 
 priv fn move_broken_insert(
@@ -352,12 +375,10 @@ priv fn move_broken_insert(
 ) needs { ActionServices } fails { Error } {
     if native is .Some(action) {
         let _ = editor.execute(action, services)?
-        if editor.notifications.unported { return }
     } else if current_buffer(editor.documents).byte_idx_to_position(cursor.value) is .Some(position) {
         go_to_text_position(mut editor, position, true)
         finish_cursor_motion(mut step, false)
     }
-    editor.input.insert_entry_cursor = .Some(cursor_snapshot(editor.screen))
 }
 
 priv fn replace_file_edits(
@@ -385,14 +406,25 @@ priv fn replace_file_edits(
             fail Error { message: "file Vim replacement refused" }
         }
     }
+    let pos = current_buffer(editor.documents).byte_idx_to_position(cursor.value)
     if paste && edits.len() == 1 && edits[0].inserted.contains("\n") {
+        let before = if pos is .Some(position) { indentation_length(editor.documents, position.line) } else { 0 }
         let first = current_buffer(editor.documents).contents_snapshot().byte_to_line(edits[0].range.start.value)
         let indent = indentation(editor.documents, editor.settings, mut editor.syntax)
         reindent_pasted_lines(mut editor.documents.buffers[index], mut editor.marks, mut editor.screen,
             editor.settings, mut editor.syntax, indent, first, edits[0].inserted)
+        if pos is .Some(position) {
+            // Vimlet's cursor counts the pasted indentation, which has just changed.
+            let after = indentation_length(editor.documents, position.line)
+            let character = if position.character < before {
+                std.num.min(position.character, after)
+            } else {
+                position.character - before + after
+            }
+            pos = .Some(red.text.undo.TextPosition.new(position.line, character))
+        }
     }
 
-    let pos = current_buffer(editor.documents).byte_idx_to_position(cursor.value)
     if transaction == .End { let _ = editor.execute(.App(.EnterMode(.Normal)), services)? }
     if pos is .Some(position) {
         let inserting = transaction is .Continue | .Begin
@@ -410,6 +442,11 @@ priv fn replace_file_edits(
     step.damage = merge_damage(step.damage, .Cursor)
 }
 
+priv fn indentation_length(documents: Documents, line: u64) -> u64 {
+    let .Some(text) = current_buffer(documents).line_text(line) else { return 0 }
+    leading_indentation_text(text.as_str()).char_count()
+}
+
 priv fn acknowledge_file_edit(
     editor: Editor,
     op: vimlet.HostOperation,
@@ -421,7 +458,7 @@ priv fn acknowledge_file_edit(
     if editor.notifications.unported || version.id != op.expected.id { return .Rejected }
     let buffer = current_buffer(editor.documents)
     let changes = buffer.held_changes(hold)
-    if exact && matches_file_edits(changes, edits) {
+    if exact && matches_file_edit(buffer, changes, edits[0]) {
         // Empty linewise deletes and changes to line end still set a register.
         return .Applied { edits: move edits, changed: version != op.expected }
     }
@@ -431,18 +468,23 @@ priv fn acknowledge_file_edit(
     .Applied { edits: move actual, changed: true }
 }
 
-priv fn matches_file_edits(changes: [red.text.buffer.Change], edits: [vimlet.AppliedEdit]) -> bool {
-    let i = edits.len()
+/// Whether the text now is what vimlet asked for, however red wrote it. Enter replaces its whole line, for example.
+priv fn matches_file_edit(
+    buffer: red.text.buffer.Buffer,
+    changes: [red.text.buffer.Change],
+    edit: vimlet.AppliedEdit
+) -> bool {
+    let inserted = edit.removed.len()
+    let removed = edit.inserted.len()
     for change in changes {
-        let .Replace(edit) = change else { continue }
-        while i > 0 && edits[i - 1].removed == edits[i - 1].inserted { i -= 1 }
-        if i == 0 { return false }
-        i -= 1
-        if edit.start.byte != edits[i].range.start.value || edit.removed != edits[i].removed
-            || edit.inserted != edits[i].inserted { return false }
+        let .Replace(made) = change else { continue }
+        inserted += made.inserted.len()
+        removed += made.removed.len()
     }
-    while i > 0 && edits[i - 1].removed == edits[i - 1].inserted { i -= 1 }
-    i == 0
+    if inserted != removed { return false }
+    let text = buffer.contents_snapshot()
+    let start = edit.range.start.value
+    text.get_byte_slice(start, start + edit.inserted.len()) is .Some(actual) && actual.to_str() == edit.inserted
 }
 
 priv fn trim_file_edit(after: rope.Rope, base: u64, old: str, new: str) -> Option<vimlet.AppliedEdit> {

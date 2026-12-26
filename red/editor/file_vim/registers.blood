@@ -1,0 +1,455 @@
+// Vim's `"` prefix, from src/editor/file_vim/registers.rs: the register that the next command reads or writes.
+// Vimlet always yanks, deletes and pastes through the unnamed register. This file lends it the
+// selected register for a paste, and moves what a yank or delete wrote afterwards.
+namespace red.editor
+
+priv const BLACK_HOLE: std.text.Char = '_'
+priv const REGISTER_NAMES: str = "register must be a letter, a digit or one of \" - + * _"
+
+/// A `"` prefix, from the quote until the command that uses it ends.
+priv struct SelectedRegister {
+    /// `None` until the key after the quote names it.
+    priv name: Option<std.text.Char>
+    /// The count typed before the quote. Vim multiplies it by the one after the name.
+    priv count: Option<u16> = .None
+    /// Vimlet's registers before the command.
+    priv before: vimlet.Registers
+    /// For a paste, the revision of the unnamed register once it holds this register's text.
+    priv loan: Option<u64> = .None
+}
+
+/// What `.` needs to know beyond vimlet's own recipe.
+@derive(Copy, Default)
+priv struct LastChange {
+    priv register: Option<std.text.Char>
+    priv paste: bool
+}
+
+/// The facts about a command that decide what `.` repeats.
+@derive(Copy)
+priv struct CommandUse {
+    priv paste: bool = false
+    /// `P` over a selection does not store the text that it replaces.
+    priv keeps_registers: bool = false
+    priv repeat: bool = false
+    /// Typing in Insert mode and history commands leave the last change alone.
+    priv changes_repeat: bool = true
+    priv revision: u64
+}
+
+/// What to do with a command once its register is known.
+@derive(Copy)
+priv enum RegisterUse {
+    Ready
+    /// Pasting an empty register over a selection only deletes the selection.
+    Empty
+    Cancel
+}
+
+priv fn command_use(input: vimlet.Input, inserting: bool, revision: u64) -> CommandUse {
+    let .Command(command) = input.binding else {
+        return CommandUse { changes_repeat: !inserting, revision }
+    }
+    CommandUse {
+        paste: command.action is .Paste(_),
+        keeps_registers: command.action is .Paste(true),
+        repeat: command.action is .Repeat,
+        changes_repeat: !inserting && !(command.action is .History(_)),
+        revision,
+    }
+}
+
+/// A `"` prefix was typed and its command has not ended.
+priv fn register_pending(vim: FileVim) -> bool {
+    vim.register.is_some()
+}
+
+priv fn selected_name(vim: FileVim) -> Option<std.text.Char> {
+    let .Some(selected) = vim.register else { return .None }
+    selected.name
+}
+
+/// The prefix names a register other than the unnamed one, which a paste must borrow.
+priv fn borrows_register(vim: FileVim) -> bool {
+    selected_name(vim) is .Some(name) && name != DEFAULT_REGISTER
+}
+
+priv fn select_register(mut vim: FileVim, name: Option<std.text.Char>, count: Option<u16>) {
+    let before = vim.session.registers().to_owned()
+    vim.register = .Some(SelectedRegister { name, count, before: move before })
+}
+
+priv fn is_register(name: std.text.Char) -> bool {
+    (name <= 127 && std.text.is_ascii_alnum(name.to_u8())) || name == DEFAULT_REGISTER
+        || name == '-' || name == BLACK_HOLE || is_clipboard_register(name)
+}
+
+/// Registers of Vim that red does not have.
+priv fn is_missing_register(name: std.text.Char) -> bool {
+    name is '.' | '%' | '#' | ':' | '/' | '='
+}
+
+priv fn is_clipboard_register(name: std.text.Char) -> bool {
+    name is '+' | '*'
+}
+
+/// Handles the quote and the register name. Other keys go on to their bindings.
+priv fn register_prefix_input(mut editor: Editor, event: tty.Event, now: u64) -> Option<red.config.KeyAction> {
+    let .Key(key) = event else { return .None }
+    if key.kind is .Release { return .None }
+    let selected = register_pending(editor.input.file_vim)
+    let named = selected_name(editor.input.file_vim)
+    if starts_register_prefix(editor, key) && (!selected || named.is_some()) {
+        begin_register_prefix(mut editor.input)
+        return .Some(.None)
+    }
+    if !selected { return .None }
+    let .Some(name) = named else {
+        name_register(mut editor, key, now)
+        return .Some(.None)
+    }
+
+    if file_pending(editor.input.file_vim) { return .None }
+    if key.code is .Esc {
+        cancel_register_prefix(mut editor.input)
+        // In Visual mode, Escape also ends the selection.
+        return if is_normal(editor.input.mode) { .Some(.None) } else { .None }
+    }
+    if is_missing_register(name) {
+        // Without the register, a paste would insert unrelated text.
+        cancel_register_prefix(mut editor.input)
+        let shown = std.text.from_scalar(name)
+        set_legacy_message(mut editor.notifications, .Some("register $shown is not supported"), now)
+        return .Some(.None)
+    }
+    if !continues_count(editor.input, key) { take_register_count(mut editor.input) }
+    .None
+}
+
+priv fn starts_register_prefix(editor: Editor, key: tty.KeyEvent) -> bool {
+    key.code is .Char('"') && plain_or_shift(key.modifiers)
+        && !file_pending(editor.input.file_vim) && !editor.input.file_vim.state.awaiting_macro_register()
+        && editor.marks.pending_mark_action.is_none() && !quote_is_mapped(editor)
+}
+
+priv fn quote_is_mapped(editor: Editor) -> bool {
+    let keys = editor.settings.config.keys
+    if is_normal(editor.input.mode) { return keys.normal.get_view("\"").is_some() }
+    let visual = keys.visual_mappings(editor.input.mode)
+    visual.get_view("\"").is_some()
+}
+
+/// Another prefix replaces the first one, but keeps its count.
+priv fn begin_register_prefix(mut input: Input) {
+    let count = input.repeater.take()
+    if input.file_vim.register is .Some(selected) && selected.count is .Some(before) {
+        count = .Some(before.saturating_mul(count ?? 1))
+    }
+    select_register(mut input.file_vim, .None, count)
+    input.waiting_command = .Some("\"")
+}
+
+priv fn name_register(mut editor: Editor, key: tty.KeyEvent, now: u64) {
+    let modal = red.editing.keyboard.modal_key(key)
+    if modal is .Some(.Escape) {
+        cancel_register_prefix(mut editor.input)
+        return
+    }
+    let .Some(.Char(name)) = modal else {
+        refuse_register_name(mut editor, now)
+        return
+    }
+    if !is_register(name) && !is_missing_register(name) {
+        refuse_register_name(mut editor, now)
+        return
+    }
+    if has_multi_cursor_session(editor.documents, editor.screen, editor.multi_cursor) {
+        cancel_register_prefix(mut editor.input)
+        set_legacy_message(mut editor.notifications,
+            .Some("registers cannot be selected with several cursors"), now)
+        return
+    }
+    if editor.input.file_vim.register.take() is .Some(selected) {
+        selected.name = .Some(name)
+        editor.input.file_vim.register = .Some(move selected)
+    }
+    editor.input.waiting_command = .Some("\"${std.text.from_scalar(name)}")
+}
+
+priv fn refuse_register_name(mut editor: Editor, now: u64) {
+    cancel_register_prefix(mut editor.input)
+    set_legacy_message(mut editor.notifications,
+        .Some(REGISTER_NAMES), now)
+}
+
+priv fn continues_count(input: Input, key: tty.KeyEvent) -> bool {
+    let .Char(c) = key.code else { return false }
+    c >= '0' && c <= '9' && (c != '0' || input.repeater.is_some())
+}
+
+/// The key after the name and its count starts the command, which gets both counts.
+priv fn take_register_count(mut input: Input) {
+    input.waiting_command = .None
+    let .Some(selected) = input.file_vim.register.take() else { return }
+    if selected.count.take() is .Some(before) {
+        input.repeater = .Some(before.saturating_mul(input.repeater ?? 1))
+    }
+    input.file_vim.register = .Some(move selected)
+}
+
+priv fn cancel_register_prefix(mut input: Input) {
+    input.file_vim.register = .None
+    input.waiting_command = .None
+    input.repeater = .None
+}
+
+/// Drops the register once a key starts something that cannot use it, such as a motion.
+priv fn settle_register_prefix(mut input: Input, event: tty.Event, action: Option<red.config.KeyAction>) {
+    let typed = event is .Key(key) && !(key.kind is .Release)
+    let clicked = event is .Mouse(mouse) && !(mouse.kind is .Moved)
+    if !(typed || clicked) || !register_pending(input.file_vim) { return }
+    let waiting = (typed && selected_name(input.file_vim).is_none())
+        || file_pending(input.file_vim)
+        || (action is .Some(.None) && input.waiting_command.is_some())
+        || (action.is_none() && input.repeater.is_some())
+    if waiting || (action is .Some(used) && uses_register(used)) { return }
+    input.file_vim.register = .None
+    if clicked {
+        input.waiting_command = .None
+        input.repeater = .None
+    }
+}
+
+/// Whether the action can still use the selected register.
+priv fn uses_register(action: red.config.KeyAction) -> bool {
+    match action {
+        .Single(single) => single is .Edits(.VimletInput(_) | .RepeatLastChange),
+        .Repeating(_, repeated) => uses_register(repeated.view()),
+        _ => false,
+    }
+}
+
+/// Prepares the selected or repeated register.
+priv fn begin_register_use(
+    mut editor: Editor,
+    command: CommandUse,
+    now: u64
+) -> RegisterUse needs { Clipboard } {
+    let last = editor.input.file_vim.last_change
+    if command.repeat && last.register is .Some(name) {
+        // The change repeats with its own register, even after another prefix.
+        // Numbered registers step through the earlier deletes.
+        let next = if name >= '1' && name <= '8' { std.text.Char(name + 1) } else { name }
+        select_register(mut editor.input.file_vim, .Some(next), .None)
+    }
+    let .Some(name) = selected_name(editor.input.file_vim) else { return .Ready }
+    if name == DEFAULT_REGISTER || !(command.paste || (command.repeat && last.paste)) { return .Ready }
+
+    let read = try read_register(editor.settings, editor.registers, editor.input.file_vim, name)
+    let empty = read.is_ok()
+    let message = match move read {
+        .Ok(.Some(register)) => {
+            lend_register(mut editor.input.file_vim, register)
+            return .Ready
+        },
+        .Ok(.None) => "nothing in register ${std.text.from_scalar(name)}",
+        .Err(error) => error.message.clone(),
+    }
+    set_legacy_message(mut editor.notifications, .Some(move message), now)
+    editor.input.file_vim.register = .None
+    if !(empty && command.paste && is_visual(editor.input.mode)) { return .Cancel }
+    if command.keeps_registers { select_register(mut editor.input.file_vim, .Some(BLACK_HOLE), .None) }
+    .Empty
+}
+
+priv fn lend_register(mut vim: FileVim, register: vimlet.Register) {
+    vim.register_revision = vim.session.registers_mut { bank =>
+        bank.set(DEFAULT_REGISTER, register.clone())
+        bank.unnamed_revision()
+    }
+    if vim.register.take() is .Some(selected) {
+        selected.loan = .Some(vim.register_revision)
+        vim.register = .Some(move selected)
+    }
+}
+
+/// The register that `Ctrl-r` inserts, or an error that says why there is none.
+priv fn register_to_insert(
+    settings: Settings,
+    mut registers: Registers,
+    vim: FileVim,
+    name: std.text.Char
+) -> vimlet.Register needs { Clipboard } fails { Error } {
+    let shown = std.text.from_scalar(name)
+    if is_missing_register(name) { fail Error { message: "register $shown is not supported" } }
+    if !is_register(name) { fail Error { message: REGISTER_NAMES } }
+    if name == DEFAULT_REGISTER { refresh_default_register_from_system_clipboard(settings, mut registers) }
+    let .Some(register) = read_register(settings, registers, vim, name)? else {
+        fail Error { message: "nothing in register $shown" }
+    }
+    register
+}
+
+priv fn read_register(
+    settings: Settings,
+    registers: Registers,
+    vim: FileVim,
+    name: std.text.Char
+) -> Option<vimlet.Register> needs { Clipboard } fails { Error } {
+    if name == BLACK_HOLE { return .None }
+    let lower = std.text.lower_char(name)
+    let stored = registers.values.get_view(lower)
+    if !is_clipboard_register(name) { return stored_register(stored, vim.session.registers(), lower) }
+
+    let .Some(text) = read_clipboard_register(settings, name)? else {
+        // Nothing can read this clipboard, but red knows what it wrote there itself.
+        let write_only = Clipboard.uses_saved_yank()
+            || (name == '*' && Clipboard.primary_selection() == .WriteOnly)
+        if write_only && stored is .Some(content) { return .Some(vim_register(content)) }
+        return .None
+    }
+    // The clipboard has no shape. Text that red put there keeps the one it had.
+    if stored is .Some(content) && content.text == text { return .Some(vim_register(content)) }
+    if registers.values.get_view(DEFAULT_REGISTER) is .Some(content) && content.text == text {
+        return .Some(vim_register(content))
+    }
+    let shape: vimlet.Shape = if text.ends_with("\n") { .Line } else { .Character }
+    .Some(vimlet.Register.from_text(move text, shape))
+}
+
+/// The text of a register. Red shows a recorded macro in key notation, but the text of the
+/// macro is the keys themselves.
+priv fn stored_register(
+    shown: Option<view red.editing.Content>,
+    bank: vimlet.Registers,
+    name: std.text.Char
+) -> Option<vimlet.Register> {
+    if bank.get(name) is .Some(recorded) {
+        let same = shown is .Some(content) && content.kind == .Charwise && content.text == macro_notation(recorded)
+        if same || shown.is_none() { return .Some(recorded.to_owned()) }
+    }
+    .Some(vim_register(shown?))
+}
+
+/// Platforms without a primary selection give `*` the system clipboard, like Neovim.
+priv fn uses_primary_selection(name: std.text.Char) -> bool needs { Clipboard } {
+    name == '*' && Clipboard.primary_selection() != .Unavailable
+}
+
+priv fn read_clipboard_register(
+    settings: Settings,
+    name: std.text.Char
+) -> Option<str> needs { Clipboard } fails { Error } {
+    if !settings.config.clipboard.enabled { fail Error { message: "the clipboard is disabled" } }
+    let primary = uses_primary_selection(name)
+    try { if primary { Clipboard.read_primary()? } else { Clipboard.read_text()? } } catch {
+        error => fail Error { message: "clipboard read failed: ${error.message}" }
+    }
+}
+
+priv fn write_clipboard_register(
+    settings: Settings,
+    mut screen: Screen,
+    name: std.text.Char,
+    text: str
+) needs { Clipboard } fails { Error } {
+    if !settings.config.clipboard.enabled {
+        fail Error { message: "the clipboard is disabled; text kept in Red's register" }
+    }
+    let primary = uses_primary_selection(name)
+    Clipboard.copy_for_edit(text, primary, mut screen.output.stdout) catch {
+        error => fail Error { message: "clipboard write failed: ${error.message}" }
+    }
+}
+
+/// Copies what vimlet just wrote into red's registers, or into the selected one.
+priv fn store_vim_registers(
+    settings: Settings,
+    mut registers: Registers,
+    mut screen: Screen,
+    mut vim: FileVim
+) needs { Clipboard } {
+    let moved = store_selected_register(settings, mut registers, mut screen, mut vim)
+    vim.register_revision = vim.session.registers().unnamed_revision()
+    vim.session.registers().iter { name, register =>
+        if (name >= '0' && name <= '9') || name == '-' {
+            let key: u32 = name
+            registers.values.insert(key, red_register(register))
+            registers.registers_changed = true
+        }
+    }
+    if !moved && vim.session.registers().get(DEFAULT_REGISTER) is .Some(register) {
+        let content = red_register(register)
+        set_default_register(settings, mut registers, mut screen, mut vim, move content)
+    }
+}
+
+/// Returns whether the text belongs to a selected register, and so not to the unnamed one.
+priv fn store_selected_register(
+    settings: Settings,
+    mut registers: Registers,
+    mut screen: Screen,
+    mut vim: FileVim
+) -> bool needs { Clipboard } {
+    let .Some(selected) = vim.register else { return false }
+    let .Some(name) = selected.name else { return false }
+    if selected.loan.is_some() || name == DEFAULT_REGISTER { return false }
+    let .Some(written) = vim.session.registers().get(DEFAULT_REGISTER) else { return false }
+
+    let bank = selected.before.clone()
+    if name != BLACK_HOLE {
+        // A delete of whole lines also shifts the numbered registers.
+        for digit in 1..=9 {
+            let slot = std.text.Char('0' + digit.to_u32())
+            if vim.session.registers().get(slot) is .Some(register) { bank.set(slot, register.to_owned()) }
+        }
+        let lower = std.text.lower_char(name)
+        let old = stored_register(registers.values.get_view(lower), bank, lower)
+        let register = if name != lower && old is .Some(text) {
+            append_register(text, written)
+        } else { written.to_owned() }
+        let content = red_register(register)
+        if is_clipboard_register(name) {
+            if (try write_clipboard_register(settings, mut screen, name, content.text)) is .Err(error) {
+                registers.clipboard_notice = .Some(error.message.clone())
+            }
+        }
+        bank.set(lower, register.clone())
+        bank.set(DEFAULT_REGISTER, move register)
+        let shown: u32 = lower
+        let unnamed: u32 = DEFAULT_REGISTER
+        registers.values.insert(shown, content.clone())
+        registers.values.insert(unnamed, move content)
+        registers.registers_changed = true
+    }
+    vim.session.registers_mut { current => std.mem.swap(mut current, mut bank) }
+    true
+}
+
+/// Appends as Vim does for an uppercase name. Only characterwise text joins the last line.
+priv fn append_register(old: vimlet.Register, new: vimlet.Register) -> vimlet.Register {
+    let text = old.text().to_owned()
+    let shape = if new.shape() == .Line { new.shape() } else { old.shape() }
+    if shape != .Character && !text.ends_with("\n") { text.push("\n") }
+    text.push(new.text())
+    if shape == .Line && !text.ends_with("\n") { text.push("\n") }
+    vimlet.Register.from_text(move text, shape)
+}
+
+/// Ends the prefix with its command. A command that still waits for keys keeps it.
+priv fn end_register_use(documents: Documents, mut vim: FileVim, command: CommandUse) {
+    if vim.state.has_pending_input() || vim.search.is_some() { return }
+    let name = selected_name(vim)
+    if vim.register.take() is .Some(selected) {
+        // The revision moves on when pasting over a selection stores the replaced text.
+        if selected.loan == .Some(vim.session.registers().unnamed_revision()) {
+            vim.session.registers_mut { bank => std.mem.swap(mut bank, mut selected.before) }
+            vim.register_revision = vim.session.registers().unnamed_revision()
+        }
+    }
+    if command.repeat {
+        if name.is_some() { vim.last_change.register = name }
+    } else if command.changes_repeat && current_buffer(documents).revision() != command.revision {
+        vim.last_change = LastChange { register: name, paste: command.paste }
+    }
+}

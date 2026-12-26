@@ -93,6 +93,7 @@ pub(crate) fn told(message: InboundMessage) -> Value {
         InboundMessage::Error(error) => json!({"error": error.id, "code": error.code, "message": error.message, "data": error.data}),
         InboundMessage::RequestError { id, error } => json!({"failed": id, "message": error.to_string()}),
         InboundMessage::ServerStderr(line) => json!({"stderr": line}),
+        InboundMessage::ServerProblem { key, problem } => json!({"problem": format!("{problem:?}"), "server": key}),
         InboundMessage::ProcessingError(error) => json!({"broken": error.to_string()}),
         InboundMessage::StartupFailure { key, message } => json!({"not_started": key, "message": message}),
         InboundMessage::ClientFailure { source, error } => json!({"lost": source.key, "message": error.to_string()}),
