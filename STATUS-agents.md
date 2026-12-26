@@ -24,6 +24,8 @@ On branches `agent-pictures` and `agent-conversation-pictures` in `~/code/red-po
 | What floats above a picture stays readable: plugin overlays, the workspace, both lesson cards | written, with W33 |
 
 - **`red/images`** has decoding, scaling and `prepare_uploads`, because the providers need them too. `pictures-next` is merged.
+- **Older than the pin, not from pictures:** three author tests of `red/plugin` (`lsp_symbols` has grown) and the command palette (three commands more since be971dfb, W17 and W18). The new recordings settle both.
+- **For the merge:** W33 raises the plugin API to 0.25.0 and takes the bundled agent of red 0.18. New recordings of `red plugin` need W33, and W33 needs them: until then 10 groups of registry walks fail on the version in one message, and four tests of `red plugin` stop at a version, `lsp_symbols` or a list of calls.
 - **Recordings that change with the pin** (all on Port catch-up's list): four walks of `codex_sessions` (each restored message lists its pictures), `composers` F1 and `rare` step 4 (one more entry in the help), three rows of `change_summaries`, `claude_starts` 0 to 8, and panel snapshots with `"images": {"files": []}`.
 
 **What it has:**
@@ -245,9 +247,9 @@ Parts 6 and 7 run on the program service, against scripted stand-ins with a home
 | One worker reads pictures from the clipboard, and a new paste replaces one that it hasn't started | Rust starts a thread per paste, which nobody ends. If another program never delivers its picture, red still gives up after ten seconds, and later pastes fail the same way until the clipboard answers. | 43462d50 |
 | Leaving red can wait for a clipboard read that is blocked | Threads end before their queues do. Rust leaves the thread behind. On macOS only a program that promised a picture and hangs can cause it. | 43462d50 |
 | An answer to a paste that red gave up on is ignored | Its picture could otherwise land in place of a later one. In Rust each paste has a channel of its own. | 43462d50 |
-| `CellPixels`, `image_cell_grid` and `MAX_IMAGE_ROWS` are in `red.images`, and `percent_decode` in `red.system.utils` | The text of a conversation needs both to leave room for its pictures, and `red.ui` can't use `red.editor` | W33's commit |
-| A panel finds the files behind its pictures before it lays out its text, once per changed block | Rust asks for the home folder while it lays out. Here the layout stays a calculation without any services. | W33's commit |
-| Rust's test for a plugin's text above a picture uses an overlay | `BufferText` is left out of the port (PLAN.md) | W33's commit |
+| `CellPixels`, `image_cell_grid` and `MAX_IMAGE_ROWS` are in `red.images`, and `percent_decode` in `red.system.utils` | The text of a conversation needs both to leave room for its pictures, and `red.ui` can't use `red.editor` | 18b7ab6f |
+| A panel finds the files behind its pictures before it lays out its text, once per changed block | Rust asks for the home folder while it lays out. Here the layout stays a calculation without any services. | 18b7ab6f |
+| Rust's test for a plugin's text above a picture uses an overlay | `BufferText` is left out of the port (PLAN.md) | 18b7ab6f |
 
 ## Rules for the editor's part
 

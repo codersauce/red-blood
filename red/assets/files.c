@@ -4,7 +4,7 @@
 
 #define PACKAGE_DIR "red/assets/"
 #define FILES(X) \
-    X(0, "red/assets/bundled/author/host_api.json", 46323, "c664c044b7db5d6964942eca70a92da14467a836f66895d81a0f53d53e9bee99") \
+    X(0, "red/assets/bundled/author/host_api.json", 46323, "a40a7105c9d81c1e8b91bab50c467e1de9ada7d46aedb7df5f7f3c675677f4da") \
     X(1, "red/assets/bundled/author/skills/red-plugin-author/SKILL.md", 4691, "05d75fad8938146dc1bcbb49e129fc3bbe2ad2b80c15df8d7f07afb9fdeacabb") \
     X(2, "red/assets/bundled/author/skills/red-plugin-port/SKILL.md", 2463, "1bb3d9afa934cf2c636adba2cae3361cfc5b085854ed0aedaafff5ee129bcca5") \
     X(3, "red/assets/bundled/author/skills/red-plugin-use/SKILL.md", 1402, "fe00e287e3c61c9dada9ebe3e1dc2b8fc7cdaf87f3dcc257f92db5b9060172b9") \
@@ -23,7 +23,7 @@
     X(16, "red/assets/bundled/author/templates/process.lua", 769, "40361ac07d4ef00bfb5d87ef002be8d7da046b8da1181b02deac66121fe91627") \
     X(17, "red/assets/bundled/author/templates/process.test.lua", 441, "dd8e62757733130599cb42a2c27ec269f2d62945280698614667898da09d5942") \
     X(18, "red/assets/bundled/author/templates/two-buffers.json", 160, "24d44e2d9ba8c2e3ca0926cc5b901e1f4468355b15ba852188298bde759ffa9b") \
-    X(19, "red/assets/bundled/author/types.lua", 4852, "4c4989ca480a58ea9d6071d48a861f101ee666cd22029d4218daf1a8c4a6809b") \
+    X(19, "red/assets/bundled/author/types.lua", 4935, "2cf71c59a10411c2e21a5023e1ed6cf42567f1bd46a6df391e2e2d67045115e6") \
     X(20, "red/assets/bundled/default_config.toml", 28805, "0e22090f56b04ec45623e83511dde2d6e69851cc3738d157a46eb9e6952efdc5") \
     X(21, "red/assets/bundled/initialize.json", 6862, "2391da046029feaf4744422e426ae2286dec2dc2e06b6c51834bf11bfd3b29c3") \
     X(22, "red/assets/bundled/plugins/agent.lua", 706, "553bf8732e14ce81e3b2a2d5ab4e6f0108c3a270c9a4d6c3c81ae83202dcb261") \
