@@ -37,6 +37,7 @@ As of the afternoon of 2026-12-26. Four are open, and none is urgent. Everything
 
 On 2026-12-26:
 
+- **A snapshot has an unchanged file's text only once: yes** (in the afternoon, through your other Claude session: "Let's apply the idea, it's cool."). Port speed builds it now on a branch of its own, and it goes into `main` after the beta, between Flare and the terminals. Your conditions are in `IMPROVEMENTS.md`, number 35.
 - **All the open questions of the morning: yes** (about 13:30, through your other Claude session).
   - **The beta is only for you for now.** Signing, a public download and the public repo can wait.
   - **The Linux packages get built once** in the private repo, up to 30 minutes each. Nothing gets published.
