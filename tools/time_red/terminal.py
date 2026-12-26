@@ -3,6 +3,7 @@ import contextlib
 import fcntl
 import os
 import pty
+import re
 import select
 import shutil
 import signal
@@ -16,7 +17,10 @@ from . import counters
 
 ROWS, COLUMNS = 50, 120
 FRAME_END = b"\x1b[?2026l"  # Both editors end each picture with it.
-QUESTION, ANSWER = b"\x1b[c", b"\x1b[?0u\x1b[?62;22c"  # Without an answer, both wait two seconds at the start.
+# What terminals answer at the start: the kind of terminal, the keyboard, and the size of a cell. Both editors wait for
+# that, and each question needs its own answer, because the port asks one of them twice to know when all are in.
+ANSWERS = {b"\x1b[c": b"\x1b[?62;22c", b"\x1b[?u": b"\x1b[?0u", b"\x1b[16t": b"\x1b[6;20;10t"}
+QUESTION = re.compile(b"|".join(map(re.escape, ANSWERS)))
 QUIET = 0.02  # Seconds without output after which a key's work counts as done.
 CONFIG = """\
 show_whats_new = false
@@ -46,7 +50,7 @@ class Editor:
         self.output = 0
         self.memory = 0.0
         self.used = counters.Counters()
-        self.first, self.settled = [], []  # milliseconds for each key
+        self.first, self.done = [], []  # milliseconds until the first and the last picture after each key
 
     # --- Running it ---
 
@@ -76,14 +80,17 @@ class Editor:
         os.set_blocking(self.terminal, False)
 
     def press(self, keys, quiet=QUIET, most=20):
-        """Presses keys that belong together, such as `gg`, and waits until the editor has drawn its answer."""
+        """Presses keys that belong together, such as `gg`, and waits until the editor has drawn its last picture for them.
+
+        Rust red draws one for the first key of `dd` already, and the port only the finished answer, so the first
+        picture says little about them. What comes after the last one, such as a blinking cursor, doesn't count."""
         self.began = time.perf_counter()
         self.answer_to(keys if isinstance(keys, bytes) else keys.encode(), quiet, most)
 
     def answer_to(self, keys, quiet, most):
-        first = last = None
+        first = done = last = None
         rest = memoryview(keys or b"")
-        tail = b""
+        tail = b""  # what may be the beginning of a question, or of the picture's end
         while True:
             now = time.perf_counter()
             if first and not rest and now - last > quiet:
@@ -100,14 +107,16 @@ class Editor:
                 if not data:
                     raise SystemExit(f"{self.binary} ended after {(keys or b'its start')[:20]!r}")
                 last = time.perf_counter()
-                tail = (tail + data)[-len(data) - 16:]
-                if first is None and not rest and FRAME_END in tail:
-                    first = last
-                if QUESTION in tail and keys is None:
-                    os.write(self.terminal, ANSWER)
-                    tail = b""
+                tail += data
+                if not rest and FRAME_END in tail:
+                    first, done = first or last, last
+                asked = list(QUESTION.finditer(tail)) if keys is None else []
+                for question in asked:
+                    os.write(self.terminal, ANSWERS[question[0]])
+                handled = max(asked[-1].end() if asked else 0, tail.rfind(FRAME_END) + 1)
+                tail = tail[handled:][-16:]
         self.first.append((first - self.began) * 1000)
-        self.settled.append((last - self.began) * 1000)
+        self.done.append((done - self.began) * 1000)
 
     def read(self):
         try:
@@ -143,14 +152,14 @@ class Editor:
                 raise SystemExit(f"{self.binary} doesn't quit")
         took = (time.perf_counter() - self.began) * 1000
         self.first.append(took)
-        self.settled.append(took)
+        self.done.append(took)
 
     # --- Counting ---
 
     def measure(self):
         """Counting starts here. Before `open`, it includes the start."""
         self.before = self.count() if self.process else counters.Counters()
-        self.output, self.first, self.settled = 0, [], []
+        self.output, self.first, self.done = 0, [], []
 
     def finish(self):
         self.used = self.count() - self.before
