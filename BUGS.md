@@ -360,6 +360,13 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **Status:** seen in the recordings of Rust red (`red/editor/fixtures/agent_plugin_calls.jsonl`). With a short temporary folder the paths are right.
 - **The port** does the same.
 
+### red 881ac1915: Flare's snow keeps painting while nobody can see it
+
+- **Where:** `moves` and `draw` in `src/ui/guide_light.rs`. While the user is elsewhere or has a serious question to answer, `draw` leaves out the snow and the sparks, but `moves` still says that the next frame looks different.
+- **What happens:** on a day with a surprise, red paints equal frames for up to six seconds. Nothing is wrong on the screen.
+- **Status:** confirmed with the port's copy of these functions, which gives the same frames as red's in every recording.
+- **The port** does the same.
+
 ### red 0.17.0: the guided tour stops at "press u to undo"
 
 - **Where:** `TutorialSession::observe` in `src/tutorial.rs` waits for `Action::Undo`. Since vimlet, the key `u` arrives as `Action::VimletInput`.
