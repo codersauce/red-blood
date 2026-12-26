@@ -30,13 +30,13 @@ As of the afternoon of 2026-12-26. Four are open, and none is urgent. Everything
 - The terminals come next. They're the largest part still missing, and only a try by hand shows what recordings can't.
 - The port fixes a bug that both have: in Markdown, text below a code block can get the color of code after scrolling up (`G` and three times Ctrl-U in a window of 80x24).
 - **A plugin's program that can't be started** doesn't need the repair that stood here. Port plugins tried it in both editors: a missing program, or one that isn't executable, gives the same notice, and the rest of the key runs. Only rare cases differ, such as a program for another processor: the port first says "is starting" and then drops the rest of the key. Nothing gets lost.
-- **A file that you remove while it's open counts as unsaved,** so `:bd` asks before it closes it. Rust red closes it without a word if nothing was changed before, and the text is gone. It comes with the pull request for Flare.
 - Quitting keeps saving the settings and then the session. Doing both at once would save up to 10 of 65 ms (estimate) and touches crash safety.
 
 ## Decided
 
 On 2026-12-26:
 
+- **A file that you delete while it's open counts as unsaved: yes,** as in Rust red now (#642). The port follows red's fix, and the recording `changes_of_open_files` was made again with it.
 - **A snapshot has an unchanged file's text only once: yes** (in the afternoon, through your other Claude session: "Let's apply the idea, it's cool."). Port speed builds it now on a branch of its own, and it goes into `main` after the beta, between Flare and the terminals. Your conditions are in `IMPROVEMENTS.md`, number 35.
 - **All the open questions of the morning: yes** (about 13:30, through your other Claude session).
   - **The beta is only for you for now.** Signing, a public download and the public repo can wait.

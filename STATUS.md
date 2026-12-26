@@ -47,11 +47,25 @@ The user decided on 2026-12-25 how the port gets finished: first a beta without 
 - **PR 41:** packages for Linux that start on glibc 2.34, and two groups of the editor's tests side by side in the CI, each with a store of its own. It saves about a minute per run. `tools/crash-red --start` kills red at every step of its start.
 - **PR 42:** the agents' terminals, still switched off, and text through a pipe on Linux (`git diff | red-blood /dev/stdin` ended at once there).
 
-**The next three, in this order:**
+- **PR 43:** open files that get renamed keep their new name after a crash, and heavy tests get spread over the CI's groups.
 
-1. **PR 43:** Flare, still switched off, with the fixes for files that get renamed or removed while they're open, and smaller test groups for the CI.
-2. **PR 44, `terminals-connect`:** the terminals work. Then the user gets a new package.
-3. **PR 45, `flare-terminals`:** Flare and the terminals know each other, and the last commit switches Flare on. Before that, the user gets a list of what to know and to try.
+**The user works with the port as their everyday `red` on this Mac since the afternoon of 2026-12-26,** with real files. `~/.local/bin/red` is the port and `red-rust` is Rust red. Their other session installs the updates.
+
+- **Off limits for every session:** `~/.local/bin`, `~/.config/red` and `~/.config/red-blood`. Every run needs a home of its own. The user's windows are processes called `red`, so stop only programs you started, by id.
+- **What loses text, damages a file or ends red comes first,** before the terminals and Flare.
+- **Packages:** Port syntax builds a Mac package after each merge that changes the program, and tries the update with unsaved text from the versions before, there and back. The last one is 0e4edb64.
+- **A change to the format of sessions or settings:** the user hears of it before the merge. The one that's known is improvement 35, smaller snapshots.
+
+**The next ones, in this order:**
+
+1. **The locked keyboard:** `d`, `y`, `c` or `>` in a folder listing, and no `:` command works any more, also in Rust red (Port agents). The way out: close the window, then `red --resume`. `steady-tests` goes along, a repaired test in `red/providers`.
+2. **`red --resume` and texts without a name** (Port plugins): a crashed file can stay hidden, and a text without a name can get deleted. Rust red has both.
+3. **Four rarer ones around saving** (Port plugins): `fsync` after overwriting, a file that gets replaced during the save, a key that saves and quits although the save failed, and `:w other` after a broken `:w! other`.
+4. **The terminals,** `terminals-connect` (Port terminals). Then the user gets a package with them.
+5. **Flare,** `flare-pr`, still switched off. Its tests need about 3 GB more per run, so their split has to be measured on top of the terminals.
+6. **`flare-terminals`:** Flare and the terminals know each other, and the last commit switches Flare on. Before that, the user gets a list of what to know and to try.
+
+Smaller snapshots (improvement 35, Port speed) go in between when they're ready and reviewed.
 
 **Flare works with the real Claude Code and Codex** (2026-12-26): four questions each about a small file, all answered right, and it asked before saving. Long texts, limits and lost connections weren't part of it.
 
@@ -104,7 +118,7 @@ Current at every start of an area. The other sessions read this first, and I rea
 - **Install it next to 0.0.20:** `blood toolchain install 0.0.22`, on this Mac that's done. Blood picks the version from `workspace.blood` by itself. **Leave the default at 0.0.20,** because the user's editors have a language server running that a switch would break.
 - **What changes in code:** `Mutex.with_try` is now `with`, and `priv` fields can't be read from another package. `PORTING.md` says what to do instead. `blood check` finds every place, but only the first one of an expression at a time.
 
-**For everybody: the CI is on `main`, and complete test runs happen there from now on, not on this Mac.** Push your branch with `tools/push BRANCH`, then open a PR to `main`. `PLAN.md` has the rules under "The complete test runs happen in the CI", such as three runs a day for each session.
+**For everybody: a paid CI run only starts once everything has passed on the second Mac and in the Linux container** (the user's rule of 2026-12-26). Push your branch with `tools/push BRANCH`, which costs nothing. The first session opens the PRs, with one run each. `PLAN.md` has the rules under "A paid CI run only starts once everything has passed locally".
 
 - **No test should fail on `main` any more.** The three of `phase-10` that failed on Linux are fixed since `phase-11` came in. If your PR shows one, merge `main` first.
 - **`tools/recorder/setup` works again,** also since `phase-11`. Before that it stopped at a change that two patches made.
