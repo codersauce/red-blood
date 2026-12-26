@@ -9,9 +9,9 @@ On branch `agents-try`, in the worktree `.jobs/t` of `~/code/red-port.agents`, w
 **Looking for lost text (2026-12-26),** because the user works with the port every day:
 
 - **Agents:** `tools/crash-agents`, on this branch. A stand-in for Codex calls red's tools at random while a user types, and red ends by quitting, `kill` or `kill -9`. About 1,400 runs, and no text lost to an agent. The failures were mistakes of the tool, except the next one.
-- **A folder's listing locked the keyboard** after `d`, `c`, `y`, `>` or `<`, in Rust red too. Repaired on `listing-keys` 2125b2d6, with five tests and `tools/check-escape` (800 runs, none stuck). Port core merges it.
+- **A folder's listing locked the keyboard** after `d`, `c`, `y`, `>` or `<`, in Rust red too. Repaired on `listing-keys` 2125b2d6, with five tests and `tools/check-escape` (800 runs, none stuck). In `main` with PR 44 (288d2aac).
 - **After the first message the focus jumps to the agent's pane,** also if the user already types in the file. As in Rust red, in `BUGS.md`. Port core wants it repaired later.
-- **Files, splits, pickers and the tree:** `tools/crash-files`, on `daily-keys` (based on `listing-keys`). Results follow here.
+- **Files, splits, pickers and the tree:** `tools/crash-files`, on `daily-keys` ec553df3 (based on `listing-keys`, adds only this file). About 900 runs with up to three crashes each, no text lost, and 1,080 exact comparisons before and after `--resume` were right. One surprise, also in Rust red: if another program changed a file with unsaved lines, undoing the last of them loads the disk version, and only `u`, `g-`, Ctrl-r brings the lines back.
 
 | Tests | As real tests | As a program (`tools/run-bodies`) |
 |---|---|---|
