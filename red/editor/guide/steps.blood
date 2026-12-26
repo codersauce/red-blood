@@ -1,0 +1,160 @@
+// Carries out the steps of an answer, one after the other. From src/editor/guide/requests.rs.
+namespace red.editor
+
+/// Carries out the steps that are complete and shows the text so far.
+priv fn continue_guide(
+    mut editor: Editor,
+    mut runtime: red.plugin.Runtime,
+    services: Services
+) needs { PluginTurn } fails { Error } {
+    let note = carry_out_steps(mut editor, mut runtime, services)?
+    let writing = consent_is_wanted(editor.guide.consent) && editor.guide.request.running.is_none()
+        && editor.guide.canvas.layer.has_text()
+    if note.is_none() && writing { note = .Some("I'll ask you first, when this line is empty.") }
+    if editor.guide.canvas.layer.exchange.note != note {
+        editor.guide.canvas.layer.exchange.note = move note
+        editor.guide.dirty = true
+    }
+    show_guide_answer(mut editor)
+}
+
+/// Stops at a step whose result is not there yet, because the next one can depend on it. Returns what the user may want to
+/// know about the wait.
+priv fn carry_out_steps(
+    mut editor: Editor,
+    mut runtime: red.plugin.Runtime,
+    services: Services
+) -> Option<str> needs { PluginTurn } fails { Error } {
+    loop {
+        look_for_late_result(mut editor, services.now.monotonic)
+        if editor.guide.late.is_some() { return .None }
+        if guide_search_is_running(mut editor, services) { return .Some("looking through the project…") }
+        let left = !editor.guide.request.queue.is_empty() || consent_has_steps(editor.guide.consent)
+        // The user's next key must not go to another mode, line or window.
+        if left && editor.guide.keys.away == .Some(.Editor) { return .Some("I'll go on when you are back.") }
+        // A step now could need an answer or a result that the undo would miss.
+        if left && may_undo_for_guide(editor.guide.keys) { return .None }
+        if editor.guide.consent.approved.pop_front() is .Some(held) {
+            editor.guide.dirty = true
+            do_approved(mut editor, mut runtime, move held, services)?
+        } else if editor.guide.request.queue.pop_front() is .Some(step) {
+            editor.guide.dirty = true
+            carry_out_step(mut editor, mut runtime, move step, services)?
+        } else { return .None }
+    }
+}
+
+priv fn carry_out_step(
+    mut editor: Editor,
+    mut runtime: red.plugin.Runtime,
+    move step: red.guide.Step,
+    services: Services
+) needs { PluginTurn } fails { Error } {
+    match move step {
+        .Do(command) => {
+            do_for_guide(mut editor, mut runtime, move command, services)?
+            // The rest of an offer that had to wait.
+            if editor.guide.request.running.is_none() { note_guide_effects(mut editor) }
+        },
+        .Undo => {
+            let fact = undo_guide(mut editor, mut runtime, services)?
+            if !fact.done { editor.guide.request.broken = true }
+            note_guide_fact(mut editor, move fact)
+        },
+        .Point { target, label } => add_guide_pointer(mut editor.guide, move target, move label, services.now.monotonic),
+        .Offer { command, label } => {
+            if editor.guide.request.offers.contains(command) { return }
+            if !guide_knows(editor.guide.catalog, command) && ask_guide_again(mut editor, unknown_command(command)) { return }
+            offer_guide_step(mut editor.guide, move command, move label)
+        },
+        .HandOver(_) => editor.guide.canvas.layer.exchange.agent_offered = true,
+        .TooMany => {
+            editor.guide.request.broken = true
+            drop_held_steps(mut editor.guide)
+            note_guide_fact(mut editor, guide_refused("Stopped: too many steps at once"))
+        },
+        .Refused { why, acts } => {
+            let problem = "Red could not read this step: $why."
+            if !acts {
+                editor.guide.request.unread = .Some(move problem)
+            } else if !ask_guide_again(mut editor, problem) {
+                editor.guide.request.broken = true
+                note_guide_fact(mut editor, guide_refused("Red could not read one of the steps"))
+            }
+        },
+    }
+}
+
+/// Runs a command, or holds it back until the user agrees.
+priv fn do_for_guide(
+    mut editor: Editor,
+    mut runtime: red.plugin.Runtime,
+    move command: red.guide.Command,
+    services: Services
+) needs { PluginTurn } fails { Error } {
+    if command.id == red.guide.OWN_COMMAND { return }
+    if !guide_knows(editor.guide.catalog, command) {
+        if ask_guide_again(mut editor, unknown_command(command)) { return }
+        editor.guide.request.broken = true
+        note_guide_fact(mut editor, guide_refused("Red has no command for that"))
+        return
+    }
+    if why_not_now(mut editor, command) is .Some(why) {
+        let fact = step_not_done(editor, command, why)
+        note_guide_fact(mut editor, move fact)
+        return
+    }
+    // What comes after a held command has to wait too, to keep the order.
+    if consent_is_wanted(editor.guide.consent) || has_to_ask(mut editor, command) {
+        hold_for_consent(mut editor, move command)
+        return
+    }
+    let fact = run_guide_command(mut editor, mut runtime, command, services)?
+    // It runs again with what the search finds.
+    if editor.guide.search.is_some() { editor.guide.request.queue.push_front(.Do(move command)) }
+        else { note_guide_fact(mut editor, move fact) }
+}
+
+priv fn guide_knows(catalog: red.guide.Catalog, command: red.guide.Command) -> bool {
+    command.id == red.guide.FOCUS || command.id == red.guide.GO_TO || catalog.command(command.id).is_some()
+}
+
+/// For the model: what was wrong with its step.
+priv fn unknown_command(command: red.guide.Command) -> str { "Red has no command `${command.id}`." }
+
+/// Why a command must not run now: something is to change, and the steps before it did not lead to a place that is certain.
+priv fn why_not_now(mut editor: Editor, command: red.guide.Command) -> Option<str> needs { ActionServices } {
+    let id: view str = command.id
+    let edits = editor.guide.catalog.effect(id) == .Some(.Edits) || id is "lsp.rename" | "lsp.code_action"
+    let changes = edits || has_to_ask(mut editor, command)
+    let unnamed = command.window.is_none()
+    if editor.guide.request.broken && (changes || (closes_windows(id) && unnamed)) {
+        return .Some("not done, because of the step before")
+    }
+    if editor.guide.request.chooses && (changes || id == red.guide.GO_TO) {
+        return .Some("not done. Choose in the menu, then ask again")
+    }
+    if editor.guide.request.off_file && edits && unnamed {
+        return .Some("not done, because the focus is not on a file")
+    }
+    .None
+}
+
+/// For the user: a step that was not even tried.
+priv fn step_not_done(editor: Editor, command: red.guide.Command, why: str) -> red.ui.GuideFact {
+    let title = if editor.guide.catalog.command(command.id) is .Some(entry) { entry.title.clone() } else { "Going there" }
+    guide_refused("$title: $why")
+}
+
+/// Puts a step under one of the number keys.
+priv fn offer_guide_step(mut guide: Guide, move command: red.guide.Command, move label: str) {
+    guide.request.offers.push(move command)
+    guide.canvas.layer.exchange.offers.push(move label)
+}
+
+priv fn note_guide_fact(mut editor: Editor, move fact: red.ui.GuideFact) {
+    let still = editor.guide.canvas.light.still
+    // The first thing it ever did for this user.
+    if fact.done && !still && editor.prompt.preferences.store.greet_from_guide() { editor.guide.canvas.greets = true }
+    editor.guide.canvas.layer.exchange.facts.push(move fact)
+}

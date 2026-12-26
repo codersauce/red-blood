@@ -1,0 +1,223 @@
+// What a request changed, for taking all of it back at once. From src/editor/guide/undo.rs.
+namespace red.editor
+
+/// What `u` can take back.
+priv struct GuideUndo {
+    priv checkpoint: Option<GuideCheckpoint> = .None
+    /// The user agreed to something that lasts, so nothing of its request can be taken back.
+    priv lasting: bool = false
+}
+
+/// How things were before a request changed them.
+priv struct GuideCheckpoint {
+    priv turn: u64
+    priv arrangement: red.editing.window.WindowArrangement
+    /// What each window showed. A closed one needs it to come back.
+    priv shown: Vec<(red.editing.window.WindowId, red.text.buffer.BufferId)>
+    /// The text of each of these windows and the line of its cursor.
+    priv texts: Vec<(red.editing.window.WindowId, rope.Rope, u64)>
+    /// Terminals and empty buffers that the request opened.
+    priv opened: Vec<red.text.buffer.BufferId> = []
+    /// Where the cursor was in windows that the request moved it in.
+    priv jumped: Vec<GuideJump> = []
+    /// Commands that undo themselves when they run again.
+    priv toggled: Vec<GuideToggle> = []
+    priv edited: Vec<LateEdit> = []
+    /// False until something changed that can be taken back.
+    priv changed: bool = false
+    /// The layout before the request, and as it left it. What it did not change is not taken back, and what the user
+    /// changed since is theirs.
+    priv was: GuideLayout
+    priv left: GuideLayout
+}
+
+priv struct GuideToggle {
+    priv window: red.editing.window.WindowId
+    priv action: red.config.Action
+    /// What it was switched to. If it is something else now, the user did that.
+    priv left: Option<bool>
+}
+
+/// What `u` takes back besides text and cursors.
+@derive(Eq)
+priv struct GuideLayout {
+    priv splits: str
+    priv zoomed: Option<FocusTarget>
+    priv relative_line_numbers: Option<bool>
+    priv focus: Option<FocusTarget>
+    // W26: without room for a split, a terminal takes the window of another one.
+}
+
+/// A window in which a request moved the cursor.
+priv struct GuideJump {
+    priv window: red.editing.window.WindowId
+    priv from: GuideSpot
+    /// What it showed afterwards.
+    priv landed: red.text.buffer.BufferId
+}
+
+/// The newest change in a buffer's undo history. `None` is the text as it was opened.
+priv fn latest_change(buffer: red.text.buffer.Buffer) -> Option<str> {
+    .Some(buffer.undo_history().latest_transaction()?.id.clone())
+}
+
+/// The checkpoint of an earlier request, before this one makes its own.
+priv fn take_earlier_checkpoint(mut undo: GuideUndo, turn: u64) -> Option<GuideCheckpoint> {
+    if undo.checkpoint is .Some(checkpoint) && checkpoint.turn != turn { undo.checkpoint.take() } else { .None }
+}
+
+/// After a step. As long as the request changed nothing, `u` still takes back the earlier one.
+priv fn note_guide_step(
+    mut undo: GuideUndo,
+    opened: [red.text.buffer.BufferId],
+    changed: bool,
+    waits: bool,
+    move earlier: Option<GuideCheckpoint>
+) {
+    let .Some(taken) = undo.checkpoint.take() else { return }
+    let checkpoint = move taken
+    for id in opened { checkpoint.opened.push(id) }
+    if changed { checkpoint.changed = true }
+    let nothing = !checkpoint.changed && checkpoint.toggled.is_empty()
+    undo.checkpoint = if nothing && !waits && earlier.is_some() { move earlier } else { .Some(move checkpoint) }
+}
+
+/// `u` must not promise to take back something that lasts.
+priv fn settle_lasting(mut undo: GuideUndo) {
+    if !undo.lasting { return }
+    undo.lasting = false
+    undo.checkpoint = .None
+}
+
+/// Notes that a buffer's text changed since `before`, so that undo can go back.
+priv fn note_guide_edit(mut editor: Editor, id: red.text.buffer.BufferId, move before: Option<str>) {
+    let .Some(index) = buffer_index(editor.documents, id) else { return }
+    let after = latest_change(editor.documents.buffers[index])
+    note_edit_between(mut editor.guide.undo, LateEdit { buffer: id, before: move before, after: move after })
+}
+
+priv fn note_edit_between(mut undo: GuideUndo, move edit: LateEdit) {
+    if edit.after == edit.before { return }
+    let .Some(taken) = undo.checkpoint.take() else { return }
+    let checkpoint = move taken
+    if checkpoint.edited.find_index({ one => one.buffer == edit.buffer }) is .Some(at) {
+        // Unless someone else changed it in between. Then undo is not offered.
+        if checkpoint.edited[at].after == edit.before { checkpoint.edited[at].after = edit.after }
+    } else { checkpoint.edited.push(move edit) }
+    undo.checkpoint = .Some(move checkpoint)
+}
+
+/// A step moved the cursor of a window, or opened another file in it.
+priv fn note_guide_jump(mut editor: Editor, window: red.editing.window.WindowId, move from: GuideSpot) {
+    let landed = current_buffer(editor.documents).id()
+    let .Some(taken) = editor.guide.undo.checkpoint.take() else { return }
+    let checkpoint = move taken
+    if checkpoint.jumped.find_index({ jump => jump.window == window }) is .Some(at) {
+        checkpoint.jumped[at].landed = landed
+    } else { checkpoint.jumped.push(GuideJump { window, from: move from, landed }) }
+    editor.guide.undo.checkpoint = .Some(move checkpoint)
+}
+
+priv fn note_guide_toggle(mut editor: Editor, window: red.editing.window.WindowId, action: red.config.Action) {
+    let left = guide_toggle_state(editor, window, action)
+    let .Some(taken) = editor.guide.undo.checkpoint.take() else { return }
+    let checkpoint = move taken
+    checkpoint.toggled.push(GuideToggle { window, action: action.clone(), left })
+    editor.guide.undo.checkpoint = .Some(move checkpoint)
+}
+
+/// Takes over a change that arrived after its command.
+priv fn note_guide_change(mut editor: Editor, window: red.editing.window.WindowId, move edits: Vec<LateEdit>) {
+    for edit in move edits { note_edit_between(mut editor.guide.undo, move edit) }
+    let shows = guide_buffer_in(editor, .Some(window.value))
+    note_guide_windows(mut editor)
+    let .Some(taken) = editor.guide.undo.checkpoint.take() else { return }
+    let checkpoint = move taken
+    checkpoint.changed = true
+    if shows is .Some(id) && checkpoint.jumped.find_index({ jump => jump.window == window }) is .Some(at) {
+        checkpoint.jumped[at].landed = id
+    }
+    editor.guide.undo.checkpoint = .Some(move checkpoint)
+}
+
+/// Takes a checkpoint before the first change of a request.
+priv fn remember_for_guide(mut editor: Editor) {
+    let turn = editor.guide.request.turn
+    if editor.guide.undo.checkpoint is .Some(known) && known.turn == turn { return }
+    let texts: Vec<(red.editing.window.WindowId, rope.Rope, u64)> = []
+    for (id, index) in guide_file_windows(editor, .None) {
+        let .Some(pane) = editor.screen.window_manager.window(id) else { continue }
+        texts.push((id, editor.documents.buffers[index].contents_snapshot().to_owned(), pane.cursor_line()))
+    }
+    editor.guide.undo.checkpoint = .Some(GuideCheckpoint {
+        turn, arrangement: editor.screen.window_manager.arrangement(), shown: guide_shown_buffers(editor), texts,
+        was: guide_layout(editor), left: guide_layout(editor)
+    })
+}
+
+priv fn guide_layout(editor: Editor) -> GuideLayout {
+    GuideLayout {
+        splits: editor.screen.window_manager.shape(), zoomed: editor.screen.zoomed_pane.clone(),
+        relative_line_numbers: editor.settings.config.relative_line_numbers,
+        focus: current_focus_target(editor.screen)
+    }
+}
+
+priv fn note_guide_windows(mut editor: Editor) {
+    let left = guide_layout(editor)
+    let .Some(taken) = editor.guide.undo.checkpoint.take() else { return }
+    let checkpoint = move taken
+    checkpoint.left = move left
+    editor.guide.undo.checkpoint = .Some(move checkpoint)
+}
+
+/// Which way a display option is switched in a window.
+priv fn guide_toggle_state(
+    editor: Editor,
+    window: red.editing.window.WindowId,
+    action: red.config.Action
+) -> Option<bool> {
+    let pane = editor.screen.window_manager.window(window)?
+    match action {
+        .Scrolling(.ToggleWrap) => .Some(pane.wrap),
+        .Markdown(.ToggleMarkdownTables) => pane.markdown_tables,
+        .Markdown(.ToggleMarkdownConceal) => pane.markdown_conceal,
+        .Markdown(.ToggleMarkdownExtendedMarks) => pane.markdown_extended_marks,
+        .Markdown(.ToggleMarkdownMermaid) => pane.markdown_mermaid,
+        .Markdown(.ToggleMarkdownFrontmatter) => pane.markdown_frontmatter,
+        .Markdown(.ToggleMarkdownMath) => pane.markdown_math,
+        .App(.ToggleBloodMode) => .Some(wears_blood(editor.themes)),
+        _ => .None,
+    }
+}
+
+priv fn is_as_toggled(editor: Editor, toggled: GuideToggle) -> bool {
+    guide_toggle_state(editor, toggled.window, toggled.action) == toggled.left
+}
+
+priv fn guide_can_undo(editor: Editor) -> bool {
+    let .Some(checkpoint) = editor.guide.undo.checkpoint else { return false }
+    let (was, left): (view GuideLayout, view GuideLayout) = (checkpoint.was, checkpoint.left)
+    if !checkpoint.changed && !checkpoint.toggled.any({ one => is_as_toggled(editor, one) }) { return false }
+    if editor.guide.undo.lasting || editor.guide.late.is_some() { return false }
+    // If the user changed the splits again, going back would undo that too.
+    if was.splits != left.splits && left.splits != editor.screen.window_manager.shape() { return false }
+    // Text that was changed again since belongs to the user.
+    checkpoint.edited.all { edit => can_take_back(editor.documents, edit) }
+}
+
+priv fn can_take_back(documents: Documents, edit: LateEdit) -> bool {
+    let .Some(index) = buffer_index(documents, edit.buffer) else { return false }
+    let buffer = documents.buffers[index]
+    latest_change(buffer) == edit.after && !buffer.undo_history().is_transaction_active()
+        && buffer.undo_history().way_to(edit.before).is_some()
+}
+
+/// Whether `u` works now. In a running answer it takes back only what that answer did, and it neither skips a question
+/// nor leaves a result that comes afterwards.
+priv fn guide_undo_is_offered(editor: Editor) -> bool {
+    if !guide_can_undo(editor) { return false }
+    if editor.guide.request.running.is_none() { return true }
+    editor.guide.search.is_none() && !consent_has_steps(editor.guide.consent)
+        && editor.guide.undo.checkpoint is .Some(checkpoint) && checkpoint.turn == editor.guide.request.turn
+}

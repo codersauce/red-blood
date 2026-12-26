@@ -1,0 +1,217 @@
+// Goes to a definition or a line for a step. From src/editor/guide/places.rs.
+namespace red.editor
+
+/// `name in some/file.rs`, taken apart.
+priv struct WantedPlace {
+    priv name: str
+    priv only_in: Option<str>
+}
+
+priv fn guide_go_to(
+    mut editor: Editor,
+    mut runtime: red.plugin.Runtime,
+    command: red.guide.Command,
+    services: Services
+) -> red.ui.GuideFact needs { PluginTurn } fails { Error } {
+    let place = command.topic.clone() ?? ""
+    let WantedPlace { name, only_in } = wanted_place(place)
+    let files = guide_file_windows(editor, command.window)
+    if files.is_empty() {
+        let key = editor.guide.catalog.way("file.picker")
+        return red.ui.GuideFact { key, ..guide_refused("No file is open in a window") }
+    }
+    let (target, shown) = files[0]
+    if wanted_line(name) is .Some(line) { return go_to_guide_line(mut editor, mut runtime, target, line, services)? }
+
+    let similar: Vec<(red.editing.window.WindowId, str)> = []
+    if only_in.is_none() {
+        for (window, index) in files {
+            let found = guide_definitions(mut editor, index, name)
+            if !found.is_empty() && found[0].exact {
+                let one = found[0].clone()
+                guide_land(mut editor, mut runtime, window, .None, (one.line + 1, one.column), services)?
+                remember_guide_definition(mut editor, one)
+                return guide_landed(editor, one.name, found.len())
+            }
+            for one in found { similar.push((window, one.name.clone())) }
+        }
+    }
+
+    let .Some((found, cut_short)) = search_project_for_guide(mut editor, place, name, shown, services)? else {
+        // Nobody sees this. The command runs again when the search is over.
+        return guide_refused("")
+    }
+    let paths = files_that_define(mut editor, name, found.paths)
+    if only_in is .Some(wanted) { paths.retain { path => ends_with_path(path.to_str_lossy(), wanted) } }
+    if !paths.is_empty() {
+        return open_guide_definition(mut editor, mut runtime, target, name, paths, found.root, services)?
+    }
+    offer_similar_names(mut editor, similar)
+    if cut_short { return guide_refused("No “$name” found within $GUIDE_SEARCH_SECONDS seconds") }
+    guide_refused("No “$name” in this project")
+}
+
+priv fn wanted_place(place: str) -> WantedPlace {
+    let name = place.clone()
+    let only_in: Option<str> = .None
+    let split = try place.find(" in ")
+    if split is .Ok(at) {
+        name = red.text.unicode_utils.trim_text(place[..at]).to_owned()
+        only_in = .Some(red.text.unicode_utils.trim_text(place[at + 4..]).to_owned())
+    }
+    WantedPlace { name: without_marks(name), only_in: move only_in }
+}
+
+/// Without what a model likes to put around a name.
+priv fn without_marks(text: str) -> str {
+    let (start, end): (u64, u64) = (0, text.len())
+    while start < end && is_mark(text.byte(start)) { start += 1 }
+    while end > start && is_mark(text.byte(end - 1)) { end -= 1 }
+    text[start..end].clone()
+}
+
+priv fn is_mark(byte: u8) -> bool { byte == '`' || byte == '"' || byte == '(' || byte == ')' || byte == ' ' }
+
+priv fn wanted_line(name: str) -> Option<u64> {
+    let digits = name.clone()
+    while digits.starts_with("line ") { digits = digits[5..].clone() }
+    if digits.starts_with("+") { digits = digits[1..].clone() }
+    if digits.is_empty() || std.bytes.of_str(digits).any({ byte => byte < '0' || byte > '9' }) { return .None }
+    .Some(std.num.parse_u64(digits) catch { std.Malformed { .. } | std.Overflow { .. } => return .None })
+}
+
+/// Names that only contain the word. Going to one of them would answer a question that nobody asked.
+priv fn offer_similar_names(mut editor: Editor, similar: [(red.editing.window.WindowId, str)]) {
+    let offered: u64 = 0
+    for i in 0..similar.len() {
+        if offered == 3 { return }
+        if i > 0 && similar[i] == similar[i - 1] { continue }
+        let (window, name) = similar[i]
+        offer_guide_place(mut editor, .Some(window), name.clone(), "Go to $name")
+        offered += 1
+    }
+}
+
+priv fn go_to_guide_line(
+    mut editor: Editor,
+    mut runtime: red.plugin.Runtime,
+    window: red.editing.window.WindowId,
+    line: u64,
+    services: Services
+) -> red.ui.GuideFact needs { PluginTurn } fails { Error } {
+    let wanted = std.num.max(line, 1)
+    guide_land(mut editor, mut runtime, window, .None, (wanted, 0), services)?
+    let at = buffer_line(editor.screen) + 1
+    let file = guide_window_name(editor, window)
+    if at == wanted { return guide_done("Line $at of $file") }
+    guide_refused("$file has no line $line. Its last one is $at")
+}
+
+/// The files that have a definition, from those that a search found on disk. Open files come first and decide themselves:
+/// they can have changes that are not on disk, and no window has to show them.
+priv fn files_that_define(
+    mut editor: Editor,
+    name: str,
+    on_disk: [std.path.OsPath]
+) -> Vec<std.path.OsPath> needs { ActionServices } {
+    let open: Vec<std.path.OsPath> = []
+    let defining: Vec<std.path.OsPath> = []
+    for index in 0..editor.documents.buffers.len() {
+        let file = editor.documents.buffers[index]
+        if file.directory.is_some() { continue }
+        let .Some(name_on_disk) = file.file.clone() else { continue }
+        // As the search names it, also where a link leads to the project.
+        let absolute = red.system.workspace_paths.absolute(std.path.OsPath.from_str(name_on_disk))
+        let path = if (try std.sys.Fs.resolve(absolute.to_str_lossy())) is .Ok(real) {
+            std.path.OsPath.from_str(real)
+        } else { absolute }
+        if guide_exact_definition(mut editor, index, name).is_some() { defining.push(path.clone()) }
+        open.push(move path)
+    }
+    for path in on_disk {
+        if !(open.any { other => red.system.utils.same_file_path(other, path) }) { defining.push(path.clone()) }
+    }
+    move defining
+}
+
+/// Opens the first of the files that have a definition, and offers the others.
+priv fn open_guide_definition(
+    mut editor: Editor,
+    mut runtime: red.plugin.Runtime,
+    window: red.editing.window.WindowId,
+    name: str,
+    paths: [std.path.OsPath],
+    root: std.path.OsPath,
+    services: Services
+) -> red.ui.GuideFact needs { PluginTurn } fails { Error } {
+    let shown = path_in_project(paths[0], root)
+    let file = guide_file_name(paths[0].to_str_lossy())
+    guide_land(mut editor, mut runtime, window, .Some(paths[0].clone()), (1, 0), services)?
+    let index = active_index(editor.documents)
+    let .Some(found) = guide_exact_definition(mut editor, index, name) else {
+        // The file changed since the search.
+        return red.ui.GuideFact {
+            told: .Some("No “$name” in $file any more"), ..guide_refused("No “$name” in $shown any more")
+        }
+    }
+    let line = found.line + 1
+    guide_land(mut editor, mut runtime, window, .None, (line, found.column), services)?
+    remember_guide_definition(mut editor, found)
+    for i in 1..std.num.min(paths.len(), 4) {
+        let place = "$name in ${path_in_project(paths[i], root)}"
+        offer_guide_place(mut editor, .None, place.clone(), move place)
+    }
+    red.ui.GuideFact { told: .Some("Opened $file, line $line"), ..guide_done("Opened $shown, line $line") }
+}
+
+priv fn path_in_project(path: std.path.OsPath, root: std.path.OsPath) -> str {
+    let (text, folder) = (path.to_str_lossy(), "${root.to_str_lossy()}/")
+    if text.starts_with(folder) { text[folder.len()..].clone() } else { text }
+}
+
+/// Whether a path ends with these folders and this name.
+priv fn ends_with_path(path: str, end: str) -> bool { path == end || path.ends_with("/$end") }
+
+/// Moves the cursor in a window to a line, counted from 1, and a character. If a file is given, only opens it there. Also
+/// remembers where the window was for undo.
+priv fn guide_land(
+    mut editor: Editor,
+    mut runtime: red.plugin.Runtime,
+    window: red.editing.window.WindowId,
+    path: Option<std.path.OsPath>,
+    place: (u64, u64),
+    services: Services
+) needs { PluginTurn } fails { Error } {
+    editor.guide.request.off_file = false
+    let _ = focus_target(mut editor.documents, mut editor.screen, .Window(window))
+    let from = guide_spot(editor)
+    let action: red.config.Action = if path is .Some(file) { .Files(.OpenFile(file.to_str_lossy())) } else {
+        let (line, column) = place
+        let text = current_buffer(editor.documents).get(line - 1) ?? ""
+        .Motions(.MoveTo(red.text.unicode_utils.char_to_grapheme(text, column), line))
+    }
+    let _ = execute_plugin_input(mut editor, mut runtime, action, services)?
+    note_guide_jump(mut editor, window, move from)
+    note_guide_windows(mut editor)
+}
+
+priv fn guide_landed(editor: Editor, name: str, count: u64) -> red.ui.GuideFact {
+    let at = buffer_line(editor.screen) + 1
+    let file = if editor.screen.window_manager.active_stable_window_id() is .Some(id) {
+        guide_window_name(editor, id)
+    } else { "" }
+    let more = if count == 1 { "" } else { " (first of $count)" }
+    guide_done("$name, line $at of $file$more")
+}
+
+priv fn offer_guide_place(
+    mut editor: Editor,
+    window: Option<red.editing.window.WindowId>,
+    move topic: str,
+    move label: str
+) {
+    let handle: Option<u64> = if window is .Some(id) { .Some(id.value) } else { .None }
+    offer_guide_step(mut editor.guide, red.guide.Command {
+        id: red.guide.GO_TO.clone(), window: handle, topic: .Some(move topic)
+    }, move label)
+}

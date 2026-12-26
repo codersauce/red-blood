@@ -1,0 +1,204 @@
+// What red asks before it does something that lasts. From src/editor/guide/consent.rs.
+namespace red.editor
+
+/// How much a command deserves a look before the user agrees.
+@derive(Copy, Eq, Ord)
+priv enum StepWeight {
+    Harmless
+    Lasts
+    /// A plugin's command does not say what it changes.
+    Unknown
+    Discards
+    /// There is unsaved work that it throws away now.
+    Loses
+}
+
+/// One command in a question.
+@derive(Eq)
+priv struct AskedStep {
+    priv title: str
+    priv line: str
+    priv notes: Vec<str>
+    priv weight: StepWeight
+}
+
+/// Where the link under the cursor leads.
+priv enum LinkLeads {
+    Inside
+    Away(str)
+    /// It shows only once red has gone to its window and to Normal mode.
+    Later
+}
+
+/// They can open the browser.
+priv fn follows_link(id: str) -> bool { id is "editor.follow_link" | "editor.follow_link_in_split" }
+
+/// Asks once for everything that a request holds back.
+priv fn ask_for_guide(mut editor: Editor, services: Services) needs { ActionServices } {
+    let covered = has_dialog(editor) || editor.guide.keys.away is .Some(.Menu(_))
+    if editor.guide.consent.asking.is_some() {
+        // Closed without an answer, for example with the guide's own key.
+        if !covered { decline_for_guide(mut editor) }
+        return
+    }
+    if !consent_is_wanted(editor.guide.consent) || editor.guide.request.running.is_some() || covered
+        || guide_is_being_typed(editor.guide, services.now.monotonic) { return }
+    let asked = questions_about_held(mut editor)
+    let text = question_text(asked)
+    editor.guide.consent.said = text.clone()
+    editor.guide.consent.known = unsaved_work(editor, .None)
+    if std.mem.replace(mut editor.guide.consent.outdated, false) {
+        text = "This has changed since you were asked.\n\n$text"
+    }
+    editor.guide.consent.questions += 1
+    let question = editor.guide.consent.questions
+    let dialog = guide_question_dialog(editor, asked, move text, question, services.now.monotonic)
+    release_current_dialog_callbacks(mut editor, services)
+    editor.dialogs.current_dialog = .Some(.Confirmation(move dialog))
+    editor.guide.consent.asking = .Some(question)
+    editor.guide.keys.away = .Some(.Menu(editor.input.mode))
+    show_for_guide(mut editor)
+}
+
+priv fn guide_question_dialog(
+    editor: Editor,
+    asked: [AskedStep],
+    move text: str,
+    question: u64,
+    now: u64
+) -> red.ui.Confirmation {
+    // A letter is quick, and right for what does no harm.
+    let letter = asked.all { one => one.weight < StepWeight.Unknown }
+    let accept = if asked.len() == 1 { asked[0].title.clone() } else { "Do all of this" }
+    let yes: Option<std.text.Char> = if letter { .Some('y') } else { .None }
+    let choices: Vec<red.ui.ConfirmationChoice> = [
+        red.ui.ConfirmationChoice.new("Not now", .Some('n'), .Agent(.GuideAnswer { question, accepted: false })),
+        red.ui.ConfirmationChoice.new(accept, yes, .Agent(.GuideAnswer { question, accepted: true })),
+    ]
+    let dialog = red.ui.Confirmation.must_be_read(red.ui.Confirmation.new_choices(
+        full_surface(editor.screen), red.ui.GUIDE_NAME.clone(), move text, move choices, 0, 0, now
+    ))
+    if asked.any({ one => one.weight == StepWeight.Loses }) { dialog = red.ui.Confirmation.destructive(move dialog) }
+    // What a letter cannot accept, pasted keys must not accept either.
+    if !letter { dialog = red.ui.Confirmation.needs_a_pause(move dialog) }
+    dialog
+}
+
+priv fn questions_about_held(mut editor: Editor) -> Vec<AskedStep> needs { ActionServices } {
+    let commands = [held.command.clone() for held in editor.guide.consent.held]
+    let asked: Vec<AskedStep> = []
+    for command in commands { asked.push(what_it_asks(mut editor, command)) }
+    move asked
+}
+
+/// What the question says about one command.
+priv fn what_it_asks(mut editor: Editor, command: red.guide.Command) -> AskedStep needs { ActionServices } {
+    let name: Option<str> = if command.window is .Some(id) {
+        .Some(guide_window_name(editor, red.editing.window.WindowId { value: id }))
+    } else { .None }
+    let known: Option<red.commands.CommandPaletteEntry> = if editor.guide.catalog.command(command.id) is .Some(entry) {
+        .Some(entry.to_owned())
+    } else { .None }
+    let .Some(entry) = known else {
+        let place = command.topic.clone() ?? name ?? ""
+        let is_line = std.num.parse_u64(place) catch { std.Malformed { .. } | std.Overflow { .. } => std.u64.MAX }
+        let title = if is_line != std.u64.MAX { "Go to line $place" } else { "Go to $place" }
+        return AskedStep { title: title.clone(), line: title, notes: [], weight: .Harmless }
+    }
+    let (weight, notes) = risks_of(mut editor, command, entry)
+    AskedStep { title: entry.title.clone(), line: line_about(command, entry, name), notes: move notes, weight }
+}
+
+/// What the user should know before they agree, and how serious it is.
+priv fn risks_of(
+    mut editor: Editor,
+    command: red.guide.Command,
+    entry: red.commands.CommandPaletteEntry
+) -> (StepWeight, Vec<str>) needs { ActionServices } {
+    let notes: Vec<str> = []
+    let running = busy_terminals_closed_by(editor, command)
+    if !running.is_empty() {
+        let back = editor.guide.catalog.way("terminal.toggle") ?? ":terminal"
+        notes.push("Still running: ${std.text.join(running, ", ")}. It goes on in the background, and $back brings it back.")
+    }
+    if command.id == CLOSE_OTHERS && editor.screen.panels.any_visible() {
+        notes.push("The side panes close too, and u can't reopen those.")
+    }
+    if follows_link(command.id) {
+        notes.push(match link_leads(mut editor, command) {
+            .Away(where_to) => where_to.clone(),
+            _ => "This link may open outside of red.",
+        })
+    }
+    let weight: StepWeight = match entry.effect {
+        .Some(.Discards) => {
+            let lost = [one.name.clone() for one in work_lost_by(editor, command)]
+            if lost.is_empty() { .Discards } else {
+                notes.push("Unsaved changes are lost: ${std.text.join(lost, ", ")}")
+                .Loses
+            }
+        },
+        .Some(.Lasts) => .Lasts,
+        .Some(_) => .Harmless,
+        .None => {
+            notes.push("${entry.description} This comes from a plugin, so u may not take it back.")
+            .Unknown
+        },
+    }
+    (weight, move notes)
+}
+
+priv fn link_leads(mut editor: Editor, command: red.guide.Command) -> LinkLeads needs { ActionServices } {
+    let here = editor.screen.window_manager.active_stable_window_id()
+    let target: Option<red.editing.window.WindowId> = if command.window is .Some(id) { .Some(red.editing.window.WindowId { value: id }) } else { first_file_window(editor) }
+    if !is_normal(editor.input.mode) || target != here { return .Later }
+    if link_leads_away(mut editor) is .Some(where_to) { .Away(where_to) } else { .Inside }
+}
+
+/// The whole question: the most serious command first, then everything in order.
+priv fn question_text(asked: [AskedStep]) -> str {
+    if asked.is_empty() { return "\n\nEverything, in this order:" }
+    if asked.len() == 1 { return full_question(asked[0]) }
+    let worst: u64 = 0
+    for i in 1..asked.len() { if asked[i].weight > asked[worst].weight { worst = i } }
+    let text = full_question(asked[worst])
+    text.push("\n\nEverything, in this order:")
+    let number: u64 = 0
+    let at: u64 = 0
+    while at < asked.len() {
+        let end = at + 1
+        while end < asked.len() && asked[end] == asked[at] { end += 1 }
+        number += 1
+        text.push("\n$number. ${asked[at].line}")
+        if end - at > 1 { text.push(" (${end - at} times)") }
+        if asked[at] != asked[worst] { for note in asked[at].notes { text.push("\n   $note") } }
+        at = end
+    }
+    text
+}
+
+priv fn full_question(one: AskedStep) -> str {
+    let text = one.line.clone()
+    for note in one.notes { text.push("\n$note") }
+    text
+}
+
+/// A command as the question lists it, with where it acts and on how much.
+priv fn line_about(command: red.guide.Command, entry: red.commands.CommandPaletteEntry, window: Option<str>) -> str {
+    let details: Vec<str> = []
+    if window is .Some(name) && names_its_window(entry) {
+        details.push(name.clone())
+    } else if command.window.is_none() && acts_on_text(command.id, entry.effect) {
+        details.push("in the file that it goes to")
+    } else if command.window.is_none() && command.id == CLOSE_WINDOW { details.push("the one that it goes to") }
+    let unit = if red.guide.takes(command.id) is .Cells { "cell" } else { "line" }
+    if command.cells is .Some(count) {
+        details.push(if count == 1 { "1 $unit" } else { "$count ${unit}s" })
+    } else if command.whole { details.push("all of its lines") }
+    if details.is_empty() { entry.title.clone() } else { "${entry.title}: ${std.text.join(details, ", ")}" }
+}
+
+/// Whether a question about this command says which window or file it is for.
+priv fn names_its_window(entry: red.commands.CommandPaletteEntry) -> bool {
+    entry.category == "Window" || entry.category == "Buffer" || acts_on_text(entry.id, entry.effect)
+}

@@ -1,0 +1,268 @@
+// A request from the question to the end of its answer. From src/editor/guide/requests.rs.
+//
+// The answer arrives as steps. They wait in one queue, because each can depend on what the one before it did.
+namespace red.editor
+
+/// A model that repeats itself must not fill the screen or start a shell each time.
+priv const MOST_STEPS: u64 = 20
+priv const MOST_TERMINALS: u64 = 3
+
+/// The request that is being answered, or the last one.
+priv struct GuideRequest {
+    priv turn: u64 = 0
+    /// `None` when its answer is complete.
+    priv running: Option<RunningAnswer> = .None
+    /// Steps that are not carried out yet: one before them has no result so far, or the user is busy in the editor.
+    priv queue: std.VecDeque<red.guide.Step> = std.VecDeque.new()
+    /// How many steps this answer had so far, and how many of them opened a terminal.
+    priv steps: u64 = 0
+    priv terminals: u64 = 0
+    priv offers: Vec<red.guide.Command> = []
+    /// A step did not work, so later ones must not edit: they would hit another place.
+    priv broken: bool = false
+    /// A step went to a pane that shows no file. An edit has to say where then.
+    priv off_file: bool = false
+    /// This request opened a menu. Which file or place comes next is the user's choice.
+    priv chooses: bool = false
+    /// An arrow or offer that red could not read. The rest of the answer can do without.
+    priv unread: Option<str> = .None
+    /// The model had its second try.
+    priv asked_again: bool = false
+}
+
+/// The answer as it arrives.
+priv struct RunningAnswer {
+    priv script: red.guide.Script
+    priv ended: bool = false
+}
+
+priv fn stop_guide(mut editor: Editor) {
+    drop_guide_question(mut editor)
+    editor.guide.request.queue.clear()
+    editor.guide.search = .None
+    editor.guide.late = .None
+    if editor.guide.request.running.take().is_none() { return }
+    let _ = say_to_guide(mut editor.guide.session, .Stop)
+    editor.guide.canvas.layer.exchange.phase = .Stopped
+    editor.guide.dirty = true
+}
+
+priv fn ask_guide(mut editor: Editor, move question: str, now: u64) needs { red.assets.Data } fails { Error } {
+    stop_guide(mut editor)
+    settle_lasting(mut editor.guide.undo)
+    editor.guide.arrows.clear()
+    editor.guide.request = GuideRequest { turn: editor.guide.request.turn }
+    editor.guide.places = GuidePlaces {}
+    trust_guide_places(mut editor)
+    editor.guide.canvas.layer.exchange = red.ui.GuideExchange { asked: question.clone(), phase: .Waiting }
+    editor.guide.canvas.layer.asked_at = .Some(now)
+    if editor.settings.config.disable_ai {
+        editor.guide.canvas.layer.exchange.phase = .Failed("AI is turned off in the settings (disable_ai).")
+        return
+    }
+    let last = what_was_before(mut editor.guide.session)
+    let sight = guide_told_sight(editor)
+    if editor.guide.manual.is_none() { editor.guide.manual = .Some(open_guide_manual()?) }
+    let assert .Some(manual) = editor.guide.manual
+    let text = red.guide.request(question, sight, last, manual)
+    editor.guide.request.turn += 1
+    let turn = editor.guide.request.turn
+    if !say_to_guide(mut editor.guide.session, .Ask { turn, text: text.clone() }) {
+        start_guide_voice(mut editor)
+        let _ = say_to_guide(mut editor.guide.session, .Ask { turn, text: move text })
+    }
+    editor.guide.session.turns += 1
+    editor.guide.request.running = .Some(RunningAnswer { script: red.guide.Script.default() })
+}
+
+priv fn open_guide_manual() -> red.guide.Manual needs { red.assets.Data } fails { Error } {
+    let bundled = red.assets.Bundled.open() catch {
+        std.Malformed { .. } => fail Error { message: "red's own documentation is damaged" },
+    }
+    red.guide.Manual.new(red.assets.embedded_manual(mut bundled))
+}
+
+/// What the model has to know before the question.
+priv fn what_was_before(mut session: GuideSession) -> Option<str> {
+    let last = session.last_effect.take()
+    // A new session knows nothing of what was said before.
+    if session.turns != 0 || session.conversation.is_empty() { return move last }
+    let assert .Some(before) = session.conversation.back()
+    let (asked, answered) = (red.text.debug_string(before.0), red.text.debug_string(before.1))
+    .Some("Before this, the user said $asked and you answered $answered. ${last ?? ""}")
+}
+
+/// Lets the model try once more, if nothing came of its answer so far. The user only waits a little longer. Returns
+/// whether it was asked.
+priv fn ask_guide_again(mut editor: Editor, problem: str) -> bool {
+    let exchange: view red.ui.GuideExchange = editor.guide.canvas.layer.exchange
+    let untouched = exchange.facts.is_empty() && exchange.offers.is_empty() && !exchange.agent_offered
+        && editor.guide.arrows.is_empty() && !consent_is_wanted(editor.guide.consent)
+    let .Some(running) = editor.guide.request.running else { return false }
+    if editor.guide.session.voice.is_none() || editor.guide.request.asked_again || !untouched { return false }
+    let text = red.guide.once_more(exchange.asked, problem)
+    if !running.ended { let _ = say_to_guide(mut editor.guide.session, .Stop) }
+    // A new number, so that the rest of the first answer does not count.
+    let turn = editor.guide.request.turn + 1
+    if !say_to_guide(mut editor.guide.session, .Ask { turn, text: move text }) { return false }
+    editor.guide.session.turns += 1
+    editor.guide.request = GuideRequest { turn, running: .Some(RunningAnswer { script: red.guide.Script.default() }), asked_again: true }
+    editor.guide.canvas.layer.exchange.answer.clear()
+    editor.guide.canvas.layer.exchange.phase = .Waiting
+    editor.guide.dirty = true
+    true
+}
+
+/// The user pressed `u`. What is left of a running answer does not count any more.
+priv fn undo_guide_by_key(
+    mut editor: Editor,
+    mut runtime: red.plugin.Runtime,
+    services: Services
+) needs { PluginTurn } fails { Error } {
+    if editor.guide.request.running.is_some() {
+        stop_guide(mut editor)
+        editor.guide.canvas.layer.exchange.phase = .Idle
+    }
+    let fact = undo_guide(mut editor, mut runtime, services)?
+    editor.guide.session.last_effect = .Some(without_secret_names(editor, fact.for_model()))
+    editor.guide.canvas.layer.exchange.answer.clear()
+    editor.guide.canvas.layer.exchange.offers.clear()
+    editor.guide.canvas.layer.exchange.facts = [move fact]
+    editor.guide.request.offers.clear()
+    editor.guide.arrows.clear()
+}
+
+/// The user chose one of the offers. It belongs to the same request, so `u` takes back both.
+priv fn take_guide_offer(
+    mut editor: Editor,
+    mut runtime: red.plugin.Runtime,
+    index: u64,
+    services: Services
+) needs { PluginTurn } fails { Error } {
+    let .Some(command) = editor.guide.request.offers.get_cloned(index) else { return }
+    editor.guide.arrows.clear()
+    editor.guide.request.broken = false
+    editor.guide.request.off_file = false
+    editor.guide.request.chooses = false
+    trust_guide_places(mut editor)
+    settle_lasting(mut editor.guide.undo)
+    editor.guide.canvas.layer.exchange.answer.clear()
+    editor.guide.canvas.layer.exchange.facts.clear()
+    do_for_guide(mut editor, mut runtime, move command, services)?
+    note_guide_effects(mut editor)
+}
+
+priv fn hear_guide(
+    mut editor: Editor,
+    mut runtime: red.plugin.Runtime,
+    services: Services
+) needs { PluginTurn } fails { Error } {
+    while hear_from_guide(mut editor.guide.session) is .Some(heard) {
+        match heard {
+            .Ready(_) => {},
+            .Text { turn, text } if turn == editor.guide.request.turn => {
+                follow_guide(mut editor, mut runtime, .Some(text), services)?
+            },
+            .Done { turn } if turn == editor.guide.request.turn => {
+                follow_guide(mut editor, mut runtime, .None, services)?
+            },
+            .Text { .. } | .Done { .. } => {},
+            .Lost(message) => {
+                // Not in a loop: the next question starts a new session.
+                lose_guide(mut editor, message)
+                return
+            },
+        }
+    }
+}
+
+priv fn lose_guide(mut editor: Editor, message: str) {
+    editor.guide.session.voice = .None
+    editor.guide.session.lost = true
+    editor.guide.dirty = true
+    let answering = editor.guide.request.running.take().is_some()
+    if answering {
+        // Half an answer is nothing to agree to.
+        drop_held_steps(mut editor.guide)
+        editor.guide.request.queue.clear()
+        editor.guide.search = .None
+    }
+    if answering || editor.guide.canvas.layer.exchange.asked.is_empty() {
+        editor.guide.canvas.layer.exchange.phase = .Failed(message.clone())
+    }
+}
+
+/// Takes the next piece of the answer, or its end.
+priv fn follow_guide(
+    mut editor: Editor,
+    mut runtime: red.plugin.Runtime,
+    piece: Option<str>,
+    services: Services
+) needs { PluginTurn } fails { Error } {
+    let .Some(taken) = editor.guide.request.running.take() else { return }
+    let running = move taken
+    let steps = if piece is .Some(text) { running.script.push(text) } else { running.script.finish() }
+    if piece.is_none() { running.ended = true }
+    editor.guide.request.running = .Some(move running)
+    for step in move steps { if !queue_guide_step(mut editor.guide.request, move step) { break } }
+    continue_guide(mut editor, mut runtime, services)?
+}
+
+/// Returns false if this and the rest of the answer do not count.
+priv fn queue_guide_step(mut request: GuideRequest, move step: red.guide.Step) -> bool {
+    request.steps += 1
+    if step is .Do(command) && command.id == red.guide.NEW_TERMINAL { request.terminals += 1 }
+    if request.steps <= MOST_STEPS && request.terminals <= MOST_TERMINALS {
+        request.queue.push_back(move step)
+        return true
+    }
+    if request.steps <= MOST_STEPS + 1 {
+        request.steps = MOST_STEPS + 2
+        request.queue.push_back(.TooMany)
+    }
+    false
+}
+
+/// Shows the text as far as it has come, and ends the request with the last step.
+priv fn show_guide_answer(mut editor: Editor) {
+    let .Some(running) = editor.guide.request.running else { return }
+    let ended = running.ended
+    let (answer, _) = editor.guide.catalog.fill_in(running.script.prose())
+    if !answer.is_empty() || !editor.guide.canvas.layer.exchange.facts.is_empty() {
+        editor.guide.canvas.layer.exchange.phase = .Answering
+    }
+    if editor.guide.canvas.layer.exchange.answer != answer {
+        editor.guide.canvas.layer.exchange.answer = move answer
+        editor.guide.dirty = true
+    }
+    let settled = editor.guide.late.is_none() && editor.guide.search.is_none()
+    if ended && editor.guide.request.queue.is_empty() && settled { finish_guide_turn(mut editor) }
+}
+
+priv fn finish_guide_turn(mut editor: Editor) {
+    // An arrow, an offer or a question can be the whole answer.
+    let exchange: view red.ui.GuideExchange = editor.guide.canvas.layer.exchange
+    let says_something = guide_points_at_something(editor) || !exchange.answer.is_empty() || !exchange.facts.is_empty()
+        || !exchange.offers.is_empty() || exchange.agent_offered || exchange.asks_first
+    let unread = editor.guide.request.unread.take()
+    if !says_something && unread is .Some(problem) && ask_guide_again(mut editor, problem) { return }
+    let .Some(running) = editor.guide.request.running.take() else { return }
+    editor.guide.dirty = true
+    editor.guide.canvas.layer.exchange.phase = .Idle
+    if !says_something {
+        editor.guide.canvas.layer.exchange.answer = answer_without_words(editor.guide.catalog, running.script.prose())
+    }
+    remember_exchange(mut editor.guide)
+    note_guide_effects(mut editor)
+    if consent_is_wanted(editor.guide.consent) {
+        editor.guide.session.last_effect = .Some("Red is asking the user for permission")
+    }
+}
+
+priv fn answer_without_words(catalog: red.guide.Catalog, prose: str) -> str {
+    let (_, invented) = catalog.fill_in(prose)
+    if invented == 0 { return "I have no answer to that. Can you say it another way?" }
+    // All it had to say was a shortcut that does not exist.
+    let menu = if catalog.way(red.guide.COMMAND_MENU) is .Some(key) { "`$key`" } else { "The menu of all commands" }
+    "I don't know the key for that. $menu finds commands by name."
+}

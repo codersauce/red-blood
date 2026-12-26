@@ -1,0 +1,158 @@
+// Draws the layer and its arrows over a finished frame. From src/editor/guide/drawing.rs.
+//
+// Painting borrows the editor, so everything that it changes is in a copy of the canvas. compose_image_frame puts the
+// copy back after a real frame.
+namespace red.editor
+
+/// A place that the assistant points at.
+priv struct GuidePointer {
+    priv target: red.guide.Target
+    priv label: str
+    /// When the light sets out for it.
+    priv since: u64
+}
+
+/// An arrow with its place in this frame.
+priv struct PlacedArrow {
+    priv arrow: red.ui.GuideArrow
+    priv since: u64
+}
+
+priv fn add_guide_pointer(mut guide: Guide, move target: red.guide.Target, move label: str, now: u64) {
+    let since = now
+    if !guide.arrows.is_empty() {
+        since = std.num.max(guide.arrows[guide.arrows.len() - 1].since + red.ui.GUIDE_FLY_NS / 2, now)
+    }
+    guide.arrows.push(GuidePointer { target: move target, label: move label, since })
+}
+
+/// The canvas for one frame, or nothing if there is nothing to draw.
+priv fn guide_canvas(editor: Editor, now: u64) -> Option<GuideCanvas> {
+    if guide_is_shown(editor.guide, now) && guide_fits(editor.screen) { .Some(editor.guide.canvas.clone()) } else { .None }
+}
+
+/// A layer that has no place on the screen must not keep the keyboard.
+priv fn close_unfit_guide(mut editor: Editor, now: u64) {
+    if !guide_is_shown(editor.guide, now) || guide_fits(editor.screen) { return }
+    close_guide(mut editor, now)
+    let _ = editor.guide.canvas.light.skip()
+}
+
+priv fn guide_fits(screen: Screen) -> bool {
+    red.ui.GuideLayer.fits(screen.size.0.to_u64(), screen.size.1.to_u64())
+}
+
+priv fn guide_is_shown(guide: Guide, now: u64) -> bool { guide.open || guide.canvas.light.is_leaving(now) }
+
+/// Draws the layer and the arrows on top of everything else. Returns where the cursor goes when the layer has the
+/// keyboard.
+priv fn draw_guide(
+    editor: Editor,
+    frame: Frame,
+    mut guide: Option<GuideCanvas>,
+    mut buffer: red.ui.RenderBuffer,
+    stage: ImageStage
+) -> Option<Option<(u64, u64)>> {
+    let .Some(canvas) = guide.take() else { return .None }
+    let used = move canvas
+    let cursor = draw_guide_canvas(editor, frame, mut used, mut buffer, stage)
+    guide = .Some(move used)
+    cursor
+}
+
+priv fn draw_guide_canvas(
+    editor: Editor,
+    frame: Frame,
+    mut canvas: GuideCanvas,
+    mut buffer: red.ui.RenderBuffer,
+    stage: ImageStage
+) -> Option<Option<(u64, u64)>> {
+    let now = frame.now.monotonic
+    let theme = editor.theme()
+    canvas.cursor_below = frame.cursor
+    let arrows = place_guide_arrows(editor, buffer, frame.cursor)
+    let avoid = better_uncovered(buffer, arrows, frame.cursor)
+    canvas.layer.exchange.can_undo = guide_undo_is_offered(editor)
+    canvas.layer.has_keyboard = editor.guide.keys.away.is_none()
+    let unfolds = canvas.light.is_waking(now) || canvas.light.is_leaving(now)
+    let before: Option<red.ui.RenderBuffer> = if unfolds { .Some(buffer.clone()) } else { .None }
+    canvas.layer.yields_to = if editor.guide.consent.asking.is_some() { buffer.overlay_rects.clone() } else { [] }
+    let area = red.ui.ScreenRect { x: 0, y: 0, width: buffer.width, height: buffer.height.saturating_sub(2) }
+    canvas.layer.draw(mut buffer, theme, area, avoid, now)
+    let layer = canvas.layer.rect()
+    if layer.width == 0 { return .None }
+
+    let images = cells_under_images(stage, buffer, layer)
+    let covered: Option<view red.ui.RenderBuffer> = if before is .Some(old) { .Some(old) } else { .None }
+    paint_guide_light(editor, frame, mut canvas, mut buffer, covered, arrows)
+    // Any change to its cells makes such an image vanish.
+    for (index, cell) in move images { buffer.cells[index] = move cell }
+    // A label comes last, when the light has arrived.
+    let arrived = [placed.arrow.clone() for placed in arrows
+        if canvas.light.still || now >= placed.since + red.ui.GUIDE_FLY_NS]
+    for label in red.ui.draw_guide_arrows(mut buffer, theme, arrived, [layer]) { buffer.note_overlay(label) }
+    if !guide_has_keyboard(editor.guide) { return .None }
+    .Some(if canvas.light.is_waking(now) { .None } else { canvas.layer.cursor() })
+}
+
+priv fn place_guide_arrows(
+    editor: Editor,
+    buffer: red.ui.RenderBuffer,
+    cursor: Option<(u64, u64)>
+) -> Vec<PlacedArrow> {
+    let placed: Vec<PlacedArrow> = []
+    for pointer in editor.guide.arrows {
+        let .Some(target) = guide_target(editor, buffer, cursor, pointer.target) else { continue }
+        let arrow = red.ui.GuideArrow { target, label: pointer.label.clone() }
+        placed.push(PlacedArrow { arrow, since: pointer.since })
+    }
+    move placed
+}
+
+/// The cells of images that disappear when one of them changes, other than under a layer that covers the image anyway.
+priv fn cells_under_images(
+    stage: ImageStage,
+    buffer: red.ui.RenderBuffer,
+    layer: red.ui.ScreenRect
+) -> Vec<(u64, red.ui.Cell)> {
+    let cells: Vec<(u64, red.ui.Cell)> = []
+    for image in stage.staged {
+        let rect = StagedImage.rect(image)
+        if image.raster.protocol == .Kitty || image_hidden_by_overlays(rect, [layer]) { continue }
+        for y in rect.y..std.num.min(rect.y + rect.height, buffer.height) {
+            for x in rect.x..std.num.min(rect.x + rect.width, buffer.width) {
+                let index = y * buffer.width + x
+                cells.push((index, buffer.cells[index].clone()))
+            }
+        }
+    }
+    move cells
+}
+
+/// What the layer should not cover, with a weight per cell: the cursor first, then what an arrow points at, then an open
+/// menu.
+priv fn better_uncovered(
+    buffer: red.ui.RenderBuffer,
+    arrows: [PlacedArrow],
+    cursor: Option<(u64, u64)>
+) -> Vec<(red.ui.ScreenRect, u64)> {
+    let avoid: Vec<(red.ui.ScreenRect, u64)> = []
+    // Of a menu, only what is written in it: it can be bigger than any free corner.
+    for menu in buffer.overlay_rects {
+        for y in menu.y..menu.y + menu.height {
+            for x in menu.x..menu.x + menu.width {
+                let .Some(cell) = buffer.cells.get_view(y * buffer.width + x) else { continue }
+                if red.text.unicode_utils.trim_text(cell.text).is_empty() { continue }
+                avoid.push((red.ui.ScreenRect { x, y, width: 1, height: 1 }, 1))
+            }
+        }
+    }
+    for placed in arrows {
+        let target = placed.arrow.target
+        if std.num.min(target.width, target.height) <= 1 { avoid.push((target, 20)) }
+    }
+    if cursor is .Some((x, y)) {
+        avoid.push((red.ui.ScreenRect { x: x.saturating_sub(10), y: y.saturating_sub(1), width: 20, height: 3 }, 50))
+    }
+    move avoid
+}

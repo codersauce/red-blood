@@ -1,0 +1,265 @@
+// Results that come after their step: from a language server, a save or a search through the project. The steps behind it
+// wait. From src/editor/guide/late.rs.
+namespace red.editor
+
+/// How long a language server may take to answer, or a menu to open.
+priv const LATE_RESULT: u64 = 4_000_000_000
+/// How long a search through the project may take.
+priv const GUIDE_SEARCH_SECONDS: u64 = 10
+
+/// A look through the project for a definition, outside of the editor's loop.
+priv struct GuideSearch {
+    priv place: str
+    priv until: u64
+    priv number: u64
+    /// The time was over before it had seen everything.
+    priv cut_short: bool = false
+    priv found: Option<FoundFiles> = .None
+}
+
+/// A command whose result comes from a language server or another program.
+priv struct GuideLate {
+    priv until: u64
+    priv window: red.editing.window.WindowId
+    priv buffer: red.text.buffer.BufferId
+    /// Which of the facts it is.
+    priv fact: u64
+    priv awaits: AwaitedResult
+    /// Each file from before the result.
+    priv texts: Vec<TextBefore>
+    priv look: GuideLook
+}
+
+priv struct TextBefore {
+    priv file: red.text.buffer.BufferId
+    priv revision: u64
+    priv change: Option<str>
+}
+
+/// What has to come. Someone else can change the same file in the meantime, and that is not the result.
+priv enum AwaitedResult {
+    /// A jump, away from this place in the window.
+    Jump(Option<ShownPlace>)
+    /// Formatting that finds nothing to change has done its work too. This is the message from before, since a new one
+    /// says that it failed.
+    Format(Option<str>)
+    /// The files that have to be on disk afterwards. They can be formatted first.
+    Save(Vec<red.text.buffer.BufferId>)
+}
+
+/// The cursor in a window, and the buffer there.
+@derive(Copy, Eq)
+priv struct ShownPlace {
+    priv line: u64
+    priv column: u64
+    priv buffer: red.text.buffer.BufferId
+}
+
+/// An edit that the awaited request brought, as places in the undo history.
+priv struct LateEdit {
+    priv buffer: red.text.buffer.BufferId
+    priv before: Option<str>
+    priv after: Option<str>
+}
+
+/// What a search through the project found for a place. If there was none yet, it starts now, near a file.
+priv fn search_project_for_guide(
+    mut editor: Editor,
+    place: str,
+    name: str,
+    near: u64,
+    services: Services
+) -> Option<(FoundFiles, bool)> needs { ActionServices } fails { Error } {
+    if editor.guide.search.take() is .Some(earlier) {
+        let search = move earlier
+        if search.place == place && search.found.take() is .Some(found) { return .Some((move found, search.cut_short)) }
+    }
+    let .Some(host) = services.explore else { fail Error { message: "the service for code explore is unavailable" } }
+    let .Some(store) = red.syntax.Trees.share_languages() else {
+        fail Error { message: "the languages for code explore are unavailable" }
+    }
+    let here = red.system.utils.get_workspace_path()
+    let near_file = if editor.documents.buffers[near].path() is .Some(path) {
+        red.system.workspace_paths.absolute(std.path.OsPath.from_str(path))
+    } else { here.join_str("-") }
+    let number = DefinitionSearches.start(host.definitions, move store, name.clone(), move near_file, move here)
+    editor.guide.search = .Some(GuideSearch {
+        place: place.clone(), until: services.now.monotonic + GUIDE_SEARCH_SECONDS * 1_000_000_000, number
+    })
+    .None
+}
+
+/// Whether the search is still going on.
+priv fn guide_search_is_running(mut editor: Editor, services: Services) -> bool {
+    let .Some(taken) = editor.guide.search.take() else { return false }
+    let search = move taken
+    let running = false
+    if search.found.is_none() && services.explore is .Some(host) {
+        search.found = DefinitionSearches.poll(host.definitions, search.number)
+        running = search.found.is_none()
+        if running && search.until <= services.now.monotonic {
+            // It ends soon, with what it has.
+            search.cut_short = true
+            DefinitionSearches.cut_short(host.definitions)
+        }
+        if !running { editor.guide.dirty = true }
+    }
+    editor.guide.search = .Some(move search)
+    running
+}
+
+/// Goes on when the result of a step has come. Its fact is the next one.
+priv fn wait_for_guide_result(mut editor: Editor, command: red.guide.Command, outcome: StepOutcome, now: u64) {
+    let awaits: AwaitedResult = if outcome.saves is .Some(files) { .Save(files.clone()) }
+        else if command.id == FORMAT_COMMAND { .Format(editor.notifications.last_error.clone()) }
+        else { .Jump(guide_shown_in(editor, outcome.window)) }
+    let texts: Vec<TextBefore> = []
+    for file in editor.documents.buffers {
+        texts.push(TextBefore { file: file.id(), revision: file.revision(), change: latest_change(file) })
+    }
+    editor.guide.late = .Some(GuideLate {
+        until: now + LATE_RESULT, window: outcome.window, buffer: outcome.file,
+        fact: editor.guide.canvas.layer.exchange.facts.len(), awaits: move awaits, texts: move texts,
+        look: guide_look(editor)
+    })
+}
+
+/// The user went on in the editor, so a change from now on can be theirs.
+priv fn give_up_late_result(mut guide: Guide) {
+    let .Some(late) = guide.late.take() else { return }
+    guide.request.broken = true
+    if late.fact < guide.canvas.layer.exchange.facts.len() {
+        guide.canvas.layer.exchange.facts[late.fact].text.push(": not done yet when you went on")
+    }
+}
+
+/// Finishes a command whose result arrives after it ran.
+priv fn look_for_late_result(mut editor: Editor, now: u64) {
+    let .Some(taken) = editor.guide.late.take() else { return }
+    let late = move taken
+    let edits = guide_edits_that_came(editor, late)
+    let formatted = !edits.is_empty()
+    let (over, worked) = judge_late_result(editor, mut late, formatted)
+    let jumped = worked && late.awaits is .Jump(_)
+    note_late_places(mut editor, late, edits, jumped)
+    if !over && late.until > now {
+        // What is different without the result was someone else's doing.
+        check_guide_places(mut editor)
+        editor.guide.late = .Some(move late)
+        return
+    }
+    editor.guide.dirty = true
+    if jumped || formatted {
+        note_guide_change(mut editor, late.window, move edits)
+        light_up_changes(mut editor, late.look, .None, .Ember, now)
+    }
+    finish_late_fact(mut editor, late, worked, formatted)
+}
+
+/// Whether the wait is over, and whether it brought the result.
+priv fn judge_late_result(editor: Editor, mut late: GuideLate, formatted: bool) -> (bool, bool) {
+    if late.awaits is .Jump(from) {
+        let now = guide_shown_in(editor, late.window)
+        let over = !waits_for_definition(editor.servers)
+        let moved = now != from
+        // Without an answer yet, someone else moved it.
+        late.awaits = .Jump(now)
+        return (over, over && moved)
+    }
+    if late.awaits is .Format(message) {
+        let over = !is_formatting(editor.servers, late.buffer)
+        return (over, over && (formatted || message == editor.notifications.last_error))
+    }
+    let .Save(files) = late.awaits else { return (true, false) }
+    let over = !save_is_pending(editor.servers, files)
+    // Formatting changes the text before the file is written, and that can fail.
+    (over, over && !has_unsaved(editor.documents, files))
+}
+
+/// Says what came of it.
+priv fn finish_late_fact(mut editor: Editor, late: GuideLate, worked: bool, formatted: bool) {
+    let name = guide_window_name(editor, late.window)
+    let line: u64 = if guide_shown_in(editor, late.window) is .Some(shown) { shown.line + 1 } else { 0 }
+    let message = message_after_command(editor.notifications)
+    if !worked { editor.guide.request.broken = true }
+    if late.fact >= editor.guide.canvas.layer.exchange.facts.len() { return }
+    let fact = editor.guide.canvas.layer.exchange.facts[late.fact].clone()
+    fact.done = worked
+    if !worked {
+        let why = if move message is .Some((_, said)) { said }
+            else if late.awaits is .Save(_) { "not saved yet" } else { "nothing changed" }
+        fact.told = .Some(fact.text.clone())
+        fact.text.push(": $why")
+    } else if late.awaits is .Format(_) && !formatted {
+        fact.text.push(": nothing to change")
+    } else if !(late.awaits is .Save(_)) { fact.text.push(", line $line of $name") }
+    editor.guide.canvas.layer.exchange.facts[late.fact] = move fact
+}
+
+/// The edits of the awaited request. A server's answer counts only for the text that it was asked about, so they come
+/// directly after that in the undo history.
+priv fn guide_edits_that_came(editor: Editor, late: GuideLate) -> Vec<LateEdit> {
+    let files: Vec<red.text.buffer.BufferId> = match late.awaits {
+        .Jump(_) => [],
+        .Format(_) => [late.buffer],
+        .Save(files) => files.clone(),
+    }
+    let edits: Vec<LateEdit> = []
+    for id in files {
+        let .Some(index) = buffer_index(editor.documents, id) else { continue }
+        let .Some(old) = late.texts.find_index({ text => text.file == id }) else { continue }
+        let before = late.texts[old].change.clone()
+        let .Some(change) = editor.documents.buffers[index].undo_history().first_change_since(before) else { continue }
+        if !(change.origin is .Lsp { .. }) || change.label != FORMAT_LABEL { continue }
+        edits.push(LateEdit { buffer: id, before: move before, after: .Some(change.id.clone()) })
+    }
+    move edits
+}
+
+/// A result came late. The places that it left are certain, unless someone else changed the text too.
+priv fn note_late_places(mut editor: Editor, late: GuideLate, edits: [LateEdit], jumped: bool) {
+    let now = guide_text_places(editor)
+    let noted: Map<red.editing.window.WindowId, Option<TextPlace>> = Map.new()
+    for (window, place) in editor.guide.places.cursors.entries() {
+        let current = now.get_cloned(window) ?? .None
+        let ours = current is .Some(at) && (edits.any({ edit => edit.buffer == at.file }) || (jumped && window == late.window))
+            && changed_only_by_guide(editor, late, edits, at.file)
+        noted.insert(window, if place.is_some() && ours { current } else { place })
+    }
+    editor.guide.places.cursors = move noted
+}
+
+priv fn changed_only_by_guide(
+    editor: Editor,
+    late: GuideLate,
+    edits: [LateEdit],
+    id: red.text.buffer.BufferId
+) -> bool {
+    let .Some(index) = buffer_index(editor.documents, id) else { return false }
+    let file = editor.documents.buffers[index]
+    for edit in edits { if edit.buffer == id { return latest_change(file) == edit.after } }
+    for text in late.texts { if text.file == id { return file.revision() == text.revision } }
+    // The jump opened it.
+    true
+}
+
+/// Whether a save still waits for a language server to format the text.
+priv fn save_is_pending(servers: LanguageServers, files: [red.text.buffer.BufferId]) -> bool {
+    files.any { id => pending_format_save(servers, id).is_some() }
+}
+
+/// Whether a language server still has to answer a request to format a file.
+priv fn is_formatting(servers: LanguageServers, file: red.text.buffer.BufferId) -> bool {
+    !servers.manager.matching({ _, task =>
+        task is .Format(edit) && edit.buffer_id == file && edit.save.is_none()
+    }).is_empty()
+}
+
+priv fn has_unsaved(documents: Documents, files: [red.text.buffer.BufferId]) -> bool {
+    documents.buffers.any { file => files.any({ id => id == file.id() }) && file.is_dirty() }
+}
+
+priv fn guide_shown_in(editor: Editor, window: red.editing.window.WindowId) -> Option<ShownPlace> {
+    let pane = editor.screen.window_manager.window(window)?
+    .Some(ShownPlace { line: pane.cursor_line(), column: pane.cx, buffer: pane.buffer_id })
+}

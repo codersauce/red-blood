@@ -1,0 +1,255 @@
+// When Flare has the keyboard, and what its keys ask for. From src/editor/guide/keys.rs.
+//
+// Keys only become wishes here. service_guide carries them out.
+namespace red.editor
+
+/// `u` and digits act at once only if no letter follows: "use tabs" starts with one.
+priv const KEY_OR_WORD: u64 = 280_000_000
+
+/// Who has the keyboard, and what its keys asked for.
+priv struct GuideKeys {
+    priv away: Option<GuideAway> = .None
+    priv wishes: std.VecDeque<red.ui.GuideKey> = std.VecDeque.new()
+    priv held: Option<HeldGuideKey> = .None
+    /// When the user last typed in the layer.
+    priv typed_at: Option<u64> = .None
+    /// Until when a menu that a command asked for may still appear.
+    priv opening: Option<u64> = .None
+}
+
+/// Who has the keyboard while the layer is open but does not.
+@derive(Copy, Eq)
+priv enum GuideAway {
+    /// A menu that Flare opened. The layer takes over again when it closes.
+    Menu(red.editing.Mode)
+    /// The user clicked into the editor and keeps the layer beside their work.
+    Editor
+}
+
+/// A letter that is a shortcut if no word follows.
+priv struct HeldGuideKey {
+    priv pressed: u64
+    priv typed: std.text.Char
+    priv wish: red.ui.GuideKey
+    /// The time is over. A busy editor may not have read the next letter yet, so the shortcut counts when red has looked
+    /// for input once more.
+    priv due: bool = false
+}
+
+/// The user pressed `u`, and it is not yet certain that no word follows.
+priv fn may_undo_for_guide(keys: GuideKeys) -> bool { keys.held is .Some(key) && key.wish is .Undo }
+
+priv fn guide_has_keyboard(guide: Guide) -> bool { guide.open && guide.keys.away.is_none() }
+
+/// The text cursor is part of the light while the layer has the keyboard.
+priv fn guide_cursor_color(guide: Guide, theme: red.theme.Theme) -> Option<red.theme.Color> {
+    if !guide_has_keyboard(guide) { return .None }
+    .Some(red.ui.GuideGlow.new(theme).ember)
+}
+
+priv fn toggle_guide(mut editor: Editor, services: Services) needs { ActionServices } {
+    if guide_has_keyboard(editor.guide) {
+        close_guide(mut editor, services.now.monotonic)
+        return
+    }
+    if !guide_fits(editor.screen) {
+        set_legacy_message(
+            mut editor.notifications, .Some("${red.ui.GUIDE_NAME} needs a larger screen"), services.now.monotonic
+        )
+        return
+    }
+    close_guide_menu(mut editor, services)
+    editor.input.waiting_key_action = .None
+    editor.input.waiting_command = .None
+    clear_keymap_hints(mut editor.input)
+    let still = editor.settings.config.agent.reduced_motion
+    editor.guide.canvas.light.still = still
+    if !editor.guide.open { wake_guide(mut editor.guide.canvas, services.now) }
+    editor.guide.canvas.layer.still = still
+    editor.guide.canvas.layer.suggestions = guide_suggestions(editor)
+    editor.guide.open = true
+    editor.guide.session.lost = false
+    editor.guide.session.closed_at = .None
+    editor.guide.keys.away = .None
+    editor.guide.dirty = true
+}
+
+/// Whether the user is busy with the keyboard, so that a question which opens now could take the next letter for an
+/// answer.
+priv fn guide_is_being_typed(guide: Guide, now: u64) -> bool {
+    guide.keys.away == .Some(.Editor) || guide.canvas.layer.has_text() || guide.keys.held.is_some()
+        || (guide.keys.typed_at is .Some(at) && now.saturating_sub(at) < TYPING_PAUSE)
+}
+
+/// Between two inputs: takes the keyboard back from a menu that has closed, gives it to one that has opened, and lets a
+/// held letter become its wish.
+priv fn watch_guide_keys(mut editor: Editor, now: u64) {
+    if editor.guide.keys.away is .Some(.Menu(mode)) && !guide_menu_is_open(editor) {
+        // A menu entry may have started something that needs the keyboard.
+        let free = editor.input.mode == mode && !has_term(editor.input.mode)
+        editor.guide.keys.away = if free { .None } else { .Some(.Editor) }
+        editor.guide.dirty = true
+    }
+    watch_guide_menu(mut editor, now)
+    let .Some(held) = editor.guide.keys.held.take() else { return }
+    let key = move held
+    if key.due {
+        editor.guide.keys.wishes.push_back(move key.wish)
+        return
+    }
+    key.due = now.saturating_sub(key.pressed) >= KEY_OR_WORD
+    editor.guide.keys.held = .Some(move key)
+}
+
+/// Gives the keyboard to a menu that a command opened, also if it comes late.
+priv fn watch_guide_menu(mut editor: Editor, now: u64) {
+    let .Some(until) = editor.guide.keys.opening else { return }
+    let open = has_dialog(editor)
+    if open && editor.guide.keys.away.is_none() { editor.guide.keys.away = .Some(.Menu(editor.input.mode)) }
+    if open || until <= now { editor.guide.keys.opening = .None }
+}
+
+/// A command was asked for a menu that is not there yet.
+priv fn expect_guide_menu(mut guide: Guide, now: u64) { guide.keys.opening = .Some(now + LATE_RESULT) }
+
+priv fn has_dialog(editor: Editor) -> bool {
+    editor.dialogs.current_dialog.is_some() || editor.dialogs.keyboard_shortcuts.is_some()
+}
+
+/// Whether something that a command opened takes the user's keys: a menu, a dialog or the mode for resizing.
+priv fn guide_menu_is_open(editor: Editor) -> bool {
+    has_dialog(editor) || editor.screen.pane_resize_mode.is_some()
+}
+
+/// Closes a menu that Flare opened, so that it never waits behind the layer.
+priv fn close_guide_menu(mut editor: Editor, services: Services) needs { ActionServices } {
+    if !(editor.guide.keys.away is .Some(.Menu(_))) { return }
+    release_current_dialog_callbacks(mut editor, services)
+    editor.dialogs.current_dialog = .None
+    editor.dialogs.keyboard_shortcuts = .None
+    editor.screen.pane_resize_mode = .None
+    editor.guide.keys.away = .None
+}
+
+priv fn close_guide(mut editor: Editor, now: u64) {
+    editor.guide.open = false
+    editor.guide.keys.away = .None
+    editor.guide.keys.held = .None
+    editor.guide.session.closed_at = .Some(now)
+    editor.guide.arrows.clear()
+    editor.guide.canvas.light.leave(now)
+    editor.guide.canvas.touches.clear()
+    stop_guide(mut editor)
+    editor.guide.dirty = true
+}
+
+/// The first look at every event. False leaves it to the rest of the editor.
+priv fn guide_event(mut editor: Editor, event: tty.Event, services: Services) -> bool needs { ActionServices } {
+    if opens_guide(editor, event) {
+        toggle_guide(mut editor, services)
+        editor.plugins.background_before_next_input = true
+        return true
+    }
+    if event is .Key(key) && key.kind != .Release && editor.guide.canvas.light.skip() { editor.guide.dirty = true }
+    if !editor.guide.open { return false }
+    match event {
+        .Mouse(mouse) => guide_mouse(mut editor, mouse),
+        .Key(_) | .Paste(_) if editor.guide.keys.away.is_none() => {
+            guide_key(mut editor, event, services)
+            editor.guide.dirty = true
+            editor.plugins.background_before_next_input = true
+            true
+        },
+        _ => false,
+    }
+}
+
+/// Whether the pointer is on the layer. A click also moves the keyboard there, or away from it.
+priv fn guide_mouse(mut editor: Editor, mouse: tty.MouseEvent) -> bool {
+    let inside = red.ui.inside(editor.guide.canvas.layer.rect(), mouse.column.to_u64(), mouse.row.to_u64())
+    // A question keeps the keyboard until it is answered.
+    if mouse.kind is .Down(_) && editor.guide.consent.asking.is_none() {
+        editor.guide.dirty = true
+        if inside {
+            editor.guide.keys.away = .None
+        } else if editor.guide.keys.away.is_none() {
+            editor.guide.keys.away = .Some(.Editor)
+            give_up_late_result(mut editor.guide)
+        }
+    }
+    inside
+}
+
+/// The key opens the layer unless the user bound it to something else, in Normal mode or in the current one.
+priv fn opens_guide(editor: Editor, event: tty.Event) -> bool {
+    if !editor.guide.available || !(event is .Key(key) && key.kind == .Press) { return false }
+    if key_string_for_event(event) != .Some(red.ui.GUIDE_KEY) { return false }
+    let keys: view red.config.Keys = editor.settings.config.keys
+    let in_mode = match editor.input.mode {
+        .Insert => is_free_for_guide(keys.insert),
+        .Command => is_free_for_guide(keys.command),
+        .Visual => is_free_for_guide(keys.visual),
+        .VisualLine => is_free_for_guide(keys.visual) && is_free_for_guide(keys.visual_line),
+        .VisualBlock => is_free_for_guide(keys.visual) && is_free_for_guide(keys.visual_block),
+        _ => true,
+    }
+    // W26: without AI a program in a terminal gets the key.
+    is_free_for_guide(keys.normal) && in_mode
+}
+
+priv fn is_free_for_guide(keys: std.BTreeMap<str, red.config.KeyAction>) -> bool {
+    let .Some(action) = keys.get_view(red.ui.GUIDE_KEY) else { return true }
+    action is .Single(.Pickers(.Guide))
+}
+
+priv fn guide_key(mut editor: Editor, event: tty.Event, services: Services) needs { ActionServices } {
+    let now = services.now.monotonic
+    if event is .Key(key) {
+        if key.kind == .Release { return }
+        if key.code == .F(1) {
+            // The footer names this key, as in every other surface.
+            let commands = plugin_commands(editor.plugins).to_vec()
+            open_keyboard_shortcuts(mut editor, commands, .None)
+            editor.guide.keys.away = .Some(.Menu(editor.input.mode))
+            return
+        }
+    }
+    if editor.guide.keys.held.take() is .Some(held) {
+        if goes_on_typing(event) {
+            let typed = ""
+            typed.push_char(held.typed)
+            editor.guide.canvas.layer.type_text(typed)
+        } else { editor.guide.keys.wishes.push_back(held.wish) }
+    }
+    let offered = guide_undo_is_offered(editor)
+    editor.guide.canvas.layer.exchange.can_undo = offered
+    let wish = editor.guide.canvas.layer.handle(event, services.buffer_ids)
+    editor.guide.canvas.light.type_key(now)
+    editor.guide.keys.typed_at = if wish is .Taken { .Some(now) } else { .None }
+    match wish {
+        .Taken => {},
+        // These two only touch the layer, so they need not wait.
+        .Close => close_guide(mut editor, now),
+        .Stop => stop_guide(mut editor),
+        _ => hold_guide_wish(mut editor.guide.keys, event, move wish, now),
+    }
+}
+
+/// A letter waits, because a word may follow.
+priv fn hold_guide_wish(mut keys: GuideKeys, event: tty.Event, move wish: red.ui.GuideKey, now: u64) {
+    if wish is .Undo | .Offer(_) && event is .Key(key) && key.code is .Char(typed) {
+        keys.held = .Some(HeldGuideKey { pressed: now, typed, wish: move wish })
+        return
+    }
+    keys.wishes.push_back(move wish)
+}
+
+/// Whether the held letter was the start of a word.
+priv fn goes_on_typing(event: tty.Event) -> bool {
+    match event {
+        .Paste(_) => true,
+        .Key(key) => key.code is .Char(_) | .Backspace | .Enter
+            && (key.modifiers == tty.KeyModifiers.NONE || key.modifiers == tty.KeyModifiers.SHIFT),
+        _ => false,
+    }
+}
