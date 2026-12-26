@@ -1,0 +1,317 @@
+// The round of background work for the agent's commands, and the calls that wait for them: service_agent_terminals_at in
+// src/editor/agent_terminals.rs.
+namespace red.agent_terminals
+
+/// Quiet time after which text left of the cursor counts as a question.
+priv const ASKS_AFTER_NS: u64 = 2_000_000_000
+/// Quiet time after which a server has printed where it can be reached.
+priv const ADDRESS_AFTER_NS: u64 = 300_000_000
+/// How long `stop_terminal` waits for the last output.
+priv const STOP_WAIT_SECONDS: u64 = 5
+
+/// What an agent gets for a call. `Report.finish` makes the answer of it.
+pub struct Answer {
+    pub call: u64
+    pub report: Report
+}
+
+/// What a round leaves for the editor to do.
+pub struct Followed {
+    pub answers: Vec<Answer> = []
+    pub finished: Vec<Finished> = []
+    pub message: Option<str> = .None
+    pub let_go: LetGo = LetGo {}
+    /// For the log.
+    pub problems: Vec<str> = []
+}
+
+/// What's left of terminals that red has forgotten.
+pub struct LetGo {
+    /// Windows with a program of the user's. They are ordinary terminals now.
+    pub windows: Vec<red.text.buffer.BufferId> = []
+    /// Calls that get no answer any more.
+    pub calls: Vec<u64> = []
+}
+
+pub struct Finished {
+    pub key: red.terminal.windows.CommandKey
+    pub outcome: red.agent.CommandOutcome
+}
+
+/// A program runs there, and the user types into it.
+pub fn user_controls(panes: red.terminal.windows.Panes, key: red.terminal.windows.CommandKey) -> bool {
+    panes.find_agent(key) is .Some(at) && panes.list[at].exit.is_none() && panes.list[at].user_has_control()
+}
+
+/// Lets a call wait for a command.
+pub fn AgentTerminals.wait_for(
+    mut terminals: AgentTerminals, key: red.terminal.windows.CommandKey, call: u64, asked: red.agent.EditorToolCall, now: u64
+) {
+    let waiter = Waiter { key: key.clone(), call, until: now, lines: red.agent.TERMINAL_READ_LINES, first: false }
+    let seconds = match asked {
+        .RunInTerminal { wait_seconds, .. } => {
+            waiter.first = true
+            red.agent.terminal_wait_seconds(wait_seconds, red.agent.TERMINAL_RUN_WAIT_SECONDS)
+        },
+        .ReadTerminal { wait_seconds, lines, .. } => {
+            waiter.lines = std.num.clamp(lines ?? red.agent.TERMINAL_READ_LINES, 1, red.agent.TERMINAL_MAX_READ_LINES)
+            red.agent.terminal_wait_seconds(wait_seconds, 0)
+        },
+        _ => STOP_WAIT_SECONDS,
+    }
+    waiter.until = now + seconds * 1_000_000_000
+    terminals.waiters.push(move waiter)
+}
+
+/// The calls that still wait.
+pub fn AgentTerminals.waiting_calls(terminals: AgentTerminals) -> Vec<u64> { [waiter.call for waiter in terminals.waiters] }
+
+/// Stops the command in a terminal for the agent, unless the user has control.
+pub fn AgentTerminals.stop_for_agent(
+    mut terminals: AgentTerminals, mut panes: red.terminal.windows.Panes, key: red.terminal.windows.CommandKey
+) needs { red.terminal.TerminalPrograms } fails { red.terminal.Error } {
+    if user_controls(panes, key) {
+        fail red.terminal.Error { message: "the user has control of this terminal; leave it to them" }
+    }
+    terminals.stop(mut panes, key)
+}
+
+pub fn AgentTerminals.stop(
+    mut terminals: AgentTerminals, mut panes: red.terminal.windows.Panes, key: red.terminal.windows.CommandKey
+) needs { red.terminal.TerminalPrograms } {
+    if terminals.find(key) is .Some(at) {
+        if !terminals.runs[at].is_running() { return }
+        terminals.runs[at].stopping = true
+    }
+    if panes.find_agent(key) is .Some(at) {
+        panes.list[at].session.stop()
+        return
+    }
+    let .Some(at) = owned_screen(panes, key) else { return }
+    let assert .Some(screen) = panes.watch.commands[at].screen.take()
+    screen.stop()
+    panes.watch.commands[at].screen = .Some(move screen)
+}
+
+/// Ends every command of a conversation that is going away, or of all of them. The user's own shells go on.
+pub fn AgentTerminals.stop_all(
+    mut terminals: AgentTerminals, mut panes: red.terminal.windows.Panes, session: Option<str>
+) needs { red.terminal.TerminalPrograms } {
+    let keys = [run.key.clone() for run in terminals.runs if run.is_running() && !run.yours]
+    for key in keys {
+        if session is .Some(name) && key.session != name { continue }
+        terminals.stop(mut panes, key)
+    }
+}
+
+/// Follows the agent's commands and answers the calls that wait for them. Call it once in every turn of the editor, after
+/// the windows have read what their programs printed. `is_wanted` says whether the agent still waits for an answer. It
+/// doesn't once the user has stopped the turn.
+pub fn AgentTerminals.follow(
+    mut terminals: AgentTerminals, mut panes: red.terminal.windows.Panes, is_wanted: (u64) -> bool,
+    is_connected: (str) -> bool, now: u64, still: bool
+) -> Followed needs { red.terminal.Terminals } {
+    let followed = Followed {}
+    let keys = [run.key.clone() for run in terminals.runs if run.is_running() || terminals.has_waiter(run.key)]
+    terminals.release_lost(mut panes, is_connected, mut followed.let_go)
+    for key in keys {
+        // Red runs some commands itself, so they do not end with the conversation.
+        if !is_connected(key.session) && !terminals.is_yours(key) { terminals.stop(mut panes, key) }
+        terminals.follow_run(mut panes, key, now, still, mut followed)
+        terminals.answer(mut panes, key, is_wanted, now, mut followed.answers)
+    }
+    followed
+}
+
+priv fn AgentTerminals.has_waiter(terminals: AgentTerminals, key: red.terminal.windows.CommandKey) -> bool {
+    terminals.waiters.any { waiter => waiter.key == key }
+}
+
+/// Lets go of terminals whose conversation is over. Windows keep what they show.
+priv fn AgentTerminals.release_lost(
+    mut terminals: AgentTerminals, mut panes: red.terminal.windows.Panes, is_connected: (str) -> bool,
+    mut let_go: LetGo
+) {
+    let over: Vec<red.terminal.windows.CommandKey> = []
+    for run in terminals.runs {
+        let is_done = !run.is_running() && !terminals.has_waiter(run.key) || run.yours
+        if is_done && !is_connected(run.key.session) { over.push(run.key.clone()) }
+    }
+    for key in over { terminals.release(mut panes, key, mut let_go) }
+}
+
+/// Forgets a terminal. If the user has a shell there, its window is an ordinary terminal from now on.
+priv fn AgentTerminals.release(
+    mut terminals: AgentTerminals, mut panes: red.terminal.windows.Panes, key: red.terminal.windows.CommandKey,
+    mut let_go: LetGo
+) {
+    let is_yours = terminals.is_yours(key)
+    if terminals.find(key) is .Some(at) { let _ = terminals.runs.try_remove(at) }
+    for waiter in move terminals.take_waiters({ waiter => waiter.key == key }) { let_go.calls.push(waiter.call) }
+    if panes.watch.find(key) is .Some(at) { panes.watch.commands[at].owned = false }
+    if !is_yours { return }
+    let .Some(at) = panes.find_agent(key) else { return }
+    panes.list[at].agent = .None
+    panes.list[at].owned = false
+    panes.list[at].command = .None
+    panes.list[at].label = "shell"
+    panes.give_handle(at)
+    let_go.windows.push(panes.list[at].buffer_id)
+}
+
+/// The agent is gone.
+pub fn AgentTerminals.forget_all(mut terminals: AgentTerminals, mut panes: red.terminal.windows.Panes)
+    -> LetGo needs { red.terminal.TerminalPrograms } {
+    terminals.stop_all(mut panes, .None)
+    let let_go = LetGo {}
+    let keys = [run.key.clone() for run in terminals.runs]
+    for key in keys { terminals.release(mut panes, key, mut let_go) }
+    let_go
+}
+
+priv fn AgentTerminals.follow_run(
+    mut terminals: AgentTerminals, mut panes: red.terminal.windows.Panes, key: red.terminal.windows.CommandKey, now: u64,
+    still: bool, mut followed: Followed
+) needs { red.terminal.Terminals } {
+    let .Some(at) = terminals.find(key) else { return }
+    if !terminals.runs[at].is_running() { return }
+    // The windows have already read what theirs show.
+    let state = if panes.find_agent(key) is .Some(i) {
+        let pane: view red.terminal.windows.Pane = panes.list[i]
+        Option.Some((pane.exit.map { move exit => exit.status }, pane.last_output))
+    } else {
+        panes.watch.pump_owned(key, now, still)
+    }
+    // Without a terminal, the user deleted its buffer, which ended it.
+    let .Some((exit, last_output)) = state else { return end_run(mut terminals.runs[at], mut panes, .None, now, mut followed) }
+    if exit is .Some(status) { return end_run(mut terminals.runs[at], mut panes, .Some(status.code), now, mut followed) }
+    let .Some(output_at) = last_output else { return }
+
+    if panes.watch.find(key) is .Some(i) { panes.watch.commands[i].last_output = .Some(output_at) }
+    look_for_address(mut terminals.runs[at], panes, output_at, now)
+    if user_controls(panes, key) {
+        // Whatever it asks now, the user is there to answer.
+        set_asking(mut panes, key, false)
+        terminals.runs[at].question = .None
+    } else {
+        look_for_question(mut terminals.runs[at], mut panes, output_at, now, mut followed.message)
+    }
+}
+
+priv fn set_asking(mut panes: red.terminal.windows.Panes, key: red.terminal.windows.CommandKey, asking: bool) {
+    if panes.watch.find(key) is .Some(at) { panes.watch.commands[at].asking = asking }
+}
+
+priv fn look_for_question(
+    mut run: Run, mut panes: red.terminal.windows.Panes, output_at: u64, now: u64, mut message: Option<str>
+) needs { red.terminal.Emulator } {
+    if run.question is .Some(seen) && seen.output_at == output_at { return }
+    let is_quiet = now.saturating_sub(output_at) >= ASKS_AFTER_NS
+    let asks = is_quiet && prompt_of(panes, run.key) is .Some(text) && red.agent.is_question(text)
+    run.question = if is_quiet { .Some(Question { output_at, asks }) } else { .None }
+    set_asking(mut panes, run.key, asks)
+    if asks { message = .Some("${run.line} needs you · Alt-t answers it") }
+}
+
+/// Looks for the address of a server once it stops printing.
+priv fn look_for_address(mut run: Run, panes: red.terminal.windows.Panes, output_at: u64, now: u64)
+    needs { red.terminal.Emulator } {
+    let is_quiet = now.saturating_sub(output_at) >= ADDRESS_AFTER_NS
+    if run.yours || run.address.is_some() || run.looked == .Some(output_at) || !is_quiet { return }
+    run.looked = .Some(output_at)
+    run.address = red.agent.local_address(output_of(panes, run.key) ?? "")
+}
+
+/// Text left of the cursor.
+priv fn prompt_of(panes: red.terminal.windows.Panes, key: red.terminal.windows.CommandKey) -> Option<str>
+    needs { red.terminal.Emulator } {
+    if panes.find_agent(key) is .Some(at) { return panes.list[at].session.prompt() }
+    if panes.watch.commands[owned_screen(panes, key)?].screen is .Some(screen) { return screen.prompt() }
+    .None
+}
+
+/// What the command printed, or none if it can't be read.
+priv fn output_of(panes: red.terminal.windows.Panes, key: red.terminal.windows.CommandKey) -> Option<str>
+    needs { red.terminal.Emulator } {
+    if panes.find_agent(key) is .Some(at) { return (try panes.list[at].session.output()).ok() }
+    if panes.watch.commands[owned_screen(panes, key)?].screen is .Some(screen) { return (try screen.output()).ok() }
+    .None
+}
+
+priv fn end_run(
+    mut run: Run, mut panes: red.terminal.windows.Panes, status: Option<u32>, now: u64, mut followed: Followed
+) needs { red.terminal.Terminals } {
+    let code = if run.stopping || run.yours { Option<u32>.None } else { status }
+    // Only what a result can show is worth keeping.
+    let whole = output_of(panes, run.key) ?? ""
+    let output = red.agent.clip_output(whole, red.agent.TERMINAL_MAX_READ_LINES, red.agent.TERMINAL_HEAD_LINES).text
+    let elapsed = now.saturating_sub(run.started)
+    run.end = .Some(Ended { code, at: now, elapsed, output })
+    if panes.find_agent(run.key) is .Some(at) {
+        close_chapter(mut panes.list[at].session, run.line, code, elapsed, mut followed.problems)
+    } else if owned_screen(panes, run.key) is .Some(at) {
+        let assert .Some(screen) = panes.watch.commands[at].screen.take()
+        close_chapter(mut screen, run.line, code, elapsed, mut followed.problems)
+        panes.watch.commands[at].screen = .Some(move screen)
+    }
+    set_asking(mut panes, run.key, false)
+    let outcome: red.agent.CommandOutcome = match code {
+        .None => .Cancelled,
+        .Some(0) => .Passed,
+        .Some(number) => .Failed(.Some(number.to_i64())),
+    }
+    followed.finished.push(Finished { key: run.key.clone(), outcome })
+}
+
+/// Puts the line below a command that ended, and keeps the user's keys out until they ask for control again.
+priv fn close_chapter(
+    mut screen: red.terminal.Session, line: str, code: Option<u32>, elapsed: u64, mut problems: Vec<str>
+) needs { red.terminal.Terminals } {
+    let end = red.agent.chapter_end(line, code, red.terminal.watch.seconds(elapsed, true), screen.size().0)
+    if (try screen.close_chapter(end)) is .Err(error) {
+        problems.push("could not close an agent command: ${error.message}")
+    }
+    screen.set_read_only(true)
+}
+
+/// Answers the calls that have waited long enough for a command. The editor also calls it before another command takes the
+/// terminal over, so that whoever still waits hears about that one.
+pub fn AgentTerminals.answer(
+    mut terminals: AgentTerminals, mut panes: red.terminal.windows.Panes, key: red.terminal.windows.CommandKey,
+    is_wanted: (u64) -> bool, now: u64, mut answers: Vec<Answer>
+) needs { red.terminal.Emulator, red.terminal.TerminalPrograms } {
+    let .Some(at) = terminals.find(key) else { return }
+    let controlled = user_controls(panes, key)
+    let changed_hands = terminals.runs[at].controlled != controlled
+    terminals.runs[at].controlled = controlled
+    if changed_hands { terminals.runs[at].returned = !controlled }
+
+    let unwanted = terminals.take_waiters({ waiter => waiter.key == key && !is_wanted(waiter.call) })
+    if !unwanted.is_empty() && terminals.runs[at].is_running() && !controlled {
+        // The user stopped the turn while the agent waited for this command.
+        terminals.stop(mut panes, key)
+        return
+    }
+    let run: view Run = terminals.runs[at]
+    // The agent hears about a change of hands right away.
+    let is_settled = !run.is_running() || run.yours || run.is_asking() || changed_hands
+    let due = terminals.take_waiters({ waiter => waiter.key == key && (is_settled || now >= waiter.until) })
+    for waiter in move due {
+        let output = if terminals.runs[at].is_running() { output_of(panes, key) ?? "" } else { "" }
+        let report = run_report(terminals.runs[at], waiter, output, controlled, now)
+        // It's told once.
+        if !controlled && !(terminals.runs[at].yours && terminals.runs[at].is_running()) { terminals.runs[at].returned = false }
+        answers.push(Answer { call: waiter.call, report: move report })
+    }
+}
+
+/// Takes the waiting calls that satisfy `is_due`, and leaves the rest in their order.
+priv fn AgentTerminals.take_waiters(mut terminals: AgentTerminals, is_due: (Waiter) -> bool) -> Vec<Waiter> {
+    let due: Vec<Waiter> = []
+    let rest: Vec<Waiter> = []
+    for waiter in move std.mem.take(mut terminals.waiters) {
+        if is_due(waiter) { due.push(move waiter) } else { rest.push(move waiter) }
+    }
+    terminals.waiters = move rest
+    due
+}
