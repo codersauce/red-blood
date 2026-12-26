@@ -16,7 +16,7 @@ Agreed with Port terminals: they write `red/terminal/`, `red/emulator/`, `pkg/gh
 |---|---|
 | `command` and `lasting` in an approval, `$ command`, the button "Allow" | done (b62eaf26). Its 13 tests in `red/ui/confirmation` pass. Those of `edit_decision_tests` haven't run yet: compiling them went over 38 GB on the second Mac, and they run there in two parts now |
 | The commands that agents run themselves, with their output, as events for Follow | done (8645d794), equal to the recordings in 202 steps |
-| Recorder and recordings | done (05521a2b, 11a3baa5). All 172 other changed rows and texts are explained by W26 |
+| Recorder and recordings | done (05521a2b, 11a3baa5). W26 explains every difference: 19 error texts that list the tools, one new row of definitions, one instruction text, two new files, and 202 steps whose commands are among the events now |
 | The five tools, how they read, their titles and definitions | done (8d65e167) |
 | Who decides about a command: the user's rules and Codex's settings, or the user, once for each command of Claude | done (8d65e167), in review |
 | Codex runs commands in its sandbox: output, keys, size, end | done (8d65e167), in review |
