@@ -10,6 +10,7 @@ On the branch `catch-up` in `~/code/red-port.catch-up`. Port core owns `STATUS.m
 | `diff-ranges` b2d2661c | Positions in a diff are counted from the lengths (red 7bb682f0b). Read by Port core. | 19 tests, `hunks`, `follow_edits` and `long_edits` of the pin |
 | `plugin-rows` 21b8b866 | Seven rows of `calls` and `lifecycle`, with their recordings. | 29 tests |
 | `follow-message` 443a6937 | Alt-f says "Following the agent" (red #587). Read by Port core. | `check` and `lint`; `agent_preview` with the pin's rows is queued |
+| `hint-names` c0c9843a | Key hints name the four commands that resize a split as red does. On top of `pin-all`. | `red/commands` and the palette of the pin, 41 tests |
 | `careful-questions` b0babffe | W45: questions ignore keys that come too early, and scroll. | `red/ui/confirmation`, 12 of 12 with the pin's `confirmations.jsonl` |
 
 `flare-traces`, `reload-answers`, `bars-and-cursor`, `insert-keys`, `block-columns` and `control-cells` are in Port core's `pin-trial`. On `catch-up` there are only notes.
@@ -18,11 +19,11 @@ On the branch `catch-up` in `~/code/red-port.catch-up`. Port core owns `STATUS.m
 
 ## What runs on the second Mac
 
-1. **`apart` and `together` are recorded** with the pin 881ac1915. No recording is gone.
-2. **Recorded again** because of mistakes in the recorder: Copilot and the packages are done, and the packages gave the same answers a second time. The servers, and the packages with the last repairs, are queued. `record-as-keys` comes last.
-3. **`pin-rehearsal`** is the trial with everything in it. The tests of the packages run there, and red/editor's own fixtures come next, in the big lane.
+Nothing of mine. All recordings are done, `record-as-keys` and the damaged packages as well. Port core runs all tests on `pin-all`, then Port speed measures.
 
-**What changed and why** is in the tables of `CATCHUP.md`, "When the pin moves". The commits go on `next-recorder`, one per group, once the last recordings are in.
+**The commits** are on `pin-recordings` (89680d16), with the pictures on top (`pin-recordings-pictures` f51b7a33). The last one on `pin-recordings` holds what the user decides, and nothing else depends on it. They move to `next-recorder` once Port core has played and read them. Not run yet with them: `red/cli`, and the changed tests of `red/editor`.
+
+**What changed and why** is in the tables of `CATCHUP.md`, "When the pin moves". 
 
 ## Next
 

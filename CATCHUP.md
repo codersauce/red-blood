@@ -301,7 +301,10 @@ Expected from the code, not measured. The real list comes from recording with th
 | `red/editor`: `agent_calls` | 72 | Nothing but the process's own numbers for buffers and windows, which the test leaves out. The old file stays. |
 | `red/editor`: `agent_context` | 2 | Rows 197 and 227: a block's text follows the display columns (N2). The other 43 were a gap in the recorder, which didn't say where a selection began, and equal the old ones again. |
 | `red/editor`: `agent_preview` | 18 | All have the new message "Following the agent" (#587), which red shows without terminals too. **Done** on `follow-message` 443a6937. Seven also have a lower pane (10, 17, 24, 31, 32, 38, 45): panes leave seven rows to the text (W12), which the port has. The test is still to run. |
-| `red/editor`: `agent_servers`, `inline_comments`, `inline_requests`, and `questions` for Markdown | 31, 62, 8, 831 | Not sorted yet, their tests need the big lane |
+| `red/editor`: `inline_comments`, `inline_requests` | 62, 8 | Sorted: 36 W31, 20 W10, 6 messages that stay when the window changes its size (#580), and 8 single ones (N1, W28, the wheel and `Refresh` in #589, a Ctrl key that types nothing in #591, W32). Port core plays them in the big lane. |
+| `red/editor`: `questions` for Markdown | 831 | Belongs to the pictures. Its 246 tests pass with `pictures-next`. |
+| `red/editor`: `agent_servers` | 31 | Its test needs the big lane |
+| Key hints for `Ctrl-w +`, `-`, `<` and `>` | | A mistake in the port since 3d1a9931: it showed the names from the palette. **Repaired** on `hint-names` c0c9843a. |
 | `red/agent`: `calls` | 19 | The list of tools has the five for terminals (W26). Keep their old answers, in the same line for the user. |
 | `red/commands`: completion after `:w` | 1 | The recorder listed files of its own folder. Recorded again with 4b701ff7. |
 
@@ -320,8 +323,10 @@ Expected from the code, not measured. The real list comes from recording with th
     - `on-main` is needed because the second Mac has no branch checked out, and red shows the branch in its status line.
     - The recorders under `together` create the same folders in `/private/tmp/red` as the port's tests, so they can't run beside them.
     - If a recording would go missing, its recorder names it, keeps the old file and fails (607aa778). `RED_DROP=yes` allows it, but only after a look at the reason.
-    - `record-as-keys` comes last, because it changes recordings that are there. `record-damaged-packages` and `record-damaged-language-packs` go away with the pin.
-- **Commits,** one for each group: vimlet, #573, Ctrl keys in Insert mode, Escape, windows and pictures, language servers, lists. The user has approved them.
+    - `record-as-keys` comes last, because it changes recordings that are there. It's done: 42 of its 53 sessions change, and the four new ones.
+    - The damaged packages are recorded with the pin too, with the same answers as from the newer red. `record-damaged-language-packs` is gone.
+    - **Checked by Port core:** all shared sessions and the plugins' against `pin-all`. What fails is on the lists here, and nothing is unexplained.
+- **Commits** (`pin-recordings`, and `pin-recordings-pictures` f51b7a33 on top), one for each group: vimlet, #573, Ctrl keys in Insert mode, Escape, windows and pictures, language servers, lists. The user has approved them.
     - 850 shared sessions change in more than their config, and each has a reason: windows 366, servers 228, one question with choices (W45, a commit of its own with `confirmations`), Ctrl keys 57, pictures 53, `as-keys` 46, lists 44, #573 28, vimlet 24, and 3 keep their old answers.
     - 385 sessions are new. Each has the commit of red that added its test. **Escape** has only new ones, 115 from #621. No old session changes because of it.
     - The first difference decides the group. For the pictures it's what the port can't play without `pictures-next`, because the notice for a missing command (W10) often comes first.
