@@ -1,0 +1,221 @@
+// Pasting pictures into a draft to an agent. From src/editor/agent_draft_images.rs and its clipboard.rs.
+//
+// A worker reads the clipboard. What the user types in the meantime waits, so that it lands behind the picture, and Enter
+// sends both.
+namespace red.editor
+
+/// After this time the user gets to know what red is waiting for.
+priv const PASTE_NOTICE_AFTER_NS: u64 = 300_000_000
+/// After this time red gives up. Another program has to deliver the picture, and may never do so.
+priv const PASTE_GIVE_UP_AFTER_NS: u64 = 10_000_000_000
+
+@derive(Default)
+priv struct PicturePaste {
+    running: Option<RunningPaste> = .None
+    /// What the user typed while a picture was read. It comes before new input.
+    held: std.VecDeque<tty.Event> = std.VecDeque.new()
+    /// The next Ctrl-V is an ordinary key, because there was no picture.
+    is_ordinary_key: bool = false
+    /// The number of the last paste. An answer to an earlier one is ignored.
+    number: u64 = 0
+}
+
+priv struct RunningPaste {
+    /// The key that asked for the picture.
+    key: tty.Event
+    in_dialog: bool
+    started: u64
+    told: bool = false
+}
+
+/// Puts what was held in front of the events that were read later.
+pub fn PicturePaste.release_into(mut paste: PicturePaste, mut events: std.VecDeque<tty.Event>) {
+    if paste.running.is_some() { return }
+    while paste.held.pop_back() is .Some(event) { events.push_front(move event) }
+}
+
+/// Holds back what the user does while a picture is read. Scrolling and resizing go on.
+pub fn PicturePaste.hold(mut paste: PicturePaste, event: tty.Event) -> bool {
+    let waits = match event {
+        .Key(_) | .Paste(_) => true,
+        .Mouse(mouse) => mouse.kind is .Down(_) | .Up(_) | .Drag(_),
+        _ => false,
+    }
+    if !waits || paste.running.is_none() { return false }
+    paste.held.push_back(event.clone())
+    true
+}
+
+/// When the user has to hear about it, if the picture isn't there before.
+pub fn PicturePaste.deadline(paste: PicturePaste) -> Option<u64> {
+    let .Some(running) = paste.running else { return .None }
+    .Some(running.started + if running.told { PASTE_GIVE_UP_AFTER_NS } else { PASTE_NOTICE_AFTER_NS })
+}
+
+/// Takes Ctrl-V with a picture on the clipboard, and a paste that is only the path of an image file. Everything else
+/// stays with the text field.
+priv fn paste_draft_picture(
+    mut editor: Editor, event: tty.Event, runtime: Option<view Services>, now: u64
+) -> Option<red.config.KeyAction> needs { PanelInputServices } {
+    let mode = draft_mode(editor)?
+    match event {
+        .Paste(text) => attach_to_draft(mut editor, pasted_image_file(text)?),
+        .Key(key) if key.code is .Char('v') && key.modifiers == tty.KeyModifiers.CONTROL && mode == .Insert =>
+            if !start_picture_paste(mut editor, event, runtime, now) { return .None },
+        _ => return .None,
+    }
+    .Some(.Single(.App(.Refresh)))
+}
+
+/// The editing mode of the draft that has the keyboard.
+priv fn draft_mode(editor: Editor) -> Option<red.editing.Mode> {
+    let .Some(dialog) = editor.dialogs.current_dialog else {
+        return editor.screen.panels.focused_draft_mode(red.plugin.AGENT_PANEL)
+    }
+    let .AgentComposer(composer) = dialog else { return .None }
+    let draft = composer.draft()
+    if draft.history_search_active() { .None } else { .Some(draft.mode()) }
+}
+
+/// Returns false if this clipboard has no pictures, so that the key keeps its usual meaning.
+priv fn start_picture_paste(
+    mut editor: Editor, key: tty.Event, runtime: Option<view Services>, now: u64
+) -> bool needs { Clipboard } {
+    if std.mem.replace(mut editor.picture_paste.is_ordinary_key, false) { return false }
+    let .Some(services) = runtime else { return false }
+    let .Some(host) = services.picture_clipboard else { return false }
+    if !Clipboard.has_pictures() { return false }
+    editor.picture_paste.number += 1
+    host.start(PictureJob {
+        number: editor.picture_paste.number, keep: editor.screen.panels.images().all_files()
+    })
+    editor.picture_paste.running = .Some(RunningPaste {
+        key: key.clone(), in_dialog: editor.dialogs.current_dialog.is_some(), started: now
+    })
+    true
+}
+
+/// Takes in the picture once it is saved. Returns whether to draw again.
+priv fn service_picture_paste(
+    mut editor: Editor, services: Services
+) -> bool needs { red.editing.AreaEditServices, red.syntax.highlighter.Queries } {
+    let answer: Option<Result<Option<str>, str>> = .None
+    if services.picture_clipboard is .Some(host) {
+        while host.replies.try_recv() is .Ok(reply) {
+            if reply.number == editor.picture_paste.number { answer = .Some(move reply.file) }
+        }
+    }
+    let now = services.now.monotonic
+    let .Some(taken) = editor.picture_paste.running.take() else { return false }
+    let paste = move taken
+    let waited = now.saturating_sub(paste.started)
+    if answer.is_none() && waited < PASTE_GIVE_UP_AFTER_NS {
+        let tell = !paste.told && waited >= PASTE_NOTICE_AFTER_NS
+        if tell {
+            paste.told = true
+            tell_about_paste(mut editor, paste.in_dialog, .info("Pasting the picture"), now)
+        }
+        editor.picture_paste.running = .Some(move paste)
+        return tell
+    }
+    match move answer ?? .Err("the clipboard did not deliver its picture") {
+        // The draft can be gone, if something closed its dialog.
+        .Ok(.Some(file)) => if paste.in_dialog == editor.dialogs.current_dialog.is_some() {
+            attach_to_draft(mut editor, file)
+            if paste.told { tell_about_paste(mut editor, paste.in_dialog, .info("Picture pasted"), now) }
+        },
+        .Ok(.None) => {
+            editor.picture_paste.is_ordinary_key = true
+            editor.picture_paste.held.push_front(paste.key.clone())
+        },
+        .Err(reason) => tell_about_paste(mut editor, paste.in_dialog, .failed(reason), now),
+    }
+    true
+}
+
+priv fn tell_about_paste(
+    mut editor: Editor, in_dialog: bool, move notice: red.plugin.TextPanelNotice, now: u64
+) needs { red.syntax.highlighter.Queries } {
+    // The message row stays visible below a dialog.
+    if in_dialog {
+        return set_quiet_message(mut editor.notifications, .Some(notice.text().to_owned()), now)
+    }
+    show_text_panel_notice(mut editor, red.plugin.AGENT_PANEL, move notice, now)
+    // No action follows that would show it.
+    if editor.registers.clipboard_notice.take() is .Some(message) {
+        set_quiet_message(mut editor.notifications, .Some(move message), now)
+    }
+}
+
+priv fn attach_to_draft(mut editor: Editor, file: str) needs { red.editing.AreaEditServices } {
+    if editor.dialogs.current_dialog.is_none() {
+        let _ = editor.screen.panels.attach_image(red.plugin.AGENT_PANEL, file)
+        return
+    }
+    let images = editor.screen.panels.images().to_owned()
+    let _ = change_first_prompt(mut editor.dialogs) { composer =>
+        composer.insert_image(mut images, file)
+        true
+    }
+    editor.screen.panels.set_images(move images)
+}
+
+/// The files of the pictures that a message names.
+priv fn named_pictures(mut panels: red.plugin.PanelManager, text: str) -> Vec<str> {
+    let images = panels.images().to_owned()
+    images.settle(text)
+    let files: Vec<str> = [image.file.clone() for image in images.in_text(text)]
+    panels.set_images(move images)
+    files
+}
+
+/// Handles an event for the prompt that starts a conversation. It is a dialog, while later messages are written in the
+/// panel.
+priv fn first_prompt_event(
+    mut editor: Editor, event: tty.Event, runtime: Option<view Services>, now: u64
+) -> Option<red.config.KeyAction> needs { PanelInputServices } {
+    if paste_draft_picture(mut editor, event, runtime, now) is .Some(action) { return .Some(move action) }
+    let images = editor.screen.panels.images().to_owned()
+    if change_first_prompt(mut editor.dialogs, { composer => composer.remove_reference(images, event) }) {
+        return .Some(.Single(.App(.Refresh)))
+    }
+    let before = first_prompt_text(editor.dialogs) ?? ""
+    let reply = red.ui.DialogReply.Unhandled
+    update_dialog(mut editor.dialogs) { move dialog =>
+        red.ui.Component.handle_event(move dialog, event, now, mut reply)
+    }
+    let _ = change_first_prompt(mut editor.dialogs) { composer =>
+        composer.remove_leftovers(images, before)
+        true
+    }
+    dialog_key_action(mut editor.dialogs, move reply)
+}
+
+/// The key behind an entry in the shortcut help of the first prompt.
+priv fn first_prompt_key(dialogs: Dialogs, action: str) -> Option<tty.Event> {
+    let .Some(.AgentComposer(composer)) = dialogs.current_dialog else { return .None }
+    for candidate in red.ui.Component.surface_actions(composer) {
+        if candidate.id == action && candidate.enabled { return candidate.event() }
+    }
+    .None
+}
+
+priv fn first_prompt_text(dialogs: Dialogs) -> Option<str> {
+    let .Some(.AgentComposer(composer)) = dialogs.current_dialog else { return .None }
+    .Some(composer.draft().text())
+}
+
+/// Returns false if no first prompt is open, or if `change` does.
+priv fn change_first_prompt(mut dialogs: Dialogs, change: (mut red.ui.AgentComposer) -> bool) -> bool {
+    let .Some(dialog) = dialogs.current_dialog.take() else { return false }
+    let changed = false
+    dialogs.current_dialog = .Some(match move dialog {
+        .AgentComposer(value) => {
+            let composer = move value
+            changed = change(mut composer)
+            .AgentComposer(move composer)
+        },
+        other => move other,
+    })
+    changed
+}

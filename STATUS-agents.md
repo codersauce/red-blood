@@ -14,16 +14,15 @@ On branches `agents-next` and `agent-pictures` in `~/code/red-port.agents`, on t
 |---|---|
 | Numbers and files behind `[Image #1]`, also for restored messages | done |
 | Codex gets the files, restored conversations name them, pictures that agents read or made, transcripts without image data | done |
-| Claude gets the image data, scaled down where needed | waits for `red/images`, see below |
+| Claude gets the image data, scaled down where needed | done (d0b02d28) |
 | The text field and the first prompt | done |
 | Reading a picture from the clipboard (macOS and Linux) | done in `pkg/clipboard` |
-| The draft in the text panel, on top of `panel-copies` | in progress |
-| Ctrl-V in the editor, waiting input, small pictures above the draft | open, after `pictures-next` |
-| Pictures in the conversation (W33) | open, after `pictures-next` |
+| The draft in the text panel, on top of `panel-copies` | done |
+| Ctrl-V in the editor, pasted paths, waiting input, small pictures above the draft | written, tests on the second Mac next |
+| Pictures in the conversation (W33) | open |
 
-- **`red/images` (agreed with Port syntax):** once `pictures-next` is in `next-pin`, I move `decode`, `wide_png`, `resample` and `DecodedImage` out of `red.editor` into a package of their own, because the providers need them.
-- **Not done yet, and it must not get lost:** `ClaudeSession.start_turn` ignores `Prompt.images`. Nothing fills them so far.
-- **Recordings that change:** four walks of `codex_sessions` (each restored message lists its pictures) and `composers` (one more entry in F1). With the old form, and without the entry, all of them pass.
+- **`red/images`** has decoding, scaling and `prepare_uploads`, because the providers need them too. `pictures-next` is merged.
+- **Recordings that change with the pin** (all on Port catch-up's list): four walks of `codex_sessions` (each restored message lists its pictures), `composers` F1 and `rare` step 4 (one more entry in the help), three rows of `change_summaries`, `claude_starts` 0 to 8, and panel snapshots with `"images": {"files": []}`.
 
 **What it has:**
 
@@ -63,6 +62,7 @@ Before each area I read the same list in `STATUS.md`, `STATUS-syntax.md` and `ST
 
 - `red/agent/` and `red/providers/`
 - **For W25:** `red/ui/{draft_images,agent_composer}.blood`, `red/ui/prompt_buffer/buffer.blood` and `red/editing/textarea/area.blood` (two functions each), `pkg/clipboard`, `red/plugin/panel/` (the draft, on top of `panel-copies`), later `red/images` (new)
+- **For W25 in the editor:** `red/editor/agent/{draft_paste,draft_pictures,clipboard_pictures,pasted_path}.blood` (new), `red/editor/markdown/images/` (a picture can be in a window, a panel or a dialog; agreed with Port syntax), and a few lines each in `red/editor/{service_background,interactive_turns,keyboard_shortcuts}.blood`, `events/{process,runtime}.blood`, `plugins/{background,panel_keys,surface_drawing}.blood`, `rendering/frame.blood`, `detached/turn.blood`, `edit/system_clipboard.blood` and `state/{children,editor,services}.blood`
 - `red/search/`: `ignore`, `walk`, `global_ignore` (new) and `ignore_lines` (new). `red/text/{unicode_utils,indent}.blood`: Rust's `trim` and `lines` for everybody
 - `red/system/{workspace_access,utils}.blood` and `red/system/workspace_paths/agent_files.blood` (new)
 - `red/editing/printed_diff.blood` (new), `red/session/disk.blood`, `red/config/schema/features.blood`: moved a diff and a type to where everybody can use them
@@ -238,6 +238,10 @@ Parts 6 and 7 run on the program service, against scripted stand-ins with a home
 | Claude Code's question runs between two turns of the main loop, not in the middle of a request | Only the loop can give the terminal away, as for Ctrl-Z. Nothing else happens between the two. | 85378962 |
 | If several conversations wait, one yes counts for all in that folder | red looks again before each. In Rust red the requests come one after the other, so it's the same. | 85378962 |
 | The history of a saved session may have other jump targets than red computes, only not another number of them | W19, from red 4821cc381. Ahead of the pin, because otherwise the corrected version would refuse sessions of the beta. No recording changes. | 3d31afe4 |
+| Decoding and scaling pictures is a package of its own, `red/images` | The providers scale pictures for Claude, and `red.providers` can't use `red.editor`. | 6dbfad34 |
+| One worker reads pictures from the clipboard, and a new paste replaces one that it hasn't started | Rust starts a thread per paste, which nobody ends. If another program never delivers its picture, red still gives up after ten seconds, and later pastes fail the same way until the clipboard answers. | W25's commit |
+| Leaving red can wait for a clipboard read that is blocked | Threads end before their queues do. Rust leaves the thread behind. On macOS only a program that promised a picture and hangs can cause it. | W25's commit |
+| An answer to a paste that red gave up on is ignored | Its picture could otherwise land in place of a later one. In Rust each paste has a channel of its own. | W25's commit |
 
 ## Rules for the editor's part
 

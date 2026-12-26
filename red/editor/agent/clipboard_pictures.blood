@@ -1,0 +1,103 @@
+// The worker that reads pictures from the clipboard. From src/editor/agent_draft_images/clipboard.rs.
+//
+// Reading, encoding and saving a large screenshot takes much longer than a frame. The Rust starts a thread for each paste.
+namespace red.editor
+
+/// How long red keeps pasted pictures.
+priv const KEEP_PICTURES: std.time.Duration = .{ ns: 30 * 24 * 60 * 60 * 1_000_000_000 }
+
+/// Where a pasted picture comes from.
+pub service PictureSource {
+    /// None if the clipboard holds something else. This can wait for another program.
+    fn read_picture() -> Option<clipboard.Picture> fails { clipboard.Error }
+}
+
+/// The clipboard of this computer, over a connection of its own, because the editor uses the other one meanwhile.
+pub layer PictureSource.System: PictureSource needs {
+    clipboard.PasteboardSys, std.sys.Env, std.sys.Fs, std.sys.Process
+} {
+    fn read_picture() -> Option<clipboard.Picture> fails { clipboard.Error } {
+        let board = clipboard.Clipboard.open() catch {
+            _ => fail clipboard.Error { message: "no access to the clipboard" }
+        }
+        defer clipboard.Clipboard.close(move board)
+        board.get_picture() catch {
+            _ => fail clipboard.Error { message: "failed to read an image from the clipboard" }
+        }
+    }
+}
+
+pub struct PictureJob {
+    pub number: u64
+    /// Files that a draft or a waiting message still names.
+    pub keep: Vec<str>
+}
+
+priv struct PictureReply {
+    number: u64
+    /// None if the clipboard has no picture.
+    file: Result<Option<str>, str>
+}
+
+/// Lent to the editor. Close the queues, join the worker, then release it.
+pub struct PictureClipboard {
+    /// Where pasted pictures are saved.
+    priv folder: std.path.OsPath
+    priv jobs: std.sync.Channel<PictureJob>
+    priv replies: std.sync.Channel<PictureReply>
+}
+
+pub bundle PictureClipboardWorker = {
+    PictureSource, std.sys.Fs, std.sys.Clock, std.os.Libc, red.system.file_io.RenameSys, tty.WakeSys
+}
+
+pub fn PictureClipboard.new(move folder: std.path.OsPath) -> PictureClipboard {
+    PictureClipboard { folder: move folder, jobs: std.sync.Channel.new(1), replies: std.sync.Channel.new(1) }
+}
+
+/// Replaces a job that the worker hasn't started, because nobody waits for that one any more.
+pub fn PictureClipboard.start(host: PictureClipboard, move job: PictureJob) {
+    let _ = host.jobs.try_recv()
+    let _ = host.jobs.try_send(move job)
+}
+
+pub fn PictureClipboard.run(host: PictureClipboard, waker: tty.Waker) needs { PictureClipboardWorker } {
+    while (try host.jobs.recv()) is .Ok(job) {
+        let file = save_clipboard_picture(host.folder, job.keep)
+        if host.replies.send(PictureReply { number: job.number, file: move file }).is_err() { return }
+        waker.wake()
+    }
+}
+
+priv fn save_clipboard_picture(
+    folder: std.path.OsPath, keep: Vec<str>
+) -> Result<Option<str>, str> needs { PictureClipboardWorker } {
+    let found = PictureSource.read_picture() catch { error => return .Err(error.message.clone()) }
+    let .Some(picture) = found else { return .Ok(.None) }
+    let (width, height, rgba) = match move picture {
+        .Pixels { width, height, rgba } => (width, height, rgba),
+        .Png(bytes) => {
+            let decoded = red.images.decode_image_bytes(bytes) catch {
+                _ => return .Err("failed to read an image from the clipboard")
+            }
+            (decoded.width, decoded.height, decoded.rgba)
+        },
+    }
+    red.agent.remove_old_images(folder.to_str_lossy(), KEEP_PICTURES, keep)
+    match try red.agent.save_pasted_image(folder, width, height, move rgba) {
+        .Ok(file) => .Ok(.Some(file.to_str_lossy())),
+        .Err(error) => .Err(error.message.clone()),
+    }
+}
+
+/// Unblocks the worker before the join.
+pub fn PictureClipboard.shutdown(host: PictureClipboard) {
+    host.jobs.close()
+    host.replies.close()
+}
+
+pub fn PictureClipboard.close(move host: PictureClipboard) {
+    let PictureClipboard { jobs, replies, .. } = move host
+    std.sync.Channel.close_drain(move jobs) { move _ => () }
+    std.sync.Channel.close_drain(move replies) { move _ => () }
+}
