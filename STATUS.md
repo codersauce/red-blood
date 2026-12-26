@@ -34,11 +34,12 @@ The user decided on 2026-12-25 how the port gets finished: first a beta without 
 
 | What | Who | Waits for |
 |---|---|---|
-| Many random crashes with the beta's version (`tools/crash-red`). 1,457 runs of random keys are compared with the new pin, and the one difference that was the port's is fixed | Port syntax | – |
 | Packages for Linux x86-64 and Linux arm64. The one for macOS arm64 is built and tried: `tools/package` took under 3 minutes on the second Mac, and `install/install.sh` puts it into an empty home, where it starts, says what's missing, saves a file and quits | Port syntax | the user's yes to packages, then `.github/workflows/packages.yml` |
 | Does the port need AVX2 on Linux x86-64, as Rust red doesn't? For the beta yes, and the installer says so. `BLOOD_CPU=generic` builds without it, but Blood's guide only mentions that for arm64. Before the release, measure what it costs | Port syntax, then the user | the beta |
 | One complete run on Linux arm64 | Port core | the packages |
 | Where the releases come from, who signs them, and the second push to the public repository | the user | – |
+
+**Done for 5dffc412, the version to try:** 1,457 runs of random keys are compared with the new pin, and the one difference that was the port's is fixed. `tools/crash-red` lost no text in 2,336 crashes. Port plugins and Port catch-up walked through the finished macOS package, and `install/NOTES.md` was tried with it.
 
 `:blood` is in as in red 519f91520, with `calm_blood` (#630, #635, #636). That's newer than the pin.
 
