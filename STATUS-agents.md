@@ -27,8 +27,12 @@ Agreed with Port terminals: they write `red/terminal/`, `red/emulator/`, `pkg/gh
 - **Switched off:** `terminals: bool = false` in `CodexLaunch` and `ClaudeLaunch`. Until G, the editor also refuses the five calls.
 - **Checks on 12-26:** `blood check` of the whole workspace, lint without findings for the branch's files in `red/`, and 199 tests of `red/agent`, `red/providers` and `red/terminal/approval`. The four mistakes that the review said no test would notice each fail one now: I tried them.
 - **`red/editor/agent` on the second Mac, on 8d65e167:** 57 of 57 in the first half. The other 44, with `edit_decision_tests`, stopped at the memory limit while compiling. On the merge with PR 36 (8cc20c69), the other 89 run there in four parts, with at most 38 GB.
-- **`edit_decision_tests` on this Mac, 12-26, on 8cc20c69:** 12 of 12 in 271 s, peak 49.4 GB. It's too big for the second Mac. Ten of its tests share one set of stand-ins, so two files may need as much each: measure before splitting.
-- **Before the PR (Port plugins has taken this over):** find out why that file needs so much. The CI stops a part at 20 GB, and Port core expects about 25 GB there for this one, so the PR would fail. First one test alone on `agent-terminals`, then the same one on `main`. If `main` needs clearly less, something on this branch makes the editor bigger to compile, and that has to be found. A hint, not a proof: on 12-26 the whole folder peaked at 46.1 GB on `next-pr` a0a5dd7b, perhaps measured in another way. They compare 8cc20c69 with `main` 5dffc412, one run at a time, and propose a fix. I change my files myself.
+- **`edit_decision_tests` on this Mac, 12-26, on 8cc20c69:** 12 of 12 in 271 s, peak 49.4 GB. In one run it's too big for the second Mac.
+- **The memory of `edit_decision_tests`, measured by Port plugins on 12-26:** this branch isn't the cause. `main` 5dffc412 and 8cc20c69 both peak at 46.1 GiB for the whole file, and at 27.8 and 27.9 GiB for one test alone (this Mac, 4 jobs, fresh caches). Most of it comes when Blood writes the machine code. Each half of the file needs 27.9 GiB, and why the whole file needs more isn't known.
+  - **In the CI** the file passed in PR 36's run (51915747401) under the 20 GB limit. On this branch its part gets 9 sets of stand-ins instead of 7, so it needs somewhat more there. If the CI stops that part, raise `BUNDLES` for the editor's jobs. The file stays as it is.
+  - **On the second Mac** it fits in two runs:
+    - `-k "an expired" -k "a stopped turn" -k "a held agent" -k "reopening a file" -k "agent edits to"`
+    - `-k "waits for a typing pause" -k "reports the write" -k "agent's own tools" -k "a decline holds" -k "a command is shown" -k "only a lasting"`
 - **Never done yet:** a try with the real Codex and Claude. The approved live test is used up, so I'd ask the user first.
 
 ## Pictures (W25 and W33)
