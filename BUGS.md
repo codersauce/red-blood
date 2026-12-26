@@ -73,6 +73,8 @@ All three were found by Ada in the review `safe-saves-review`, by reading. None 
 - **A forced save that fails on a new file:** red then removes the empty file that it made (`remove_empty_file` in `red/text/buffer/disk.blood`). If another program puts a file with text there between the check and the removal, that file is deleted. Rust red doesn't have this: it leaves the empty file, and the next `:w` then takes it for somebody else's.
 - **A "save as" that's refused while an older save waits for its formatter,** in a key's own list that quits afterwards: red takes the older save for this one, and quits after it. The text is in its own file then, only the copy is missing.
 
+On a drive that doesn't number its files, red asks before it repairs a file that its own save broke, as for any file that somebody else has changed. That's the safe side, and `:w!` still works. The second review tried this one.
+
 ### red (881ac1915): `:bd` closes a removed file without asking, and its text is gone
 
 - **Where:** `detach_backing_file` in `src/buffer.rs:838`, called at `src/editor.rs:26084`. It doesn't mark the buffer as unsaved, though the message says "Removed file kept open as an unsaved scratch buffer".
