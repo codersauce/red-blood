@@ -37,6 +37,7 @@ For later:
 - **Blood stays at 0.0.22 for the beta.** 0.0.21 and 0.0.22 can compile one kind of nested loop wrongly (Blood's PR #4872, fixed in 0.0.23). Port syntax searched all the code of the beta de4e223b on macOS, and no loop in it is compiled that way. The same check runs before every package. The move to 0.0.23 comes afterwards as work of its own, because it has other breaking changes.
 - The terminals come next. They're the largest part still missing, and only a try by hand shows what recordings can't.
 - The port fixes a bug that both have: in Markdown, text below a code block can get the color of code after scrolling up (`G` and three times Ctrl-U in a window of 80x24).
+- The port gets repaired where a plugin's program can't be started. If a key of yours runs such a command and then does more, Rust red does the rest and the port drops it. Nothing quits or gets lost.
 - Quitting keeps saving the settings and then the session. Doing both at once would save up to 10 of 65 ms (estimate) and touches crash safety.
 
 ## Decided
