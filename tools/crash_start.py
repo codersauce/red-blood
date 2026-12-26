@@ -14,6 +14,7 @@ The same steps are held up for a while instead, and then no key may be lost. tas
 import os
 import re
 import shutil
+import signal
 import time
 from concurrent.futures import ThreadPoolExecutor
 
@@ -232,6 +233,39 @@ class Starts:
         shutil.rmtree(home)
         return "everything", 0, found
 
+    def interrupted(self, step, ending):
+        """Holds a step up with keys typed meanwhile, and then a signal or Ctrl-Z comes. What red took has to be there."""
+        home, config, file = self.home(f"interrupted-{slug(step)}-{ending}", True)
+        kept = contents(config / "sessions")
+        window = self.held(home, step, str(file))
+        window.type("".join(TYPED[:-1]))
+        window.type(TYPED[-1])
+        window.read(0.05)
+        if ending == "suspend":
+            window.type("\x1b[122;5u")
+        else:
+            os.kill(window.pid, getattr(signal, ending))
+        window.read(0.2)
+        (home / "hold").unlink()
+        if ending == "suspend":
+            end = time.time() + 10
+            while not os.waitpid(window.pid, os.WUNTRACED | os.WNOHANG)[0]:
+                assert time.time() < end, "Ctrl-Z didn't stop red"
+                window.read(0.02)
+            window.end()
+        else:
+            assert window.end(None) is not None, "red didn't end"
+        keys = keys_after(home, step)
+        assert ending != "suspend" or keys >= len(TYPED), f"red stopped after {keys} keys"
+        now = contents(config / "sessions")
+        assert all(now.get(name) == data for name, data in kept.items()), "the older session was changed"
+        assert file.read_text() == self.crash.START, "red saved the file"
+        found, _ = self.resumed(home)
+        typed = self.texts[min(keys, len(TYPED))]
+        assert found == (OLDER + self.crash.START if typed == self.crash.START else typed), f"--resume shows {found!r} after {keys} keys"
+        shutil.rmtree(home)
+        return "everything", 0, found
+
     def refused(self):
         """The first snapshot can't be written, as on a full disk. red goes on, and a later one has all the keys."""
         home, config, file = self.home("refused", True)
@@ -296,6 +330,8 @@ def check(crash, at_once, keep):
         if step != STARTED:
             for ending in ("save", "quit", "discard", "crash"):
                 tests[f"held up at {step!r}, then {ending}"] = lambda step=step, ending=ending: starts.delayed(step, ending)
+            for ending in ("SIGTERM", "SIGHUP", "suspend"):
+                tests[f"held up at {step!r}, then {ending}"] = lambda step=step, ending=ending: starts.interrupted(step, ending)
     for step in resuming:
         tests[f"--resume killed at {step!r}"] = lambda step=step: starts.resume_killed(step)
     for step in ("the text is frozen", next(step for step in steps if step.startswith("writer: "))):

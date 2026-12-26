@@ -1,6 +1,8 @@
 # Where the speed work stands
 
-For a session that starts fresh. Branch `speed-trial` (the port's terminals measured, documents only), from `main`, worktree `/Users/fcoury/code/red-port.audit/.jobs/speed/probe`. Everything from the older branches (`speed`, `speed-memory`, `speed-registry`, `speed-typing`, `speed-limit`, `speed-28`) is in `main`. `SPEED.md` has the goal, the table and what was tried.
+For a session that starts fresh. Two branches are open, and neither changes red's code: `speed-trial` (the port's terminals measured, ready to merge) and `speed-first-key` (the design for taking keys while the first snapshot is written, and its crash scenarios). The worktree is `/Users/fcoury/code/red-port.audit/.jobs/speed/probe`. Everything from the older branches is in `main`. `SPEED.md` has the goal, the table and what was tried.
+
+**Next, on `speed-first-key`:** `tasks/first-key-order.md` is the second version, after Ada's review. It needs another review before anybody writes code, and the code waits until the beta is out. `tools/crash-red --start` checks a crash, a signal and a quit at every step of the start. It needs no terminal of its own, and takes about two minutes on the second Mac.
 
 **Files I'm changing:** `tools/time-red`, `tools/time_red/`, `SPEED.md`, `red/speed-board.json`, `pkg/rope/scan.blood`, `red/session/`, `red/session_writer.blood`, `red/editor/turn.blood`, `red/editor/run_loop.blood`, `red/editor/perf_trace.blood`, `red/editor/prompt/saves.blood`, `red/onboarding/preferences/saving.blood`, `red/editor/markdown/`, and on a branch of its own, `speed-registry`, on top of Port plugins' work: `red/plugin/registry`, `red/plugin/runtime`, `red/plugin/lua`, `red/editor/display_layout/lines.blood`.
 
