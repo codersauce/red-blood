@@ -20,6 +20,10 @@ For a session that starts fresh. Session Port terminals, branch `terminals`, wor
 - **Never push `terminals-linux` or `terminals-library` without the user's OK.** Each push starts a paid run.
 - **On Linux arm64 at ef4f8206:** `red/terminal` 113 of 113, `red/emulator` 3, `red/terminal_check` 6, `pkg/ghostty` 10.
 - **With PR 43 in, at cd052ecd:** the finished program (`connect-43` on the second Mac, 26.0 GB to build) passes `check-editor` 49 of 49, all 9 scenes of `compare-terminals` are the same, and the recordings pass 4 of 4 (16.9 GB).
+- **Speed of `connect-43`** (Port speed, alone on the second Mac, medians, above 1.00 the terminals' branch is better):
+  - Against `main` 0e4edb64: the seven plain starts 0.99 to 1.01, `quit` 1.06, scrolling 1.01, idle 0.95 in processor time. **Not settled:** two starts with a key right away, `start-move` 0.94 and `start-again-key` 0.95, with the same number of instructions, and `type-rust` 0.92 (0.85 to 1.14). They're being repeated with 15 rounds in both orders. Don't look for a cause before that.
+  - Against Rust red with terminals: open 2.01, print 20 MB 59.5, type beside a printing program 0.93 (0.91 to 0.97), scroll beside it 1.01 (0.70 to 1.05). Instructions while idle 0.61.
+  - red's own limits: `startup` (1572 ms) and `scroll event p95` (6.4 ms) are broken, with the same numbers in `main`. It's open whether those limits are valid on that Mac.
 - **Still to do:** `main` once more after the repairs for `red --resume` and saving, then the full round, and `tools/time-red` with and without `--terminals` (Port speed).
 - **The 15 rows with the step `terminals` in `later.tsv`** also need Flare, because the palette counts 122 commands with both. They've left the list on `flare`, so this branch doesn't touch them.
 - **Speed** (Port speed, 5 rounds alone on the second Mac, Rust red to the port): opening 37 to 16 ms, printing 20 MB 11 to 0.2 s, typing 2.6 to 2.9 ms per key, scrolling 4.3 to 4.2 ms. No output gets lost: 200,000 lines arrive the same in both.
