@@ -1,45 +1,24 @@
 # The fifth port session: catching up with red
 
-On the branch `catch-up` in `~/code/red-port.catch-up`. Port core owns `STATUS.md`, `main` and all merges. Last updated 2026-12-25. What each change of red means for the port is in `CATCHUP.md`, and what's done has its evidence there. Older notes are in this file's history.
+Port core owns `STATUS.md`, `main` and all merges. Last updated 2026-12-26. What each change of red means for the port is in `CATCHUP.md`. Older notes are in this file's history.
 
-**Ready to merge, each a branch of its own** (`check` and `lint` are clean). They need the pin's new recordings, so they go in together with them:
-
-| Branch | What | Checked with |
-|---|---|---|
-| `key-groups` a5e5727e | A mistake in a key group keeps the valid keys (red 397b1b807). | 25 tests, `groups` and `files` of the pin |
-| `diff-ranges` b2d2661c | Positions in a diff are counted from the lengths (red 7bb682f0b). Read by Port core. | 19 tests, `hunks`, `follow_edits` and `long_edits` of the pin |
-| `plugin-rows` 21b8b866 | Seven rows of `calls` and `lifecycle`, with their recordings. | 29 tests |
-| `follow-message` 443a6937 | Alt-f says "Following the agent" (red #587). Read by Port core. | `check` and `lint`; `agent_preview` with the pin's rows is queued |
-| `hint-names` c0c9843a | Key hints name the four commands that resize a split as red does. On top of `pin-all`. | `red/commands` and the palette of the pin, 41 tests |
-| `careful-questions` b0babffe | W45: questions ignore keys that come too early, and scroll. | `red/ui/confirmation`, 12 of 12 with the pin's `confirmations.jsonl` |
-
-`flare-traces`, `reload-answers`, `bars-and-cursor`, `insert-keys`, `block-columns` and `control-cells` are in Port core's `pin-trial`. On `catch-up` there are only notes.
-
-**Reviews:** GPT-Ada has read the line endings (N26, N28, N29). Two findings were right and are repaired in 9f6ee998 on `insert-keys`: an arrow key that couldn't move changed where redo puts the cursor, and leftover indentation stayed if no undo step was open. The other two are fine: one follows from improvement 9, and the newer red already repaired the other. So nothing on `catch-up` waits for a review.
+**The pin is in `main`** (62c2b3f3, PR 34): red 881ac1915 and vimlet 0.2.2, with all recordings. Nothing of mine waits for a merge.
 
 ## Now: Flare (W34)
 
-On the branch `flare`, from `pin-ready` fe8e961d. Port core said yes to steps 1 and 2 of the plan on 2026-12-26: the recordings, then types, signatures and state. It comes after the beta, stays off until its last step, and nothing of it goes into the pin's PR. Failures of the editor tests come first.
+On the branch `flare`. It comes after the beta and stays off until its last step: `Guide.available` in `red/editor/guide/state.blood` is false, so Alt-g does nothing. The plan has Port core's yes.
 
-## What runs on the second Mac
+| Step | State |
+|---|---|
+| 1. Recordings | The parts are done. The whole sessions wait for their turn in `big`: 153 scenes, 40 random sessions, and one for each of 66 commands. |
+| 2. Foundation | done |
+| 3. The six parts without the editor | Done and reviewed by GPT-Ada, all but the voice. That's a job for Ada, after `main` with PR 35 is merged into `flare`. |
+| 4. The editor's side | Written, `check` and `lint` are clean. **No editor test has run on it yet.** The replay understands Flare's sessions (`red/editor/flare_recordings/`). |
+| 5. Switching it on | Alt-g, the palette's entry, `flare_model`, `guide_greeted`, and the three Copilot sessions leave `later.tsv` |
 
-Nothing of mine. All recordings are done, `record-as-keys` and the damaged packages as well. Port core runs all tests on `pin-all`, then Port speed measures.
+**To check with the recordings:** an arrow at a menu's row looks at the last painted frame, so a menu that opens in the same step isn't there yet.
 
-**The commits** are on `pin-recordings` (89680d16), with the pictures on top (`pin-recordings-pictures` f51b7a33). The last one on `pin-recordings` holds what the user decides, and nothing else depends on it. Port core has read and played them, and has everything for the pin together on `pin-final` (17cb749a). `red/cli` and the tests that play the recordings pass there. Still to run: the other tests of `red/editor`, once the second Mac has space.
-
-**What changed and why** is in the tables of `CATCHUP.md`, "When the pin moves". 
-
-## Next
-
-- **The agents' recordings with pictures** are ready on `next-recorder` (7f88b3f3). Port agents has checked a trial recording, and no case is missing. The real one comes with the pin.
-- **To record again with the pin:** `red/lsp/fixtures/sessions.jsonl` (W38) and the walks of `red/editor/agent/lsp/replay_tests.blood`. What changes because Escape cancels a count (W41) gets a commit of its own.
-
-- **`next-recorder`** (7f88b3f3) has the recorder for the new pin, changed directly in `tools/recorder`, without the option `terminal`. It works with red 119a2d73e. When the user names the commit, it only has to follow the rest of the way. Our patch for suggestions keeps one line that red still needs: `BUGS.md`, "after an arrow key, the next letter replaces the selected place of a snippet".
-- **W32** is on `insert-keys`, from `next-pin`. It also repairs a mistake that the port had before: after `$c`, some text and Enter in a block, the other rows got their text in the wrong place.
-- **With the new recorder:** N26 to N29, N33, W31 and W32, and the scenes of `record-dialogs` (4c85c8e3). In them, `drawn_block_target` in `file_vim/targets.blood` cuts a block by characters, and red's N2 may have changed that.
-- **After the pin:** Flare (W34), see "The finish line" in `PLAN.md`. Port core has read that it uses only two small functions of the terminals. To check when I write the signatures.
-
-**The full comparison so far,** nine sessions that differed before W28 and N22: `CATCHUP.md`, "Done".
+**Decided for the tests:** instead of porting red's own Flare tests by hand, I recorded what they do as sessions. That compares every screen with Rust red, and not only what the test asks for. Not covered that way: tests with a terminal (W26) and with Helix keys.
 
 ## Open points
 
@@ -53,23 +32,13 @@ Nothing of mine. All recordings are done, `record-as-keys` and the damaged packa
 
 ## Files I'm changing
 
-Before each area I read the same list in the other status files.
+On `flare`, none of it for `main` before the beta:
 
-- `CATCHUP.md`, `STATUS-catch-up.md`, and `tools/recorder/` on `next-recorder`
-- **Changed on `catch-up` since Port core's last merge (80278d15):** `red/editing/window/arrange.blood`, `red/editor/geometry/bounds.blood`, `red/editor/events/finish.blood`, `red/editor/scroll/wrapped_tests.blood`, `red/editor/actions/split_place_tests.blood` (new)
-- **For W30, on `overwrite-lock`:** `red/editor/file_watch/`, `red/editor/save/write.blood`, `red/text/buffer/disk.blood`, `red/ui/confirmation/dialog.blood`, `red/editor/input/key_actions.blood`, `red/editor/actions/{files,dispatch}.blood` and `red/editor/state/documents.blood`
-- **For W32, on `insert-keys`:** `red/editor/file_vim.blood` and `file_vim/`, `edit/`, `multi_cursor/`, `input/`, `actions/{edits,lines,dispatch}.blood`, `events/runtime.blood`, `mouse/operators.blood`, `snippet/session.blood`, `state/input.blood` and `insert_keys/` (new), all in `red/editor/`. Also `red/ui/completion/`, `red/onboarding/practice.blood`, `red/editing/keyboard.blood`, `default_config.toml` and `red/assets/files.c`.
+- **Mine alone:** `red/editor/guide/`, `red/editor/flare_recordings/`, `red/guide/`, `red/ui/guide/`, `tools/recorder/{record-flare,flare.rs}`
+- **In `red/editor/`:** `package.blood`, `construct.blood`, `state/editor.blood`, `events/{runtime,process}.blood`, `plugins/background.blood`, `service_background.blood`, `session/quit.blood`, `rendering/{motion,cursor,frame}.blood`, `markdown/images/frame.blood`, `markdown/links/follow.blood`, `actions/dispatch.blood`, `explore_ui/{worker,definitions}.blood`, `save/format.blood`, `recordings/{read,play,servers,suite,choose}.blood`, `plugin_recordings/player.blood`
+- **Elsewhere:** `red/ui/confirmation/{dialog,layout}.blood` (Port agents knows), `red/onboarding/preferences/{store,saving,types}.blood`, `red/plugin/panel/{manager,placement}.blood`, `red/syntax/live.blood`, `red/syntax/explore/index/defining.blood`
 
-**Playing recordings quickly:** `blood build red.editor.recordings.play --dev -o FILE` takes 15 seconds, and `FILE [--plugins] --file NAME --all` then plays a file in a few seconds. `blood run` compiles each time and needs up to 9 GB for that, so `tools/limited --gb 8` can stop it before a session starts.
-
-## Before the merge
-
-- **The pin changes together with N1.** The branch `next-recorder` holds everything that changes in `tools/recorder`, and the `next` folders under `fixtures` hold the newer answers. At the change, that branch gets merged, and the files in `next` replace the older ones. `changes_tests.blood` then needs no replacement for `copy_on_select`, if W16 is in.
-- **Until then, one test fails here on purpose:** "random sequences agree with the Rust recordings", only for `random 44`. vimlet 0.2.2 gives the port's answer there.
-- **Replayed on 2026-12-24, after merging `main`:** `multi_cursor` and `markdown` pass completely. `lib` only fails for Helix mode, Mermaid and inline comments. In `structure` and `editing`, two recordings each expect the older red's cursor after a paste (`paste_over_a_block`, `samples_yaml_yaml`, `rust_paste_rebases_existing_clipboard_indentation`, `rust_whole_file_paste_dedents_code…`). Recorded with the newer red, 81 of the 86 in `structure` pass, both of these among them. The other five wait for W8.
-- **W8 is done,** in `red/editor/file_vim/apply.blood`: when red indents pasted lines again, the cursor moves with its letter.
-- **The shared recordings that fail here until then** (played on 2026-12-25): 33 with the cursor after a paste (N1, W8), 8 with a line ending in a `\r\n` file (7 in `copilot`, 1 in `server_edits`), 3 that type `"` (`hints_7`, `hints_random_1`, `registers_in_order`), and the ones of `lib` above. `CATCHUP.md`, "Done", says what the newer red answers.
-- **Tests that fail here until then:** the ones that play these files, such as "what random keys once found, and commands about registers and undo".
+**Playing recordings quickly:** `blood build red.editor.recordings.play --dev -o FILE` takes 15 seconds, and `FILE [--plugins] --file NAME --all` then plays a file in a few seconds.
 
 ## Decided on the way
 
