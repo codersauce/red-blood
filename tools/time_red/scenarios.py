@@ -180,7 +180,7 @@ def scroll_lines(editor):
 def print_much(editor):
     editor.open(TEXT)
     editor.measure()
-    editor.press_until(f"{PRINTER} 100\r", DONE, most=120)
+    editor.press_until(f"{PRINTER} 20\r", DONE, most=120)
 
 
 def open_terminal(editor):
@@ -232,7 +232,7 @@ SCENARIOS = {
     "idle-detached": Scenario("The same in a detached session", detached([], rest=4), timed=False),
     "quit": Scenario("Quit", quit_editor, runs=3),
     "terminal-open": Scenario("Open a terminal with a short command", open_terminal, runs=3, terminal=True),
-    "terminal-print": Scenario("Print 100 MB in a terminal", print_much, terminal=True),
+    "terminal-print": Scenario("Print 20 MB in a terminal", print_much, terminal=True),
     "terminal-type": Scenario("Type beside a program that prints", beside_a_printing_program(TEXT, type_letters), terminal=True),
     "terminal-scroll": Scenario("Scroll with j beside a program that prints", beside_a_printing_program(SIGNS, scroll_lines), terminal=True),
     "terminal-idle": Scenario("Four seconds without a key beside 10,000 lines of output", idle_terminal, terminal=True, timed=False),

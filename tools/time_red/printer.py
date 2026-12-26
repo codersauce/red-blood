@@ -1,7 +1,7 @@
 """A noisy program for a terminal inside of red, like a build that says a lot.
 
     printer.py steady    100 lines every 10 ms, about a megabyte a second, for a minute
-    printer.py 100       100 megabytes, as fast as the terminal takes them, and then the sign that they're done
+    printer.py 20        20 megabytes, as fast as the terminal takes them, and then the sign that they're done
 """
 import sys
 import time
