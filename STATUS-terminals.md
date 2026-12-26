@@ -14,7 +14,10 @@ For a session that starts fresh. Session Port terminals, branch `terminals`, wor
   All of it is fixed, with tests in `trouble_tests.blood` and `stopping_tests.blood`.
 - **A difference that stays:** if the wanted folder is missing and `HOME` isn't UTF-8, the program starts in `/`. Rust red takes the home folder from the user list. A missing `HOME` makes no difference, because red sets it at the start.
 - **The review of those fixes** found a serious mistake in one of them. A half-typed command could run when its window closed, because the end of the input went out before the hangup. Now nothing goes into a terminal between the decision to stop it and its hangup. Also fixed: a script without `#!` keeps its name on macOS, quitting doesn't wait for a program that red may not signal, input that still waits when the shell ends first gets written, and the worker doesn't wake every second for programs that it let go. A program that red let go is collected the next time the worker has something to do, not at once as in Rust red. Nobody can see the difference except in a list of processes.
-- **Next:** the same reviewer looks at these last changes. Then a run on Linux in the CI, through Port core. It needs glibc 2.34, like Rust red's packages.
+- **The same reviewer then checked those changes** (up to 1aeb561a) and found no serious mistake. With the real worker thread, a half-typed command ran in 0 of 80 closings while others were busy. One rare point is fixed: megabytes of waiting input could hold up the editor for 0.4 s. At the end red now writes at most 128 KB of it.
+- **Two more differences that stay,** both only for programs that red may not signal, such as `sudo`. Red tries only once to end one, right after the hangup, so a program that gives up its special rights within the next half second isn't killed, but still loses its terminal. And quitting can take 0.1 s longer.
+- **Not tested, because it needs a program that runs as root:** everything about refused signals. The tests imitate it.
+- **Next:** a run on Linux in the CI, through Port core. Until then nothing of area C has run there. It needs glibc 2.34, like Rust red's packages.
 
 | Area | State |
 |---|---|
