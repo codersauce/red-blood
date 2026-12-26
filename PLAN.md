@@ -878,6 +878,8 @@ From phase 7:
 - **A killed red and its plugins:** the worker of `red plugin check`, `test` and `try` ends after 20 seconds by itself, as in Rust red (#614). A companion ends when its input does, in both. One that never reads again goes on in both, and so does a program that a plugin started. If red was the terminal's first program, without a shell, Rust red's go down with the terminal, but the port's have process groups of their own and stay.
 - **Wrong text patterns** in `string.find`, `match`, `gmatch` and `gsub` of a plugin get Lua's own message, with the line in front. Rust red leaves the line out.
 - **Companions:** what a companion says without being asked isn't taken as the next answer, and one that closed its output starts again (`BUGS.md`). A companion ends with its plugin, also when the plugin loads again, and `$cancel` ends a running call at once, both as in Rust red.
+- **The first start names what has to be installed again:** if Rust red has plugin packages or language packs, the message about the copied settings names up to three of each kind, with the command that installs them. Rust red has no such start.
+- **The file name above the text** stays after a lesson of Learn Red (`BUGS.md`).
 - **Blood mode is newer than the pin** (red #630, #635 and #636, up to 519f91520): deleted text, new errors and saved files bleed while it's on, `calm_blood = true` makes all of it calmer, and the first `.blood` file bleeds once by itself. The pinned red only has the spill and the way back, and no setting `calm_blood`.
 
 From phase 10, language servers for agents:

@@ -418,6 +418,13 @@ Read in the code by Ada, not tried in red.
 - **A language server that wants to change files** never gets an answer during a lesson. The port says no at once.
 - **A plugin's preview** can disappear during a lesson, and its window comes back without a buffer. The port keeps the preview.
 
+### red 0.17.0: after a lesson of Learn Red, the file name above the text is gone
+
+- **Where:** `notify_editor_event_changes` in `src/editor.rs:7840` closes the bars of your own windows when the lesson opens its window. Afterwards they come back with the same IDs, and `plugins/barbecue.lua` thinks that they still have their bars.
+- **What happens:** `:learn`, Enter, `:learn quit`. The line with the file name is missing until the window shows another file.
+- **Status:** confirmed in Rust red 881ac1915 on 2026-12-26. `:tutorial` isn't affected, because it gives your windows new IDs.
+- **The port** keeps the bars.
+
 ### red 0.17.0: quitting the editor inside an attached session ends with an error
 
 - **Where:** `src/headless/mod.rs:205`. After the last frame the owner only closes the connection. `attach_session` in `src/main.rs` then sends its next heartbeat and gets `Broken pipe`.
@@ -599,6 +606,8 @@ None of them loses work, and the port does the same unless noted.
 | `src/main.rs:496` | `red plugin update --all` ends with status 0 even if an update failed. If a package can't be read, the message says `Failed to update registry` and doesn't name the package. |
 | `src/plugin/package.rs`, `set_enabled`, `remove` | Before the first installation, `red plugin disable NAME` says that it can't claim the packages folder, not that NAME isn't installed. |
 | `src/tutorial.rs`, the tutorial's practice text | The practice file shows `println!(\"Total: {}\", …)` with the backslashes, because a raw string in the Rust escapes its quotes. The port shows the same. |
+| `src/tutorial.rs` | The tour's first step says "Press Insert: Ctrl-c to return to Normal mode", because Ctrl-c sorts before Esc since #591. The port does the same. |
+| `src/editor.rs:4254`, `start_tutorial` | The card with the first step only shows after the next key that changes something. The port shows it at once. |
 | `src/cli.rs:327` | `red plugin install OWNER/REPO --catalog-url URL` ignores the URL without a word, although the option needs `--catalog`. |
 | `src/main.rs` | A start that fails because there's no terminal still writes a complete session. The next `red --resume` then opens the file of that start. The port leaves nothing. |
 | `src/config.rs:2723` | Saving the layout of the status line deletes the comments above `[statusline]`, also those at the top of the file if it's the first table. The port only loses the ones directly above it. |
