@@ -6,8 +6,6 @@ priv fn retire(service: Service, mut driver: Driver) needs { Worker } {
     let i = driver.processes.len()
     while i > 0 {
         i -= 1
-        reap_leader(service, mut driver.processes[i], driver.ending)
-        if driver.processes[i].error.take() is .Some(error) { driver.error = .Some(error) }
         if driver.processes[i].leader.is_some() { continue }
         let id = driver.processes[i].id
         let done = service.state.with { state =>
@@ -58,49 +56,44 @@ priv fn dispose(service: Service, mut poller: std.sys.Poller, move active: Proce
     write_eof(mut process)
     if process.interest != std.sys.Interest.empty() { deregister_closing(mut poller, process.pair.master.raw) }
     unwatch(mut poller, mut process)
-    let Process { pair, leader, watch, confirmation, .. } = move process
-    close_report(mut poller, move confirmation)
+    let Process { pair, leader, watch, .. } = move process
     close_descriptor(move watch)
     close_pair(move pair)
     relinquish(move leader)
 }
 
-// Even a broken poller must not strand a child. Probe directly and use an
-// empty poller for timed waits if the original registrations failed.
+// After the final kill give the kernel at most 100 ms to return child statuses.
+priv const REAP_NS: u64 = 100_000_000
+
+// With a broken poller, drain and probe directly until the same deadlines.
 priv fn shutdown(service: Service, mut driver: Driver) needs { Worker } fails { Error } {
-    let until = std.sys.Clock.now() + HANGUP_GRACE_NS + CLEANUP_NS
-    let broken = false
+    let until = std.u64.MAX
+    let broken: Option<Error> = .None
     loop {
-        if broken {
+        if broken.is_some() {
             for process in mut driver.processes {
-                if process.status.is_none() { process.probe_at = .Some(0) }
-                if process.confirmation.is_none() && !process.read_end { read_output(service, mut process) }
+                unwatch(mut driver.poller, mut process)
+                if !process.read_end { read_output(service, mut process) }
             }
         }
-        let result = try turn(service, mut driver)
-        if result is .Err(error) { driver.error = .Some(error.clone()) }
-        if driver.processes.is_empty() && driver.ending.is_empty() { return }
-        let now = std.sys.Clock.now()
-        if now >= until {
-            if driver.error is .Some(error) { fail error.clone() }
-            let pids = [p.session for p in driver.processes if p.leader.is_some()]
-            let groups = [g.group for g in driver.ending]
-            fail Error { message: "Could not reap $pids or confirm termination of groups $groups" }
+        if (try turn(service, mut driver)) is .Err(error) {
+            broken = .Some(error.clone())
+            continue
         }
-        if broken || result.is_err() {
-            pause_cleanup()
-        } else if (try poll_programs(service, mut driver, .Some(until - now))) is .Err(error) {
-            driver.error = .Some(error.clone())
-            broken = true
+        let now = std.sys.Clock.now()
+        if driver.ending.is_empty() {
+            if driver.processes.is_empty() { break }
+            until = std.num.min(until, now + REAP_NS)
+        }
+        if now >= until { break }
+        let wait = std.num.min(PROBE_NS, until - now)
+        if broken.is_some() {
+            std.sys.Clock.sleep(std.time.Duration { ns: wait.to_i64() })
+        } else if (try poll_programs(service, mut driver, .Some(wait))) is .Err(error) {
+            broken = .Some(error.clone())
         }
     }
-}
-
-priv fn pause_cleanup() needs { std.sys.Poll } {
-    let poller = std.sys.Poll.open() ?? return
-    defer { let _ = try std.sys.Poll.close(mut poller) }
-    let events: Vec<std.sys.PollEvent> = []
-    let _ = std.sys.Poll.wait(mut poller, mut events, .Some(PROBE_NS)) ?? 0
+    if broken is .Some(error) { fail error.clone() }
 }
 
 // Closing the descriptor removes its kernel registration even after poll failure.
