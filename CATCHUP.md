@@ -386,6 +386,13 @@ What Rust red does at 881ac1915, by place. Files are below `src/editor/`. The po
 6. **Keys and drawing** (`guide/keys.rs:74`, 247 to 250, `terminal_windows.rs:410`, `rendering.rs:4345`). While Flare has the keyboard, the terminal doesn't, but the status line still says TERMINAL. With `disable_ai`, Alt-g goes to the program in the terminal while the layer is closed. In the port `active_window_has_keyboard` doesn't ask Flare yet.
 7. **What counts as a change** (`guide/commands.rs:63` to 95, 112, 182, `guide/motion.rs:195`, `guide/places.rs:245`). A program's output is no change, and a terminal's cursor is no place. A new terminal belongs to the buffers that a request opened. The port has to be compared here, nothing in it is marked.
 
+**Who does what,** agreed with Port terminals: Port catch-up takes all of it, on `flare-terminals`, also the line in `active_window_has_keyboard`, once `terminals-connect` is in `main`. In `red/editor/terminals/` there's already:
+
+- the user's own terminals: `editor.terminals.panes.list`, those without `agent` and `exit`, the last used at the end. `Pane.name()`, and it's a shell if `command` is `None`.
+- `busy_terminal_name` and `terminal_is_busy`, `show_in_window`, `close_terminal`, `editor.terminals.return_to`, `editor.terminals.panes.replaced`
+
+**Missing:** opening beside a window (`Place::Beside`, `terminal_windows.rs:1087`). It belongs in `show_new_terminal` (`open.blood`): `panes.replaced` becomes `None`, then a split, and for left and up a swap with the neighbour.
+
 **How to check it:** `tools/recorder/record-terminal-windows` already records the pinned red with the option `terminal` and stand-in programs, and `record-flare` the model's words. A recorder for both needs the two kinds of input in one session, which the player reads since the merge. New files only, the existing recordings stay.
 
 ## The second move: red 881ac1915 to 519f91520
