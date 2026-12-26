@@ -254,8 +254,8 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **What happens:** the second red goes on for as long as the plugin does. One of our recordings left one that ran for more than two hours, with up to 91% of a processor.
 - **Test:** `tools/check-editor RED killed_red`. It kills `red plugin try` with SIGKILL while an endless command runs. The worker is still there 30 seconds later.
 - **Status:** confirmed with 9ca8e4c1d and by the leftover process.
-- **Fix:** give the second red a deadline of its own, such as `alarm(20)`.
-- **The port** does that. The living parent still reports the timeout after 15 seconds.
+- **Fixed in red** with a9907bfcd (#614), which isn't released yet: the second red ends itself after 20 seconds.
+- **The port** does the same. The living parent still reports the timeout after 15 seconds.
 
 ### red 0.17.0 on Linux: a damaged file in the trash ends the editor
 
