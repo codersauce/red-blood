@@ -563,12 +563,16 @@ impl Editor {
                 self.background_after(input).await
             }
             Input::Wait(time) => {
+                // Time alone can change the screen, so the step begins before it goes on.
+                let recorded = self.record_before(|| input);
                 if let Some(manager) = self.scripted_manager() {
                     crate::lsp::manager::recorder::postpone(manager, Duration::from_millis(time), false);
                     plugins::wait(time);
                     scripted::time_passes();
                 }
-                self.background_after(input).await
+                let result = self.test_service_background().await;
+                self.record_after(recorded, result.as_ref().err().map(|error| error.to_string()));
+                result
             }
             Input::Write(files) => {
                 for (name, text) in files {
