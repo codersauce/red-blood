@@ -24,7 +24,7 @@
     X(17, "red/assets/bundled/author/templates/process.test.lua", 441, "dd8e62757733130599cb42a2c27ec269f2d62945280698614667898da09d5942") \
     X(18, "red/assets/bundled/author/templates/two-buffers.json", 160, "24d44e2d9ba8c2e3ca0926cc5b901e1f4468355b15ba852188298bde759ffa9b") \
     X(19, "red/assets/bundled/author/types.lua", 4935, "2cf71c59a10411c2e21a5023e1ed6cf42567f1bd46a6df391e2e2d67045115e6") \
-    X(20, "red/assets/bundled/default_config.toml", 29244, "59931009a97ebb858aa259bce847b11c95ad906cc855cee80c14cd67d82fd759") \
+    X(20, "red/assets/bundled/default_config.toml", 29436, "f0882f7287ebda5ab29be713ef8f2bbe1a837bc702a1f16c1f45b9a3a20036af") \
     X(21, "red/assets/bundled/initialize.json", 6862, "2391da046029feaf4744422e426ae2286dec2dc2e06b6c51834bf11bfd3b29c3") \
     X(22, "red/assets/bundled/manual/AGENT_WORKFLOW.md", 56084, "2e0879fd38a3ceb1e0eebe9ecc932c0b66f8b58a224b9c24eb661cd797b7a3a3") \
     X(23, "red/assets/bundled/manual/CLIPBOARD.md", 5960, "6cd4f59b4a27ea362149cad0d9690bec523df84a4cf29e374f2eec5b9683b4da") \
