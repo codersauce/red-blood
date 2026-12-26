@@ -2,13 +2,15 @@
 
 For a session that starts fresh. Session Port terminals, branch `terminals`, worktree `/Users/fcoury/code/red-port.terminals`. Last updated 2026-12-26. The plan and the list of C functions are in `TERMINALS.md`.
 
-**Now:** area E, the windows, on branch `terminals` with `main` merged (the pin red 881ac1915 is in). The user said on 2026-12-26 to build the next areas right away and to give small tasks to several workers at once.
+**Now:** the windows (area E) are written, and 144 of their 145 recordings pass. They wait for a review by Port plugins and a pull request through Port core. The agent's commands in Follow (area F) are on branch `terminals-watch` and wait for a review by Port core. Nothing of this is connected in the finished `red` yet: `Host` in `red/program.blood` has `NoEmulator` and `NoPrograms`, because `red` may depend on Ghostty's library only after the beta.
 
-- **How the windows get checked:** Rust red plays whole sessions with stand-in programs, and the port has to do the same step by step: `red/fixtures/terminal_windows.jsonl`, 145 recordings with 6,543 steps. `tools/recorder/record-terminal-windows` makes them, in about 3 minutes with `CARGO_BUILD_JOBS=2` and less than 8 GB. `red/editor/recordings/terminals.blood` plays them, with plain screens and `red/terminal/programs/scripted.blood` as the programs. Colors need Ghostty's library, so the full comparison goes into `red/emulator` once drawing is ported.
-- **Done in `red/editor/terminals/`:** the state, where a terminal goes, opening one, its name, freezing and thawing.
-- **With workers:** keys (`tasks/terminal-keys.md`), the mouse (`terminal-mouse.md`), endings, the toggle and rounds of background work (`terminal-endings.md`, Ada). Their tests come from Rust red's own.
-- **Then, by this session:** the calls from the editor's shared files. `.jobs/hooks.patch` has the two for keys and the mouse. Those in `process.blood`, `frame.blood`, `service_background.blood` and `render_buffer/cells.blood` wait until Port core's next pull request is in.
-- **Not started:** drawing, the cursor, the status line's TERMINAL, the guards of `:q` and `:bd`, sessions that leave terminals out.
+- **How the windows get checked:** Rust red plays whole sessions with stand-in programs, and the port has to do the same step by step: `red/fixtures/terminal_windows.jsonl`, 145 recordings with 6,543 steps. `tools/recorder/record-terminal-windows` makes them, in about 3 minutes with less than 8 GB.
+- **Playing them quickly:** `blood build red.terminal_recordings.play --dev -o .jobs/play-terminals` (up to 20 GB, 1 to 3 minutes), then `.jobs/play-terminals [PART OF A NAME]` (14 seconds). `blood test red/terminal_recordings` needs more than 20 GB, so it runs on the second Mac.
+- **The one that fails:** `a_dialog_over_a_terminal` counts 122 commands in the palette, and the port has 121 until Flare's `editor.guide` is in.
+- **The recorder was wrong once:** it left out that the last terminal is gone. 28 recordings failed only because of that. Recorded again on 2026-12-26, with nothing else changed.
+- **Not checked by any recording:** what the breadcrumbs show for a terminal.
+- **W37, the self-check:** done by Port plugins on `self-check-terminals` (7b4567b6). It makes `red` depend on `pkg/ghostty`, so it comes in with the connection of the windows, not before the beta.
+- **Area F, from Ada:** `red/editor/terminals/watch_{events,view,input}.blood`, over `red/terminal/watch/`. Opening, the wheel and jumping to errors wait for the next round of the terminals, where Rust red does them at once. Losing the agent also settles in the next round. The commands red runs for an agent are left for area G, with `todo.port`.
 - **Linux:** everything passes on x86-64 (run 51904747385, commit 58083a395): the library, all 87 tests of `red/terminal` twice, the 438 screens, the keys and real shells. Rust red's own recorder gives the same screens there as on macOS. Only 918 keys with Super held differ, because Ghostty sends no text for them on macOS, so `keys-linux.jsonl` is Rust red's own recording from that run. On arm64, only the library has been built.
 - **Area D, the screen:** done, and reviewed by Ada. All 438 recorded cases give Rust red's 28,484 answers, and the 46,800 keys still do. Ada found that a program elsewhere has three separate ends (it exits, it says nothing more, nobody hears it), a session's first second counted from the wrong moment, and three smaller points. All are fixed, with tests in `session_tests.blood`.
 - **Differences of area D that stay:** `red/emulator/screens.blood` reads eight properties of a screen together, and a drawing that fails halfway drops the whole frame. Both only matter if Ghostty fails on a valid terminal. And `remote_output` accepts a 65th piece although `has_room()` says no, so its caller has to ask first.
@@ -35,9 +37,12 @@ For a session that starts fresh. Session Port terminals, branch `terminals`, wor
 | B, colors, keys, input queue | done: `red/terminal/{sgr,input,terminal}.blood`, `red/emulator/keys.blood` (reviewed by Ada, no difference) |
 | C, programs | done and reviewed, on macOS and Linux |
 | D, the screen | done and reviewed, on macOS and Linux |
-| E, the windows | about half: see above |
+| E, the windows | done, 144 of 145 recordings, review open |
+| F, the agent's commands in Follow | done on `terminals-watch`, review open |
+| G, the agent's terminals | Port agents, on top of E and F |
 | H, what may run | done: `red/terminal/approval/`. The part that talks to Codex is open |
-| F, G, I, J | not started |
+| I, terminals shared with the agent (W36) | Port syntax has started with `shared_terminals.rs` |
+| J, the end | the self-check (W37) is done on `self-check-terminals`. Connecting the windows in `red`, and with them its merge, waits for the beta |
 
 **Taken early,** newer than the pin 881ac1915:
 
