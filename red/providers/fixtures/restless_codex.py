@@ -2,14 +2,15 @@
 """A Codex for `tools/crash-agents` that calls red's tools at random, with good and with impossible arguments.
 
 It keeps every line that starts with "user-", as a careful agent would, and changes all others. Sometimes it writes to the
-disk itself, as an agent with tools of its own does, and sometimes it dies in the middle of a call. AGENT_SEED chooses what
-it does. With AGENT_MOVES it may also move the user's cursor and view, so nothing can be said about the text then.
+disk itself, as an agent with tools of its own does, and sometimes it dies in the middle of a call. Inline requests get a
+new text for their target, or notes, after a moment. AGENT_SEED chooses what it does. With AGENT_MOVES it may also move the user's cursor and view, so nothing can be said about the text then.
 """
 import json
 import os
 import random
 import signal
 import sys
+import threading
 import time
 
 sys.dont_write_bytecode = True
@@ -23,7 +24,7 @@ MOVES = "AGENT_MOVES" in os.environ
 
 revisions, texts, plans, notes = {}, {}, [], []
 asked = {}
-state = {"left": 0, "number": 0}
+state = {"left": 0, "number": 0, "threads": 0}
 
 
 def number():
@@ -138,6 +139,24 @@ def go_on():
         os._exit(1)
 
 
+def answer_inline(thread, prompt):
+    """The one call that ends an inline request, while the other conversation goes on."""
+    target = prompt.split("<target>\n", 1)[-1].split("</target>", 1)[0]
+    name, arguments = rng.choice(3 * [("submit_replacement", {"replacement": changed(target)})] + [
+        ("submit_comments", {"comments": [{"start_line": number(), "message": "note"}]}),
+        ("request_agent", {"reason": "more files"}), ("submit_replacement", {"replacement": "x" if "user-" not in target else target}),
+        ("propose_expanded_replacement", {"start_line": 1, "end_line": number(), "expected_revision": number(),
+                                          "before": target or "x", "replacement": changed(target), "reason": "wider"}),
+    ])
+
+    def submit():
+        log(f"inline {name}")
+        send(id=f"inline {thread}", method="item/tool/call", params={
+            "threadId": thread, "turnId": f"turn {thread}", "callId": f"call {thread}", "tool": name, "arguments": arguments
+        })
+    threading.Timer(rng.choice([0, 0.1, 0.5, 1.5]), submit).start()
+
+
 def learn(message):
     """Remembers what a call has told about a file."""
     name, arguments = asked.pop(message["id"], ("", {}))
@@ -154,14 +173,25 @@ def learn(message):
 
 
 def answer(message):
-    method = message.get("method")
-    if method is None:
+    method, asked_by = message.get("method"), message.get("params") or {}
+    thread = asked_by.get("threadId", "thread")
+    if method is None and str(message["id"]).startswith("inline "):
+        log(f"told {json.dumps(message)[:300]}")
+        thread = message["id"].removeprefix("inline ")
+        send(method="turn/completed", params={"threadId": thread, "turn": {"id": f"turn {thread}", "status": "completed"}})
+    elif method is None:
         learn(message)
         go_on()
     elif method == "command/exec":
         execute(message)
     elif method == "command/exec/terminate":
         send(id=message["id"], result={})
+    elif method == "thread/start" and asked_by.get("ephemeral"):
+        state["threads"] += 1
+        send(id=message["id"], result={"thread": {"id": f"inline-{state['threads']}"}})
+    elif method == "turn/start" and thread != "thread":
+        send(id=message["id"], result={"turn": {"id": f"turn {thread}"}})
+        answer_inline(thread, "\n".join(item.get("text", "") for item in asked_by["input"]))
     elif "id" in message:
         if method in ("thread/start", "thread/resume"):
             os.chdir(message["params"]["cwd"])
