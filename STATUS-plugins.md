@@ -2,6 +2,8 @@
 
 On branch `small-fixes-2` in `~/code/red-port.plugins`, on top of `small-fixes` da8188d3. The first session owns `STATUS.md`, `main` and all merges. Last updated 2026-12-26.
 
+**Ready to merge: 49e957c9 (`pinned-recorder`, on top of `speed-pin`).** Every recorder stops if its copy of Rust red isn't the pinned one, or if its replay program is old, and Cargo builds everything again after a new pin. On the second Mac 15 recordings, one or more of each kind, came out as the same files. After the merge everybody runs `tools/recorder/setup` once.
+
 **In PR 35:** `blood-moments` (red #630, #635 and #636) and `tmux-title` (M7).
 
 **Merged into `small-fixes`: 61069e89 (`small-fixes-2`),** for the beta.
@@ -17,9 +19,11 @@ On branch `small-fixes-2` in `~/code/red-port.plugins`, on top of `small-fixes` 
 
 **Reviewed: the terminal windows (area E, e5672ca3).** Eight differences from Rust red, found by reading and not run. Port terminals has fixed theirs in f8bd1fb5, which I've read. The one in Port agents' files, terminal output in the agent's context, is fixed on `agent-terminals`, which I haven't read.
 
-**Reviewed for Port catch-up, by reading only:** `macro-quit` (c106ebcb) and Flare up to 7b2d0aa3 on `flare`. What I found is repaired, or in `CATCHUP.md` (W10 and W34d).
+**Reviewed for Port catch-up, by reading only:** `macro-quit` (c106ebcb) and Flare up to 194bfdde on `flare`. What I found is repaired, or in `CATCHUP.md` (W10 and W34d).
 
-**Next:** a review of `red/editor/agent/shared_terminals/` once Port syntax says that `shared-jobs` is ready. Port terminals reviews the editor's half of the agents' terminals.
+**Reviewed for Port syntax, by reading only:** the editor's half of the user's shared terminals (1d402df7 on `agent-runs`). One real bug: the agent's command can still start in the same turn in which the user takes the terminal back. Port syntax has that and two small findings. Port terminals reviews the editor's half of the agents' own terminals.
+
+**Next:** read the fix for that bug.
 
 **My files on the second Mac,** looked up on 2026-12-26 at 09:45. Nothing is deleted, the user decides. I don't need any of them any more:
 
