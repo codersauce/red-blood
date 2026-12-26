@@ -91,6 +91,9 @@ struct Walk {
     calls: Vec<Option<oneshot::Receiver<Answer>>>,
     steps: Vec<Value>,
     seen: Value,
+    sizes: Value,
+    /// The last text of each terminal.
+    texts: std::collections::BTreeMap<String, String>,
 }
 
 impl Walk {
@@ -127,6 +130,8 @@ impl Walk {
             calls: vec![],
             steps: vec![],
             seen: json!([]),
+            sizes: json!([]),
+            texts: Default::default(),
         })
     }
 
@@ -287,22 +292,28 @@ impl Walk {
         }
         let mut asked = stand_ins_asked();
         self.note_started(&asked);
-        step["sizes"] = json!([self.sizes(), Value::Null]);
+        // A new size counts as output, so it matters whether it comes before or after red reads.
+        step["resized"] = json!([self.resized(), Value::Null]);
         self.editor.service_terminals(&mut self.screen).await?;
         self.editor.last_error = None;
         self.editor.service_agent_terminals_at(clock());
         step["message"] = json!(self.editor.last_error.take());
-        step["sizes"][1] = self.sizes();
+        step["resized"][1] = self.resized();
         asked.extend(stand_ins_asked());
         self.note(step, asked);
         Ok(())
     }
 
-    /// Of every terminal of the agent's that has a screen.
-    fn sizes(&mut self) -> Value {
+    /// The size of every terminal of the agent's that has a screen, if one of them changed.
+    fn resized(&mut self) -> Value {
         let keys: Vec<_> = self.editor.agent_terminals.runs.iter().map(|run| run.key.clone()).collect();
         let size = |key: CommandKey| Some(json!([key.session, key.id, self.editor.agent_run_session(&key)?.size()]));
-        json!(keys.into_iter().filter_map(size).collect::<Vec<_>>())
+        let sizes = json!(keys.into_iter().filter_map(size).collect::<Vec<_>>());
+        if sizes == self.sizes {
+            return Value::Null;
+        }
+        self.sizes = sizes.clone();
+        sizes
     }
 
     fn note(&mut self, mut step: Value, asked: Vec<(usize, Value)>) {
@@ -345,10 +356,14 @@ impl Walk {
         if !answers.is_empty() {
             step["answers"] = json!(answers);
         }
-        for key in ["message", "sizes"] {
-            if step[key].is_null() {
+        for (key, nothing) in [("message", Value::Null), ("resized", json!([null, null]))] {
+            if step[key] == nothing {
                 step.as_object_mut().expect("a step").remove(key);
             }
+        }
+        let texts = self.changed_texts();
+        if !texts.is_empty() {
+            step["texts"] = json!(texts);
         }
         let seen = self.recorded();
         if seen != self.seen {
@@ -356,6 +371,22 @@ impl Walk {
             self.seen = seen;
         }
         self.steps.push(step);
+    }
+
+    /// What a terminal holds from its first line on, if that isn't what it was.
+    fn changed_texts(&mut self) -> Vec<Value> {
+        let keys: Vec<_> = self.editor.agent_terminals.runs.iter().map(|run| run.key.clone()).collect();
+        let mut changed = Vec::new();
+        for key in keys {
+            let Some(session) = self.editor.agent_run_session(&key) else { continue };
+            let text = session.transcript().map(|transcript| transcript.text).unwrap_or_default().trim_end().to_string();
+            let name = format!("{} {}", key.session, key.id);
+            if self.texts.get(&name).map_or("", String::as_str) != text {
+                changed.push(json!([key.session, key.id, text]));
+                self.texts.insert(name, text);
+            }
+        }
+        changed
     }
 
     fn recorded(&mut self) -> Value {
@@ -369,21 +400,17 @@ impl Walk {
                 Some(_) => json!("closed"),
                 None => json!(null),
             };
-            let screen = self.editor.agent_run_session(&key).map(|session| {
-                let text = session.transcript().map(|transcript| transcript.text).unwrap_or_default();
-                json!({"text": text.trim_end(), "read_only": session.is_read_only()})
-            });
+            let read_only = self.editor.agent_run_session(&key).map(|session| session.is_read_only());
             let controlled = self.editor.user_controls(&key);
             let sign = self.editor.agent_watch.sign(&key);
-            let status = self.editor.agent_watch.title(&key, now, true).map(|(_, status)| status);
             let is_asking = self.editor.agent_terminals.is_asking(&key);
-            let address = self.editor.agent_terminals.address(&key);
+            let address = self.editor.agent_terminals.address(&key).map(str::to_string);
             let run = self.editor.agent_terminals.run_mut(&key).expect("a run");
             all.push(json!({
                 "session": key.session, "name": key.id, "line": run.line, "yours": run.yours, "started": at(run.started),
                 "ended": run.end.as_ref().map(|end| json!([end.code, at(end.at), end.elapsed.as_millis() as u64])),
                 "asking": is_asking, "address": address, "waiters": run.waiters.len(), "controlled": controlled,
-                "window": window, "screen": screen, "sign": sign, "status": status,
+                "window": window, "read_only": read_only, "sign": sign,
             }));
         }
         // Red gives a terminal back to the user when it's their shell and the conversation ends.

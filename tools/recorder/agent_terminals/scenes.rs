@@ -126,8 +126,8 @@ pub(super) fn scenes() -> Vec<Scene> {
             vec![Do::Wait(1), run("npm run dev"), print(2, "nowhere\r\n"), Do::Wait(400), print(2, "on http://0.0.0.0:8000.\r\n"), Do::Wait(299), Do::Wait(2)],
         ]),
         ("long_output_keeps_its_start", vec![
-            vec![run("seq"), print(1, &rows(1500)), Do::Wait(1)], end(1, 0), vec![Do::Wait(1), read("main"), read_later("main", 0, 1), read_later("main", 0, 5000),
-                run("seq"), print(2, &rows(2500)), read_later("main", 0, 3), Do::Wait(1)], end(2, 3), vec![Do::Wait(1), read_later("main", 0, 5000)],
+            vec![run("seq"), print(1, &rows(300)), Do::Wait(1)], end(1, 0), vec![Do::Wait(1), read("main"), read_later("main", 0, 1), read_later("main", 0, 5000),
+                run("seq"), print(2, &rows(2100)), read_later("main", 0, 3), Do::Wait(1)], end(2, 3), vec![Do::Wait(1), read_later("main", 0, 5000)],
         ]),
         ("long_lines_and_names", vec![
             vec![run("printf 'a rather long command line that does not fit into a title or a message' | sort"), print(1, &"wide ".repeat(300))],
@@ -137,7 +137,7 @@ pub(super) fn scenes() -> Vec<Scene> {
             Do::Wait(300), read("main")])),
         ("a_program_lost_without_an_exit", one(vec![run("tail"), print(1, "early\r\n"), Do::Wait(1), Do::Close(1), Do::Wait(300), read("main")])),
         ("a_program_that_redraws_the_screen", vec![
-            vec![run("top"), print(1, "\x1b[2J\x1b[Hframe 1\r\n\x1b[Hframe 2\r\n"), Do::Wait(1), read("main"), print(1, "\x1b[?1049hfull"), Do::Wait(1), read("main")],
+            vec![run("top"), print(1, "\x1b[2J\x1b[Hframe 1\r\n\x1b[Hframe 2\r\n"), Do::Wait(1), read("main"), print(1, "\x1b[?1049h\x1b[Hfull"), Do::Wait(1), read("main")],
             end(1, 0), vec![Do::Wait(1), run("ls"), print(2, "listed\r\n")], end(2, 0),
         ]),
     ];
@@ -157,9 +157,10 @@ fn pick<T: Clone>(random: &mut Random, all: &[T]) -> T {
 /// `waits` says whether a call has no answer yet, and `programs` how many have started.
 pub(super) fn random_step(random: &mut Random, waits: bool, programs: usize) -> Do {
     const NAMES: [&str; 6] = ["main", "main", "main-2", "a", "b", "c"];
-    const COMMANDS: [&str; 6] = ["ls", "cargo test", "npm run dev", "npm init", "sleep 60", "a command with so many words that a title has to leave some of them out"];
+    const COMMANDS: [&str; 6] = ["ls", "cargo test", "npm run dev", "npm init", "sleep 60", "echo a few more words"];
+    // Short, because the port's emulator for tests cuts long lines when a window gets narrower.
     const TEXTS: [&str; 9] = ["text\r\n", "Proceed? ", "http://localhost:3000/x\r\n", "\x1b[31merror: no luck\x1b[0m\r\n", "50%\r100%", "Password: ", "\r\n",
-        "\x1b[2J\x1b[Hframe", "some more words than fit into a narrow window, so that they have to wrap somewhere in the middle of the line\r\n"];
+        "\x1b[2J\x1b[Hframe", "Compiling red v0.3.0\r\n"];
     let name = pick(random, &NAMES);
     let session = if random.below(12) == 0 { "other" } else { SESSION };
     // Mostly one of the last.

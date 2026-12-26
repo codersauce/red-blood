@@ -1,0 +1,435 @@
+// Plays the walks of tools/recorder/record-agent-terminals: what an agent, the user and the agent's programs do, and what
+// red answers, asks the programs and shows after every step. Rust red gave all the expected values.
+namespace red.agent_terminals
+
+/// A shell that ends within this time failed to start, and its output stays. From src/editor/terminal_windows.rs.
+priv const FAILED_START_NS: u64 = 1_000_000_000
+priv const FOLDER: str = "/home/user/project"
+
+priv struct Walk {
+    priv terminals: AgentTerminals = AgentTerminals {}
+    priv panes: red.terminal.windows.Panes
+    priv ids: red.text.buffer.BufferIds
+    priv start: u64
+    /// Red runs the agent's commands, as with Claude Code.
+    priv by_red: bool
+    priv programs: Vec<Started> = []
+    /// Programs that red started itself.
+    priv stand_ins: u64 = 0
+    /// Terminals whose window the user closed.
+    priv hidden: Vec<red.text.buffer.BufferId> = []
+    /// Whether each call still waits, in their order.
+    priv open: Vec<bool> = []
+    priv is_lost: bool = false
+    /// What a call got back, as the recording has it.
+    priv answers: Vec<(u64, str)> = []
+    priv texts: Map<str, str> = Map.new()
+    priv shown: str = "[]"
+}
+
+/// A program, in the order they started.
+priv enum Started {
+    Elsewhere(str)
+    /// The provider's end is gone.
+    Gone
+    /// The number of its stand-in.
+    Here(u64)
+}
+
+test "an agent's calls about its own terminals are answered as in Rust red" {
+    let lines = provide { std.sys.Host } { std.sys.Fs.read_text("red/agent_terminals/fixtures/agent_terminals.jsonl")?.lines() }
+    let wrong: Vec<str> = []
+    for line in lines {
+        let walk = std.json.Value.parse(line)?
+        let found = provide { std.sys.Host } { play(walk)? }
+        if found is .Some(difference) { wrong.push(difference.clone()) }
+    }
+    for difference in wrong[..std.num.min(wrong.len(), 5)] { let _ = dbg(difference.clone()) }
+    let _ = dbg(wrong.len())
+    assert wrong.is_empty()
+    assert lines.len() == 208
+}
+
+/// The first difference of a walk.
+priv fn play(recording: std.json.Value) -> Option<str> needs { std.sys.Fs }
+    fails { NotFound, red.terminal.Error, red.agent.ToolError } {
+    let screens = red.terminal.PlainScreens.new()
+    let script = red.terminal.programs.Script.new()
+    defer {
+        let _ = red.terminal.PlainScreens.close(move screens)
+        red.terminal.programs.Script.close(move script)
+    }
+    provide { red.terminal.PlainEmulator(screens), red.terminal.programs.Scripted(script), std.sys.Clock.Test } {
+        let walk = Walk {
+            panes: red.terminal.windows.Panes { watch: red.terminal.watch.Watch.new() }, ids: red.text.buffer.BufferIds.new(),
+            start: std.sys.Clock.now(), by_red: recording.get("by_red")?.as_bool() ?? false
+        }
+        let steps = recording.get("steps")?
+        for number in 0..steps.len() {
+            let step = item(steps, number)?
+            walk.take_step(script, step)?
+            walk.resize(step, 0)?
+            let message = walk.finish_step()
+            walk.resize(step, 1)?
+            if walk.compare(script, step, message) is .Some(difference) {
+                return .Some("${recording.get("name")?.encode()} by_red ${walk.by_red} step $number ${step.get("do")?.encode()}: $difference")
+            }
+        }
+        for at in 0..walk.panes.list.len() { walk.panes.list[at].session.close() }
+        walk.panes.watch.close()
+        .None
+    }
+}
+
+priv fn item(list: std.json.Value, at: u64) -> view std.json.Value from { list } fails { NotFound } {
+    list.at_view(at) ?? fail NotFound {}
+}
+
+priv fn text_of(step: std.json.Value, at: u64) -> str fails { NotFound } { item(step, at)?.as_str().get()?.clone() }
+
+priv fn number_at(step: std.json.Value, at: u64) -> u64 fails { NotFound } { item(step, at)?.as_u64().get()? }
+
+priv fn key_of(session: str, id: str) -> red.terminal.windows.CommandKey {
+    red.terminal.windows.CommandKey { session: session.clone(), id: id.clone() }
+}
+
+priv fn Walk.take_step(mut walk: Walk, script: red.terminal.programs.Script, step: std.json.Value)
+    needs { red.terminal.Terminals, std.sys.Fs, std.sys.Clock.TestControl } fails { NotFound, red.terminal.Error, red.agent.ToolError } {
+    let what = step.get("do")?
+    let kind = text_of(what, 0)?
+    // Calls, waits and programs have something else there, which names no terminal.
+    let key = key_of("chat", if what.at_view(1) is .Some(.Str(id)) { id.clone() } else { "" })
+    let pane = walk.panes.find_agent(key)
+    match kind {
+        "call" => walk.call(text_of(what, 1)?, text_of(what, 2)?, item(what, 3)?)?,
+        "wait" => std.sys.Clock.Test.advance(std.time.millis(item(what, 1)?.as_i64().get()?)),
+        "print" => walk.act(script, number_at(what, 1)?, .Prints(text_of(what, 2)?)),
+        "exit" => walk.act(script, number_at(what, 1)?, .Ends(number_at(what, 2)?.to_u32())),
+        "close" => {
+            let number = number_at(what, 1)?
+            if number <= walk.programs.len() && walk.programs[number - 1] is .Elsewhere(name) {
+                walk.terminals.tell(mut walk.panes, name, .Gone)
+                walk.programs[number - 1] = .Gone
+            }
+        },
+        "show" => if step.get_view("opened") is .Some(.Bool(true)) { walk.show(key) },
+        "hide" => if pane is .Some(at) { walk.hidden.push(walk.panes.list[at].buffer_id) },
+        "delete" => if pane is .Some(at) {
+            walk.terminals.close_program(mut walk.panes.list[at])
+            walk.panes.close(walk.panes.list[at].buffer_id)
+        },
+        "take" => if pane is .Some(at) {
+            let refused = (try walk.panes.list[at].session.take_control()).is_err()
+            assert step.get("refused")?.as_bool() == .Some(refused)
+        },
+        "return" => if walk.terminals.is_yours(key) { walk.terminals.stop(mut walk.panes, key) } else if pane is .Some(at) {
+            walk.panes.list[at].session.set_read_only(true)
+        },
+        "shell" => if pane.is_some() && walk.terminals.find(key) is .Some(at) && !walk.terminals.runs[at].is_running() {
+            walk.open_shell(key)?
+        },
+        "type" => if pane is .Some(at) && walk.panes.list[at].user_has_control() {
+            for c in text_of(what, 2)?.chars() {
+                let code: tty.KeyCode = if c == '\n' { .Enter } else { .Char(c) }
+                walk.panes.list[at].session.send_key(tty.KeyEvent.new(code, tty.KeyModifiers.NONE))
+            }
+        },
+        "stop_turn" => for at in 0..walk.open.len() { walk.open[at] = false },
+        "lose" => walk.is_lost = true,
+        "forget" => {
+            let forgotten = walk.terminals.forget_all(mut walk.panes)
+            walk.note_dropped(forgotten.calls)
+        },
+        _ => assert false,
+    }
+}
+
+priv fn Walk.act(mut walk: Walk, script: red.terminal.programs.Script, number: u64, does: red.terminal.programs.Does) {
+    if number > walk.programs.len() { return }
+    match walk.programs[number - 1] {
+        .Here(stand_in) => assert script.act(stand_in, does),
+        .Elsewhere(name) => match does {
+            .Prints(text) => walk.terminals.tell(mut walk.panes, name, .Printed(std.bytes.of_str(text))),
+            .Ends(code) => walk.terminals.tell(mut walk.panes, name, .Exited(red.terminal.ExitStatus { code })),
+            _ => assert false,
+        },
+        .Gone => {},
+    }
+}
+
+/// As the editor does with a call: dispatch_agent_terminal_at in src/editor/agent_terminals.rs.
+priv fn Walk.call(mut walk: Walk, session: str, name: str, arguments: std.json.Value)
+    needs { red.terminal.Terminals } fails { red.agent.ToolError } {
+    let asked = red.agent.EditorToolCall.parse(name, arguments)?
+    let call = walk.open.len()
+    walk.open.push(true)
+    let found = match asked {
+        .RunInTerminal { command, terminal, .. } => try walk.start(session, command, terminal),
+        .ReadTerminal { terminal, .. } => try walk.terminals.named(session, terminal),
+        .StopTerminal { terminal } => try walk.stop(session, terminal),
+        _ => return,
+    }
+    match found {
+        .Ok(key) => walk.terminals.wait_for(key, call, asked, std.sys.Clock.now()),
+        .Err(error) => walk.answers.push((call, "{\"error\":${std.json.encode(error.message)}}")),
+    }
+}
+
+priv fn Walk.stop(mut walk: Walk, session: str, name: str) -> red.terminal.windows.CommandKey
+    needs { red.terminal.TerminalPrograms } fails { red.terminal.Error } {
+    let key = walk.terminals.named(session, name)?
+    walk.terminals.stop_for_agent(mut walk.panes, key)?
+    key
+}
+
+priv fn screen_options(size: (u16, u16)) -> red.terminal.ScreenOptions {
+    red.terminal.ScreenOptions { cols: size.0, rows: size.1, scrollback_lines: 10_000, colors: red.terminal.TerminalColors {} }
+}
+
+/// As start_agent_run in src/editor/agent_terminals.rs.
+priv fn Walk.start(mut walk: Walk, session: str, command: str, name: Option<str>) -> red.terminal.windows.CommandKey
+    needs { red.terminal.Terminals } fails { red.terminal.Error } {
+    let now = std.sys.Clock.now()
+    walk.terminals.check_room()?
+    let claim = walk.terminals.claim(session, name)?
+    let last = (claim.renamed ?? claim.key.clone()).clone()
+    walk.answer(last, now)
+    let options = screen_options(terminal_size(walk.panes, last) ?? (100, 30))
+    walk.terminals.rename(mut walk.panes, claim)
+    let runner: Runner = if walk.by_red {
+        walk.stand_ins += 1
+        walk.programs.push(.Here(walk.stand_ins))
+        .Red(red.terminal.SpawnOptions {
+            shell: "/bin/sh", command: .Some(command.clone()), cwd: std.path.OsPath.from_str(FOLDER), screen: options.clone(),
+            for_agent: true
+        })
+    } else {
+        let program = "program ${walk.programs.len() + 1}"
+        walk.programs.push(.Elsewhere(program.clone()))
+        .Provider(program)
+    }
+    walk.begin(Command { key: claim.key.clone(), text: command.clone(), directory: std.path.OsPath.from_str(FOLDER) }, options, runner)?
+    claim.key.clone()
+}
+
+priv fn Walk.open_shell(mut walk: Walk, key: red.terminal.windows.CommandKey)
+    needs { red.terminal.Terminals } fails { red.terminal.Error } {
+    walk.answer(key, std.sys.Clock.now())
+    let options = screen_options((100, 30))
+    walk.stand_ins += 1
+    walk.programs.push(.Here(walk.stand_ins))
+    let runner = Runner.Red(red.terminal.SpawnOptions {
+        shell: "/bin/sh", command: .None, cwd: std.path.OsPath.from_str(FOLDER), screen: options.clone(), for_agent: false
+    })
+    let directory = walk.terminals.directory(key) ?? std.path.OsPath.from_str(FOLDER)
+    walk.begin(Command { key: key.clone(), text: "your shell", directory, yours: true }, options, runner)?
+}
+
+priv fn Walk.begin(mut walk: Walk, command: Command, options: red.terminal.ScreenOptions, runner: Runner)
+    needs { red.terminal.Terminals } fails { red.terminal.Error } {
+    let is_visible = walk.panes.find_agent(command.key) is .Some(at) && !walk.hidden.contains(walk.panes.list[at].buffer_id)
+    let unused: Option<red.text.buffer.BufferId> = .None
+    let page = walk.terminals.open_page(mut walk.panes, command.key, options, runner, is_visible, mut unused)?
+    let _ = walk.terminals.begin_run(mut walk.panes, command, move page, std.sys.Clock.now())
+}
+
+priv fn Walk.answer(mut walk: Walk, key: red.terminal.windows.CommandKey, now: u64) needs { red.terminal.Terminals } {
+    let open = walk.open.clone()
+    let answers: Vec<Answer> = []
+    walk.terminals.answer(mut walk.panes, key, { call => open[call] }, now, mut answers)
+    walk.note_answers(move answers)
+}
+
+priv fn Walk.note_dropped(mut walk: Walk, calls: Vec<u64>) { for call in calls { walk.answers.push((call, "\"closed\"")) } }
+
+priv fn Walk.note_answers(mut walk: Walk, move answers: Vec<Answer>) {
+    for answer in move answers {
+        let made = move answer
+        walk.answers.push((made.call, "{\"ok\":${(move made.report).finish([]).encode()}}"))
+    }
+}
+
+/// As open_command in src/editor/agent_watch.rs.
+priv fn Walk.show(mut walk: Walk, key: red.terminal.windows.CommandKey) needs { red.terminal.Terminals, std.sys.Fs } {
+    let assert .Some(at) = walk.panes.watch.find(key)
+    let assert .Some(session) = walk.panes.watch.commands[at].screen.take()
+    // Even nothing counts as output here.
+    session.feed("")
+    let label = red.agent.plain_label(walk.panes.watch.commands[at].line, 48)
+    let buffer = red.text.buffer.Buffer.new(walk.ids, .None, "")
+    let pane = red.terminal.windows.Pane {
+        buffer_id: buffer.id(), agent: .Some(key.clone()), owned: true, session: move session, command: .Some(label.clone()),
+        label, started: std.sys.Clock.now(), colors: red.terminal.TerminalColors {}
+    }
+    if walk.panes.watch.commands[at].end.is_some() {
+        let code: u32 = match walk.panes.watch.commands[at].outcome() {
+            .Some(.Passed) => 0,
+            .Some(.Failed(.Some(code))) => code.to_u32(),
+            _ => 1,
+        }
+        pane.settle(red.terminal.ExitStatus { code })
+    }
+    walk.panes.open(move pane)
+}
+
+/// The windows decide how large a terminal is, so the recording says it: once before red reads what the programs printed,
+/// and once after that. A new size counts as output.
+priv fn Walk.resize(mut walk: Walk, step: std.json.Value, half: u64) needs { red.terminal.Terminals } fails { NotFound } {
+    let .Some(resized) = step.get_view("resized") else { return }
+    let changes = item(resized, half)?
+    for i in 0..changes.len() {
+        let change = item(changes, i)?
+        let size = item(change, 2)?
+        let (cols, rows) = (number_at(size, 0)?.to_u16(), number_at(size, 1)?.to_u16())
+        let key = key_of(text_of(change, 0)?, text_of(change, 1)?)
+        let .Some(at) = walk.panes.find_agent(key) else { continue }
+        if walk.panes.list[at].session.size() != (cols, rows) { walk.panes.list[at].session.resize(cols, rows) }
+    }
+}
+
+/// A turn of the editor: the output in the windows, and then the commands of the agent.
+priv fn Walk.finish_step(mut walk: Walk) -> Option<str> needs { red.terminal.Terminals } {
+    let now = std.sys.Clock.now()
+    let gone: Vec<red.text.buffer.BufferId> = []
+    for at in 0..walk.panes.list.len() {
+        let pumped = walk.panes.list[at].session.pump()
+        if pumped.changed { walk.panes.list[at].last_output = .Some(now) }
+        if pumped.exited is .Some(status) {
+            let failed_start = status.code != 0 && now - walk.panes.list[at].started < FAILED_START_NS
+            let keep = walk.panes.list[at].command.is_some() || failed_start
+            if !keep { gone.push(walk.panes.list[at].buffer_id) }
+            walk.panes.list[at].exit = .Some(red.terminal.windows.Exit { status, keep })
+        }
+    }
+    for id in gone { walk.panes.close(id) }
+    let open = walk.open.clone()
+    let is_lost = walk.is_lost
+    let followed = walk.terminals.follow(mut walk.panes, { call => open[call] }, { _ => !is_lost }, now, false)
+    let ended = move followed
+    for done in ended.finished { walk.panes.watch.finish(done.key, .None, done.outcome, .None, now) }
+    let message = ended.message.clone()
+    walk.note_dropped(ended.let_go.calls)
+    walk.note_answers(move ended.answers)
+    message
+}
+
+priv fn Walk.compare(
+    mut walk: Walk, script: red.terminal.programs.Script, step: std.json.Value, message: Option<str>
+) -> Option<str> needs { red.terminal.Terminals } {
+    if differs(step, "asked", walk.asked_text(script.take_asked())) is .Some(difference) { return .Some(difference.clone()) }
+    if differs(step, "answers", walk.answers_text()) is .Some(difference) { return .Some(difference.clone()) }
+    let said = if message is .Some(text) { std.json.encode(text) } else { "null" }
+    if differs(step, "message", said) is .Some(difference) { return .Some(difference.clone()) }
+    if differs(step, "texts", walk.changed_texts()) is .Some(difference) { return .Some(difference.clone()) }
+    let shown = walk.terminals_text()
+    if shown == walk.shown { shown = "null" } else { walk.shown = shown.clone() }
+    differs(step, "terminals", shown)
+}
+
+priv fn differs(step: std.json.Value, name: str, got: str) -> Option<str> {
+    let wanted = if step.get_view(name) is .Some(value) { value.encode() } else { "null" }
+    if wanted == got { .None } else { .Some("$name\n  wanted $wanted\n  got    $got") }
+}
+
+priv fn list_text(all: Vec<str>) -> str { if all.is_empty() { "null" } else { "[${std.text.join(all, ",")}]" } }
+
+/// What red asked the programs, in the order they started.
+priv fn Walk.asked_text(mut walk: Walk, asked: Vec<(u64, red.terminal.programs.Asked)>) -> str {
+    let requests = walk.terminals.take_requests(mut walk.panes)
+    let all: Vec<str> = []
+    for at in 0..walk.programs.len() {
+        match walk.programs[at] {
+            .Here(stand_in) => for (number, what) in asked {
+                if number != stand_in { continue }
+                match what {
+                    .Input(text) => all.push("[${at + 1},{\"input\":${std.json.encode(text)}}]"),
+                    .Stop => all.push("[${at + 1},\"stop\"]"),
+                    .Run { .. } | .Resize(_, _) => {},
+                }
+            },
+            .Elsewhere(name) => for (program, what) in requests {
+                if program != name { continue }
+                match what {
+                    .Input(bytes) => all.push("[${at + 1},{\"input\":${std.json.encode(std.bytes.to_str(bytes) ?? "?")}}]"),
+                    .Stop => all.push("[${at + 1},\"stop\"]"),
+                    .Resize { .. } => {},
+                }
+            },
+            .Gone => {},
+        }
+    }
+    list_text(all)
+}
+
+/// The answers that somebody still waits for, in the order of their calls.
+priv fn Walk.answers_text(mut walk: Walk) -> str {
+    let answers = std.mem.take(mut walk.answers)
+    answers.sort_by { a, b => a.0.cmp(b.0) }
+    let all: Vec<str> = []
+    for (call, text) in answers {
+        if !walk.open[call] { continue }
+        walk.open[call] = false
+        all.push("[$call,$text]")
+    }
+    list_text(all)
+}
+
+priv fn screen_text(panes: red.terminal.windows.Panes, key: red.terminal.windows.CommandKey) -> Option<str>
+    needs { red.terminal.Terminals } {
+    let text = if panes.find_agent(key) is .Some(at) { (try panes.list[at].session.transcript()).ok()?.text.clone() } else {
+        let assert .Some(screen) = panes.watch.commands[owned_screen(panes, key)?].screen
+        (try screen.transcript()).ok()?.text.clone()
+    }
+    .Some(red.text.unicode_utils.trim_text_end(text).to_owned())
+}
+
+priv fn Walk.changed_texts(mut walk: Walk) -> str needs { red.terminal.Terminals } {
+    let all: Vec<str> = []
+    for at in 0..walk.terminals.runs.len() {
+        let key = walk.terminals.runs[at].key.clone()
+        let .Some(text) = screen_text(walk.panes, key) else { continue }
+        let name = "${key.session} ${key.id}"
+        if (walk.texts.lookup(name) ?? "") == text { continue }
+        all.push("[${std.json.encode(key.session)},${std.json.encode(key.id)},${std.json.encode(text)}]")
+        walk.texts.insert(name, text)
+    }
+    list_text(all)
+}
+
+priv fn Walk.since_start(walk: Walk, at: u64) -> u64 { (at - walk.start) / 1_000_000 }
+
+priv fn Walk.terminals_text(walk: Walk) -> str needs { red.terminal.Terminals } {
+    let runs: Vec<str> = []
+    for run in walk.terminals.runs { runs.push(walk.run_text(run)) }
+    let own: Vec<str> = []
+    for pane in walk.panes.list {
+        if pane.agent.is_none() && pane.exit.is_none() { own.push("[\"${pane.name()}\",${pane.user_has_control()}]") }
+    }
+    "[[${std.text.join(runs, ",")}],[${std.text.join(own, ",")}]]"
+}
+
+priv fn Walk.run_text(walk: Walk, run: Run) -> str needs { red.terminal.Terminals } {
+    let (window, read_only) = ("null", "null")
+    if walk.panes.find_agent(run.key) is .Some(at) {
+        let pane: view red.terminal.windows.Pane = walk.panes.list[at]
+        window = if walk.hidden.contains(pane.buffer_id) { "\"closed\"" } else { "\"open\"" }
+        read_only = "${pane.session.is_read_only()}"
+    } else if owned_screen(walk.panes, run.key) is .Some(at) && walk.panes.watch.commands[at].screen is .Some(screen) {
+        read_only = "${screen.is_read_only()}"
+    }
+    let ended = "null"
+    if run.end is .Some(end) {
+        let code = if end.code is .Some(number) { "$number" } else { "null" }
+        ended = "[$code,${walk.since_start(end.at)},${end.elapsed / 1_000_000}]"
+    }
+    let waiters: u64 = 0
+    for waiter in walk.terminals.waiters { if waiter.key == run.key { waiters += 1 } }
+    let address = if walk.terminals.address(run.key) is .Some(text) { std.json.encode(text) } else { "null" }
+    let fields: Vec<str> = [
+        "\"address\":$address", "\"asking\":${run.is_asking()}", "\"controlled\":${user_controls(walk.panes, run.key)}",
+        "\"ended\":$ended", "\"line\":${std.json.encode(run.line)}", "\"name\":${std.json.encode(run.key.id)}",
+        "\"read_only\":$read_only", "\"session\":\"${run.key.session}\"", "\"sign\":\"${walk.panes.watch.sign(run.key)}\"",
+        "\"started\":${walk.since_start(run.started)}", "\"waiters\":$waiters", "\"window\":$window", "\"yours\":${run.yours}",
+    ]
+    "{${std.text.join(fields, ",")}}"
+}
