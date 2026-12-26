@@ -1,6 +1,6 @@
 # Questions for the next stop
 
-As of the afternoon of 2026-12-26. Four are open, and none is urgent. Everything else is below as "I'd do it like this unless you object".
+As of the evening of 2026-12-26. Five are open, and none is urgent. Everything else is below as "I'd do it like this unless you object".
 
 ## Please decide
 
@@ -8,6 +8,7 @@ As of the afternoon of 2026-12-26. Four are open, and none is urgent. Everything
 2. **Should red take keys while it writes its first recovery copy?** On hold: you lean towards yes and wanted a simpler explanation first. Measured since: in 35 of 35 starts, seven of red's own plugins had already asked for something, and then early keys aren't safe. So with the default settings it would save nothing. My advice is to drop it, together with the idea about syncing the session's folder. The first key stays slower than in Rust red then, 107 against 63 ms.
 3. **May Port agents try the agents' terminals with your real Codex and Claude Code?** At most six messages, once the terminals are connected in `main`. The plan is `tasks/agents-terminals-try.md` on `agents-try`. Please also say it in Port agents' own tab.
 4. **May two ideas make the first picture come sooner?** (`IDEAS.md`) Today it's there after 73 ms in the port and 58 in Rust red. Getting the plugins ready on several threads saves about 5 ms and touches nothing that saves your work. Syncing the session's folder beside other work saves up to 4.5 ms, touches crash safety, and would come together with taking keys earlier, which you've approved. I recommend yes to both, after the terminals and Flare.
+5. **Should red wait with loading a changed file as long as you can still redo something?** If you have unsaved lines, another program changes the file, and you undo the last of your lines, red loads the version from disk at once. Ctrl-r then does nothing, because your lines are on another branch of the undo history: `u`, `g-` and Ctrl-r bring them back. Rust red does the same, so nothing is lost and nothing is different. Port agents found it with random runs. I'd leave it, unless it bothers you. If it does, please change it in Rust red too.
 
 ## I'd do it like this unless you object
 
@@ -24,6 +25,10 @@ As of the afternoon of 2026-12-26. Four are open, and none is urgent. Everything
 - **Flare, not in the beta:** if you ask Flare for a code action and no language server is running, Flare's window stays at the bottom in the port. In Rust red it jumps to the top. The recording `lsp_code_action` shows it, and it gets a row in `later.tsv`.
 - **Terminals, not in the beta:** if red closes a terminal whose program it may not end, such as `sudo`, text that the program hasn't read yet is lost. Rust red still delivers it. That's rare, and waiting would hold up closing.
 
+**Kept texts and deleted files** (Rust red does the same in both)
+- **A file that another program deleted** gets the mark `[DELETED]`, and `:q` closes it without asking if you hadn't changed it. Only a file that red itself removes counts as unsaved.
+- **After `red --resume` and `:q!`** the next `red --resume` offers the same session again, before older ones. Remembering that would need a new note in the session's folder, so I'd leave it for now. It's the same after you delete a text without a name on purpose, once for each old session that has it.
+
 **After the beta**
 - **The licences of Ghostty's library go into the package** when the terminals get connected. By our reading, all of them only ask that their text comes along. One thing for you to know before a public release: the library contains a list of 297 characters that Ghostty took from a file of kitty's documentation, and kitty is under GPL 3. The file says it's an excerpt of Unicode's own data, whose licence is included. I see no problem in it, but that's a judgement, not legal advice. Rust red uses the same library, so it's the same question there.
 - **Blood stays at 0.0.22 for the beta.** 0.0.21 and 0.0.22 can compile one kind of nested loop wrongly (Blood's PR #4872, fixed in 0.0.23). Port syntax searched all the code of the beta de4e223b for all three platforms, and no loop in it is compiled that way. The same check runs before every package. The move to 0.0.23 comes afterwards as work of its own, because it has other breaking changes.
@@ -36,6 +41,7 @@ As of the afternoon of 2026-12-26. Four are open, and none is urgent. Everything
 
 On 2026-12-26:
 
+- **Paid CI runs only after everything has passed locally** (in the evening, through your other Claude session). `PLAN.md` has the rules under "A paid CI run only starts once everything has passed locally". Whether ordinary PRs run only the small job from now on is still open. I agree with that, on two conditions: the editor's tests also run in the CI after a new Blood version, and the Linux container proves first that it can stand in for the CI.
 - **A file that you delete while it's open counts as unsaved: yes,** as in Rust red now (#642). The port follows red's fix, and the recording `changes_of_open_files` was made again with it.
 - **A snapshot has an unchanged file's text only once: yes** (in the afternoon, through your other Claude session: "Let's apply the idea, it's cool."). Port speed builds it now on a branch of its own, and it goes into `main` after the beta, between Flare and the terminals. Your conditions are in `IMPROVEMENTS.md`, number 35.
 - **All the open questions of the morning: yes** (about 13:30, through your other Claude session).
