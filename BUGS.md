@@ -1001,6 +1001,7 @@ Read in `src/editor/terminal_windows.rs` and `src/editor/agent_watch.rs` by the 
 - **AltGr with a key bound directly to the toggle:** the character is taken as the shortcut instead of going to the program.
 - **Two mouse buttons at once in a terminal:** when the second press comes before the first release, the selection and its owner stay behind.
 - **Closing the last window of a terminal** doesn't forget which window to return to.
+- **Moving the pointer never reaches a program,** even one that asks for it (`?1003h`): `src/editor.rs:12107` drops every movement unless a dialog is open. The code behind it that would pass it on (14683) shows that this wasn't the plan. Red's recorded session `drags_for_the_program` confirms it.
 - **The agent's commands:** when the full output replaces the streamed one, the received bytes count twice.
 - **More than eight commands:** Follow keeps eight. If red runs all of them for the agent, there can be more. Dropping the oldest can also hit a command that still runs with its window open, or leave Follow pointing at a command that's gone.
 - **Status:** suspected, not tried in Rust red.
