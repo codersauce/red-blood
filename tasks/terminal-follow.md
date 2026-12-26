@@ -54,6 +54,8 @@ While the user watches the agent (Follow), red shows the command that the agent 
 - **`todo.port` in `red/editor/terminals` that an unowned agent's terminal reaches has to go:** a read-only terminal's keys (`read_only_key`, `explain_read_only`), its place in `service_terminals`, `next_own_terminal` and `toggle_terminal`. The Rust for them is at the end. Leave those for `owned`.
 - **`busy_commands` joins `busy_terminals`.** Nothing is busy without owned commands.
 
+- **Leave the five calls for terminals in `red/editor/agent/tool_calls.blood` failing as they do.**
+
 Follow `PORTING.md`: files below 500 lines, functions of about 40. No improvement from `IMPROVEMENTS.md` applies. Don't change a test that exists, also if it fails. If one contradicts the Rust, say so instead.
 
 Reply with every place where the Blood does something else than the Rust, with every test that isn't the Rust's word for word and why, and with anything in the Rust that looks like a bug. Port it as it is.
