@@ -2,7 +2,7 @@
 
 On branch `small-fixes-2` in `~/code/red-port.plugins`, on top of `small-fixes` da8188d3. The first session owns `STATUS.md`, `main` and all merges. Last updated 2026-12-26.
 
-**Ready to merge: 49e957c9 (`pinned-recorder`, on top of `speed-pin`).** Every recorder stops if its copy of Rust red isn't the pinned one, or if its replay program is old, and Cargo builds everything again after a new pin. On the second Mac 15 recordings, one or more of each kind, came out as the same files. After the merge everybody runs `tools/recorder/setup` once.
+**In Port core's branch for the next PR: 49e957c9 (`pinned-recorder`).** 30f9aa33 on top of it only adds to a help text and can go in later. Every recorder stops if its copy of Rust red isn't the pinned one, or if its replay program is old, and Cargo builds everything again after a new pin. On the second Mac 15 recordings, one or more of each kind, came out as the same files. After the merge everybody runs `tools/recorder/setup` once.
 
 **In PR 35:** `blood-moments` (red #630, #635 and #636) and `tmux-title` (M7).
 
@@ -21,9 +21,9 @@ On branch `small-fixes-2` in `~/code/red-port.plugins`, on top of `small-fixes` 
 
 **Reviewed for Port catch-up, by reading only:** `macro-quit` (c106ebcb) and Flare up to 194bfdde on `flare`. What I found is repaired, or in `CATCHUP.md` (W10 and W34d).
 
-**Reviewed for Port syntax, by reading only:** the editor's half of the user's shared terminals (1d402df7 on `agent-runs`). One real bug: the agent's command can still start in the same turn in which the user takes the terminal back. Port syntax has that and two small findings. Port terminals reviews the editor's half of the agents' own terminals.
+**Reviewed for Port syntax, by reading only:** the editor's half of the user's shared terminals (1d402df7 on `agent-runs`). One real bug: the agent's command can still start in the same turn in which the user takes the terminal back. That and two small findings are fixed in 9a001a52, which I've read too. Port terminals reviews the editor's half of the agents' own terminals.
 
-**Next:** read the fix for that bug.
+**Next:** nothing is open here. After the beta, `self-check-terminals` goes in together with the terminal windows.
 
 **My files on the second Mac,** looked up on 2026-12-26 at 09:45. Nothing is deleted, the user decides. I don't need any of them any more:
 
