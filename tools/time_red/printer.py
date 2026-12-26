@@ -1,6 +1,6 @@
 """A noisy program for a terminal inside of red, like a build that says a lot.
 
-    printer.py steady    100 lines every 10 ms, about a megabyte a second, for a minute
+    printer.py steady    30 lines every 10 ms, for a minute. Rust red can take in about 70 on an M3 Max, so nothing piles up
     printer.py 20        20 megabytes, as fast as the terminal takes them, and then the sign that they're done
 """
 import sys
@@ -13,7 +13,7 @@ LINE = "\x1b[32m   Compiling\x1b[0m part {0:07} of the project, with \x1b[1;33mw
 def steady():
     began = time.perf_counter()
     for tick in range(6000):
-        write("".join(LINE.format(tick * 100 + number) for number in range(100)))
+        write("".join(LINE.format(tick * 30 + number) for number in range(30)))
         time.sleep(max(0, began + (tick + 1) / 100 - time.perf_counter()))
 
 
