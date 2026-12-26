@@ -6,6 +6,16 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 
 ## Can lose work, hang or crash the installed red
 
+### red 0.17.0 and newer (881ac1915): `d`, `c`, `y`, `>` or `<` in the listing of a folder locks the keyboard
+
+- **Where:** `drive_file_vim` in `src/editor/file_vim.rs:404` (245 in 0.17.0). In a listing it refuses every key before Vimlet sees it. But the operator already waits for its motion by then, and so every key after it goes there too: Escape, Ctrl-C and `:`.
+- **What happens:** open a folder with `:e folder` or `red folder` and press `d`. From then on red only says "Directory buffers are read-only". No command runs any more, so you can't save unsaved text in other files, and you can't quit. Clicking, Ctrl-w and the pickers' keys don't help either. A count before `f` (`2f`) and a register before `gc` do the same, and in Rust red `gu` does too.
+- **Way out:** close the window or run `kill PID` from another terminal, start `red --resume`, and open the file with `:b FILE`. Port core tried that with the port. Rust red 0.17.0 loses what you typed since the last snapshot that way (see "closing the window or `kill`" below).
+- **Shortest test:** `:e folder`, `d`, Escape, `:q`.
+- **Status:** confirmed in the real programs, with the recorder's copy of 881ac1915 and with the port 888d003b, by `tools/check-escape`. Not tried with the installed red 0.17.0, where the code is the same.
+- **Fix:** let Escape through to Vimlet in a listing, because it changes no text, and end the waiting operator with every other refused key.
+- **The port** does that since `listing-keys`.
+
 - **Five of the 12 problems in red 0.17.0** listed in [PLAN.md](PLAN.md#problems-in-rust-red-that-the-port-fixes): a stuck language server freezes the editor, a reload during a save loses that save and makes `:q` hang, a plugin that can't save ends the editor, a crash while saving can empty the settings file, and a stuck plugin helper holds up quitting. The first three are confirmed with `probes/redproblems/run.py`, the last two suspected.
 
 ### red with Flare (881ac1915, 519f91520 and 23ff7163f): the editor hangs when a finished search isn't needed any more
