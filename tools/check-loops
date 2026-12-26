@@ -1,0 +1,129 @@
+#!/usr/bin/env python3
+"""Looks for loops in red-blood that Blood 0.0.21 and 0.0.22 can compile wrongly. Run it before every package.
+
+    tools/limited --gb 32 --seconds 1200 -- tools/check-loops [--target TARGET ...]
+
+Without --target it checks all three platforms that get a package, one after the other, about two minutes each. A Mac can
+do that for Linux too, because nothing gets linked.
+
+The mistake (Blood's PR #4872, fixed in 0.0.23): in nested loops over pairs, whose outer index carries on while a third loop
+raises the bound, the last index can run twice. Nothing says so, and the program calculates with wrong values. The compiler
+only does that to loops that it also marks in its intermediate code, so this looks for the marks. A marked loop isn't always
+wrong. Each time, an example that is wrong has to be found first, otherwise the check itself doesn't work.
+"""
+import argparse
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+BLOOD = shutil.which("blood") or Path.home() / ".blood/bin/blood"
+TARGETS = ["aarch64-apple-darwin", "x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"]
+AFFECTED = ("0.0.21", "0.0.22")
+MARKS = re.compile(r"blood\.tri|usub\.sat\.i64")
+# From Blood's own test of the fix. It gives 30 instead of 10.
+EXAMPLE = """namespace example
+
+priv fn carried() -> [u64; 4] {
+    let s: [u64; 4] = [10, 20, 30, 40]
+    let i: u64 = 0
+    let n: u64 = 1
+    while n <= 2 {
+        while i < n {
+            let j = i + 1
+            while j < n {
+                s[i] = s[i] + s[j]
+                j += 1
+            }
+            i += 1
+        }
+        n += 1
+    }
+    s
+}
+
+fn main() needs { std.sys.Stdio } { std.sys.Stdio.eprintln("${carried()[0]}") }
+"""
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--target", action="append", choices=TARGETS)
+    targets = parser.parse_args().target or TARGETS
+    version = re.search(r'toolchain: "([^"]+)"', (ROOT / "workspace.blood").read_text())[1]
+    if version not in AFFECTED:
+        print(f"Blood {version} doesn't have this mistake, so there's nothing to check")
+        return
+    with tempfile.TemporaryDirectory() as work:
+        example, copy = Path(work) / "example", Path(work) / "red-port"
+        write_example(example, version)
+        copy_project(copy)
+        for target in targets:
+            if not marked_functions(example, None, target)[0]:
+                sys.exit(f"{target}: the example isn't found, so this check doesn't work any more")
+            found, functions = marked_functions(copy, "red.main", target)
+            if found:
+                sys.exit(f"{target}: Blood {version} may have compiled these wrongly. Don't build a package before each is looked "
+                         "at or rewritten:\n" + "\n".join(f"    {name}" for name in found))
+            print(f"{target}: none of {functions} functions has such a loop, and the example was found", flush=True)
+
+
+def write_example(folder, version):
+    folder.mkdir()
+    (folder / "main.blood").write_text(EXAMPLE)
+    (folder / "package.blood").write_text('Package {\n    name: "example"\n    entry: "example.main"\n}\n')
+    (folder / "workspace.blood").write_text(f'Workspace {{\n    members: ["."]\n    toolchain: "{version}"\n}}\n')
+
+
+def copy_project(into):
+    """The files that git knows, as they are now. Blood refuses to write intermediate code for a package whose C files
+    include others from outside, so those lines are left out. The Blood code stays the same."""
+    names = subprocess.run(["git", "ls-files", "-z"], cwd=ROOT, check=True, capture_output=True, text=True).stdout
+    for name in filter(None, names.split("\0")):
+        source, target = ROOT / name, into / name
+        if not source.is_file():
+            continue
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if name.startswith("pkg/grammars/") and source.suffix in (".c", ".h"):
+            target.write_text(re.sub(r'(?m)^#include "(\.\./){2,}.*$', "", source.read_text()))
+        else:
+            shutil.copyfile(source, target)
+
+
+def marked_functions(folder, entry, target):
+    """The functions with a mark, and how many there are."""
+    code = folder / ".jobs" / target
+    code.parent.mkdir(exist_ok=True)
+    command = [BLOOD, "build", *([entry] if entry else []), "--release", "--emit", "ir", "--target", target, "-o", code]
+    env = {**os.environ, "BLOOD_PKG_CACHE": str(ROOT / "third_party/blood-packages")}
+    done = subprocess.run(command, cwd=folder, env=env, capture_output=True, text=True)
+    if done.returncode:
+        sys.exit(f"{target}: no intermediate code:\n{(done.stdout + done.stderr)[-3000:]}")
+    marked, functions = [], 0
+    for file in sorted(code.rglob("*.ll")):
+        text = file.read_text(errors="replace")
+        functions += len(re.findall("(?m)^define ", text))
+        if MARKS.search(text):
+            marked += functions_with_marks(text) or [f"somewhere in {file.name}"]
+    shutil.rmtree(code)
+    if not functions:
+        sys.exit(f"{target}: the intermediate code has no functions")
+    return marked, functions
+
+
+def functions_with_marks(text):
+    """The mark stands at the end of a file, as `!7 = distinct !{!7, !6, !"blood.tri.i"}`. A list such as `!9 = !{!7}` names
+    it, and the lines in a function name the list."""
+    scopes = re.findall(r'(?m)^(!\d+) = .*"blood\.tri\.[ij]"', text)
+    lists = [name for name, items in re.findall(r"(?m)^(!\d+) = !\{([^}]*)\}", text) if set(items.split(", ")) & set(scopes)]
+    signs = re.compile("|".join([r"usub\.sat\.i64", *(rf"{name}\b" for name in lists)]))
+    bodies = re.findall(r'(?ms)^define [^\n]*?@("[^"]*"|[^( ]+)(.*?)^\}', text)
+    return [name for name, body in bodies if signs.search(body)]
+
+
+if __name__ == "__main__":
+    main()
