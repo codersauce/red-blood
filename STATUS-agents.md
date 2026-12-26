@@ -1,11 +1,12 @@
 # The fourth port session: phase 10, "Agents"
 
-On branches `agents-next` and `agent-pictures` in `~/code/red-port.agents`, on top of `next-pin` 9e4fecad (red 881ac191). The first session owns `STATUS.md`, `main` and all merges. Last updated 2026-12-25.
+On branches `agent-pictures` and `agent-conversation-pictures` in `~/code/red-port.agents`, on top of `next-pin` 9e4fecad (red 881ac191). The first session owns `STATUS.md`, `main` and all merges. Last updated 2026-12-25.
 
 **Ready to merge:** nothing yet.
 
-- **W19, second half (`agents-next`, 8cb83c9c):** the jump targets of the inline history. All tests of `red/agent` and `red/editing` pass except one recorded answer, `change_summaries`, where three rows change with the pin. It waits for the new recordings.
-- **W25 and the providers' half of W33 (`agent-pictures`), in progress:** see "Pictures" below.
+- **W19, second half (`agents-next`, 8cb83c9c):** the jump targets of the inline history. Port core has read it and merged it into `pin-trial`. All tests of `red/agent` and `red/editing` pass except one recorded answer, `change_summaries`, where three rows change with the pin. It waits for the new recordings.
+- **W25 and the providers' half of W33 (`agent-pictures`, 43462d50):** written, and `check` and `lint` pass. The editor's tests wait for the second Mac. See "Pictures" below.
+- **The other half of W33 (`agent-conversation-pictures`, on top of W25):** the same state.
 - The trust of worktrees (red #622) is in `next-pin` (de9aa1df). For `main`, 815be8c5 is in Port core's `merge-32`. PR 32 has part 20, Claude Code's own question about trust, W19's check, and "agents" no longer missing. Parts 1 to 19 are on `main` (PR 30).
 
 ## Pictures (W25 and W33)
@@ -19,7 +20,8 @@ On branches `agents-next` and `agent-pictures` in `~/code/red-port.agents`, on t
 | Reading a picture from the clipboard (macOS and Linux) | done in `pkg/clipboard` |
 | The draft in the text panel, on top of `panel-copies` | done |
 | Ctrl-V in the editor, pasted paths, waiting input, small pictures above the draft | written, tests on the second Mac next |
-| Pictures in the conversation (W33) | open |
+| Pictures in the conversation (W33) | written, the editor's tests on the second Mac next. Those of `red/ui` and the bundled agent pass |
+| What floats above a picture stays readable: plugin overlays, the workspace, both lesson cards | written, with W33 |
 
 - **`red/images`** has decoding, scaling and `prepare_uploads`, because the providers need them too. `pictures-next` is merged.
 - **Recordings that change with the pin** (all on Port catch-up's list): four walks of `codex_sessions` (each restored message lists its pictures), `composers` F1 and `rare` step 4 (one more entry in the help), three rows of `change_summaries`, `claude_starts` 0 to 8, and panel snapshots with `"images": {"files": []}`.
@@ -63,6 +65,7 @@ Before each area I read the same list in `STATUS.md`, `STATUS-syntax.md` and `ST
 - `red/agent/` and `red/providers/`
 - **For W25:** `red/ui/{draft_images,agent_composer}.blood`, `red/ui/prompt_buffer/buffer.blood` and `red/editing/textarea/area.blood` (two functions each), `pkg/clipboard`, `red/plugin/panel/` (the draft, on top of `panel-copies`), later `red/images` (new)
 - **For W25 in the editor:** `red/editor/agent/{draft_paste,draft_pictures,clipboard_pictures,pasted_path}.blood` (new), `red/editor/markdown/images/` (a picture can be in a window, a panel or a dialog; agreed with Port syntax), and a few lines each in `red/editor/{service_background,interactive_turns,keyboard_shortcuts}.blood`, `events/{process,runtime}.blood`, `plugins/{background,panel_keys,surface_drawing}.blood`, `rendering/frame.blood`, `detached/turn.blood`, `edit/system_clipboard.blood` and `state/{children,editor,services}.blood`
+- **For W33:** `red/images/cells.blood` (new), `red/ui/markdown/{pictures,renderer,lines,types}.blood`, `red/ui/render_buffer/cells.blood`, `red/plugin/panel/{pictures,text_panel/,render/}`, `red/editor/agent/conversation_pictures.blood` (new), `red/editor/plugins/{requests,panel_requests}.blood`, the bundled agent's `activity.lua` and `transcript.lua` with `red/assets/files.c`, the plugin API's version (0.25.0), and one line each in `red/plugin/overlay.blood`, `red/plugin/workspace/render_frame.blood` and `red/ui/onboarding/`
 - `red/search/`: `ignore`, `walk`, `global_ignore` (new) and `ignore_lines` (new). `red/text/{unicode_utils,indent}.blood`: Rust's `trim` and `lines` for everybody
 - `red/system/{workspace_access,utils}.blood` and `red/system/workspace_paths/agent_files.blood` (new)
 - `red/editing/printed_diff.blood` (new), `red/session/disk.blood`, `red/config/schema/features.blood`: moved a diff and a type to where everybody can use them
@@ -106,7 +109,7 @@ The big runs happen on the second Mac now: `ssh m3pro port/run BRANCH COMMAND`, 
 5. From `CATCHUP.md`:
    - **W19:** the check is on `phase-10-claude-trust` (3d31afe4). The corrected jump targets wait for the pin on the branch `agents-after-pin` (26834718), because they change a recorded change summary, `["b\né\r\nc\rend", …]`. It has to be recorded again with the pin.
    - **red#622,** the trust of worktrees: done in 0ee92c79.
-   - **W25, W33** and my part of **W11** wait for the pin and aren't started. Port plugins takes W16, W17 and W18.
+   - **W25 and W33** are written (see "Pictures"). **W11** is done by Port catch-up. Port plugins takes W16, W17 and W18.
 
 ## The live test with the real programs
 
@@ -239,9 +242,12 @@ Parts 6 and 7 run on the program service, against scripted stand-ins with a home
 | If several conversations wait, one yes counts for all in that folder | red looks again before each. In Rust red the requests come one after the other, so it's the same. | 85378962 |
 | The history of a saved session may have other jump targets than red computes, only not another number of them | W19, from red 4821cc381. Ahead of the pin, because otherwise the corrected version would refuse sessions of the beta. No recording changes. | 3d31afe4 |
 | Decoding and scaling pictures is a package of its own, `red/images` | The providers scale pictures for Claude, and `red.providers` can't use `red.editor`. | 6dbfad34 |
-| One worker reads pictures from the clipboard, and a new paste replaces one that it hasn't started | Rust starts a thread per paste, which nobody ends. If another program never delivers its picture, red still gives up after ten seconds, and later pastes fail the same way until the clipboard answers. | W25's commit |
-| Leaving red can wait for a clipboard read that is blocked | Threads end before their queues do. Rust leaves the thread behind. On macOS only a program that promised a picture and hangs can cause it. | W25's commit |
-| An answer to a paste that red gave up on is ignored | Its picture could otherwise land in place of a later one. In Rust each paste has a channel of its own. | W25's commit |
+| One worker reads pictures from the clipboard, and a new paste replaces one that it hasn't started | Rust starts a thread per paste, which nobody ends. If another program never delivers its picture, red still gives up after ten seconds, and later pastes fail the same way until the clipboard answers. | 43462d50 |
+| Leaving red can wait for a clipboard read that is blocked | Threads end before their queues do. Rust leaves the thread behind. On macOS only a program that promised a picture and hangs can cause it. | 43462d50 |
+| An answer to a paste that red gave up on is ignored | Its picture could otherwise land in place of a later one. In Rust each paste has a channel of its own. | 43462d50 |
+| `CellPixels`, `image_cell_grid` and `MAX_IMAGE_ROWS` are in `red.images`, and `percent_decode` in `red.system.utils` | The text of a conversation needs both to leave room for its pictures, and `red.ui` can't use `red.editor` | W33's commit |
+| A panel finds the files behind its pictures before it lays out its text, once per changed block | Rust asks for the home folder while it lays out. Here the layout stays a calculation without any services. | W33's commit |
+| Rust's test for a plugin's text above a picture uses an overlay | `BufferText` is left out of the port (PLAN.md) | W33's commit |
 
 ## Rules for the editor's part
 

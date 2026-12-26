@@ -27,7 +27,7 @@
     X(20, "red/assets/bundled/default_config.toml", 28805, "0e22090f56b04ec45623e83511dde2d6e69851cc3738d157a46eb9e6952efdc5") \
     X(21, "red/assets/bundled/initialize.json", 6862, "2391da046029feaf4744422e426ae2286dec2dc2e06b6c51834bf11bfd3b29c3") \
     X(22, "red/assets/bundled/plugins/agent.lua", 706, "553bf8732e14ce81e3b2a2d5ab4e6f0108c3a270c9a4d6c3c81ae83202dcb261") \
-    X(23, "red/assets/bundled/plugins/agent/activity.lua", 25534, "c9076a0dc2f0a63cd8dd862b9b27e1a1c2fba1a0174ccb7136cf1454258c4ba8") \
+    X(23, "red/assets/bundled/plugins/agent/activity.lua", 26341, "1da702a8c6f4564c0c849c01ea61469d498d34299edb740b2a3614f0472153ce") \
     X(24, "red/assets/bundled/plugins/agent/changes.lua", 7145, "2e94d07cb84a66323fae7d5a615637a76ad30eeb4e483d5e84aa5b3432d8ae76") \
     X(25, "red/assets/bundled/plugins/agent/controller.lua", 2626, "40a50634f3c56593c40e5e1b07abf7c6f2030f1838f36f13b38f547a323e22dd") \
     X(26, "red/assets/bundled/plugins/agent/history.lua", 8249, "25fbd33597794e2aefadbe63e663744364696bd179c128d28c954d9d600fd219") \
@@ -37,7 +37,7 @@
     X(30, "red/assets/bundled/plugins/agent/recovery.lua", 11210, "1f6063e2fa7fc423964573b986e94cee9f7cdc6c6b34175cf53b563c8c06163c") \
     X(31, "red/assets/bundled/plugins/agent/sessions.lua", 19537, "3f3e62c12f70bff00e541ffdbb7f7037a6280b336555cdd0242eaae6b25769df") \
     X(32, "red/assets/bundled/plugins/agent/tests/editor.lua", 280, "30c1a0fc42c79b805e826cd0e73d9ea90a204bac180e686b2bb0a87023822c66") \
-    X(33, "red/assets/bundled/plugins/agent/transcript.lua", 7499, "9d6aaadba013ecff385ab0027514ad0d39565fff0124cdfb6fd7b0a9ed285259") \
+    X(33, "red/assets/bundled/plugins/agent/transcript.lua", 7554, "438cc26c6e674f9cd6bb2800ff5876a8fa1c8fb9be44a328cd737449a6641e0c") \
     X(34, "red/assets/bundled/plugins/agent/turns.lua", 13445, "a01f38976f775f2009793a0fdb79a612117d0d72ccef339d9029dd76a62ff20f") \
     X(35, "red/assets/bundled/plugins/barbecue.lua", 22708, "b61210fc1c6638f7d9706a41e011e209eadc4b20230b4ba54f7ee006c9074b3d") \
     X(36, "red/assets/bundled/plugins/barbecue/tests/editor.lua", 380, "7f5cca150363898f74742853303e5e0473da7933c98bcfead51843ad43ddb87e") \
