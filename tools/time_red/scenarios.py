@@ -27,6 +27,16 @@ def start(*arguments, plugins=True):
     return play
 
 
+def start_and_move(file):
+    """Presses `j` as soon as the text is there, and counts from the start until that's answered, as one time."""
+    def play(editor):
+        editor.measure()
+        editor.open(file, wait=0)
+        editor.press("j", quiet=0.4)
+        editor.first, editor.done = [sum(editor.first)], [sum(editor.done)]
+    return play
+
+
 def keys(file, before, presses, plugins=True):
     """Opens a file, presses some keys that don't count, and then times each of the others."""
     def play(editor):
@@ -120,6 +130,8 @@ SCENARIOS = {
     "start-rust": Scenario("Start with a Rust file", start(RUST), runs=3),
     "start-bare": Scenario("Start with a Rust file, no plugins", start(RUST, plugins=False), runs=3),
     "start-big": Scenario("Start with 60 MB of text", start(BIG_TEXT), runs=2),
+    "start-move": Scenario("Start with a text file and move at once", start_and_move(TEXT), runs=3),
+    "start-big-move": Scenario("Start with 60 MB of text and move at once", start_and_move(BIG_TEXT), runs=3),
     "type-text": Scenario("Type in a text file", keys(TEXT, ["100G", "o"], LETTERS * 2)),
     "type-rust": Scenario("Type in a Rust file", keys(RUST, ["100G", "o"], LETTERS * 2)),
     "type-block": Scenario("Type whole blocks in a Rust file", keys(RUST, ["100G", "o"], BLOCK * 3)),
