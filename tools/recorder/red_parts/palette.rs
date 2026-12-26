@@ -212,9 +212,10 @@ fn completion_session(seed: u64) -> Option<Value> {
         complete(&mut state, &mut line, direction, &plugins, EditingModel::default(), |fragment| {
             ["rust", "ruby", "yaml", "auto"].into_iter().filter(|name| name.starts_with(fragment)).map(str::to_string).collect()
         }, || ["rust-analyzer", "ruff"].map(str::to_string).into());
-        // A bare `w` lists files too.
+        // A bare `w` lists files too, but those of the current folder aren't the same everywhere.
         let rest = line.replace(FOLDER, "");
-        if [" src/", " red/", " .rust/"].iter().any(|own| rest.contains(own)) {
+        let own = |word: &str| std::fs::read_dir(".").unwrap().flatten().any(|entry| entry.file_name() == word.trim_end_matches('/'));
+        if rest.split(' ').any(|word| !word.is_empty() && own(word)) {
             return None;
         }
         steps.push(json!([if forward { "next" } else { "previous" }, line]));
