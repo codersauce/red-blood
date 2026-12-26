@@ -8,13 +8,18 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 
 - **Five of the 12 problems in red 0.17.0** listed in [PLAN.md](PLAN.md#problems-in-rust-red-that-the-port-fixes): a stuck language server freezes the editor, a reload during a save loses that save and makes `:q` hang, a plugin that can't save ends the editor, a crash while saving can empty the settings file, and a stuck plugin helper holds up quitting. The first three are confirmed with `probes/redproblems/run.py`, the last two suspected.
 
-### red with Flare (881ac1915, and the same code is in 519f91520): the editor hangs when a finished search isn't needed any more
+### red with Flare (881ac1915, 519f91520 and 23ff7163f): the editor hangs when a finished search isn't needed any more
 
 - **Where:** `carry_out` in `src/editor/guide/requests.rs:512`, and the same check in `consent.rs:492`. While `guide.search` is there, the command goes back to the front of the queue. Only `search_project` takes a finished search away. If the command ends before it gets there, the search stays, and `carry_out_steps` runs the same command again and again without ever waiting.
-- **What happens:** ask Flare to go to something that no window shows, so it looks through the project. Meanwhile click into the editor and write or open that definition, or close the window that the model named. When you come back with Alt-g and the search is over, red stands still and uses a whole core. No key works any more.
-- **Status:** confirmed with the recorder's copy of 881ac1915 and a stand-in for the model, both ways (`fn parse_everything() {}` typed meanwhile, and `Ctrl-w o` with `>do cursor.go_to w1 | parse_everything`). The runs were stopped after 20 seconds. The same sessions without the change end normally. Not tried with a real model, or with a build of 519f91520.
-- **Fix, not tried:** put the command back only if the search has no result yet, and otherwise drop the search: `if self.guide.search.as_ref().is_some_and(|search| search.found.is_none())`.
-- **The port** has no Flare yet. The branch where it is made had the same loop.
+- **What happens:** ask Flare to go to something that no window shows, so it looks through the project. Meanwhile click into the editor. When you come back with Alt-g and the search is over, red stands still and uses a whole core. No key works any more. Three ways lead there:
+    1. You close the window that the model named, as in `>do cursor.go_to w1 | parse_everything`.
+    2. You write or open the definition yourself.
+    3. The same as the second one, for a step that ran after your "yes".
+- **Status:** the first two are confirmed with the recorder's copy of 881ac1915 and a stand-in for the model. The runs were stopped after 20 seconds, and the same sessions without the change end normally. The session that works on Flare in red confirmed the hang on 23ff7163f and found the third way. Not tried with a real model.
+- **Fix, tried by that session:** in `run_guide_command` (`commands.rs:161`), right before `let waits = …`, drop the search if `search.found.is_some()`. All of red's Flare tests pass with it, and four new ones for this.
+- **Not this way:** our first proposal dropped the search in `requests.rs` and `consent.rs`. That ends the hang, but `waits` still counts the finished search as running, so a failed jump doesn't stop the steps after it. With `>do edit.join 2` as the next step, the join changes another file.
+- **Also:** `skip_approved` in `consent.rs` can leave a search behind. That's only untidy.
+- **The port** has no Flare yet. The branch where it is made drops the search in the same place and tests the four cases.
 
 ### red 0.17.0 and newer: joining lines from Visual mode by a command ends the editor, and Flare can do it
 
@@ -23,6 +28,7 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **Without Flare:** a key of your own for `JoinLines` or `JoinLinesKeepSpaces` in Visual mode, without `EnterMode = "Normal"` after it. red ends with the next key. The default keys `J` and `gJ` have it and are safe.
 - **Status:** confirmed. The key with the installed red 0.17.0 (`[keys.visual_line]`, `"F5" = { JoinLines = 2 }`), Flare with the recorder's copy of 881ac1915 and a stand-in for the model. Not tried with a real model, or with 519f91520.
 - **Fix:** end Visual mode in `join_line_range`, or let `update_selection_end` start at the cursor if there's no start.
+- **In red,** #638 (23ff7163f) is meant to fix it. Not tried with Flare.
 - **The port** ends Visual mode after such a command (improvement 9).
 
 ### red 0.17.0: closing the window or `kill` loses the last words and leaves the terminal broken
