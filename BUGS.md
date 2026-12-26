@@ -994,6 +994,14 @@ None of them loses work, and the port does the same unless noted.
 - **Status:** confirmed by Ada with a small test of red's parser. Not tried in a running red.
 - **The port** does the same.
 
+### Terminals in red 881ac1915: kept and frozen output loses the gaps that tabs leave
+
+- **Where:** `TerminalSession::transcript` in `src/embedded_terminal/session.rs:1352`, with `sgr::parse`, which drops every escape sequence except colors.
+- **What happens:** where a program moved the cursor over empty cells, with a tab or `ESC[5C`, the live window shows the gap, and the kept output doesn't. On macOS, `ls` uses tabs, so `:terminal ls /usr` shows `sbinshare`. The same goes for output frozen with `Ctrl-w [`, and for text copied from it.
+- **Shortest test:** `:terminal printf 'sbin\tshare\n'` shows `sbinshare`.
+- **Status:** confirmed by running Rust red and the port next to each other. The cause is only read: Ghostty probably writes such a gap as a movement of the cursor. No issue filed.
+- **The port** does the same.
+
 ### Terminals in red 881ac1915: small slips in windows and in Follow
 
 Read in `src/editor/terminal_windows.rs` and `src/editor/agent_watch.rs` by the workers who translated them. None can lose work.
