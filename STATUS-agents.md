@@ -2,16 +2,16 @@
 
 On branch `agent-runs`, in the worktree `.jobs/g` of `~/code/red-port.agents`, with `main` 4f1e8cae (PR 38) and `terminals` 009cc521 merged in. The first session owns `STATUS.md`, `main` and all merges. Last updated 2026-12-26.
 
-**Ready to merge:** nothing yet. The agents' own terminals are written, and their 31 editor tests pass as real tests at ee08187c. Left before the merge: the three newest tests as real tests, `calls_tests` again after the fix for taking a terminal back, and `detached/input_tests`. See "Terminals (W26)". What the runs say on 12-26. Everything in the last column has passed at least once since 991c37ff:
+**Ready to merge:** nothing yet. The agents' own terminals are written, and their 31 editor tests pass as real tests at ee08187c. Left before the merge: `detached/input_tests`, and `main` once `terminals` is in it. See "Terminals (W26)". What the runs say on 12-26. Everything in the last column has passed at least once since 991c37ff:
 
 | Tests | As real tests | As a program (`tools/run-bodies`) |
 |---|---|---|
 | `red/agent_terminals`, `red/shared_terminals`, `red/terminal`, `red/agent` | pass | not needed |
 | the agents' terminals in the editor, 31 | **31 of 31** at ee08187c, on the second Mac in 6 runs with `--release`, at most 17.2 GB | 31 of 31 |
-| taking a shared terminal back, and a question after its call, 2, in `shared_terminals/turns_tests.blood`, new | not yet | pass. Both fail with the code before the fix, for the right reason |
+| taking a shared terminal back, and a question after its call, 2, in `shared_terminals/turns_tests.blood`, new | **2 of 2** at 8a2ee89b, together with `service_tests` 22.4 GB | pass. Both fail with the code before the fix, for the right reason |
 | sessions, previews and quitting around the merges, 67 | **67 of 67** at 1d402df7, 19.6 GB | not run |
 | macros, main loop and suggestions, 45 | **45 of 45** at 1d402df7, 18.7 GB | not run |
-| a command that red runs for Claude, 1, in `agent_terminals/claude_tests.blood`, new | not yet | passes |
+| a command that red runs for Claude, 1, in `agent_terminals/claude_tests.blood`, new | **1 of 1** at 8a2ee89b, 18.3 GB. Both `calls_tests` passed again there too, 18.7 GB | passes |
 | `red/editor/terminals`, 62, by Port terminals | **62 of 62** at 1d402df7, in one run with 3 other tests, 22.6 GB | 62 of 62, with one test repaired by Port terminals (0096080b) |
 | the other agent tests in the editor, 23 files | **all pass** at 1d402df7, in three runs of 65, 44 and 36 tests with some others among them: 20.5, 17.4 and 22.4 GB | all pass |
 | `red/editor/detached/input_tests`, 8, about closing red, which this branch touches through `terminals` | **open**: stops at 32 GB, also with `--release`. One test alone takes 19.7 GB, and a part of the CI has 20. Port syntax tries them one by one | not run |
