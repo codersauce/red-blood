@@ -2,7 +2,9 @@
 
 On branch `small-fixes-2` in `~/code/red-port.plugins`, on top of `small-fixes` da8188d3. The first session owns `STATUS.md`, `main` and all merges. Last updated 2026-12-26.
 
-**In Port core's branch for the next PR: 49e957c9 (`pinned-recorder`).** 30f9aa33 on top of it only adds to a help text and can go in later. Every recorder stops if its copy of Rust red isn't the pinned one, or if its replay program is old, and Cargo builds everything again after a new pin. On the second Mac 15 recordings, one or more of each kind, came out as the same files. After the merge everybody runs `tools/recorder/setup` once.
+**Ready to merge: 585b2478 (`small-fixes-2`),** one file, `tools/recorder/pinned_red.py`. Recorders say at the end if the status lines show another branch than `main`.
+
+**In `main`:** the check that a recorder uses the pinned Rust red (`pinned-recorder`, PR 39), and the repair of `setup` for a `target` folder that a Cargo cache has cleared (8f488164). `setup` has run in this checkout.
 
 **In PR 35:** `blood-moments` (red #630, #635 and #636) and `tmux-title` (M7).
 
@@ -23,9 +25,9 @@ On branch `small-fixes-2` in `~/code/red-port.plugins`, on top of `small-fixes` 
 
 **Reviewed for Port syntax, by reading only:** the editor's half of the user's shared terminals (1d402df7 on `agent-runs`). One real bug: the agent's command can still start in the same turn in which the user takes the terminal back. That and two small findings are fixed in 9a001a52, which I've read too. Port terminals reviews the editor's half of the agents' own terminals.
 
-**Next:** nothing is open here. After the beta, `self-check-terminals` goes in together with the terminal windows.
+**Next:** a review of Flare's last commit, once Port catch-up names it. Then `terminals` after its merge of `main`, if Port terminals asks. After the beta, `self-check-terminals` goes in together with the terminal windows.
 
-**My files on the second Mac,** looked up on 2026-12-26 at 09:45. Nothing is deleted, the user decides. I don't need any of them any more:
+**My files on the second Mac,** looked up on 2026-12-26 at 09:45. The user has approved the cleanup, and Port core does it. I don't need any of them any more:
 
 | In `~/port` | Size | What it is |
 |---|---|---|
@@ -170,7 +172,7 @@ On 2026-12-24 the user let me decide some things alone until morning. Each one i
 
 ## Questions for you
 
-- **A leftover in the jail:** a stopped job left the folder `worktrees/red-port.plugins-registry-rpc` there, and `codex-job clean` doesn't see it any more. It only takes space. I renamed the task instead of going around the script. Nobody has looked inside: the script can't list a folder. Port core has it on the list for the user.
+- **A leftover in the jail:** a stopped job left the folder `worktrees/red-port.plugins-registry-rpc` there. The user allows deleting it if everything in it is in Git, and Port core looks and deletes. By the job's log it isn't: the worker had begun eight files in `red/plugin/registry` and committed nothing. The next job wrote the same files from the start (4a5dc489, in `main`), so the first attempt isn't needed. Until the user has answered, the folder stays. My earlier note that the job had changed nothing was wrong.
 
 ## Where it stands
 
