@@ -1,0 +1,274 @@
+// Who decides about a command for a terminal, and when. From src/codex/terminal_tests.rs:360.
+namespace red.providers
+
+/// What the rules say about every command. None as long as they're still being checked.
+priv layer RulesSay(answer: Option<red.terminal.approval.Verdict>): AgentFiles {
+    fn start(move _job: AgentJob) -> AgentJobId { AgentJobId { number: 1 } }
+    fn take(_id: AgentJobId) -> Option<AgentAnswer> {
+        let .Some(verdict) = answer else { return .None }
+        .Some(.Rules(verdict, ["checked"]))
+    }
+    fn cancel(_id: AgentJobId) {}
+}
+
+/// Writes down which checks start, and which are cancelled. No answer ever comes.
+priv layer RulesNoted(notes: Mutex<Vec<str>>): AgentFiles {
+    fn start(move job: AgentJob) -> AgentJobId {
+        let note = if job is .Rules(wanted) {
+            "${wanted.checker.command.to_str_lossy()} in ${wanted.checker.root.to_str_lossy()}: ${wanted.command}"
+        } else { "another job" }
+        notes.with { all => all.push(note.clone()) }
+        AgentJobId { number: 1 }
+    }
+    fn take(_id: AgentJobId) -> Option<AgentAnswer> { .None }
+    fn cancel(_id: AgentJobId) { notes.with { all => all.push("cancelled") } }
+}
+
+priv fn codex_rules(approval: str) -> CommandRules {
+    let thread = parsed("{'approvalPolicy':'$approval','sandbox':{'type':'workspaceWrite'}}")
+    .Codex {
+        checker: red.terminal.approval.RuleChecker.new(
+            std.path.OsPath.from_str("/nonexistent"), [], std.path.OsPath.from_str("/w")
+        )
+        settings: red.terminal.approval.thread_settings(thread, parsed("{'type':'workspaceWrite'}"))
+    }
+}
+
+priv fn wants(
+    mut runner: ToolRunner<str>, permit: Permit, arguments: str, rules: CommandRules
+) needs { AgentFiles } {
+    runner.start_terminal_call(tool_caller(permit), "run_in_terminal", parsed(arguments), rules, 0, "call")
+}
+
+/// The question that the editor gets now, with the command that it's about.
+priv fn asked(mut runner: ToolRunner<str>) -> (ToolTicket, str, str) needs { std.r#test.Asserts } {
+    let assert .Some((ticket, request)) = runner.next_request(0)
+    let assert .ApproveNative { message, command: .Some(command), .. } = request.call
+    (ticket, message.clone(), command.clone())
+}
+
+/// Lets the command run that the editor gets now.
+priv fn runs(mut runner: ToolRunner<str>, wanted: str) -> ToolTicket needs { AgentFiles, std.r#test.Asserts } {
+    let assert .Some((ticket, request)) = runner.next_request(0)
+    let assert .RunInTerminal { command, .. } = request.call
+    assert command == wanted
+    runner.answer(ticket, .Ok(parsed("{'ok':true}")))
+    let assert .Some(done) = runner.next_finished(0)
+    assert done.result == .Ok(parsed("{'ok':true}")) && !done.revoked
+    ticket
+}
+
+test "an allowed command reaches the editor after the rules, and a refused one never does" {
+    let runner = runner_for(true)
+    let permit = runner.permits.issue()
+    provide { RulesSay(.None) } {
+        wants(mut runner, permit, "{'command':'cargo test'}", codex_rules("never"))
+        assert runner.next_finished(0).is_none() && runner.next_request(0).is_none()
+    }
+    provide { RulesSay(.Some(.Clear)) } {
+        assert runner.next_finished(0).is_none()
+        assert runner.notes == ["checked"]
+        let _ = runs(mut runner, "cargo test")
+
+        for arguments in [
+            "{'command':'rm -rf target'}", "{'command':'echo \u{202e}x'}", "{'command':'ls','sandbox':'none'}",
+            "{'command':' '}"
+        ] {
+            wants(mut runner, permit, arguments, codex_rules("never"))
+            let assert .Some(done) = runner.next_finished(0)
+            assert done.result.is_err()
+            assert runner.next_request(0).is_none()
+        }
+    }
+    provide { RulesSay(.Some(.Forbidden)) } {
+        wants(mut runner, permit, "{'command':'curl x'}", codex_rules("on-request"))
+        let assert .Some(forbidden) = runner.next_finished(0)
+        let assert .Err(reason) = forbidden.result
+        assert reason.contains("forbids this command") && runner.next_request(0).is_none()
+    }
+}
+
+test "a question shows the command, and a declined one never runs" {
+    provide { RulesSay(.Some(.Clear)) } {
+        let runner = runner_for(true)
+        let permit = runner.permits.issue()
+        // Only a clear yes counts.
+        for answer in ["{'approved':false}", "{}", "{'approved':'true'}", "{'approved':true}"] {
+            wants(mut runner, permit, "{'command':'rm -rf target','directory':'sub'}", codex_rules("on-request"))
+            assert runner.next_finished(0).is_none()
+            let (question, message, command) = asked(mut runner)
+            assert command == "rm -rf target"
+            for part in ["delete files", "Codex's sandbox", "\"sub\""] { assert message.contains(part) }
+            runner.answer(question, .Ok(parsed(answer)))
+            if answer == "{'approved':true}" {
+                // A late second answer to the question can't reach the command.
+                assert runs(mut runner, "rm -rf target") != question
+            } else {
+                assert runner.next_request(0).is_none()
+                let assert .Some(done) = runner.next_finished(0)
+                assert done.result == .Ok(red.terminal.approval.declined())
+            }
+        }
+    }
+}
+
+test "a command from another workspace stays with Codex's own shell" {
+    provide { RulesSay(.Some(.Clear)) } {
+        let runner = runner_for(true)
+        let permit = runner.permits.issue()
+        let caller = ToolCaller { root: std.path.OsPath.from_str("/other"), ..tool_caller(permit) }
+        let arguments = parsed("{'command':'ls'}")
+        runner.start_terminal_call(caller, "run_in_terminal", arguments, codex_rules("never"), 0, "call")
+        let assert .Some(done) = runner.next_finished(0)
+        let assert .Err(reason) = done.result
+        assert reason.contains("another workspace root") && reason.contains("own shell")
+    }
+}
+
+test "a stopped turn runs no command, whatever the rules or the user say afterwards" {
+    let runner = runner_for(true)
+    // While the rules are checked.
+    let permit = runner.permits.issue()
+    provide { RulesSay(.None) } { wants(mut runner, permit, "{'command':'ls'}", codex_rules("never")) }
+    runner.permits.revoke(permit)
+    provide { RulesSay(.Some(.Clear)) } {
+        let assert .Some(stopped) = runner.next_finished(0)
+        assert stopped.revoked && stopped.result.is_err()
+        assert runner.next_request(0).is_none() && runner.len() == 0
+
+        // While the user reads the question.
+        let second = runner.permits.issue()
+        wants(mut runner, second, "{'command':'rm -rf x'}", codex_rules("on-request"))
+        assert runner.next_finished(0).is_none()
+        let (question, _, _) = asked(mut runner)
+        runner.permits.revoke(second)
+        assert !runner.is_live(question)
+        runner.answer(question, .Ok(parsed("{'approved':true}")))
+        assert runner.next_request(0).is_none()
+        let assert .Some(done) = runner.next_finished(0)
+        assert done.revoked && runner.len() == 0
+
+        // Between the yes and the editor's next turn.
+        let third = runner.permits.issue()
+        wants(mut runner, third, "{'command':'rm -rf x'}", codex_rules("on-request"))
+        assert runner.next_finished(0).is_none()
+        let (asked_again, _, _) = asked(mut runner)
+        runner.answer(asked_again, .Ok(parsed("{'approved':true}")))
+        runner.permits.revoke(third)
+        assert runner.next_request(0).is_none()
+        let assert .Some(late) = runner.next_finished(0)
+        assert late.revoked && late.result.is_err() && runner.len() == 0
+    }
+}
+
+test "a question gets 10 minutes, and a command that it allows has its own time" {
+    provide { RulesSay(.Some(.Clear)) } {
+        let runner = runner_for(true)
+        let permit = runner.permits.issue()
+        wants(mut runner, permit, "{'command':'rm -rf x'}", codex_rules("on-request"))
+        assert runner.next_finished(0).is_none()
+        let (question, _, _) = asked(mut runner)
+        assert runner.deadline() == .Some(600 * SECOND)
+        assert runner.next_finished(600 * SECOND - 1).is_none()
+        runner.answer(question, .Ok(parsed("{'approved':true}")))
+        assert runner.next_request(599 * SECOND).is_some()
+        assert runner.deadline() == .Some((599 + 330) * SECOND)
+        let assert .Some(late) = runner.next_finished((599 + 330) * SECOND)
+        assert late.result == .Err("editor tool request timed out")
+    }
+}
+
+test "a terminal that takes long doesn't hold up Codex's other calls, but a question does" {
+    provide { RulesSay(.Some(.Clear)) } {
+        let runner = runner_for(true)
+        let permit = runner.permits.issue()
+        wants(mut runner, permit, "{'command':'cargo test'}", codex_rules("never"))
+        assert runner.next_finished(0).is_none()
+        assert runner.next_request(0).is_some()
+        start_read(mut runner, permit, "read", 0)
+        let assert .Some((read, _)) = runner.next_request(0)
+        runner.answer(read, .Ok(parsed("{'content':'x'}")))
+        assert runner.next_finished(0).is_some()
+
+        wants(mut runner, permit, "{'command':'rm -rf x'}", codex_rules("on-request"))
+        assert runner.next_finished(0).is_none()
+        let _ = asked(mut runner)
+        start_read(mut runner, permit, "read", 0)
+        assert runner.next_request(0).is_none()
+    }
+}
+
+test "the rules see the command itself, and a check ends with its turn or its time" {
+    let notes = Mutex.new<Vec<str>>([])
+    check_and_stop(notes)
+    let all = Mutex.into_inner(move notes)
+    assert all == ["/nonexistent in /w: rm -rf x", "cancelled", "/nonexistent in /w: ls", "cancelled"]
+}
+
+priv fn check_and_stop(notes: Mutex<Vec<str>>) needs { std.r#test.Asserts } {
+    provide { RulesNoted(notes) } {
+        let runner = runner_for(true)
+        let stopped = runner.permits.issue()
+        wants(mut runner, stopped, "{'command':'rm -rf x'}", codex_rules("on-request"))
+        runner.permits.revoke(stopped)
+        let assert .Some(first) = runner.next_finished(0)
+        assert first.revoked && first.result.is_err()
+
+        let permit = runner.permits.issue()
+        wants(mut runner, permit, "{'command':'ls'}", codex_rules("on-request"))
+        let assert .Some(end) = runner.deadline()
+        assert end == 1200 * SECOND && runner.next_finished(end - 1).is_none()
+        let assert .Some(late) = runner.next_finished(end)
+        assert late.result == .Err("too late") && runner.next_request(end).is_none()
+    }
+}
+
+test "a yes that comes after the turn was stopped isn't remembered" {
+    provide { RulesSay(.None) } {
+        let runner = runner_for(false)
+        let stopped = runner.permits.issue()
+        wants(mut runner, stopped, "{'command':'cargo test'}", .Claude)
+        let (question, _, _) = asked(mut runner)
+        runner.permits.revoke(stopped)
+        runner.answer(question, .Ok(parsed("{'approved':true}")))
+        assert runner.next_finished(0).is_some()
+        let permit = runner.permits.issue()
+        wants(mut runner, permit, "{'command':'cargo test'}", .Claude)
+        let _ = asked(mut runner)
+    }
+}
+
+test "Claude's commands ask once for each exact command and directory" {
+    provide { RulesSay(.None) } {
+        let runner = runner_for(false)
+        let permit = runner.permits.issue()
+        for (arguments, command, asks, approve) in [
+            ("{'command':'cargo test'}", "cargo test", true, false),
+            ("{'command':'cargo test'}", "cargo test", true, true),
+            ("{'command':'cargo test'}", "cargo test", false, true),
+            ("{'command':'cargo test','directory':'.'}", "cargo test", false, true),
+            ("{'command':'cargo test','directory':'sub'}", "cargo test", true, true),
+            ("{'command':'cargo test --all'}", "cargo test --all", true, true),
+            // In a shell that the user handed over, only what can do harm asks, and each time.
+            ("{'command':'ls','terminal':'@shell'}", "ls", false, true),
+            ("{'command':'sudo ls','terminal':'@shell'}", "sudo ls", true, true),
+            ("{'command':'sudo ls','terminal':'@shell'}", "sudo ls", true, true),
+            // That yes was for once, so it doesn't count anywhere else.
+            ("{'command':'sudo ls'}", "sudo ls", true, true)
+        ] {
+            wants(mut runner, permit, arguments, .Claude)
+            if asks {
+                let (question, message, shown) = asked(mut runner)
+                assert shown == command && message.contains("without a sandbox")
+                runner.answer(question, .Ok(parsed("{'approved':$approve}")))
+            }
+            if approve {
+                let _ = runs(mut runner, command)
+            } else {
+                assert runner.next_request(0).is_none()
+                let assert .Some(done) = runner.next_finished(0)
+                assert done.result == .Ok(red.terminal.approval.declined())
+            }
+        }
+    }
+}

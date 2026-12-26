@@ -1,0 +1,111 @@
+// Live shell identity and foreground jobs from session_tests.rs and programs.jsonl.
+namespace red.terminal.programs
+
+priv fn in_front(service: Service, id: Id) -> bool needs { Pty } {
+    service.foreground(id) is .Some(front) && front.first
+}
+
+priv fn idle_prompt(service: Service, mut driver: Driver, id: Id) needs { Worker } fails { Error } {
+    let until = deadline()
+    let prompt = std.bytes.Bytes.new()
+    while prompt.is_empty() || !in_front(service, id) {
+        tick(service, mut driver, until)?
+        let _ = collect(service, id, mut prompt)?
+    }
+}
+
+test "an idle shell is not busy and dropping it ends the child" {
+    provide { LiveTests } {
+        let (directory, gone) = with_driver { service, driver, window =>
+            let id = service.run(window, options(.None, false), 40, 5)?
+            idle_prompt(service, mut driver, id)?
+            let directory = service.directory(id).get()?.to_str()?
+            service.send(id, b"sleep 60\r".to_vec())
+            let until = deadline()
+            let group = loop {
+                tick(service, mut driver, until)?
+                if service.foreground(id) is .Some(front) && !front.first { break front.group }
+            }
+            service.release(window)
+            while alive(-group) { tick(service, mut driver, until)? }
+            (directory, !alive(-group))
+        }?
+        assert directory == "/usr"
+        assert gone
+    }
+}
+
+priv fn typed_ahead(shell: str) -> bool needs { TestHost } fails { Error, NotFound } {
+    with_driver { service, driver, window =>
+        let spec = options(.None, false)
+        spec.shell = shell.clone()
+        let id = service.run(window, spec, 40, 6)?
+        service.send(id, b"echo early\n".to_vec())
+        let until = deadline()
+        let output = std.bytes.Bytes.new()
+        loop {
+            tick(service, mut driver, until)?
+            let _ = collect(service, id, mut output)?
+            let text = std.text.from_utf8_lossy(output.view_of())
+            if text.split("early").len() > 2 && in_front(service, id) { break }
+        }
+        // Like red, only identify an exec after typing ahead if the shell
+        // can be recognized by its line editing at the prompt.
+        if service.edits_line(id) {
+            let original = service.program(id).get()?
+            service.send(id, b"exec cat\n".to_vec())
+            loop {
+                tick(service, mut driver, until)?
+                if service.program(id) is .Some(current) && !current.eq_bytes(original.view_of()) &&
+                    !service.edits_line(id) { break }
+            }
+        }
+        in_front(service, id)
+    }?
+}
+
+test "typing before the prompt does not hide the shell" {
+    provide { LiveTests } {
+        assert typed_ahead("/bin/sh")?
+        if std.sys.Fs.exists("/bin/dash")? { assert typed_ahead("/bin/dash")? }
+    }
+}
+
+priv const BACK: str = r#"sh -c 'trap "" HUP; echo $$ > child; echo back $$; echo go; while test -f keep; do sleep 0.2; done' &"#
+priv const FRONT: str = r#"sh -c 'trap "" HUP; echo front $$; echo go; while test -f keep; do sleep 0.2; done'"#
+
+priv fn enter(
+    service: Service,
+    mut driver: Driver,
+    id: Id,
+    line: str,
+    word: str
+) -> i32 needs { Worker } fails { Error } {
+    service.send(id, std.bytes.of_str("$line\r"))
+    let text = wait_text(service, mut driver, id, "\r\ngo\r\n")?
+    number_after(text, word)?
+}
+
+test "closing a shell with programs" {
+    provide { LiveTests } {
+        let expected = recorded("closing a shell with programs")?
+        let (busy, fate, stays) = with_background { folder =>
+            with_driver { service, driver, window =>
+                let spec = options(.None, false)
+                spec.cwd = std.path.OsPath.from_str(folder)
+                let id = service.run(window, spec, 100, 30)?
+                idle_prompt(service, mut driver, id)?
+                let back = enter(service, mut driver, id, BACK, "back")?
+                let front = enter(service, mut driver, id, FRONT, "front")?
+                let job = service.foreground(id).get()?
+                let fate = close_window(service, mut driver, window, front, job.group)?
+                (!job.first && job.group == front, fate, alive(back))
+            }?
+        }?
+        assert busy == expected.get("busy")?.as_bool().get()?
+        let front = expected.get("in front")?
+        assert fate.early == front.get("there after 250 ms")?.as_bool().get()?
+        assert fate.ends == front.get("ends")?.as_bool().get()?
+        assert stays == expected.get("in the background, and ignoring the hangup, it stays")?.as_bool().get()?
+    }
+}

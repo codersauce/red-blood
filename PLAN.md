@@ -373,6 +373,9 @@ The reviews also found these. `probes/redproblems/run.py` shows the first eight 
 - `V}gq` that ends on an empty line leaves the cursor one line lower than in Rust red, as Neovim does.
 - Red looks for a new file's servers in the background, so its problems can show up a moment later than in Rust red, and in the status line also the project folder of a file outside of Git.
 - What a plugin stores gets into `preferences.json` at the end of the turn, all values at once, and not inside each call. A plugin that's a program of its own still gets its answer after the write.
+- A macro plays its next keys before Alt-t, Alt-j, Alt-k, a click or the wheel in the preview of an agent's command takes effect. Outside of macros, all of them take effect before the next frame.
+- When red quits, its terminals end after everything is saved. Rust red ends them first.
+- Until the terminals are connected, opening one says "Terminals are not available in this version of Red". Rust red built without them advises to rebuild it with a feature that the port doesn't have.
 - If a save of `preferences.json` fails, its message comes a moment later. The next change tries again, and so does quitting.
 - After a crash, a session's copy of a plugin's value doesn't replace a newer one that another window has stored. In Rust red it does, if this window never saw the newer one.
 - Where the older Vim commands (number 9) differ from vimlet, the check shows it. You get that list and decide.

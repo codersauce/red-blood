@@ -42,7 +42,7 @@ The user decided on 2026-12-25 how the port gets finished: first a beta without 
 
 **Before every package:** check that Blood 0.0.22 compiled no loop wrongly (its PR #4872, fixed in 0.0.23). Done for 4f1e8cae on all three platforms, with none found. The script is `tools/check-loops` (PR 38).
 
-**The version to try is 4f1e8cae,** with PR 38: keys that quit red from a macro, and faster typing in text. Its macOS package is in `~/code/red-port.syntax/.jobs/packages/.jobs/release-4f1e8cae`. `tools/check-loops` found nothing on all three platforms, and `tools/check-editor`, `tools/check-sessions` and the 18 recorded situations with splits pass with that package. The package of de4e223b stays beside it. `main` has moved on since, with PR 39: faster selecting, and nothing else that one notices.
+**The version to try is 4f1e8cae,** with PR 38: keys that quit red from a macro, and faster typing in text. Its macOS package is in `~/code/red-port.syntax/.jobs/packages/.jobs/release-4f1e8cae`. `tools/check-loops` found nothing on all three platforms, and `tools/check-editor`, `tools/check-sessions` and the 18 recorded situations with splits pass with that package. The package of de4e223b stays beside it. `main` has moved on since, with PR 39: faster selecting, and nothing else that one notices. PR 40 brought the terminals' code (2026-12-26, 13:55), not connected yet: `:terminal` says that this version doesn't have them.
 
 **Trying the beta on a Blood project, such as this one:** `blood lsp` needs the project's Blood packages, or every lookup says "No definition found". Without them it can't load the project ("discover failed: package.lock: …"). It's the same in Rust red, and red 0.18.1 gets a clearer message. Two ways, both in the project's folder:
 

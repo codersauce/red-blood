@@ -157,6 +157,11 @@ impl DetachedEditorCore {
                 editor.service_background(screen, runtime).await?;
                 editor.take_deferred_quit()
             }
+            Input::Terminal { program, does } => {
+                super::terminals::act(program, does)?;
+                editor.service_background(screen, runtime).await?;
+                editor.take_deferred_quit()
+            }
             Input::Server { server, to, message } => {
                 let to = to.map(|to| if to == 0 { scripted::asked(server) } else { to });
                 scripted::say(server, message, to).await;

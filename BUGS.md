@@ -353,6 +353,13 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 
 - **The other seven of the 12 problems** are in the same table.
 
+### red 0.18 (881ac191): after `--resume`, the pictures that the agent looked at are missing
+
+- **Where:** `shows_session` in the bundled agent plugin's `recovery.lua`
+- **What happens:** at the start red shows its own copy of the conversation, which has only the texts. When the agent program has loaded the conversation, with the pictures it read, the plugin keeps the copy because it already shows that conversation. The activity line of the step is missing too. Nothing is lost: opening the conversation from the list of sessions shows the pictures.
+- **Status:** seen in the port with the real Claude Code. For Rust red only read in the code: the plugin is the same file, and `restore_agent_plugin_state` in `src/editor.rs` sends the same event.
+- **The port** does the same.
+
 ### red 0.17.0: what you type at the end of a long paragraph isn't visible
 
 - **Where:** `ensure_cursor_visible`, `check_bounds` and `buffer_line_visible_from` in `src/editor.rs`. To follow the cursor, red is content if any row of its line is visible. The margin of three lines (`scrolloff`) then moves the window up, also if the cursor's own row leaves it.
@@ -1002,6 +1009,34 @@ None of them loses work, and the port does the same unless noted.
 - **What happens:** split the window, press `K` twice in the right one, and make the terminal larger or smaller. The popup moves to the left window. A popup without the focus stays where it belongs.
 - **Status:** confirmed with the recording `random_lookups_45`. The port does the same for now.
 - **Fix:** let `anchored_view` find the text's cursor whether or not a dialog has the focus.
+
+### red 881ac1915: a command that a Codex rule forbids becomes a question when a later check fails
+
+- **Where:** `RuleChecker::try_check` in `src/codex/terminal.rs`. It asks Codex about each command of a line. An error, such as a check that takes more than ten seconds, leaves the loop with `?` and drops what was found before.
+- **What happens:** for `curl x && cargo test`, with a rule that forbids `curl` and a check of `cargo test` that fails, red says "Red could not check it against your Codex rules" and asks. Without the failure it refuses. If you say yes, the forbidden command runs. Where Codex is set to never ask, red still refuses.
+- **Fix:** a forbidden command decides the line at once. A failed check counts as "unknown" for that command only, and the others still get checked.
+- **Status:** found by Ada and Port terminals, confirmed in Rust red by the session that gives Port terminals its work. Never released.
+- **Fixed in red** with 73ff1788a (#631), which also gives the whole line no more than 30 seconds.
+- **The port** has the fix and its tests (`red/terminal/approval/rules.blood`), though the pin is older.
+
+### red 881ac1915: a program can make red believe that a command has ended
+
+- **Where:** the marks of shell integration in `src/embedded_terminal/session.rs`. A mark `OSC 133;D` only counts once the shell is in front again and starts a line with a mark `A`. But the exit code of an earlier `D`, which the command itself may have printed, is kept until then.
+- **What happens:** a command prints `OSC 133;D;99`, and then the shell asks something with `read`, which also prints an `A`. Red reports the command as ended with code 99, while it may still wait for an answer. Only a program that prints such marks itself does this, so it takes a hostile or a very odd one.
+- **Status:** confirmed by Ada with a small test of red's parser. Not tried in a running red.
+- **The port** does the same.
+
+### Terminals in red 881ac1915: small slips in windows and in Follow
+
+Read in `src/editor/terminal_windows.rs` and `src/editor/agent_watch.rs` by the workers who translated them. None can lose work.
+
+- **AltGr with a key bound directly to the toggle:** the character is taken as the shortcut instead of going to the program.
+- **Two mouse buttons at once in a terminal:** when the second press comes before the first release, the selection and its owner stay behind.
+- **Closing the last window of a terminal** doesn't forget which window to return to.
+- **The agent's commands:** when the full output replaces the streamed one, the received bytes count twice.
+- **More than eight commands:** Follow keeps eight. If red runs all of them for the agent, there can be more. Dropping the oldest can also hit a command that still runs with its window open, or leave Follow pointing at a command that's gone.
+- **Status:** suspected, not tried in Rust red.
+- **The port** does the same.
 
 ## Rust libraries
 

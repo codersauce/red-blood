@@ -1,0 +1,163 @@
+// Programs that do what a script says, and note what red asks of them. The counterpart of tools/recorder/
+// terminal_programs.rs: with both, a recording of the whole editor needs no real program.
+namespace red.terminal.programs
+
+/// What a program does next. The names are those of the recordings.
+@derive(Eq, Show)
+pub enum Does {
+    Prints(str)
+    /// With this exit code. Nothing more comes from it.
+    Ends(u32)
+    /// The shell runs another program in front of itself.
+    Starts
+    /// The shell is in front again.
+    Returns
+    /// Another program takes the place of the first one, as with `exec`.
+    Becomes(str)
+    /// It reads key by key, as a shell does at its prompt.
+    EditsLine(bool)
+    MovesTo(str)
+}
+
+@derive(Eq, Show)
+pub enum Asked {
+    Run { shell: str, command: Option<str>, folder: str, size: (u16, u16), history: u64, for_agent: bool }
+    /// One character for each byte.
+    Input(str)
+    Resize(u16, u16)
+    Stop
+}
+
+priv struct Actor {
+    priv output: Vec<Vec<u8>> = []
+    priv ended: bool = false
+    priv exit: Option<red.terminal.ExitStatus> = .None
+    priv typed: str = ""
+    priv name: str
+    priv folder: str
+    priv is_covered: bool = false
+    priv edits_line: bool = false
+}
+
+@derive(Default)
+priv struct Scene {
+    priv terminals: u64
+    priv actors: Vec<Actor>
+    priv asked: Vec<(u64, Asked)>
+}
+
+pub struct Script { priv scene: Mutex<Scene> }
+
+pub fn Script.new() -> Script { Script { scene: Mutex.new(Scene.default()) } }
+
+pub fn Script.close(move script: Script) {
+    let Script { scene } = move script
+    let _ = Mutex.into_inner(move scene)
+}
+
+/// Lets a program do something. They count from 1 in the order they started, and 0 is the last one. Returns false if
+/// there is no such program.
+pub fn Script.act(script: Script, program: u64, does: Does) -> bool {
+    script.scene.with { scene =>
+        let at = if program == 0 { scene.actors.len() } else { program }
+        if at == 0 || at > scene.actors.len() { false } else {
+            perform(mut scene.actors[at - 1], does)
+            true
+        }
+    }
+}
+
+priv fn perform(mut actor: Actor, does: Does) {
+    match does {
+        .Prints(text) => if !actor.ended { actor.output.push(std.bytes.of_str(text).clone()) },
+        .Ends(code) => {
+            if !actor.ended { actor.exit = .Some(red.terminal.ExitStatus { code }) }
+            actor.ended = true
+        },
+        .Starts => actor.is_covered = true,
+        .Returns => actor.is_covered = false,
+        .Becomes(name) => actor.name = name.clone(),
+        .EditsLine(edits) => actor.edits_line = edits,
+        .MovesTo(folder) => actor.folder = folder.clone(),
+    }
+}
+
+/// What red did with the programs since the last call, with their numbers.
+pub fn Script.take_asked(script: Script) -> Vec<(u64, Asked)> {
+    script.scene.with { scene =>
+        collect_input(mut scene)
+        std.mem.take(mut scene.asked)
+    }
+}
+
+// Input first, so that the order stays right.
+priv fn note(mut scene: Scene, program: u64, move what: Asked) {
+    collect_input(mut scene)
+    scene.asked.push((program, move what))
+}
+
+priv fn collect_input(mut scene: Scene) {
+    for at in 0..scene.actors.len() {
+        let typed = std.mem.take(mut scene.actors[at].typed)
+        if !typed.is_empty() { scene.asked.push((at + 1, .Input(move typed))) }
+    }
+}
+
+priv fn type_into(script: Script, id: Id, bytes: Vec<u8>) {
+    script.scene.with { scene =>
+        for byte in bytes { scene.actors[id.number - 1].typed.push_char(std.text.Char(byte.to_u32())) }
+    }
+}
+
+pub layer Scripted(script: view Script): red.terminal.TerminalPrograms {
+    fn open_terminal() -> Terminal fails { red.terminal.Error } {
+        script.scene.with { scene =>
+            scene.terminals += 1
+            Terminal { number: scene.terminals }
+        }
+    }
+    fn run(terminal: Terminal, options: red.terminal.SpawnOptions, cols: u16, rows: u16) -> Id fails { red.terminal.Error } {
+        script.scene.with { scene =>
+            let folder = options.cwd.to_str_lossy()
+            let name = options.shell[(options.shell.rfind("/") ?? std.u64.MAX).wrapping_add(1)..].clone()
+            scene.actors.push(Actor { name, folder: folder.clone() })
+            let number = scene.actors.len()
+            note(mut scene, number, .Run {
+                shell: options.shell.clone(), command: options.command.clone(), folder, size: (cols, rows)
+                history: options.screen.scrollback_lines, for_agent: options.for_agent
+            })
+            Id { number }
+        }
+    }
+    fn launch(id: Id) -> Launch { .Started }
+    fn begin(terminal: Terminal) fails { red.terminal.Error } {}
+    fn stop(id: Id) { script.scene.with { scene => note(mut scene, id.number, .Stop) } }
+    fn release(terminal: Terminal) {}
+    fn next(id: Id) -> Output {
+        script.scene.with { scene =>
+            let ended = scene.actors[id.number - 1].ended
+            if scene.actors[id.number - 1].output.try_remove(0) is .Some(bytes) { .Chunk(move bytes) }
+            else if ended { .Disconnected } else { .Empty }
+        }
+    }
+    fn exit(id: Id) -> Option<red.terminal.ExitStatus> {
+        script.scene.with { scene => scene.actors[id.number - 1].exit }
+    }
+    fn send(id: Id, move bytes: Vec<u8>) { type_into(script, id, bytes) }
+    fn answer(id: Id, move bytes: Vec<u8>) { type_into(script, id, bytes) }
+    fn resize_terminal(id: Id, cols: u16, rows: u16) fails { red.terminal.Error } {
+        script.scene.with { scene => note(mut scene, id.number, .Resize(cols, rows)) }
+    }
+    fn foreground(id: Id) -> Option<Foreground> {
+        script.scene.with { scene =>
+            .Some(Foreground { group: id.number.to_i32(), first: !scene.actors[id.number - 1].is_covered })
+        }
+    }
+    fn edits_line(id: Id) -> bool { script.scene.with { scene => scene.actors[id.number - 1].edits_line } }
+    fn program(id: Id) -> Option<std.path.OsPath> {
+        script.scene.with { scene => .Some(std.path.OsPath.from_str(scene.actors[id.number - 1].name)) }
+    }
+    fn directory(id: Id) -> Option<std.path.OsPath> {
+        script.scene.with { scene => .Some(std.path.OsPath.from_str(scene.actors[id.number - 1].folder)) }
+    }
+}

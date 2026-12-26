@@ -114,6 +114,7 @@ async fn replay(text: &str) -> anyhow::Result<()> {
     let with_plugins = plugins::wanted(&recording);
     let stand_ins = start.folder.is_some() && (!with_plugins || plugins::wants_servers(&recording));
     plugins::begin(stand_ins || with_plugins);
+    red::editor::recorder::terminals::enable();
     if with_plugins && plugins::wants_flare(&recording) {
         use_scripted_servers();
     }
