@@ -119,6 +119,12 @@ class Starts:
         self.held(home, None, *(args or [str(file)])).end()
         return list(dict.fromkeys(steps_of(home)))
 
+    def stopped_at(self, home, step):
+        """No later step of the same thread was reached. The other one may have gone on."""
+        reached = steps_of(home)
+        later = [name for name in self.order[self.order.index(step) + 1:] if on_writer(name) == on_writer(step)]
+        assert step in reached and not set(later) & set(reached), f"red didn't stop at {step!r}, but came to {reached[-1]!r}"
+
     def killed(self, step, older, saves):
         """Stops an ordinary start at a step, types, and kills it there."""
         home, config, file = self.home(f"killed-{slug(step)}-{older}-{saves}", older)
@@ -130,7 +136,7 @@ class Starts:
         window.read(0.2)
         window.end()
         keys = keys_after(home, step)
-        assert step in steps_of(home) and (step == STARTED or STARTED not in steps_of(home)), "red went on without waiting"
+        self.stopped_at(home, step)
         new = {name: data for name, data in contents(config / "sessions").items() if name not in kept}
         now = contents(config / "sessions")
         assert all(now.get(name) == data for name, data in kept.items()), "the older session was changed"
@@ -139,7 +145,7 @@ class Starts:
         text = file.read_text()
         assert text in self.texts, f"the file has {text!r}"
 
-        shown = self.resumed(home)
+        shown, _ = self.resumed(home)
         allowed = self.texts[:keys + 1]
         if older:
             # Unsaved work comes before a session without any.
@@ -154,20 +160,20 @@ class Starts:
         return on_disk, keys, shown
 
     def resumed(self, home):
-        """What --resume shows, or None if there's nothing to resume."""
+        """The text that --resume shows, or None if there's nothing to resume, and all that red wrote."""
         (home / "hold").unlink(missing_ok=True)
         window = self.crash.Window(self.red, home, "--resume")
         if not window.wait_for(rb"NORMAL|no (recoverable )?session snapshots found"):
             raise AssertionError(f"--resume shows nothing: {window.seen[-300:]!r}")
         if b"session snapshots found" in window.seen:
             assert window.end(None), "--resume found nothing, but ended without an error"
-            return None
+            return None, window.seen
         window.read(0.2)
-        self.message = window.seen
+        seen = window.seen
         text = self.crash.written(window, home / "resumed")
         window.type(":q!\r")
         assert window.end(None) == 0, "quitting ended with an error"
-        return text
+        return text, seen
 
     def resume_killed(self, step):
         """Kills --resume at a step. The next one has the same text, or says that it only has the snapshot."""
@@ -176,11 +182,12 @@ class Starts:
         window.type("ihey \x1b[27u")
         window.read(0.2)
         window.end()
+        assert step in steps_of(home) and (step == STARTED or STARTED not in steps_of(home)), "red went on without waiting"
         keys = keys_after(home, step)
-        shown = self.resumed(home)
+        shown, seen = self.resumed(home)
         aside = list((config / "failed-journals").glob("*/journal"))
         if aside:
-            assert b"Recovered snapshot generation" in self.message, "nothing says that later edits are missing"
+            assert b"Recovered snapshot generation" in seen, "nothing says that later edits are missing"
             assert shown == self.crash.START, f"the snapshot shows {shown!r}"
         else:
             assert shown == OLDER + self.crash.START, f"--resume shows {shown!r}"
@@ -210,7 +217,8 @@ class Starts:
             status = window.end(None)
             assert status == 0, f"red ended with {status}: {window.seen[-300:]!r}"
             assert file.read_text() == (typed if ending == "quit" else self.crash.START), "the file has the wrong text"
-            shown = OLDER + self.crash.START  # Nothing in the new session is unsaved.
+            # What :q! throws away stays in the session, as in Rust red. After a save, nothing in it is unsaved.
+            shown = OLDER + self.crash.START if ending == "quit" else typed
         else:
             window.wait_for(rb"written") if ending == "save" else None
             window.read(0.5)
@@ -219,7 +227,7 @@ class Starts:
             shown = OLDER + self.crash.START if ending == "save" else typed
         now = contents(config / "sessions")
         assert all(now.get(name) == data for name, data in kept.items()), "the older session was changed"
-        found = self.resumed(home)
+        found, _ = self.resumed(home)
         assert found == shown, f"--resume shows {found!r} instead of {shown!r}"
         shutil.rmtree(home)
         return "everything", 0, found
@@ -229,7 +237,7 @@ class Starts:
         home, config, file = self.home("refused", True)
         kept = contents(config / "sessions")
         window = self.held(home, "the first picture is drawn", str(file))
-        new, = [folder for folder in (config / "sessions").iterdir() if not any(name.startswith(folder.name) for name in kept)]
+        new, = [lock.parent for lock in (config / "sessions").glob("*/editor.lock") if f"{lock.parent.name}/editor.lock" not in kept]
         new.chmod(0o500)
         window.type("".join(TYPED[:-1]))
         window.type(TYPED[-1])
@@ -244,7 +252,7 @@ class Starts:
         window.end()
         now = contents(config / "sessions")
         assert all(now.get(name) == data for name, data in kept.items()), "the older session was changed"
-        found = self.resumed(home)
+        found, _ = self.resumed(home)
         assert found == self.texts[-1], f"--resume shows {found!r}"
         shutil.rmtree(home)
         return "a later snapshot", len(TYPED), found
@@ -264,6 +272,10 @@ def contents(folder):
     return {str(path.relative_to(folder)): path.read_bytes() for path in folder.glob("*/*") if path.is_file()} if folder.exists() else {}
 
 
+def on_writer(step):
+    return step.startswith("writer: ")
+
+
 def slug(step):
     return re.sub(r"\W+", "-", step).strip("-")
 
@@ -274,6 +286,7 @@ def check(crash, at_once, keep):
     starts.build()
     shutil.rmtree(starts.work, ignore_errors=True)
     steps, resuming = starts.steps(), starts.steps("--resume", older=True)
+    starts.order = steps
     tests = {}
     for step in steps:
         for older in (False, True):
