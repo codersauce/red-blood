@@ -43,7 +43,11 @@ def check_recorder():
 
 
 def note():
-    MADE_FROM.parent.mkdir(exist_ok=True)
+    target = MADE_FROM.parent
+    # mbx, a cache for Cargo, can put a link here and later clear what it points to.
+    if target.is_symlink() and not target.exists():
+        target.unlink()
+    target.mkdir(exist_ok=True)
     MADE_FROM.write_text(sources() + "\n")
 
 
