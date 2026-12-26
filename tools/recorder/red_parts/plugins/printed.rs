@@ -7,7 +7,7 @@ use serde_json::{json, Map, Number, Value};
 
 /// The structs with named fields. Every other name with fields is an enum's case.
 const STRUCTS: &[&str] = &[
-    "BufferStateSnapshot", "ConfirmationOptions", "ConfirmationSegment", "CursorStateSnapshot", "Decoration", "DocumentEdit",
+    "AttachedImages", "BufferStateSnapshot", "ConfirmationOptions", "ConfirmationSegment", "CursorStateSnapshot", "Decoration", "DocumentEdit",
     "EditorStateSnapshot", "GutterSign", "ModelSelection", "OverlayConfig", "PanelConfig", "PanelDivider", "PanelPlacement", "PanelManagerSnapshot", "PanelRow",
     "PanelSegment", "PanelSessionSnapshot", "PickerItem", "PickerKeyAction", "PickerOptions", "PluginLocation", "Position", "Query",
     "Range", "RenderedWindowBar", "SessionPreviewRequest", "SessionQuery", "Style", "TextPanelBlock", "TextPanelComposerConfig", "TextPanelComposerSnapshot",
