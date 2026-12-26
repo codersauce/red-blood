@@ -87,6 +87,7 @@ How fast the Blood port is next to Rust red, step by step. **The goal is twice a
 - **Taking keys during that time** (question 5 in `QUESTIONS.md`) would bring a small file from about 107 to 79 ms, and 60 MB from about 290 to 100.
 - **The later pictures don't hold up the key.** Plugins draw again until about 100 ms after the start, but the key is answered on its own.
 - The parts were recorded in starts of their own, so they don't add up exactly. "First key answered" in the next table stops at the last picture after `j`, also if a plugin drew it, and it's from new homes.
+- `start-again-key` in `tools/time-red` measures this from now on. It's at 0.48 of Rust red's speed there (0.42 to 0.51), and not at 0.59 as here, because the starts follow each other without a pause.
 
 **Starting, in milliseconds** (the same run): until the first picture, until the last one, and until a `j` pressed at the first picture is answered:
 
