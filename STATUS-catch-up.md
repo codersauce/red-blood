@@ -4,7 +4,7 @@ Port core owns `STATUS.md`, `main` and all merges. Last updated 2026-12-26. What
 
 **The pin is in `main`** (62c2b3f3, PR 34): red 881ac1915 and vimlet 0.2.2, with all recordings. 
 
-**Waits for a merge: `macro-quit`** (code at c106ebcb). A macro and `.` could end the port after a plugin's command or a suspend. Port plugins and Port core have read it without open findings. Still missing: the test groups and all of `check-editor` on m3pro, which are in the queue. The details are in `CATCHUP.md` under W10 and in `BUGS.md`, both on that branch.
+**`macro-quit` is in `main`** (PR 38). A macro and `.` could end the port after a plugin's command or a suspend.
 
 ## Now: Flare (W34)
 
@@ -19,7 +19,7 @@ On the branch `flare`. It comes after the beta. Since 7b2d0aa3 it's switched off
 | 5. Switching it on | Ready, but off: Alt-g, the palette's entry, `flare_model`, `guide_greeted`. The three Copilot sessions that waited for it pass and left `later.tsv`. |
 | 6. Trying it | The real editor with a stand-in for Claude Code works. The real models wait for the user. |
 
-**Before its PR:** the affected test groups on m3pro at the final commit (`.jobs/flare-groups.sh` is prepared, and waits for `macro-quit`), Port plugins' reading of 96fecadd and 7b2d0aa3, and then the commit and a text for Port core. W34b is recorded in `red/fixtures/plugins/guided.jsonl`, W34c is repaired, W34d stays open.
+**Before its PR:** the steps under "Next". At a9eae4f3, 385 tests and eight terminal checks passed on m3pro, and the one test that failed passes since 194bfdde. Port plugins has read everything up to 194bfdde. `main` with PR 39 is merged in (d0bc86c7).
 
 **The ten sessions that differ:** nine show 120 commands in the palette instead of 122, until the terminals are in. In `lsp_code_action`, without a language server, Rust red draws a "loading" list in the middle of the action, so Flare's window jumps to the top and stays there. In the port it stays at the bottom. `red/editor/flare_recordings/recordings_tests.blood` counts on rows for these ten in `later.tsv`, which need the user's yes, so it isn't committed yet.
 
@@ -42,8 +42,6 @@ On the branch `flare`. It comes after the beta. Since 7b2d0aa3 it's switched off
 - **Colors in Markdown,** answered by Port syntax: 20621, 20822 and 70776 are repaired (c6fc83cb on `phase-10-markdown-colors`). 50278, 51076, 80284 and 80559 stay, because Rust red's colors there depend on earlier edits or draws. 40061 stays too, one blank cell in a window that's too narrow (`PLAN.md`). **Still open for it:** 9020 (YAML, after `.`), 9056 and 9116 (`main.rs`, in Visual mode after an edit). The seeds are those of `random_run(seed, 40, base, edits, True)` in `tools/compare-keys`, with the settings above.
 
 ## Files I'm changing
-
-On `macro-quit`: `red/editor/plugins/{waiting,lifecycle}.blood`, `red/editor/{run_loop,interactive_turns}.blood`, `red/editor/detached/turn.blood`, `red/editor/repeat/replay.blood`, `red/editor/input/macro_play.blood`, `tools/check-editor`, `tools/recorder/record-editor-plugins`.
 
 On `flare`, none of it for `main` before the beta:
 
@@ -70,23 +68,20 @@ On `flare`, none of it for `main` before the beta:
 
 - **Trying Flare with the real Claude Code and Codex** needs your yes, because it uses your accounts.
 - **Rows in `later.tsv`** for the ten sessions of Flare that differ. Nine of them go away with the terminals. The tenth is `lsp_code_action`, where I'd keep the port's way: Flare's window stays at the bottom.
-- **Deleting my leftovers on the second Mac:** the list is below. `~/port/side/.rust/on-main` isn't one of them, as I first wrote: Port plugins records there.
 
 - **`YankCurrentLine` copies like `yy` in the port,** so it also fills register `0`. Rust red only fills the unnamed one. That follows from improvement 9, and no default key uses the action. My recommendation: keep it.
 
-## My folders on the second Mac
+## Second Mac
 
-Measured on 2026-12-26 at about 09:45, under `~/port`. Nothing gets deleted before the user says so.
+Port core cleaned up there on 2026-12-26. The first run builds everything anew, and `tools/recorder/on-main` makes its copy again when it's needed.
 
-| Folder | Size | Needed? |
-|---|---|---|
-| `big/.rust/on-main` | 11 GB | Not by me. My run for the pin made it. `tools/recorder/on-main` makes it again when somebody records in the big lane, so ask the others first. |
-| `big/.jobs/red-flare` | 86 MB | no |
-| `big/.jobs/pin-all` | 42 MB | no |
-| `big/.jobs/trial-room` | 5.8 MB | no |
-| `big/.jobs/flare` | 1.7 MB | no |
-| `side/.rust/on-main` | 13 GB | **Keep.** I made it, but Port plugins records there. Port speed has a copy of its own of the Rust red in it. The biggest part is `.rust/red/target` (8.9 GB), which only saves time at the next recording. |
+## Rows for `later.tsv`
 
-`big/.jobs/red` and `big/.jobs/m3.sh` get written by every run. The biggest folder is `big/.blood` with 76 GB, Blood's store and cache for all sessions.
+They wait for the user's answer in my tab. When the terminals (PR 40) are merged into `flare`, the nine rows for the palette's number of commands shouldn't be needed, and the 15 older `terminals` rows and `a_dialog_over_a_terminal` should pass. The recordings have to show it. Then only `lsp_code_action` is left. The user's yes to it has reached Port core, which adds the row itself if it's still missing by then.
 
-**The ten rows for `later.tsv`** are prepared, but not in Git: nine for the palette's number of commands, and `lsp_code_action`. They wait for the user's answer to my question. If only the nine are allowed, `lsp_code_action` stays out, and its test fails until there's a decision.
+## Next
+
+1. Merge `main` with PR 40 into `flare`. A trial with 2b0639d6 had conflicts in ten files, mostly additions on both sides.
+2. Record the palette again (`RED_ONLY=palette tools/recorder/record-parts`), after `tools/recorder/setup`.
+3. All of Flare's groups on m3pro (`.jobs/flare-groups.sh`), then the commit and `.jobs/flare-pr.md` to Port core.
+4. The real models, only after the user's yes in my tab. Port core has the plan and agrees with it.
