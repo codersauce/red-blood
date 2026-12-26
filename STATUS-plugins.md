@@ -2,7 +2,7 @@
 
 On branch `small-fixes-2` in `~/code/red-port.plugins`, on top of `small-fixes` da8188d3. The first session owns `STATUS.md`, `main` and all merges. Last updated 2026-12-26.
 
-**Ready to merge: e48d40f5 (`removed-files`), for PR 43,** on top of `journal-renames` (f6c021da), with PR 42 merged in.
+**For PR 43: e48d40f5 (`removed-files`), which Port core has merged on `flare-pr` and is testing,** on top of `journal-renames` (f6c021da), with PR 42 merged in.
 
 - An open file that a plugin or a language server renames, moves or removes has its new name after a crash. Until now the old one could stay, also after a normal quit. The same goes for a "save as" that fails or gets cancelled.
 - An open file that was removed counts as unsaved, so `:bd` asks first. Rust red closes it without asking if nothing was changed before, and the text is gone (`BUGS.md`).
@@ -29,7 +29,12 @@ On branch `small-fixes-2` in `~/code/red-port.plugins`, on top of `small-fixes` 
 
 **Reviewed for Port syntax, by reading only:** the editor's half of the user's shared terminals (1d402df7 on `agent-runs`). One real bug: the agent's command can still start in the same turn in which the user takes the terminal back. That and two small findings are fixed in 9a001a52, which I've read too. Port terminals reviews the editor's half of the agents' own terminals.
 
-**Next:** nothing is waiting for me. After PR 43, a look at `terminals` if Port terminals asks. After the beta, `self-check-terminals` goes in together with the terminal windows.
+**Answered for Port core on 2026-12-26, without code:**
+
+- **A plugin's program that can't be started.** Tried in both real editors on this Mac: a program that's missing or not executable, or whose `#!` line names a missing one, fails at once in the port too, and the rest of the key runs. The port still finds out later, and drops the rest, for a program built for another processor and for a `#!` line with a relative path, a very long one, a folder or a file that isn't executable. My advice is to leave that for the beta.
+- **`a plugin hears what went wrong with its helper program`** failed once because an answer took more than the test's own five seconds. The likely reason is load, which isn't proven. I offered to let the test name the recording when that happens.
+
+**Next:** nothing is waiting for me, except Port core's word on that test. After PR 43, a look at `terminals` if Port terminals asks. After the beta, `self-check-terminals` goes in together with the terminal windows.
 
 **On the second Mac** I have no files of my own any more: Port core has cleaned up there on 2026-12-26. The shared copy for recordings, `side/.rust/on-main`, is still there, with the pinned Rust red. The one in the big lane is gone, so `tools/recorder/on-main tools/recorder/setup` has to run before anyone records there.
 
