@@ -1,7 +1,19 @@
 # Questions for the next stop
 
-1. A second push to the public repo, once there's more to fix than the newer checkout action?
-2. Where should the port's own releases come from, and who signs them? `:update` needs an address and a public key. It can wait until the port gets packaged.
+Each with my recommendation, as of the morning of 2026-12-26.
+
+1. **Packages for the beta,** instead of a build on your Mac as `PLAN.md` says? Yes: the one for macOS is there already, and installing it is one command.
+2. **May `packages.yml` run once in the private repo?** It builds the packages for Linux x86-64 and arm64, publishes nothing, and stops after 30 minutes each. Yes, otherwise the beta stays on macOS.
+3. **May the beta for Linux x86-64 need a processor with AVX2?** Rust red doesn't. Yes for the beta, and before the release we measure what it costs to go without.
+4. **Is macOS 15 or newer enough, and only Apple's processors?** Yes. Blood can't build for Intel Macs.
+5. **`red-blood --version` says "red 0.17.0 (red-blood, beta 1)".** Keep it.
+6. **Where do the releases come from, and who signs them?** `:update` needs an address and a public key. For a beta that only you use, it can wait. Until then, a new beta is installed by hand.
+7. **A second push to the public repo?** Only together with the release.
+8. **Where should people report problems with the beta?** Only matters once somebody else gets it.
+9. **The text "Install plugins and packs again"** at the first start is new, Rust red has nothing like it. The longer "Install your plugins and language packs again" was cut off in a window of 80 columns. Keep the short one.
+10. **New difference: suggestions that arrive while the window changes its size.** Rust red leaves the list three rows away from the cursor, the port puts it right below. Keep the port's.
+11. **New difference, only on Linux: a file on another drive where you may not create a trash folder.** Rust red now copies it to the trash in your home folder, and a change made meanwhile can get lost. The port says "Permission denied", and the file stays. Leave it for the beta.
+12. **May I delete the leftover folder `worktrees/red-port.plugins-registry-rpc` in the jail?** A stopped job left it behind. Nobody has looked inside. Yes, after a look at it.
 
 ## Decided
 
