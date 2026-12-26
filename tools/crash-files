@@ -1,0 +1,326 @@
+#!/usr/bin/env python3
+"""Works in several files at once as people do, ends red in different ways, and looks for lost or changed text.
+
+    tools/crash-files BINARY [--runs 100] [--from SEED] [--at-once 4] [--keep] [--trace]
+
+The user types or pastes lines "user-N-end" into four files, saves some of them, and goes back and forth with commands, the
+pickers, the file tree and splits. Files get renamed in the tree, and another program adds lines to them on the disk. Then
+red quits, gets SIGTERM, SIGHUP or SIGKILL, and `--resume` brings it back, up to three times in a run. Two rules:
+  - Each line that the user typed is in one of the texts. If red gets killed in the middle of typing, the last one may be missing.
+  - If red wrote down all its texts right before it ended, they are exactly the same after `--resume`. Only a file without
+    unsaved text may be newer, if another program changed it.
+Nothing gets deleted in the tree, because that would go to the real trash.
+
+--trace looks for the lines after each step and names the step that made one disappear. The runs are slower then.
+
+Each run has a home of its own in the system's temporary folder. Those that fail stay in .rust/crash-files.
+"""
+import argparse
+import contextlib
+import importlib.machinery
+import importlib.util
+import multiprocessing
+import random
+import re
+import shutil
+import signal
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.dont_write_bytecode = True
+loader = importlib.machinery.SourceFileLoader("crash_red", str(ROOT / "tools/crash-red"))
+crash_red = importlib.util.module_from_spec(importlib.util.spec_from_loader("crash_red", loader))
+loader.exec_module(crash_red)
+WORK = ROOT / ".rust/crash-files"
+FILES = ["one.txt", "two.txt", "sub/three.txt", "sub/four.txt"]
+ESCAPE = crash_red.SENT["Escape"]
+CONTROL_W = "\x17"
+TO_THE_TEXT = f"{ESCAPE * 3}{CONTROL_W}l"  # The file tree is on the left.
+
+
+# F9 writes each open file's path and text into the folder "texts" and then their number, without touching windows or texts.
+# A program does the writing, because red's plugins can't write files outside of the project.
+READER = """local red = require("red")
+local function write(name, text)
+    red.process.spawn { command = "sh", stdin = text, raw_output = true,
+                        args = { "-c", 'cat > "$0.new" && mv "$0.new" "$0"', "TEXTS/" .. name } }
+end
+red.command { name = "WriteTexts", run = function(ctx)
+    local buffers = ctx.buffers.list()
+    for i, buffer in ipairs(buffers) do
+        if type(buffer.path) == "string" and buffer.path ~= "" then
+            local document = assert(ctx.documents.snapshot(buffer.path)).document
+            write("text-" .. i, buffer.path .. "\\n" .. tostring(buffer.dirty) .. "\\n" .. assert(document.text))
+        else
+            write("text-" .. i, "\\nfalse\\n")
+        end
+    end
+    write("count", tostring(#buffers))
+end }
+"""
+
+
+def plain(seen):
+    return re.sub(rb"\x1b(\[[0-9;:?<>=]*[ -/]*[@-~]|\][^\x1b\x07]*(\x1b\\|\x07))", b" ", seen).decode(errors="replace")
+
+
+class User:
+    def __init__(self, home, rng, trace):
+        self.home, self.folder, self.rng = home, home / "folder", rng
+        self.names = {name: name for name in FILES}  # The files as they were called first, and as they're called now.
+        self.typed, self.lines, self.done, self.window, self.trace = [], 0, [], None, trace
+        # Undoing the last unsaved line lets red load what another program wrote. The line is then on another branch of the
+        # undo history (`u`, `g-`, Ctrl-r), also in Rust red. So a run has only one of the two.
+        self.undoes = rng.random() < 0.5
+
+    def alive(self, seconds):
+        assert self.window.read(seconds), f"red ended by itself: {plain(self.window.seen)[-600:]}"
+
+    def settle(self):
+        """Waits until red has drawn nothing for a while."""
+        drawn = -1
+        while len(self.window.seen) != drawn:
+            drawn = len(self.window.seen)
+            self.alive(0.4)
+
+    def keys(self, *parts, wait=0.1):
+        """Each part has its effect before the next one comes."""
+        self.window.type(TO_THE_TEXT)
+        for part in parts:
+            self.window.type(part)
+            self.alive(wait)
+
+    def opens(self, keys, sign):
+        """Whether these keys open the window with this title. If not, what belongs there must not be typed into the text."""
+        self.window.type(TO_THE_TEXT)
+        self.alive(0.1)
+        before = self.window.seen.count(sign)
+        self.window.type(keys)
+        limit = time.time() + 2
+        while self.window.seen.count(sign) == before:
+            if time.time() > limit:
+                self.window.type(ESCAPE)
+                self.alive(0.1)
+                return False
+            self.alive(0.05)
+        self.alive(0.2)
+        return True
+
+    def a_name(self):
+        return self.names[self.rng.choice(FILES)]
+
+    def type_line(self):
+        word = f"user-{self.lines}-end"
+        self.lines += 1
+        self.window.type(TO_THE_TEXT + self.rng.choice(["o", "O", "Go", "ggO"]))
+        if self.rng.random() < 0.2:
+            self.window.type(f"\x1b[200~{word}\x1b[201~")
+        else:
+            for part in (word[:6], word[6:]):
+                self.window.type(part)
+                self.alive(self.rng.choice([0, 0, 0.02, 0.2]))
+        self.window.type(ESCAPE)
+        self.typed.append(word)
+        self.alive(self.rng.choice([0.05, 0.15]))
+
+    def command(self, line):
+        self.keys(f":{line}\r")
+
+    def picker(self):
+        if self.opens(*self.rng.choice([("\x10", b"Find Files"), ("\x0a", b"Buffers")])):
+            self.window.type(Path(self.a_name()).stem)
+            self.alive(0.3)
+            self.window.type("\r")
+            self.alive(0.3)
+
+    def search(self):
+        if self.opens(" g", b"Find in Files"):
+            self.window.type(self.rng.choice(["alpha", "file", "user"]))
+            self.alive(0.4)
+            self.window.type("\r")
+            self.alive(0.3)
+
+    def tree(self):
+        moves = self.rng.choice(["j", "k", "jj", "jjj", "gg", "G"])
+        self.keys("\x05", moves, "\r", wait=0.25)
+        if self.rng.random() < 0.5:
+            self.keys("\x05")
+
+    def splits(self):
+        for _ in range(self.rng.randint(1, 3)):
+            self.keys(CONTROL_W + self.rng.choice(["s", "v", "w", "j", "k", "h", "c", "o", "=", "z", "x"]))
+        if self.rng.random() < 0.3:
+            self.command(f"{self.rng.choice(['split', 'vsplit'])} {self.a_name()}")
+
+    def undo_and_redo(self):
+        count = self.rng.randint(1, 3)
+        self.keys("u" * count, "\x12" * count)
+
+    def change_outside(self):
+        """Another program adds a line, as a script or `git pull` does."""
+        with open(self.folder / self.a_name(), "a") as file:
+            file.write(f"disk-{len(self.done)}\n")
+        self.alive(self.rng.choice([0.05, 0.5, 1.5]))
+
+    def rename(self):
+        """Renames what the tree shows for the file in the window, and learns from the disk which one that was."""
+        before = set(self.names.values())
+        if not self.opens("\x05r", b"Rename"):  # Ctrl-e closes a tree that was open already.
+            return
+        self.window.type(f"\x15renamed-{len(self.done)}.txt\r")
+        limit = time.time() + 5  # It can take a while, but a name that can't be used never gets there.
+        while all((self.folder / name).exists() for name in before) and time.time() < limit:
+            self.alive(0.05)
+        self.alive(0.3)
+        gone = [name for name in before if not (self.folder / name).exists()]
+        found = {str(path.relative_to(self.folder)) for path in self.folder.rglob("*.txt")} - before
+        assert len(gone) == len(found) <= 1, f"renaming made {found} out of {gone}"
+        for old, new in zip(gone, found):
+            self.names = {first: new if name == old else name for first, name in self.names.items()}
+
+    def reloaded(self, name, before, after):
+        """A file without unsaved text may show what another program wrote right before red ended."""
+        disk = (self.folder / self.names[name]).read_bytes().decode().replace("\r\n", "\n")
+        return before[name][0] == after[name][0] == "false" and after[name][1].replace("\r\n", "\n") == disk
+
+    def step(self):
+        steps = {self.type_line: 50, self.picker: 8, self.search: 3, self.tree: 6, self.splits: 9, self.undo_and_redo: 5 * self.undoes,
+                 self.change_outside: 5 * (not self.undoes), self.rename: 2, lambda: self.command("w"): 7, lambda: self.command("wa"): 2,
+                 lambda: self.command(f"b {self.a_name()}"): 6, lambda: self.command(f"e {self.a_name()}"): 4,
+                 lambda: self.alive(1): 2}
+        chosen = self.rng.choices(list(steps), list(steps.values()))[0]
+        self.done.append(getattr(chosen, "__name__", "command"))
+        with open(self.home / "steps", "a") as file:
+            file.write(f"{len(self.done)} {self.done[-1]}, {len(self.window.seen)} bytes on the screen before\n")
+        chosen()
+        if self.trace:
+            missing = self.missing(self.texts(f"after step {len(self.done)}"))
+            assert not missing, f"{missing} disappeared in step {len(self.done)}, {self.done[-3:]}"
+
+    def missing(self, open_texts):
+        texts = [text for _, text in open_texts.values()] + [path.read_text() for path in self.folder.rglob("*.txt")]
+        return [word for word in self.typed if not any(word in text for text in texts)]
+
+    def texts(self, when):
+        """All four texts as red has them, and whether it knows that they aren't saved."""
+        folder = self.home / "texts"
+        shutil.rmtree(folder, ignore_errors=True)
+        folder.mkdir()
+        self.window.type(f"{TO_THE_TEXT}\x1b[20~")
+        limit = time.time() + 10
+        while not (folder / "count").exists() or len(list(folder.glob("text-*[0-9]"))) < int((folder / "count").read_text()):
+            assert time.time() < limit, f"red never tells its texts {when}: {plain(self.window.seen)[-600:]}"
+            self.alive(0.05)
+        texts = {}
+        for file in folder.glob("text-*[0-9]"):
+            path, dirty, text = file.read_bytes().decode().split("\n", 2)
+            for first, name in self.names.items():
+                if path == str(self.folder / name):
+                    texts[first] = (dirty, text)
+        away = [f"{first}, now {self.names[first]}" for first in FILES if first not in texts]
+        assert not away, f"not open {when}: {away}"
+        return texts
+
+
+def run(seed, binary, home, windows, trace):
+    rng = random.Random(seed)
+    crash_red.empty_home(home)
+    folder = home / "folder"
+    settings = home / ".config/red"
+    (settings / "plugins").mkdir()
+    (settings / "plugins/reader.lua").write_text(READER.replace("TEXTS", str(home / "texts")))
+    with open(settings / "config.toml", "a") as file:
+        file.write('[plugins]\nreader = "reader.lua"\n[keys.normal]\n"F9" = { PluginCommand = "WriteTexts" }\n'
+                   '[plugin_permissions.reader]\nprocess = ["sh"]\n')
+    (folder / "sub").mkdir()
+    for name in FILES:
+        text = rng.choice(["file NAME\nalpha\nbeta gamma\n\nlast\n", "file NAME\r\nalpha\r\n", "file NAME\nno line break", "file NAME\n"])
+        (folder / name).write_bytes(text.replace("NAME", name).encode())
+    user = User(home, rng, trace)
+
+    def start(*arguments):
+        user.window = crash_red.Window(binary, home, *arguments)
+        windows.append(user.window)
+        assert user.window.wait_for(rb"NORMAL"), f"no text shows after {arguments}: {plain(user.window.seen)[-600:]}"
+        user.window.read(0.4)
+
+    start(*FILES)
+    ends, compared = [], 0
+    for crash in range(rng.randint(1, 3)):
+        for _ in range(rng.randint(4, 25)):
+            user.step()
+        before = user.texts(f"before-{crash}") if rng.random() < 0.6 else None
+        end = rng.choice(["SIGTERM", "SIGHUP", "SIGKILL", "SIGKILL"])
+        ends.append(end)
+        # A kill in the middle of typing can come before red has read the last line. Everything before it still counts.
+        on_the_way = []
+        if rng.random() < 0.5 or before:
+            user.settle()
+        else:
+            on_the_way = user.typed[-1:]
+        assert user.window.end(getattr(signal, end)) is not None, f"{end} doesn't end red"
+        start("--resume")
+        after = user.texts(f"after-{crash}")
+        if before:
+            compared += 1
+            other = [name for name in FILES if before[name] != after[name] and not user.reloaded(name, before, after)]
+            assert not other, f"{end} number {crash} changed {[(before[name], after[name]) for name in other]}"
+        missing = [word for word in user.missing(after) if word not in on_the_way]
+        user.typed = [word for word in user.typed if word not in on_the_way or word not in user.missing(after)]
+        assert not missing, f"lost after {end} number {crash}: {missing} of {len(user.typed)} lines"
+    user.window.type(f"{TO_THE_TEXT}:qa!\r")
+    status = user.window.end(None)
+    assert status == 0, f"quitting ended with {status}"
+    return ends, len(user.typed), compared, user.done.count("rename")
+
+
+def attempt(arguments):
+    seed, binary, keep, trace = arguments
+    folder = Path(tempfile.mkdtemp(prefix="crash-files-")).resolve()
+    failure, windows = None, []
+    try:
+        result = run(seed, binary, folder / "home", windows, trace)
+    except Exception as error:  # Every kind of failure belongs in the report.
+        result, failure = None, f"{type(error).__name__}: {error}"
+        for number, window in enumerate(windows):
+            (folder / f"home/screen-{number}").write_bytes(window.seen)
+        with contextlib.suppress(OSError):  # Its process may be gone, and then its terminal is closed already.
+            windows[-1].end()
+    if failure or keep:
+        shutil.rmtree(WORK / f"run-{seed}", ignore_errors=True)
+        shutil.copytree(folder / "home", WORK / f"run-{seed}", symlinks=True, ignore_dangling_symlinks=True)
+    shutil.rmtree(folder, ignore_errors=True)
+    return seed, result, failure
+
+
+def main():
+    options = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    options.add_argument("binary", type=Path)
+    options.add_argument("--runs", type=int, default=100)
+    options.add_argument("--from", type=int, default=1, dest="first")
+    options.add_argument("--at-once", type=int, default=4)
+    options.add_argument("--keep", action="store_true")
+    options.add_argument("--trace", action="store_true")
+    options = options.parse_args()
+    WORK.mkdir(parents=True, exist_ok=True)
+    failed, ends, counts = 0, {}, [0, 0, 0]
+    seeds = [(seed, str(options.binary.resolve()), options.keep, options.trace) for seed in range(options.first, options.first + options.runs)]
+    with multiprocessing.Pool(options.at_once) as pool:
+        for seed, result, failure in pool.imap_unordered(attempt, seeds):
+            if failure:
+                failed += 1
+                print(f"seed {seed}: {failure[:1500]}", flush=True)
+                continue
+            for end in result[0]:
+                ends[end] = ends.get(end, 0) + 1
+            counts = [sum(pair) for pair in zip(counts, result[1:])]
+    print(f"{options.runs} runs, {failed} failed. The others kept {counts[0]} lines, had exactly the same texts after "
+          f"{counts[1]} of these ends: {ends}, and renamed {counts[2]} times.")
+    sys.exit(failed > 0)
+
+
+if __name__ == "__main__":
+    main()
