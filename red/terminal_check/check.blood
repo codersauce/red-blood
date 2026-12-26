@@ -1,0 +1,122 @@
+// Whether terminal windows work on this computer. From src/self_check.rs.
+namespace red.terminal_check
+
+/// A failure doesn't fail the self-check, because the installer and the updater run it too, and red is useful on a
+/// system that has no terminal devices to give. What builds a release looks for `Active`.
+@derive(Eq, Show)
+pub enum Status {
+    Active
+    Failed(str)
+}
+
+/// What a terminal needs of the system, besides what the rest of red has.
+pub bundle Native = {
+    ghostty.Runtime, red.terminal.programs.Pty, red.terminal.programs.LaunchSystem, red.terminal.programs.ProcessInfo
+}
+
+pub bundle Needs = {
+    red.terminal.programs.Setup, red.terminal.programs.Worker, red.terminal.programs.Control,
+    red.terminal.programs.Inspect, ghostty.Runtime, std.tasks.Tasks, StuckWorker
+}
+
+/// The system can block while it opens a terminal, and nothing ends that. Rust red leaves such a thread behind. Here
+/// it would hold up the end of red, and with it the installer, so this service has to tell the user and end red.
+pub service StuckWorker {
+    fn give_up(status: Status)
+}
+
+@derive(Copy)
+priv struct Limits {
+    /// How long the command may take. The updater gives the whole self-check 30 seconds.
+    priv answer_ms: u64 = 10_000
+    /// How long the terminal may take to close. A program that ignores its hangup is killed after half a second.
+    priv close_ms: u64 = 5_000
+}
+
+pub fn check(version: str) -> Status needs { Needs } {
+    // The text differs from the command, so it can only come from running it.
+    match try run_in_terminal(version, "/bin/sh", "printf 'red-%s' terminal", Limits {}) {
+        .Ok(text) if text.trim() == "red-terminal" => .Active,
+        .Ok(text) => .Failed("unexpected output ${std.json.encode(std.json.Value.Str(text.clone()))}"),
+        .Err(error) => failed(error.message),
+    }
+}
+
+/// One line, because what builds a release reads the report by lines.
+priv fn failed(message: str) -> Status { .Failed(message.replace("\n", " ")) }
+
+/// Runs a command in a terminal of its own and returns the text on its screen.
+priv fn run_in_terminal(
+    version: str, shell: str, command: str, limits: Limits
+) -> str needs { Needs } fails { red.terminal.Error } {
+    let deadline = std.sys.Clock.now() + limits.answer_ms * 1_000_000
+    let service = red.terminal.programs.Service.open(version) catch { error => fail shown(error) }
+    defer { let _ = try red.terminal.programs.Service.close(move service) }
+    let screens = red.emulator.Screens.new("red $version")
+    defer { let _ = screens.close() }
+    let ended: Atomic<bool> = Atomic.new(false)
+    let (result, served) = scope {
+        let worker = fork {
+            let served = try service.serve({ => () })
+            ended.store(true, .Release)
+            served
+        }
+        let result = provide { red.emulator.Ghostty(screens), red.terminal.LivePrograms(service) } {
+            try read_output(options(shell, command), deadline, limits.answer_ms)
+        }
+        service.end_programs()
+        if !ends_in_time(ended, limits.close_ms) {
+            StuckWorker.give_up(match result {
+                .Ok(_) => .Failed("the terminal does not close"),
+                .Err(error) => failed(error.message),
+            })
+        }
+        (move result, std.tasks.Task.join_ok(move worker))
+    }
+    // Without its worker, the command can't even start, and this is the reason.
+    if served is .Err(error) { fail shown(error) }
+    (move result)?
+}
+
+priv fn shown(error: red.terminal.programs.Error) -> red.terminal.Error {
+    red.terminal.Error { message: error.message.clone() }
+}
+
+priv fn options(shell: str, command: str) -> red.terminal.SpawnOptions needs { std.sys.Env } {
+    let folder = std.sys.Env.var("TMPDIR") ?? "/tmp"
+    red.terminal.SpawnOptions {
+        shell: shell.clone(), command: .Some(command.clone()), cwd: std.path.OsPath.from_str(folder), for_agent: false
+        screen: red.terminal.ScreenOptions {
+            cols: 80, rows: 24, scrollback_lines: 100, colors: red.terminal.TerminalColors {}
+        }
+    }
+}
+
+priv fn read_output(
+    options: red.terminal.SpawnOptions, deadline: u64, limit_ms: u64
+) -> str needs { red.terminal.Terminals } fails { red.terminal.Error } {
+    let session = red.terminal.Session.spawn(options)?
+    defer session.close()
+    while std.sys.Clock.now() < deadline {
+        let pumped = session.pump()
+        if pumped.failed is .Some(message) { fail red.terminal.Error { message: message.clone() } }
+        if pumped.exited is .Some(status) {
+            if status.code != 0 { fail red.terminal.Error { message: "the command ended with ${status.code}" } }
+            return session.transcript()?.text
+        }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    fail red.terminal.Error { message: "no answer within ${duration_text(limit_ms)}" }
+}
+
+/// As Rust writes a duration: "10s" or "300ms".
+priv fn duration_text(ms: u64) -> str { if ms % 1000 == 0 { "${ms / 1000}s" } else { "${ms}ms" } }
+
+priv fn ends_in_time(ended: Atomic<bool>, limit_ms: u64) -> bool needs { std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + limit_ms * 1_000_000
+    while !ended.load(.Acquire) {
+        if std.sys.Clock.now() >= deadline { return false }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    true
+}
