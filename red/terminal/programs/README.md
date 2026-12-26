@@ -36,18 +36,38 @@ belong to the window until `release(window)`. User background jobs may
 continue. On quit, call `end_programs()`, join the worker, check its
 result and call `Service.close(move service)?`.
 
+## Launch and cleanup
+
+The worker waits for exec outside the mailbox lock. Linux requires glibc
+2.34. After SETSID, the spawn actions open the slave as the controlling
+terminal, duplicate stdin onto stdout and stderr, change directory and
+close descriptors from 3 up. On macOS, `spawn.c` forks, claims the slave
+with `setsid` and `TIOCSCTTY`, then uses SETEXEC with CLOEXEC_DEFAULT.
+Only native code runs in the child. A close-on-exec pipe reports setup
+errors. The parent reaps a failed child before returning the error.
+
 ## Safety rules
 
 - Keep waits, spawn and notification outside the mailbox lock. Invalidate
   borrowed numbers before close or reap. Unique poll tokens prevent stale
   events from reaching a reused descriptor.
-- Protect both PTY ends from inheritance. Give the child its own session
-  and controlling terminal for job control. Never run Blood after fork.
+- Protect both PTY ends from inheritance. Darwin needs `WatchedSpawn`
+  while creating and marking the master and the error pipe close-on-exec.
+  Release it before opening the slave, forking or waiting for exec.
 - Keep reading through exit. Darwin can hold the leader until output drains,
-  even for one line. Include the first read in an idle worker’s launch turn
-  and keep the setup slave through the drain. Pause at 16 queued chunks,
-  allowing one extra read after escalation to free kernel space.
-- Only the worker reaps, even if the window closed during launch. Pin the
-  leader through the 500 ms hangup grace and recheck every target in
-  `may_signal`. POSIX group checks and signals cannot be atomic. A crash
+  even for one line. Keep the setup slave through that drain. Pause at 16
+  queued chunks, allowing one extra read after escalation to free kernel space.
+- Probe after arming NOTE_EXIT or a pidfd. An idle worker sleeps until
+  the watch fires. Without a watch, space probes 10 ms apart, including
+  when the one-shot event arrives just after a negative probe. Use
+  `waitid(WNOWAIT)` to observe exit, withdraw the PID and reap immediately.
+  A failed wait gives only that terminal code 1.
+- Recheck each target in `may_signal`. Never signal a number below 2.
+  After reap the first group must be a leftover. A foreground leader must
+  still lead its group in the original session, or the group must be a
+  leftover. POSIX group checks and signals cannot be atomic.
+- Check ending groups about every 10 ms. Forget vanished groups and try
+  SIGKILL once after 500 ms. Signals are best effort, including when a
+  privileged job denies permission. On quit allow up to 100 ms for the
+  last reaps. A broken poller ends the worker after cleanup. A crash
   leaves only the kernel’s hangup, which a program can ignore.

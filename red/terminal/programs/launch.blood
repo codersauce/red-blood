@@ -3,25 +3,24 @@ namespace red.terminal.programs
 
 /// Native calls needed only while preparing a terminal command.
 pub shareable extern service LaunchSystem {
-    /// On Darwin and older glibc the fork child reports exec failure through report.
+    /// Consumes both protected pipe ends and waits for exec on Darwin.
+    @target(os: "macos")
     fn spawn(
         mut pid: std.sys.SpawnPid,
         mut actions: std.sys.SpawnActions,
         mut attrs: std.sys.SpawnAttrs,
         path: std.ffi.CStr,
-        directory: std.ffi.CStr,
         @ptr arguments: [u64],
         @ptr environment: [u64],
-        @ptr extra: [i32],
-        count: u64,
         slave: i32,
-        report: i32
+        reader: i32,
+        writer: i32
     ) -> i32 = "red_terminal_spawn"
     /// memset returns the buffer address, for bounds-checking passwd string offsets.
     fn base(@ptr mut storage: [u8], byte: i32, size: u64) -> u64 = "memset"
     /// Real user ID used by portable-pty for the account lookup.
     fn user() -> u32 = "getuid"
-    /// Reentrant passwd lookup. Keep the string storage alive until both paths are copied.
+    /// Reentrant passwd lookup. Keep the string storage alive until the shell is copied.
     fn account(
         uid: u32,
         mut entry: Account,
@@ -31,9 +30,9 @@ pub shareable extern service LaunchSystem {
     ) -> i32 = "getpwuid_r"
     /// Test X_OK or F_OK with the real credentials and preserve errno.
     fn access(path: std.ffi.CStr, mode: i32) -> i32 fails { std.os.Errno } = "access"
-    /// Close one inherited descriptor in the child. Darwin uses CLOEXEC_DEFAULT for all of them.
+    /// Close every descriptor from fd upwards in the child. Darwin uses CLOEXEC_DEFAULT for all of them.
     @target(os: "linux")
-    fn close_in_child(mut actions: std.sys.SpawnActions, fd: i32) -> i32 = "posix_spawn_file_actions_addclose"
+    fn close_from(mut actions: std.sys.SpawnActions, fd: i32) -> i32 = "posix_spawn_file_actions_addclosefrom_np"
 }
 
 /// Aligned storage for a Darwin or Linux passwd record.
@@ -41,7 +40,6 @@ pub shareable extern service LaunchSystem {
 pub struct Account { priv words: [u64; 9] }
 
 priv struct Command {
-    priv report: i32 = -1
     priv path: std.path.OsPath
     priv directory: std.path.OsPath
     priv arguments: Vec<std.bytes.Bytes>
@@ -53,8 +51,10 @@ priv struct Command {
 /// inherited size and termcap, then sort by raw key. Inherited SHELL wins last.
 priv fn command(service: Service, options: red.terminal.SpawnOptions) -> Command
     needs { Worker } fails { Error } {
-    let (home, shell) = home_and_shell(service.environment)?
-    let directory = if is_directory(options.cwd) { options.cwd.clone() } else { std.path.OsPath.from_str(home) }
+    let directory = if is_directory(options.cwd) { options.cwd.clone() } else {
+        std.path.OsPath.from_str(variable_text(service.environment, "HOME") ?? "/")
+    }
+    let shell = login_shell(service.environment)
     let path = search_path(options.shell, directory, variable(service.environment, "PATH"))?
     let arguments: Vec<std.bytes.Bytes> = [word(options.shell)]
     if options.command is .Some(line) {
@@ -66,22 +66,11 @@ priv fn command(service: Service, options: red.terminal.SpawnOptions) -> Command
     }
 }
 
-/// Resolve HOME before testing cwd. Fall back to the account's home or /.
 /// Resolve an executable SHELL, then the account shell, then /bin/sh.
-priv fn home_and_shell(environment: [std.sys.EnvEntryBytes]) -> (str, str)
-    needs { Worker } fails { Error } {
-    let home = variable_text(environment, "HOME")
-    let shell = variable_text(environment, "SHELL")
-    let executable = shell is .Some(path) && can_execute(path)
-    if home.is_some() && executable { return (home ?? "/", shell ?? "/bin/sh") }
-
-    let (folder, login) = account_paths()
-    let resolved = if home is .Some(value) { value.clone() } else {
-        folder.to_str() catch { std.Malformed { .. } => fail Error { message: "failed to resolve home dir" } }
-    }
-    let fallback = login.to_str() ?? "/bin/sh"
-    let program = if executable { shell ?? "/bin/sh" } else if can_execute(fallback) { fallback } else { "/bin/sh" }
-    (resolved, program)
+priv fn login_shell(environment: [std.sys.EnvEntryBytes]) -> str needs { LaunchSystem } {
+    if variable_text(environment, "SHELL") is .Some(shell) && can_execute(shell) { return shell.clone() }
+    if account_shell() is .Some(shell) && can_execute(shell) { return shell.clone() }
+    "/bin/sh"
 }
 
 /// Keep the three portable-pty search rules and their separate diagnostics.
@@ -142,12 +131,37 @@ priv fn spawn_command(pair: Pair, spec: Command) -> Leader needs { Worker } fail
         let program = native_string(spec.path.view_of())?
         let arguments = pointers(spec.arguments)?
         let environment = pointers(spec.environment)?
-        let extra = close_inherited(mut actions)?
-        let .Some(side) = pair.slave else { fail Error { message: "Missing terminal slave" } }
-        spawn_result(LaunchSystem.spawn(mut pid, mut actions, mut attrs, program, directory,
-            arguments, environment, extra, extra.len(), side.raw, spec.report))?
+        spawn_result(red.system.children.Native.directory(mut actions, directory))?
+        if std.os.target() is .Linux {
+            spawn_result(LaunchSystem.close_from(mut actions, 3))?
+            spawn_result(red.system.children.Native.spawn(mut pid, program, actions, attrs, arguments, environment))?
+        }
+        if std.os.target() is .MacOs {
+            let .Some(side) = pair.slave else { fail Error { message: "Missing terminal slave" } }
+            let (reader, writer) = report_pipe()?
+            let Descriptor { raw: input } = move reader
+            let Descriptor { raw: output } = move writer
+            spawn_result(LaunchSystem.spawn(mut pid, mut actions, mut attrs, program,
+                arguments, environment, side.raw, input, output))?
+        }
     }
     Leader { pid: pid.value }
+}
+
+// Darwin has no pipe2. Exclude concurrent std.sys spawns until both ends
+// are above stdio and close-on-exec. Release before fork or reading the pipe.
+priv fn report_pipe() -> (Descriptor, Descriptor) needs { Worker } fails { Error } {
+    let held = std.sys.WatchedSpawn.hold()
+    defer std.sys.WatchedSpawn.release(move held)
+    let pair = std.sys.PipePair { read: -1, write: -1 }
+    std.sys.ProcSys.pipe(mut pair) catch { error => fail system_error(error) }
+    let reader = own_terminal(pair.read) catch { error => {
+        std.sys.close_raw(pair.write)
+        fail error
+    } }
+    errdefer close_descriptor(.Some(move reader))
+    let writer = own_terminal(pair.write)?
+    (move reader, move writer)
 }
 
 priv fn is_directory(path: std.path.OsPath) -> bool needs { std.sys.Fs } {
@@ -187,6 +201,7 @@ priv fn spawn_result(code: i32) fails { Error } {
 
 // POSIX signal numbers and Darwin spawn.h.
 priv const SIGALRM: i32 = 14
+priv const SETEXEC: i16 = 0x0040
 priv const CLOEXEC_DEFAULT: i16 = 0x4000
 
 priv fn configure_session(mut attrs: std.sys.SpawnAttrs) needs { Worker } fails { Error } {
@@ -200,43 +215,9 @@ priv fn configure_session(mut attrs: std.sys.SpawnAttrs) needs { Worker } fails 
     }
     spawn_result(std.sys.ProcSys.attrs_sigdefault(mut attrs, mut defaults))?
     spawn_result(std.sys.ProcSys.attrs_sigmask(mut attrs, mut mask))?
-    let flags = std.sys.SPAWN_SETSID | std.sys.SPAWN_SETSIGDEF | std.sys.SPAWN_SETSIGMASK
-    if std.os.target() is .MacOs { flags |= CLOEXEC_DEFAULT }
+    let session = if std.os.macos() { SETEXEC | CLOEXEC_DEFAULT } else { std.sys.SPAWN_SETSID }
+    let flags = session | std.sys.SPAWN_SETSIGDEF | std.sys.SPAWN_SETSIGMASK
     spawn_result(std.sys.ProcSys.attrs_flags(mut attrs, flags))?
-}
-
-// F_GETFD inspects other owners' flags without changing them. An fd closed
-// between the directory listing and spawn no longer needs protection.
-priv const GETFD: i32 = 1
-
-priv fn close_inherited(mut actions: std.sys.SpawnActions) -> Vec<i32> needs { Worker } fails { Error } {
-    let extra: Vec<i32> = []
-    if std.os.target() is .Linux {
-        let entries = std.sys.Fs.list("/proc/self/fd") ?? []
-        for entry in entries {
-            let fd = std.num.parse_i32(entry.name) ?? continue
-            if fd <= 2 { continue }
-            let .Some(flags) = inherited_flags(fd)? else { continue }
-            if flags & std.os.FD_CLOEXEC == 0 {
-                spawn_result(LaunchSystem.close_in_child(mut actions, fd))?
-                extra.push(fd)
-            }
-        }
-    }
-    extra
-}
-
-priv fn inherited_flags(fd: i32) -> Option<i32> needs { std.os.Libc } fails { Error } {
-    loop {
-        let result = try std.os.Libc.fcntl(fd, GETFD, 0)
-        match result {
-            .Ok(flags) => return .Some(flags),
-            .Err(error) => {
-                if error.code == std.os.EBADF { return .None }
-                if error.code != std.os.EINTR { fail system_error(error) }
-            },
-        }
-    }
 }
 
 priv fn native_string(bytes: [u8]) -> std.ffi.CStr needs { std.mem.Arena } fails { Error } {
