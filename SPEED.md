@@ -125,12 +125,26 @@ How fast the Blood port is next to Rust red, step by step. **The goal is twice a
 
 ## Where 2x can't be reached
 
-- **Starting.** The port is slower by the clock (0.58 to 0.79), though it needs fewer instructions (1.13 to 1.34) and less processor time. It has three reasons:
-  - **Plugins, about 10 ms of each start.** Each of the 13 has its own Lua interpreter and reads its source, 23 ms in the port and 14 in Rust red (time trace of one start each). Rust red does that on several threads. In the port an interpreter belongs to the thread that opened it (`pkg/lua`), so they load one after the other. A timing test shows that most of it is running and reading the plugins and their modules, and that a first round takes about three times as long as a later one.
-  - **A new home, up to 16 ms, only at the first start.** By the profile, that is the port syncing each session folder that it creates, which Rust red doesn't do. That's crash safety.
-  - **The first snapshot, about 30 ms between the first and the last picture.** See the next point.
+- **Starting.** The port is slower by the clock (0.58 to 0.79), though it needs fewer instructions (1.13 to 1.34) and less processor time. **Where an everyday start goes,** with a text file and in a home already in use (M3 Max, alone, 2026-12-26, medians of 16 starts each in turns, port a7af376d):
 
-  Without plugins and in a home already in use, 5 to 6 ms are left. With the old pin the port was ahead, only because Rust red waited 60 ms for the terminal. macOS alone takes 42 million instructions before the port does anything, and 59 for Rust red (measured with `--version`). An empty start takes 278 against 331 in all. For 2x, everything else would have to take half as long as now. The biggest parts are loading the plugins (18%), compiling the color queries (13%) and reading the settings (9%).
+  | Until the first picture | Rust red | Port | Difference |
+  |---|---|---|---|
+  | With plugins | 30.9 ms | 42.1 ms | 11.2 |
+  | Without plugins | 22.3 ms | 25.5 ms | 3.2 |
+
+  | Part of the 11.2 ms | Difference | Does Rust red do it? |
+  |---|---|---|
+  | Loading the 13 plugins | +8.0 | Yes, but it prepares them on several threads (7 ms in all, 5 of them waiting for those threads). The port does it one after the other on the main thread, in 15 ms |
+  | The new session's folder: create it, and wait until the disk has it | +4.5 | No, nothing of the kind before the first picture |
+  | Everything else, such as settings, opening the file, the terminal and drawing | -1.3 | Yes, the port is a little faster there |
+
+  - **The 15 ms for the plugins,** from a profile of ten starts: 9.4 are Lua reading source code (`luaY_parser`), nearly 3 of them for the same SDK, 13 times over. 1.2 are running Lua code, and the rest is setting up the interpreters and registering what the plugins offer. An interpreter belongs to the thread that opened it (`pkg/lua`), so whole interpreters can't be prepared on other threads.
+  - **The session's folder** is made and locked before red shows anything (`claim_session`, `pin_session_directory`), so that a crash can't lose it. Each start has a new one, so this isn't only the first start's problem, as this page said before. In a new home there are more folders to sync, up to 16 ms. That's crash safety, and it stays unless the user decides otherwise.
+  - **After the first picture,** about 20 ms go into the first snapshot, before red takes a key: 8 waiting for the writer's thread, and 12 opening the journal, 10 of them for four syncs. Rust red writes its first snapshot about five seconds later. See the next point.
+  - **Earlier runs said 14 to 17 ms** instead of 11. There, each start came after a pause of half a second, and then everything takes longer in both editors (54 and 70 ms).
+  - **What was measured how:** the first table without any tool. The parts come from a log of what each editor asks from macOS, and from `sample`. Both slow a start down, so only the parts' sizes count, and they add up to the first table.
+
+  With the old pin the port was ahead, only because Rust red waited 60 ms for the terminal. macOS alone takes 42 million instructions before the port does anything, and 59 for Rust red (measured with `--version`). An empty start takes 278 against 331 in all.
 - **Starting with 60 MB of text.** The port writes its first snapshot right after the first picture, because the crash journal builds on it, and Rust red writes its first one about five seconds later. **Until that snapshot is on the disk, the port takes no key.** The text is there sooner than in Rust red (51 against 104 ms), but a `j` pressed at that moment is answered after 126 ms, and after 7 in Rust red. So with 60 MB one can work after about 177 ms, and after 111 in Rust red. On the M3 Max it's 258 and 85. **Where that time goes** (a profile on the M3 Max, 2026-12-26): the snapshot takes 122 ms in a thread of its own. 47 are for writing the file, nearly all of it waiting until the disk really has it, 17 for bringing the text into the snapshot's format, and 58 for reading the file back and checking it, mostly SHA-256. With a small file it's 63 against 84 ms, though the `j` itself takes 29 against 5 (M5 Max, seven starts each, 2026-12-25). This page said before that nobody waits for this snapshot, which was wrong. The two scenarios that move at once show it now. A way out is in `IDEAS.md`. It touches crash safety, so it isn't built.
 - **Quitting.** The terminal is free again after about 0.5 ms, but the shell's prompt only comes once red has ended. That takes about 50 ms, in Rust red 21 to 25. On the M3 Max it's 65 and 44. Most of the time is waiting for the disk: with a 100 KB file, the port asks it 10 times to write everything down, which takes 39 to 46 ms, and Rust red twice, for 13 to 16 ms (M5 Max, 2026-12-25). Four of the ten are for the preferences, which the port saves before the plugins' last word and again after it, and Rust red doesn't sync them at all. The others are for the snapshot, the one before it, and the journal. With a 1.4 MB file it was 8 in an earlier version. After that, up to 18 ms go into freeing memory that macOS would take back anyway: the index of `:explore` and the syntax trees. Blood has no way to skip that. That's what crash safety costs, and it stays.
 
@@ -159,6 +173,7 @@ The highest amount in each scenario, in MB, medians of three runs each on 2026-1
 - **Starting: take keys while the first snapshot is written.** See `IDEAS.md`.
 - **Quitting: save the preferences and the last snapshot at the same time.** See `IDEAS.md`.
 - **No SHA-256 for snapshots that the writer still has.** It could compare the file with the bytes it holds. A quarter of the time of a start with 60 MB is hashing, all of it in the background.
+- **Starting: read the plugins' source code on other threads.** 9.4 of the 15 ms that the plugins take are Lua turning source code into its own bytecode. An interpreter can't change threads, but bytecode can. Threads with an interpreter of their own could read the sources, and the main thread would only load the finished bytecode. The SDK would be read once instead of 13 times. I expect 5 to 8 ms less per start, which leaves about the 4.5 ms for the session's folder. How long loading bytecode takes isn't measured. Files from plugins must still count as source code only, never as bytecode, and error messages have to keep their lines. It touches nothing that saves.
 
 ## Ideas that would also help Rust red
 
