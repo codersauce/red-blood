@@ -1,0 +1,349 @@
+// A small terminal for tests, which need no library then. It shows ASCII without colors, and knows the few sequences
+// that red's own text and the tests use. Everything else gets skipped. The real one is in red/emulator.
+namespace red.terminal
+
+/// The screens of a test. Close it at the end, and check that nothing was left open.
+pub struct PlainScreens { priv open: Mutex<Map<u64, Plain>> }
+
+pub fn PlainScreens.new() -> PlainScreens { PlainScreens { open: Mutex.new(Map.new()) } }
+
+/// How many screens nobody has closed.
+pub fn PlainScreens.close(move screens: PlainScreens) -> u64 {
+    let PlainScreens { open } = move screens
+    open.into_inner().len()
+}
+
+/// The rows of the history and the screen, without the spaces at their ends.
+pub fn PlainScreens.rows(screens: PlainScreens, screen: Screen) -> Vec<str> {
+    screens.open.with { open =>
+        let .Some(plain) = open.get_view(screen.number) else { return [] }
+        [std.text.from_utf8_lossy(row.cells).trim_end().to_owned() for row in plain.lines]
+    }
+}
+
+priv const NOT_OPEN: str = "the terminal is closed"
+
+@derive(Clone)
+priv struct PlainRow {
+    priv cells: Vec<u8> = []
+    /// Output wrapped onto it from the row above.
+    priv continues: bool = false
+}
+
+priv struct Plain {
+    /// The history, then the screen.
+    priv lines: Vec<PlainRow>
+    priv cols: u64
+    priv rows: u64
+    priv history: u64
+    /// Cursor on the screen. At `x == cols` the next character wraps.
+    priv x: u64 = 0
+    priv y: u64 = 0
+    /// Rows between the view and the end.
+    priv scrolled: u64 = 0
+    /// What the other screen hides while a full-screen program runs.
+    priv hidden: Option<(Vec<PlainRow>, u64, u64)> = .None
+    priv modes: Vec<u64> = []
+    priv cursor_hidden: bool = false
+    priv marked: Option<u64> = .None
+    priv events: Vec<ScreenEvent> = []
+    /// The start of a sequence that hasn't ended yet.
+    priv rest: Vec<u8> = []
+}
+
+priv fn Plain.top(plain: Plain) -> u64 { plain.lines.len() - plain.rows }
+
+priv fn Plain.write(mut plain: Plain, bytes: [u8]) {
+    plain.rest.append_copy(bytes.to_vec())
+    let input = std.mem.take(mut plain.rest)
+    let at: u64 = 0
+    while at < input.len() {
+        if input[at] != 0x1b {
+            plain.put(input[at])
+            at += 1
+            continue
+        }
+        let end = sequence_end(input[at..])
+        if end == 0 {
+            plain.rest = input[at..].to_vec()
+            return
+        }
+        plain.obey(input[at..at + end])
+        at += end
+    }
+}
+
+// Its length, or 0 if more has to come.
+priv fn sequence_end(bytes: [u8]) -> u64 {
+    if bytes.len() < 2 { return 0 }
+    if bytes[1] == '[' {
+        for i in 2..bytes.len() { if bytes[i] >= 0x40 && bytes[i] <= 0x7e { return i + 1 } }
+        return 0
+    }
+    if bytes[1] == ']' {
+        for i in 2..bytes.len() {
+            if bytes[i] == 0x07 { return i + 1 }
+            if bytes[i] == 0x1b { return if i + 1 < bytes.len() { i + 2 } else { 0 } }
+        }
+        return 0
+    }
+    if bytes[1] == '(' || bytes[1] == ')' { return if bytes.len() < 3 { 0 } else { 3 } }
+    2
+}
+
+priv fn Plain.put(mut plain: Plain, byte: u8) {
+    if byte == '\r' { plain.x = 0 }
+    if byte == '\n' { plain.feed_line(false) }
+    if byte == 0x08 { plain.x = plain.x.saturating_sub(1) }
+    if byte < 0x20 || byte > 0x7e { return }
+    if plain.x == plain.cols {
+        plain.x = 0
+        plain.feed_line(true)
+    }
+    let row = plain.top() + plain.y
+    while plain.lines[row].cells.len() <= plain.x { plain.lines[row].cells.push(' ') }
+    plain.lines[row].cells[plain.x] = byte
+    plain.x += 1
+}
+
+priv fn Plain.feed_line(mut plain: Plain, wraps: bool) {
+    if plain.y + 1 < plain.rows { plain.y += 1 } else {
+        plain.lines.push(PlainRow {})
+        if plain.scrolled > 0 { plain.scrolled += 1 }
+        plain.trim_history()
+    }
+    plain.lines[plain.top() + plain.y].continues = wraps
+}
+
+priv fn Plain.trim_history(mut plain: Plain) {
+    let most = plain.rows + if plain.hidden.is_some() { 0 } else { plain.history }
+    while plain.lines.len() > most {
+        let _ = plain.lines.try_remove(0)
+        if plain.marked is .Some(row) { plain.marked = if row > 0 { .Some(row - 1) } else { .None } }
+    }
+    plain.scrolled = std.num.min(plain.scrolled, plain.top())
+}
+
+priv fn Plain.obey(mut plain: Plain, sequence: [u8]) {
+    let text = std.text.from_utf8_lossy(sequence)
+    if text.starts_with("\x1b]0;") || text.starts_with("\x1b]2;") {
+        let end = if text.ends_with("\x07") { 1 } else { 2 }
+        plain.events.push(.Title(text[4..text.len() - end]))
+        return
+    }
+    if text == "\x1b[6n" { plain.events.push(.Answer(std.bytes.of_str("\x1b[${plain.y + 1};${plain.x + 1}R").to_vec())) }
+    if text.starts_with("\x1b[?") && (text.ends_with("h") || text.ends_with("l")) {
+        if std.num.parse_u64(text[3..text.len() - 1]) ?? 0 is 0 { return }
+        plain.set_mode(std.num.parse_u64(text[3..text.len() - 1]) ?? 0, text.ends_with("h"))
+        return
+    }
+    if text.ends_with("J") && text.starts_with("\x1b[") {
+        for row in plain.top()..plain.lines.len() { plain.lines[row] = PlainRow {} }
+    }
+    if text.ends_with("H") && text.starts_with("\x1b[") {
+        let place = text[2..text.len() - 1]
+        let split = place.find(";") ?? place.len()
+        plain.y = std.num.min(std.num.max(std.num.parse_u64(place[..split]) ?? 1, 1), plain.rows) - 1
+        let column = if split < place.len() { std.num.parse_u64(place[split + 1..]) ?? 1 } else { 1 }
+        plain.x = std.num.min(std.num.max(column, 1), plain.cols) - 1
+    }
+}
+
+priv fn Plain.set_mode(mut plain: Plain, mode: u64, on: bool) {
+    if mode == 25 { plain.cursor_hidden = !on }
+    plain.modes.retain { known => known != mode }
+    if on { plain.modes.push(mode) }
+    if mode != 1049 { return }
+    if on && plain.hidden.is_none() {
+        let blank = [PlainRow {} for _ in 0..plain.rows]
+        plain.hidden = .Some((std.mem.replace(mut plain.lines, move blank), plain.x, plain.y))
+        (plain.x, plain.y, plain.scrolled) = (0, 0, 0)
+    }
+    if !on && plain.hidden.take() is .Some(kept) {
+        plain.lines = kept.0.clone()
+        plain.x = std.num.min(kept.1, plain.cols)
+        plain.y = std.num.min(kept.2, plain.rows - 1)
+        plain.fill()
+    }
+}
+
+// The screen always has all of its rows.
+priv fn Plain.fill(mut plain: Plain) {
+    while plain.lines.len() < plain.rows { plain.lines.push(PlainRow {}) }
+}
+
+// Rows stay as they are, so a narrower window cuts them, which the real one doesn't.
+priv fn Plain.resize(mut plain: Plain, cols: u64, rows: u64) {
+    let cursor = plain.top() + plain.y
+    plain.cols = cols
+    // Blank rows below the cursor go first.
+    while plain.lines.len() > cursor + 1 && plain.lines.len() > rows && plain.lines[plain.lines.len() - 1].cells.is_empty() {
+        let _ = plain.lines.pop()
+    }
+    plain.rows = rows
+    plain.fill()
+    plain.y = cursor.saturating_sub(plain.top())
+    plain.x = std.num.min(plain.x, cols)
+    plain.scrolled = std.num.min(plain.scrolled, plain.top())
+}
+
+priv fn Plain.state(plain: Plain) -> ScreenState {
+    ScreenState {
+        cursor_x: std.num.min(plain.x, plain.cols - 1), cursor_y: plain.y, cursor_visible: !plain.cursor_hidden
+        total_rows: plain.lines.len(), top: plain.top() - plain.scrolled, full_screen: plain.hidden.is_some()
+        mouse_tracking: plain.modes.contains(1000) || plain.modes.contains(1002) || plain.modes.contains(1003)
+        at_end: plain.scrolled == 0
+    }
+}
+
+priv fn Plain.row_text(plain: Plain, row: u64) -> str {
+    if row >= plain.lines.len() { return "" }
+    let cells = plain.lines[row].cells
+    std.text.from_utf8_lossy(cells[..std.num.min(cells.len(), plain.cols)])
+}
+
+priv fn Plain.text_from(plain: Plain, first: u64) -> str {
+    let text = ""
+    for row in first..plain.lines.len() {
+        if row > first && !plain.lines[row].continues { text.push("\n") }
+        text.push(plain.row_text(row))
+    }
+    text.trim_end().to_owned()
+}
+
+priv fn Plain.draw(plain: Plain) -> Drawing {
+    let runs: Vec<Run> = []
+    let state = plain.state()
+    for y in 0..plain.rows {
+        let text = plain.row_text(state.top + y)
+        text.push(" ".repeat(plain.cols - text.len()))
+        runs.push(Run { x: 0, y, text, style: red.theme.Style.default() })
+    }
+    let y = plain.y + plain.scrolled
+    let visible = state.cursor_visible && y < plain.rows
+    Drawing { runs, cursor: if visible { .Some(TerminalCursor { x: state.cursor_x, y, shape: .Block }) } else { .None } }
+}
+
+priv fn plain_key(key: tty.KeyEvent) -> str {
+    match key.code {
+        .Enter => "\r",
+        .Tab => "\t",
+        .Backspace => "\x7f",
+        .Esc => "\x1b",
+        .Up => "\x1b[A",
+        .Down => "\x1b[B",
+        .Char(c) => {
+            let control = key.modifiers.contains(tty.KeyModifiers.CONTROL)
+            std.text.from_scalar(if control && c >= 'a' && c <= 'z' { c - 96 } else { c })
+        },
+        _ => "",
+    }
+}
+
+pub layer PlainEmulator(screens: view PlainScreens): Emulator {
+    fn open(cols: u16, rows: u16, history: u64) -> Screen fails { Error } {
+        let number = std.sync.next_unique_id()
+        let plain = Plain { lines: [], cols: cols.to_u64(), rows: rows.to_u64(), history }
+        plain.fill()
+        screens.open.with { open => open.insert(number, move plain) }
+        Screen { number }
+    }
+    fn close(screen: Screen) { screens.open.with { open => let _ = open.remove(screen.number) } }
+    fn write(screen: Screen, bytes: [u8]) {
+        screens.open.with { open => if open.get_mut(screen.number) is .Some(plain) { plain.write(bytes) } }
+    }
+    fn take_events(screen: Screen) -> Vec<ScreenEvent> {
+        screens.open.with { open =>
+            if open.get_mut(screen.number) is .Some(plain) { std.mem.take(mut plain.events) } else { [] }
+        }
+    }
+    fn resize(screen: Screen, cols: u16, rows: u16) fails { Error } {
+        screens.open.with { open =>
+            if open.get_mut(screen.number) is .Some(plain) { plain.resize(cols.to_u64(), rows.to_u64()) }
+        }
+    }
+    fn scroll(screen: Screen, to: Scroll) {
+        screens.open.with { open =>
+            let .Some(plain) = open.get_mut(screen.number) else { return }
+            let most = plain.top()
+            plain.scrolled = match to {
+                .End => 0,
+                .By(lines) => std.num.min(plain.scrolled.saturating_add_signed(0 - lines), most),
+                .Row(row) => most.saturating_sub(row),
+            }
+        }
+    }
+    fn state(screen: Screen) -> ScreenState fails { Error } {
+        let state = screens.open.with { open =>
+            if open.get_view(screen.number) is .Some(plain) { .Some(plain.state()) } else { .None }
+        }
+        state ?? fail Error { message: NOT_OPEN }
+    }
+    fn has_mode(screen: Screen, mode: ScreenMode) -> bool {
+        let number: u64 = match mode {
+            .FocusEvent => 1004,
+            .AltScroll => 1007,
+            .BracketedPaste => 2004,
+        }
+        screens.open.with { open => open.get_view(screen.number) is .Some(plain) && plain.modes.contains(number) }
+    }
+    fn end_hold(screen: Screen) {}
+    fn keep_history(screen: Screen) fails { Error } {}
+    fn set_colors(screen: Screen, default: DefaultColors, ansi: [Option<red.theme.Color>]) fails { Error } {}
+    fn palette(screen: Screen) -> Vec<red.theme.Color> fails { Error } { Vec.filled(256, .Rgb { r: 0, g: 0, b: 0 }) }
+    fn draw(screen: Screen, default: DefaultColors) -> Drawing fails { Error } {
+        screens.open.with { open =>
+            if open.get_view(screen.number) is .Some(plain) { plain.draw() } else { Drawing.default() }
+        }
+    }
+    fn cell(screen: Screen, x: u64, row: u64) -> ScreenCell fails { Error } {
+        let text = screens.open.with { open =>
+            let .Some(plain) = open.get_view(screen.number) else { return "" }
+            let text = plain.row_text(row)
+            if x < text.len() { text[x..x + 1] } else { "" }
+        }
+        ScreenCell { text: if text == " " { "" } else { text }, is_half: false }
+    }
+    fn row_has_text(screen: Screen, y: u64, cols: u64) -> bool fails { Error } {
+        screens.open.with { open =>
+            open.get_view(screen.number) is .Some(plain) && !plain.row_text(plain.top() + y).trim_end().is_empty()
+        }
+    }
+    fn continues_line(screen: Screen, row: u64) -> bool fails { Error } {
+        screens.open.with { open =>
+            open.get_view(screen.number) is .Some(plain) && row < plain.lines.len() && plain.lines[row].continues
+        }
+    }
+    fn set_mark(screen: Screen, y: u64) fails { Error } {
+        screens.open.with { open =>
+            if open.get_mut(screen.number) is .Some(plain) { plain.marked = .Some(plain.top() + y) }
+        }
+    }
+    fn marked_row(screen: Screen) -> Option<u64> {
+        screens.open.with { open =>
+            if open.get_view(screen.number) is .Some(plain) { plain.marked } else { .None }
+        }
+    }
+    fn styled_text(screen: Screen) -> str fails { Error } {
+        screens.open.with { open =>
+            if open.get_view(screen.number) is .Some(plain) { plain.text_from(0) } else { "" }
+        }
+    }
+    fn text_after_mark(screen: Screen) -> Option<str> fails { Error } {
+        screens.open.with { open =>
+            let .Some(plain) = open.get_view(screen.number) else { return .None }
+            if plain.marked is .Some(row) { .Some(plain.text_from(row)) } else { .None }
+        }
+    }
+    fn encode_key(screen: Screen, key: tty.KeyEvent) -> Vec<u8> fails { Error } {
+        std.bytes.of_str(plain_key(key)).to_vec()
+    }
+    fn encode_mouse(screen: Screen, input: MouseInput, modifiers: tty.KeyModifiers, x: u64, y: u64) -> Vec<u8>
+        fails { Error } { std.bytes.of_str("<$input $x $y>").to_vec() }
+    fn encode_paste(text: str, bracketed: bool) -> Vec<u8> fails { Error } {
+        std.bytes.of_str(if bracketed { "\x1b[200~$text\x1b[201~" } else { text.replace("\n", "\r") }).to_vec()
+    }
+    fn encode_focus(gained: bool) -> Vec<u8> fails { Error } {
+        std.bytes.of_str(if gained { "\x1b[I" } else { "\x1b[O" }).to_vec()
+    }
+}

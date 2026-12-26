@@ -140,11 +140,15 @@ For the third point, **no other program may hold red's side of the terminal.** O
 
 ## 7. The Linux library
 
-`.github/workflows/terminal-library.yml` builds it for x86-64 and arm64, twice each, and runs the trial on x86-64. The files, the licence and `built.txt` with the sums are in the run's artifact `libghostty-vt-1.0.1-linux` for 90 days.
+`.github/workflows/terminal-library.yml` builds it for x86-64 and arm64, twice each, and runs the trial on x86-64. The files, the licence and `built.txt` with the sums are in the run's artifact `libghostty-vt-1.0.1-linux` for 90 days. `pkg/ghostty/library.txt` has the run and the sums too, and the tests of the terminals (`terminal-tests.yml`) take the file from there.
 
 | Processor | SHA-256 of `libghostty-vt.a` | Commit and run | Same in a second build |
 |---|---|---|---|
-| x86-64 | – | not run yet | – |
-| arm64 | – | not run yet | – |
+| x86-64 | `560ca5d55385f098324bd85cef8f4d248568ca58744fc046709d1977e24914ec` | 90867188, [run 51899358152](https://github.com/codersauce/red-blood/actions/runs/51899358152), 2026-12-26 | no |
+| arm64 | `f9658d5256e2885e616ac716d27fa57f5a1117a2cca7bc63c36052e919a19dea` | the same | no |
 
-**When the file has expired:** run the workflow again and compare the sums. If the second build gave the same file, the new one has to match the table. If it doesn't, find out why before anybody uses it.
+Building twice gives different files, although the folder, the sources and Zig are the same. I don't know why yet. So the sources stay pinned by their SHA-256, and these sums only say which finished file the tests ran with.
+
+On x86-64 all 220 lines of the trial are the same as with red's own crate. A frame of 200x50 takes 99 µs, and writing goes at 603 MB/s. Nobody has run the arm64 file yet.
+
+**When the file has expired** (on 2027-03-26): push the branch `terminals-library`, which runs the workflow again and also the trial. Its sums will be new, so put them and the run's number into the table and into `library.txt`.

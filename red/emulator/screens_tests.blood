@@ -1,0 +1,251 @@
+// Plays the 438 recorded cases: what each step shows, asks of the program and answers, compared with Rust red. The
+// counterpart in Rust is tools/recorder/terminals/src/player.rs.
+namespace red.emulator
+
+test "screens show and answer what Rust red does" {
+    provide { std.sys.Host } {
+        let lines = std.sys.Fs.read_text("red/terminal/fixtures/screens.jsonl")?.lines()
+        let screens = Screens.new("test")
+        let wrong: Vec<str> = []
+        let played: Option<u64> = provide {
+            ghostty.Runtime, Ghostty(screens), red.terminal.NoPrograms, std.sys.Clock.Test
+        } { try play_all(lines, mut wrong) }
+        let left_open = provide { ghostty.Runtime } { screens.close() }
+        for difference in wrong[..std.num.min(wrong.len(), 8)] { let _ = dbg(difference.clone()) }
+        assert wrong.is_empty()
+        assert left_open == 0
+        assert lines.len() == 438
+        assert played.get()? > 30_000
+    }
+}
+
+// Returns how many answers it compared.
+priv fn play_all(lines: [str], mut wrong: Vec<str>) -> u64
+    needs { Playing } fails { NotFound, red.terminal.Error, std.json.Bad } {
+    let compared: u64 = 0
+    for line in lines { compared += play(std.json.Value.parse(line)?, mut wrong)? }
+    compared
+}
+
+priv struct Player {
+    session: red.terminal.Session
+    state: Map<str, str>
+}
+
+priv bundle Playing = { red.terminal.Terminals, std.sys.Clock.TestControl }
+
+// Plays one case to its first difference, and returns how many answers it compared.
+priv fn play(recorded: std.json.Value, mut wrong: Vec<str>) -> u64
+    needs { Playing } fails { NotFound, red.terminal.Error } {
+    let session = red.terminal.Session.screen(red.terminal.ScreenOptions {
+        cols: number(recorded.get("cols")?)?.to_u16(), rows: number(recorded.get("rows")?)?.to_u16()
+        scrollback_lines: number(recorded.get("history")?)?, colors: colors(recorded.get("colors") ?? .Null)?
+    })?
+    let player = Player { session, state: Map.new() }
+    defer player.session.close()
+    let compared: u64 = 0
+    let steps = recorded.get_view("steps").get()?
+    for i in 0..steps.len() {
+        let step = steps.at_view(i).get()?.at_view(0).get()?
+        let expected = steps.at_view(i).get()?.at_view(1).get()?
+        let then = player.step(step)?
+        compared += then.len()
+        let difference = first_difference(expected, then)
+        if difference.is_none() { continue }
+        wrong.push("${recorded.get("name")?.encode()} step $i ${step.encode()}: ${difference ?? ""}")
+        return compared
+    }
+    compared
+}
+
+priv fn first_difference(expected: std.json.Value, then: Map<str, str>) -> Option<str> {
+    let .Object { keys, values } = expected else { return .Some("no object") }
+    for i in 0..keys.len() {
+        let wanted = values[i].encode()
+        let got = then.get_cloned(keys[i]) ?? "nothing"
+        if got != wanted { return .Some("${keys[i]}\n  expected $wanted\n  got      $got") }
+    }
+    for (name, value) in then.entries() {
+        if expected.get_view(name).is_none() { return .Some("$name\n  expected nothing\n  got      $value") }
+    }
+    .None
+}
+
+priv fn number(value: std.json.Value) -> u64 fails { NotFound } { value.as_u64().get()? }
+
+priv fn text_at(step: std.json.Value, at: u64) -> str fails { NotFound } { step.at(at)?.as_str().get()? }
+
+priv fn colors(value: std.json.Value) -> red.terminal.TerminalColors fails { NotFound } {
+    let colors = red.terminal.TerminalColors { foreground: color(value, "fg")?, background: color(value, "bg")? }
+    if value.get_view("ansi") is .Some(ansi) {
+        for i in 0..16 { colors.ansi[i] = color(ansi, "$i")? }
+    }
+    colors
+}
+
+priv fn color(value: std.json.Value, name: str) -> Option<red.theme.Color> fails { NotFound } {
+    let .Some(named) = value.get_view(name) else { return .None }
+    let .Some(text) = named.as_str() else { return .None }
+    .Some(red.theme.parse_rgb(text) ?? fail NotFound {})
+}
+
+/// Does one thing, and returns what it caused and which parts of the state changed, each as JSON.
+priv fn Player.step(mut player: Player, step: std.json.Value) -> Map<str, str>
+    needs { Playing } fails { NotFound, red.terminal.Error } {
+    let then: Map<str, str> = Map.new()
+    act(mut player.session, step, mut then)?
+    let pumped = player.session.pump()
+    if pumped.changed { then.insert("changed", "true") }
+    if pumped.title_changed { then.insert("title_changed", "true") }
+    if pumped.clipboard is .Some(text) { then.insert("clipboard", std.json.encode(text)) }
+    if pumped.exited is .Some(status) { then.insert("exited", "${status.code}") }
+    let asked = player.session.take_requests()
+    if !asked.is_empty() { then.insert("program", requests(asked)) }
+    let problems = player.session.take_problems()
+    if !problems.is_empty() { then.insert("log", std.json.encode(problems)) }
+    let seen = look(mut player.session)
+    for (name, value) in seen.entries() {
+        if player.state.get_cloned(name) != .Some(value.clone()) { then.insert(name.clone(), value.clone()) }
+    }
+    player.state = move seen
+    then
+}
+
+priv fn act(mut session: red.terminal.Session, step: std.json.Value, mut then: Map<str, str>)
+    needs { Playing } fails { NotFound, red.terminal.Error } {
+    let done: Result<(), red.terminal.Error> = .Ok(())
+    match text_at(step, 0)? {
+        "attach" => session.attach()
+        "write" => session.remote_output(bytes_of(text_at(step, 1)?))
+        "exit" => session.remote_ended(.Some(red.terminal.ExitStatus { code: number(step.at(1)?)?.to_u32() }))
+        "lose" => session.remote_ended(.None)
+        "finish" => session.finish(red.terminal.ExitStatus { code: number(step.at(1)?)?.to_u32() })
+        "feed" => session.feed(text_at(step, 1)?)
+        "key" => session.send_key(tty.KeyEvent {
+            code: code_named(text_at(step, 2)?)?, modifiers: modifiers_named(text_at(step, 1)?)?
+            kind: kind_named(text_at(step, 3)?)?
+        })
+        "paste" => session.paste(text_at(step, 1)?)
+        "mouse" => {
+            let input = mouse_named(text_at(step, 1)?, text_at(step, 2)?)?
+            let held = modifiers_named(text_at(step, 3)?)?
+            let taken = session.mouse(input, held, number(step.at(4)?)?, number(step.at(5)?)?)
+            then.insert("taken", "$taken")
+        }
+        "wheel" => session.wheel(step.at(1)?.as_i64().get()?)
+        "focus" => session.set_focused(step.at(1)?.as_bool().get()?)
+        "resize" => session.resize(number(step.at(1)?)?.to_u16(), number(step.at(2)?)?.to_u16())
+        "colors" => session.set_colors(colors(step.at(1)?)?)
+        "scroll" => session.scroll_to_row(number(step.at(1)?)?)
+        "read_only" => session.set_read_only(step.at(1)?.as_bool().get()?)
+        "take_control" => done = try session.take_control()
+        "return_control" => session.set_read_only(true)
+        "enter" => session.enter_command(text_at(step, 1)?)
+        "submit" => done = try session.submit_command()
+        "interrupt" => session.interrupt()
+        "begin" => done = try session.begin()
+        "close" => done = try session.close_chapter(text_at(step, 1)?)
+        "stop" => session.stop()
+        "wait" => std.sys.Clock.Test.advance(std.time.millis(number(step.at(1)?)?.to_i64()))
+        "ask" => ask(session, mut then)?
+        _ => fail NotFound {}
+    }
+    if done is .Err(error) { then.insert("error", std.json.encode(error.message)) }
+}
+
+priv fn mouse_named(action: str, button: str) -> red.terminal.MouseInput fails { NotFound } {
+    let which: tty.MouseButton = match button {
+        "Left" => .Left
+        "" => .Left
+        "Right" => .Right
+        "Middle" => .Middle
+        _ => fail NotFound {}
+    }
+    match action {
+        "Press" => .Press(which)
+        "Release" => .Release(which)
+        "Drag" => .Drag(which)
+        "Move" => .Move
+        "WheelUp" => .WheelUp
+        "WheelDown" => .WheelDown
+        _ => fail NotFound {}
+    }
+}
+
+priv fn bytes_of(text: str) -> Vec<u8> {
+    let bytes: Vec<u8> = []
+    for c in text.chars() { bytes.push(c.to_u8()) }
+    bytes
+}
+
+priv fn requests(asked: [red.terminal.ProcessControl]) -> str {
+    let all: Vec<str> = []
+    for request in asked {
+        all.push(match request {
+            .Input(bytes) => "[\"input\",${std.json.encode(text_of(bytes))}]"
+            .Resize { cols, rows } => "[\"resize\",$cols,$rows]"
+            .Stop => "[\"stop\"]"
+        })
+    }
+    "[${std.text.join(all, ",")}]"
+}
+
+// Such as "#ffffff on - bold". A dash means that the theme decides.
+priv fn style_text(style: red.theme.Style) -> str {
+    let text = "${color_text(style.fg)} on ${color_text(style.bg)}"
+    if style.bold { text.push(" bold") }
+    if style.italic { text.push(" italic") }
+    if style.underline { text.push(" underline") }
+    text
+}
+
+priv fn color_text(color: Option<red.theme.Color>) -> str { if color is .Some(known) { known.to_str() } else { "-" } }
+
+/// All that red can see at once. Rows of the screen are lists of `[column, text, style]`.
+priv fn look(mut session: red.terminal.Session) -> Map<str, str> needs { red.terminal.Terminals } {
+    let seen: Map<str, str> = Map.new()
+    let (cols, rows) = session.size()
+    let drawing = session.draw()
+    let frame: Vec<Vec<str>> = []
+    for _ in 0..rows { frame.push([]) }
+    for run in drawing.runs {
+        frame[run.y].push("[${run.x},${std.json.encode(run.text)},${std.json.encode(style_text(run.style))}]")
+    }
+    for y in 0..frame.len() { seen.insert("row $y", "[${std.text.join(frame[y], ",")}]") }
+    seen.insert("size", "[$cols,$rows]")
+    seen.insert("cursor", if drawing.cursor is .Some(at) { "[${at.x},${at.y},\"${shape_name(at.shape)}\"]" } else { "null" })
+    let position = session.position()
+    seen.insert("position", "[${position.cursor.0},${position.cursor.1},${position.top}]")
+    seen.insert("title", std.json.encode(session.title().to_owned()))
+    seen.insert("progress", std.json.encode(session.progress()))
+    seen.insert("prompt", std.json.encode(session.prompt()))
+    seen.insert("read_only", "${session.is_read_only()}")
+    seen.insert("busy", "${session.is_busy()}")
+    seen.insert("typed_in", "${session.was_typed_in()}")
+    seen.insert("brackets_pastes", "${session.brackets_pastes()}")
+    seen
+}
+
+priv fn shape_name(shape: red.terminal.TerminalCursorShape) -> str {
+    match shape {
+        .Block => "Block"
+        .Bar => "Bar"
+        .Underline => "Underline"
+    }
+}
+
+priv fn ask(session: red.terminal.Session, mut then: Map<str, str>)
+    needs { red.terminal.Terminals } fails { red.terminal.Error } {
+    let transcript = session.transcript()?
+    let spans: Vec<str> = []
+    for span in transcript.spans {
+        spans.push("[${span.start},${span.end},${std.json.encode(style_text(span.style))}]")
+    }
+    then.insert("text", std.json.encode(transcript.text))
+    then.insert("spans", "[${std.text.join(spans, ",")}]")
+    then.insert("text_cursor", "[${transcript.cursor.0},${transcript.cursor.1}]")
+    then.insert("text_top", "[${transcript.top.0},${transcript.top.1}]")
+    then.insert("output", std.json.encode(session.output()?))
+    then.insert("rows_with_a", std.json.encode(session.rows_where({ line => line.contains("a") })?))
+    then.insert("since_start", std.json.encode(session.text_since((0, 0))?))
+}

@@ -1,0 +1,176 @@
+// What a program prints, and how it ends: pump and is_busy of src/embedded_terminal/session.rs.
+namespace red.terminal
+
+/// Output read in one turn of the editor. The rest waits, and a program that prints faster than this has to wait too.
+priv const PUMP_BUDGET_NS: u64 = 6_000_000
+/// A program that starts a synchronized frame and stalls must not freeze the window.
+priv const MAX_RENDER_HOLD_NS: u64 = 200_000_000
+/// A background job can keep the terminal open after the shell exits. On a busy computer the last output of the
+/// program itself can also take a while.
+priv const EXIT_DRAIN_NS: u64 = 500_000_000
+/// The same for a background job that never stops printing.
+priv const MAX_EXIT_DRAIN_NS: u64 = 2_000_000_000
+/// Answers a second to a program elsewhere, because red cannot tell whether it reads.
+priv const MAX_REMOTE_ANSWERS: u64 = 16 * 1024
+
+/// Feeds pending output to the emulator, within a time budget.
+pub fn Session.pump(mut session: Session) -> Pumped needs { Terminals } {
+    let pumped = Pumped.default()
+    let started = std.sys.Clock.now()
+    let drained = !has_program(session)
+    let waits_for_more = false
+    while !drained {
+        match session.next_chunk() {
+            .Chunk(bytes) => {
+                if session.own is .Some(program) && program.interactive {
+                    // Asked after the read, when a program that just ended is gone.
+                    let is_in_front = !session.is_busy()
+                    read_marks(mut session.marks, bytes, is_in_front, std.sys.Clock.now())
+                }
+                Emulator.write(session.screen, bytes)
+                session.dirty = true
+                apply_events(mut session, mut pumped)
+            },
+            .Empty => {
+                waits_for_more = true
+                break
+            },
+            .Disconnected => drained = true,
+        }
+        if std.sys.Clock.now() - started >= PUMP_BUDGET_NS { break }
+    }
+    if session.shell is .TypedAhead && session.edits_line() { session.shell = .Known(first_program(session)) }
+    session.note_exit(mut pumped, drained, waits_for_more)
+    let held = session.hold_started is .Some(at) && std.sys.Clock.now() - at < MAX_RENDER_HOLD_NS
+    if !held && session.hold_started.take().is_some() { Emulator.end_hold(session.screen) }
+    if !held {
+        pumped.changed = session.dirty
+        session.dirty = false
+    }
+    pumped
+}
+
+priv fn Session.next_chunk(mut session: Session) -> red.terminal.programs.Output needs { TerminalPrograms } {
+    if session.own is .Some(program) { return TerminalPrograms.next(program.id) }
+    next_remote_chunk(mut session)
+}
+
+// Reported once, after the last output or when that takes too long.
+priv fn Session.note_exit(mut session: Session, mut pumped: Pumped, drained: bool, waits_for_more: bool)
+    needs { TerminalPrograms, std.sys.Clock } {
+    if session.exited.is_none() {
+        if session.own is .Some(program) {
+            if TerminalPrograms.launch(program.id) is .Failed(error) {
+                session.exited = .Some((ExitStatus { code: 1 }, std.sys.Clock.now()))
+                session.exit_reported = true
+                pumped.failed = .Some(error.message.clone())
+                return
+            }
+        }
+        if session.program_exit() is .Some(status) { session.exited = .Some((status, std.sys.Clock.now())) }
+    }
+    let .Some(ended) = session.exited else { return }
+    let patience = if waits_for_more { EXIT_DRAIN_NS } else { MAX_EXIT_DRAIN_NS }
+    if !session.exit_reported && (drained || std.sys.Clock.now() - ended.1 >= patience) {
+        session.exit_reported = true
+        pumped.exited = .Some(ended.0)
+    }
+}
+
+priv fn Session.program_exit(session: Session) -> Option<ExitStatus> needs { TerminalPrograms } {
+    if session.own is .Some(program) { return TerminalPrograms.exit(program.id) }
+    if session.remote is .Some(program) { return program.exit }
+    .None
+}
+
+priv fn apply_events(mut session: Session, mut pumped: Pumped) needs { TerminalPrograms, Emulator, std.sys.Clock } {
+    for event in Emulator.take_events(session.screen) {
+        match event {
+            .Answer(bytes) => session.answer(bytes.clone()),
+            .Progress(progress) => session.progress = progress,
+            .Title(title) => {
+                session.title = without_controls(title)
+                pumped.title_changed = true
+            },
+            .Clipboard(text) => pumped.clipboard = .Some(text.clone()),
+            .Hold(true) => session.hold_started = .Some(std.sys.Clock.now()),
+            .Hold(false) => session.hold_started = .None,
+        }
+    }
+}
+
+// Rust's char::is_control: U+0000 to U+001F and U+007F to U+009F.
+priv fn without_controls(title: str) -> str {
+    let clean = ""
+    for c in title.chars() { if c >= 32 && (c < 127 || c > 159) { clean.push(std.text.from_scalar(c)) } }
+    clean
+}
+
+/// Answers a question of the program about the terminal.
+priv fn Session.answer(mut session: Session, move bytes: Vec<u8>) needs { TerminalPrograms, std.sys.Clock } {
+    if session.own is .Some(program) {
+        TerminalPrograms.answer(program.id, move bytes)
+        return
+    }
+    let now = std.sys.Clock.now()
+    if now - session.answers.0 >= 1_000_000_000 { session.answers = (now, 0) }
+    session.answers.1 += bytes.len()
+    if session.answers.1 <= MAX_REMOTE_ANSWERS { ask_remote(mut session, .Input(move bytes)) }
+}
+
+/// Shows output of a program that runs elsewhere. It cannot answer or copy.
+pub fn Session.feed(mut session: Session, text: str) needs { Terminals } {
+    // Output read through a pipe has bare line feeds, which a terminal would translate.
+    Emulator.write(session.screen, std.bytes.of_str(text.replace("\n", "\r\n")))
+    session.dirty = true
+    apply_events(mut session, mut Pumped.default())
+}
+
+/// Reports the end of a program that runs elsewhere.
+pub fn Session.finish(mut session: Session, status: ExitStatus) needs { std.sys.Clock } {
+    if session.exited.is_none() { session.exited = .Some((status, std.sys.Clock.now())) }
+}
+
+/// Whether closing would interrupt something other than an idle shell prompt.
+pub fn Session.is_busy(session: Session) -> bool needs { TerminalPrograms } {
+    if !has_program(session) || session.exited.is_some() { return false }
+    // A shell can replace itself with the command it runs, in the same process.
+    let .Some(program) = session.own else { return true }
+    if !program.interactive { return true }
+    let .Some(foreground) = TerminalPrograms.foreground(program.id) else { return true }
+    !foreground.first || session.is_replaced(program.id)
+}
+
+priv fn Session.is_replaced(session: Session, id: red.terminal.programs.Id) -> bool needs { TerminalPrograms } {
+    if session.shell is .Known(.Some(shell)) && TerminalPrograms.program(id) is .Some(name) { return name != shell }
+    false
+}
+
+/// Name of the program that runs in the first process of the terminal, where the system tells.
+priv fn first_program(session: Session) -> Option<std.path.OsPath> needs { TerminalPrograms } {
+    TerminalPrograms.program(session.own?.id)
+}
+
+/// Folder the program is in now, where the system tells.
+pub fn Session.directory(session: Session) -> Option<std.path.OsPath> needs { TerminalPrograms } {
+    TerminalPrograms.directory(session.own?.id)
+}
+
+/// Whether the program edits its line itself, as a shell does at its prompt. While a plain `read` waits, the system
+/// does that.
+pub fn Session.edits_line(session: Session) -> bool needs { TerminalPrograms } {
+    session.own is .Some(program) && TerminalPrograms.edits_line(program.id)
+}
+
+/// Whether the shell marks its prompts and commands.
+pub fn Session.has_marks(session: Session) -> bool { session.marks.trusted }
+
+/// Whether the shell has reported a command that is not done. It can be one of its own, such as `read`, which
+/// `is_busy` cannot see.
+pub fn Session.is_in_command(session: Session) -> bool { session.marks.running }
+
+/// Commands the shell has reported as done, and the exit code of the last one.
+pub fn Session.commands_done(session: Session) -> (u64, Option<u32>) { (session.marks.ended, session.marks.last_code) }
+
+/// When the shell last reported a command as done.
+pub fn Session.last_done(session: Session) -> Option<u64> { session.marks.last_end }

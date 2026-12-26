@@ -1,0 +1,130 @@
+// What a screen shows and what a program asks for, in red's own types. From src/embedded_terminal/session.rs.
+namespace red.emulator
+
+priv fn read_state(terminal: ghostty.Terminal) -> red.terminal.ScreenState
+    needs { ghostty.Runtime } fails { ghostty.Error } {
+    red.terminal.ScreenState {
+        cursor_x: terminal.cursor_x()?, cursor_y: terminal.cursor_y()?, cursor_visible: terminal.is_cursor_visible()?
+        total_rows: terminal.total_rows()?, top: terminal.first_visible_row()?
+        full_screen: terminal.is_on_other_screen()?, mouse_tracking: terminal.is_mouse_tracking()?
+        at_end: terminal.is_viewport_active()?
+    }
+}
+
+// Text that isn't UTF-8 counts as not copied.
+priv fn screen_event(event: ghostty.Event) -> Option<red.terminal.ScreenEvent> {
+    match event {
+        .PtyWrite(bytes) => .Some(.Answer(bytes.clone())),
+        .TitleChanged(title) => .Some(.Title(title.clone())),
+        .ProgressReport(progress) => .Some(.Progress(progress)),
+        .RenderHold(held) => .Some(.Hold(held)),
+        .ClipboardWrite { location, text } => {
+            if location == .Primary { return .None }
+            let copied = (try std.text.from_utf8_slice(text)).ok()?
+            .Some(.Clipboard(copied.clone()))
+        },
+    }
+}
+
+priv fn apply_colors(
+    mut terminal: ghostty.Terminal, default: red.terminal.DefaultColors, ansi: [Option<red.theme.Color>]
+) needs { ghostty.Runtime } fails { ghostty.Error } {
+    terminal.set_light(default.background.is_light())
+    // Start from Ghostty's palette so a gap does not keep an earlier theme's color.
+    terminal.set_default_color_palette(.None)?
+    let palette = terminal.default_color_palette()?
+    for i in 0..ansi.len() { if ansi[i] is .Some(color) { palette[i] = number_of(color) } }
+    terminal.set_default_colors(number_of(default.foreground), number_of(default.background))?
+    terminal.set_default_color_palette(.Some(palette))?
+}
+
+priv fn color_of(number: u32) -> red.theme.Color {
+    .Rgb { r: (number >> 16 & 255).to_u8(), g: (number >> 8 & 255).to_u8(), b: (number & 255).to_u8() }
+}
+
+priv fn number_of(color: red.theme.Color) -> u32 {
+    let (r, g, b) = match color {
+        .Rgb { r, g, b } => (r, g, b),
+        .Rgba { r, g, b, .. } => (r, g, b),
+    }
+    r.to_u32() << 16 | g.to_u32() << 8 | b.to_u32()
+}
+
+/// Each visible run of cells. The right half of a wide character has none, because a space there would erase it.
+priv fn draw_screen(mut terminal: ghostty.Terminal, default: red.terminal.DefaultColors) -> red.terminal.Drawing
+    needs { ghostty.Runtime } fails { ghostty.Error } {
+    let reversed = terminal.mode(ghostty.REVERSE_COLORS) ?? false
+    let runs: Vec<red.terminal.Run> = []
+    let run = red.terminal.Run { x: 0, y: 0, text: "", style: red.theme.Style.default() }
+    let run_is_ascii = true
+    let cursor = terminal.draw { y, x, text, look =>
+        let style = resolved(look, reversed, default)
+        // Pin every non-ASCII cell to its column: red and the program may disagree about how wide it is.
+        let ascii = text.len() <= 1
+        if !run.text.is_empty() && (y != run.y || style != run.style || !ascii || !run_is_ascii) {
+            runs.push(red.terminal.Run { x: run.x, y: run.y, text: std.mem.take(mut run.text), style: run.style })
+        }
+        if run.text.is_empty() {
+            run.x = x
+            run.y = y
+            run.style = style
+        }
+        run.text.push(if text.is_empty() { " " } else { text })
+        run_is_ascii = ascii
+    }?
+    if !run.text.is_empty() { runs.push(move run) }
+    red.terminal.Drawing { runs, cursor: terminal_cursor(cursor) }
+}
+
+priv fn resolved(look: ghostty.Look, reversed: bool, default: red.terminal.DefaultColors) -> red.theme.Style {
+    let attributes = red.terminal.Attributes {
+        fg: look.fg.map({ move number => color_of(number) }), bg: look.bg.map({ move number => color_of(number) })
+        bold: look.bold, italic: look.italic, underline: look.underline, faint: look.faint
+        inverse: look.inverse != reversed, invisible: look.invisible
+    }
+    attributes.resolve(default)
+}
+
+priv fn terminal_cursor(cursor: Option<ghostty.Cursor>) -> Option<red.terminal.TerminalCursor> {
+    let at = cursor?
+    let shape: red.terminal.TerminalCursorShape = match at.shape {
+        .Bar => .Bar,
+        .Underline => .Underline,
+        .Block => .Block,
+        .BlockHollow => .Block,
+    }
+    .Some(red.terminal.TerminalCursor { x: at.x, y: at.y, shape })
+}
+
+/// Ghostty reports three control keys unambiguously even to programs that never asked, so those get a byte of red's.
+priv fn key_bytes(mut terminal: ghostty.Terminal, event: tty.KeyEvent) -> Vec<u8>
+    needs { ghostty.Runtime } fails { ghostty.Error } {
+    let .Some(press) = key_press(event) else { return [] }
+    // Encode the key also when Ghostty can't tell what the program asked for.
+    let flags = try terminal.kitty_keyboard_flags()
+    let plain = flags is .Ok(asked) && asked == 0
+    if plain && control_byte(event) is .Some(byte) { return [byte] }
+    terminal.encode_key(press)?
+}
+
+priv fn mouse_event(input: red.terminal.MouseInput, modifiers: tty.KeyModifiers, x: u64, y: u64) -> ghostty.MouseEvent {
+    let (action, button): (ghostty.MouseAction, Option<ghostty.MouseButton>) = match input {
+        .Press(which) => (.Press, .Some(mouse_button(which))),
+        .Release(which) => (.Release, .Some(mouse_button(which))),
+        .Drag(which) => (.Motion, .Some(mouse_button(which))),
+        .Move => (.Motion, .None),
+        .WheelUp => (.Press, .Some(.Four)),
+        .WheelDown => (.Press, .Some(.Five)),
+    }
+    ghostty.MouseEvent {
+        action, button, modifiers: ghostty_modifiers(modifiers), x, y, is_dragging: input is .Drag(_)
+    }
+}
+
+priv fn mouse_button(button: tty.MouseButton) -> ghostty.MouseButton {
+    match button {
+        .Left => .Left,
+        .Right => .Right,
+        .Middle => .Middle,
+    }
+}

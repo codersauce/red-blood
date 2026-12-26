@@ -19,6 +19,7 @@ mod random;
 mod tab_stops;
 mod theme;
 mod unicode_utils;
+mod windows;
 
 /// red's own macro writes to a file. Here a message is part of the recording.
 #[macro_export]
@@ -33,9 +34,11 @@ fn main() {
         ["keys"] => key_cases::record(),
         ["sgr"] => embedded_terminal::recorder::sgr(),
         ["approvals"] => approvals::record(),
+        ["spots"] => windows::spots(),
+        ["names"] => windows::names(),
         ["programs"] => programs::record(),
         ["hold", kind] => programs::hold(kind),
         ["check", file] => player::check(file),
-        _ => panic!("screens, keys, sgr, programs, approvals or check FILE"),
+        _ => panic!("screens, keys, sgr, programs, approvals, spots, names or check FILE"),
     }
 }
