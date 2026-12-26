@@ -26,7 +26,7 @@ The user decided on 2026-12-25 how the port gets finished: first a beta without 
 - **For the beta's release: which Linux systems can run the port?** Red's releases need glibc 2.34. **A build on the CI's Ubuntu 24.04 needs glibc 2.38** (PR 33, 2026-12-26), so it wouldn't start on Ubuntu 22.04 or Debian 12, for example. Only one function asks for that, `fmod`. The rest is fine with 2.34. **`beta-packages` changes that:** `pkg/lua/old_glibc.c` calls the first `fmod`, and `:blood` no longer uses `hypotf` (2.35). Checked with a C program around Lua on Linux arm64: it needs 2.34, with the same results. Not checked yet: x86-64, and the port itself built on Linux. `needed-glibc` now fails above 2.34, so the CI run of the next PR shows it.
   - **The CI says it from now on:** `tools/linux/check` makes a release build, and `tools/linux/needed-glibc` prints the version and each function that needs more than 2.34. It fails above 2.34 since PR 35, whose build on x86-64 needs 2.34, as Rust red does (215 functions checked).
   - **Also to check then:** Blood asks for a processor with AVX2 on Linux (`RESEARCH.md`), and red's releases don't.
-- **The CI's test of the editor** runs on two machines, with small parts bundled (PR 31). It takes about 10 minutes instead of 28. Since PR 37 no run has more than 7 different sets of stand-ins, because a part with 11 went over its 20 GB. **With the terminals merged in, single test files need 30 GB and more on a Mac.** That has to be understood before their PR.
+- **The CI's test of the editor** runs on two machines, with small parts bundled (PR 31). It takes about 10 minutes instead of 28. Since PR 37 no run has more than 7 different sets of stand-ins, because a part with 11 went over its 20 GB. **Single test files of the editor need 30 GB and more on a Mac,** with the terminals merged in and perhaps on `main` too. Port syntax looks for the cause, which has to be known before the PR of `terminals`.
 
 **The pin is red 881ac1915 and vimlet 0.2.2** since 2026-12-26, in `PLAN.md`, the recorder and the jail. All recordings come from there. `CATCHUP.md` says for each group why it changed, and which rows keep an old answer until pictures for agents, terminals or Flare are ported. red 0.18 is finished in code at 519f91520, eleven commits later. The pin stays where it is until the beta, and `CATCHUP.md` ends with what the second move needs.
 
@@ -39,6 +39,8 @@ The user decided on 2026-12-25 how the port gets finished: first a beta without 
 | Does the port need AVX2 on Linux x86-64, as Rust red doesn't? For the beta yes, and the installer says so. `BLOOD_CPU=generic` builds without it, but Blood's guide only mentions that for arm64. Before the release, measure what it costs | Port syntax, then the user | the beta |
 | One complete run on Linux arm64 | Port core | the packages |
 | Where the releases come from, who signs them, and the second push to the public repository | the user | only once somebody else gets the beta |
+
+**Before every package:** check that Blood 0.0.22 compiled no loop wrongly (its PR #4872, fixed in 0.0.23). Done for de4e223b on macOS arm64. Port syntax makes it a script.
 
 **The version to try is de4e223b,** with the small fixes of PR 37. Its macOS package is in `~/code/red-port.syntax/.jobs/packages/.jobs/release-de4e223b`. `tools/check-editor`, `tools/check-sessions` and the 18 recorded situations with splits pass with that package.
 
