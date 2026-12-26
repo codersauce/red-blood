@@ -6,6 +6,13 @@ On branch `agents-try`, in the worktree `.jobs/t` of `~/code/red-port.agents`, w
 
 **Ready to merge into `terminals-connect`:** branch `agents-try`. It adds the check `agent_terminals` to `tools/check-editor`: a stand-in for Codex runs commands in the finished red's terminals, and none of them outlives red, whether it quits, gets a `kill`, loses its window or gets killed with `kill -9`. Passed 4 of 4 times on the second Mac with the program of 7a399715. With an older program without terminals it fails, as it should. The plan for the try with the real programs is in `tasks/agents-terminals-try.md`. It waits for the user's yes. See "Terminals (W26)". What the runs say on 12-26. Everything in the last column has passed at least once since 991c37ff:
 
+**Looking for lost text (2026-12-26),** because the user works with the port every day:
+
+- **Agents:** `tools/crash-agents`, on this branch. A stand-in for Codex calls red's tools at random while a user types, and red ends by quitting, `kill` or `kill -9`. About 1,400 runs, and no text lost to an agent. The failures were mistakes of the tool, except the next one.
+- **A folder's listing locked the keyboard** after `d`, `c`, `y`, `>` or `<`, in Rust red too. Repaired on `listing-keys` 2125b2d6, with five tests and `tools/check-escape` (800 runs, none stuck). Port core merges it.
+- **After the first message the focus jumps to the agent's pane,** also if the user already types in the file. As in Rust red, in `BUGS.md`. Port core wants it repaired later.
+- **Files, splits, pickers and the tree:** `tools/crash-files`, on `daily-keys` (based on `listing-keys`). Results follow here.
+
 | Tests | As real tests | As a program (`tools/run-bodies`) |
 |---|---|---|
 | `red/agent_terminals`, `red/shared_terminals`, `red/terminal`, `red/agent` | pass | not needed |
