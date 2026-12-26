@@ -2,14 +2,14 @@
 
 On branch `agent-runs`, in the worktree `.jobs/g` of `~/code/red-port.agents`, with `main` 5dffc412 (PR 36), `terminals` 8c335074 and `shared-jobs` 04eb6b11 merged in. The first session owns `STATUS.md`, `main` and all merges. Last updated 2026-12-26.
 
-**Ready to merge:** nothing yet. `saved-splits` (d6d6a38c) is in PR 37. The agents' own terminals are written, but most of their 23 editor tests have only run as a normal program, not as tests. See "Terminals (W26)". What the runs say on 12-26, at 991c37ff:
+**Ready to merge:** nothing yet. `saved-splits` (d6d6a38c) is in PR 37. The agents' own terminals are written, but most of their 23 editor tests have only run as a normal program, not as tests. See "Terminals (W26)". What the runs say on 12-26. Everything in the last column has passed at least once since 991c37ff:
 
 | Tests | As real tests | As a program (`tools/run-bodies`) |
 |---|---|---|
 | `red/agent_terminals`, `red/shared_terminals`, `red/terminal`, `red/agent` | pass | not needed |
 | the agents' terminals in the editor, 31 | 5 ran at da3631c9: 4 passed, the fifth found a bug, fixed since. The 31 are queued on the second Mac in 6 runs | 31 of 31 |
-| `red/editor/terminals`, 62, by Port terminals | not yet on this branch | 61 of 62. "keys typed ahead of a prompt keep red awake, but only for a shell" gets another deadline, probably the test's own mistake |
-| the other agent tests in the editor, 23 files | not yet on this branch | 2 of `talks_tests` pass, the rest hasn't run |
+| `red/editor/terminals`, 62, by Port terminals | not yet on this branch | 62 of 62, with one test repaired by Port terminals (0096080b) |
+| the other agent tests in the editor, 23 files | not yet on this branch | all pass |
 
 
 - **W19 is finished** and in `pin-final`. The jump targets of the inline history match the new recordings: all 64 tests of `red/agent` pass on 12-26, with the three changed rows of `change_summaries`.
