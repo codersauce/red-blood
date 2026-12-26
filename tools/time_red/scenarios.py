@@ -1,11 +1,16 @@
 """What gets timed. Each scenario plays the same keys in both editors, and `measure` says from where on it counts."""
 import dataclasses
+import os
+import re
+import shlex
+import sys
 import time
 import typing
+from pathlib import Path
 
-from .files import BIG_RUST, BIG_TEXT, LONG_LINES, LUA, MARKDOWN, RUST, TEXT
+from .files import BIG_RUST, BIG_TEXT, END, LETTERS, LONG_LINES, LUA, MARKDOWN, RUST, SIGNS, TEXT
 
-LETTERS = "let total = count + first_line(window) * 2; // the rest of it "
+TYPED = "let total = count + first_line(window) * 2; // the rest of it "
 BLOCK = "if ready {\rwork(count);\rlet next = Some(1);\r}\r"  # one key at a time, so every line is unfinished for a while
 WHEEL_DOWN = "\x1b[<65;40;20M"
 ESCAPE = "\x1b"
@@ -17,6 +22,7 @@ class Scenario:
     play: typing.Callable
     runs: int = 1  # how often one round plays it, for those with a single key to time
     spare: bool = False  # only with --spare, to see whether gains also hold where nobody looked
+    terminal: bool = False  # only with --terminals, because both editors need a build that has them
     timed: bool = True  # False if there's no key whose time could be measured
 
 
@@ -45,6 +51,17 @@ def start_and_move(file):
         editor.press("j", quiet=0.4)
         editor.first, editor.done = [sum(editor.first)], [sum(editor.done)]
     return play
+
+
+def start_and_jump(editor):
+    """Presses `G` as soon as the text is there, in a home that's already in use, and counts from the start until the last
+    line is on the screen. Other pictures, such as those of plugins, don't count."""
+    editor.open(SIGNS)
+    editor.leave()
+    editor.measure()
+    editor.open(SIGNS, wait=0)
+    editor.press_until("G", DONE)
+    editor.first, editor.done = [sum(editor.first)], [sum(editor.done)]
 
 
 def keys(file, before, presses, plugins=True):
@@ -129,6 +146,67 @@ def detached(presses, rest=0.0):
     return play
 
 
+PRINTER = f":terminal {shlex.quote(sys.executable)} {shlex.quote(str(Path(__file__).with_name('printer.py')))}"
+DONE = re.compile(END.encode())
+ANY_LETTER = re.compile("|".join(LETTERS).encode())
+
+
+def beside_a_printing_program(file, press):
+    """Splits the window, lets a program print in the lower one, and returns to the text above. With both editors, the
+    same four seconds of output count, however fast they answer."""
+    def play(editor):
+        editor.open(file)
+        editor.press("1000G", quiet=0.2)
+        editor.press_until(f"{PRINTER} steady\r", re.compile(rb"Compiling"))
+        editor.rest(0.5)
+        os.write(editor.terminal, b"\x17w")  # back to the text
+        editor.rest(0.5)
+        press(editor)
+    return play
+
+
+def type_letters(editor):
+    os.write(editor.terminal, b"o")
+    editor.rest(0.3)
+    editor.measure()
+    began = time.perf_counter()
+    for number, letter in enumerate(LETTERS):
+        editor.press_until(" " * (number % 6 == 5) + letter, re.compile(letter.encode()))
+        editor.rest(0.02)
+    editor.rest(began + 4 - time.perf_counter())
+
+
+def scroll_lines(editor):
+    """Each `j` at the end of the window moves every line up, and so draws every line's letter."""
+    os.write(editor.terminal, b"40j")
+    editor.rest(0.5)
+    editor.measure()
+    began = time.perf_counter()
+    for _ in range(80):
+        editor.press_until("j", ANY_LETTER)
+        editor.rest(0.02)
+    editor.rest(began + 4 - time.perf_counter())
+
+
+def print_much(editor):
+    editor.open(TEXT)
+    editor.measure()
+    editor.press_until(f"{PRINTER} 20\r", DONE, most=120)
+
+
+def open_terminal(editor):
+    editor.open(TEXT)
+    editor.measure()
+    editor.press_until(":terminal printf '\\302\\247'\r", DONE)
+
+
+def idle_terminal(editor):
+    print_much(editor)
+    editor.settle()
+    editor.measure()
+    editor.rest(4)
+
+
 def search(word, times):
     """Types a search letter by letter, and takes it back. The matches change with every key."""
     return ["/", *(list(word) + ["\x7f"] * (len(word) - 1) + list(word[1:]) + ["\r", "n", "n", "N"] + ["/"]) * times][:-1]
@@ -143,12 +221,13 @@ SCENARIOS = {
     "start-bare": Scenario("Start with a Rust file, no plugins", start(RUST, plugins=False), runs=3),
     "start-big": Scenario("Start with 60 MB of text", start(BIG_TEXT), runs=2),
     "start-move": Scenario("Start with a text file and move at once", start_and_move(TEXT), runs=3),
+    "start-again-key": Scenario("Start for the second time and jump to the end at once", start_and_jump, runs=3),
     "start-big-move": Scenario("Start with 60 MB of text and move at once", start_and_move(BIG_TEXT), runs=3),
-    "type-text": Scenario("Type in a text file", keys(TEXT, ["100G", "o"], LETTERS * 2)),
-    "type-rust": Scenario("Type in a Rust file", keys(RUST, ["100G", "o"], LETTERS * 2)),
+    "type-text": Scenario("Type in a text file", keys(TEXT, ["100G", "o"], TYPED * 2)),
+    "type-rust": Scenario("Type in a Rust file", keys(RUST, ["100G", "o"], TYPED * 2)),
     "type-block": Scenario("Type whole blocks in a Rust file", keys(RUST, ["100G", "o"], BLOCK * 3)),
-    "type-markdown": Scenario("Type in a Markdown file", keys(MARKDOWN, ["100G", "o"], LETTERS * 2)),
-    "wrapped": Scenario("Move and type in long wrapped lines", keys(LONG_LINES, ["1000G", "zz"], [*"jkwwwwbb" * 8, "o", *LETTERS])),
+    "type-markdown": Scenario("Type in a Markdown file", keys(MARKDOWN, ["100G", "o"], TYPED * 2)),
+    "wrapped": Scenario("Move and type in long wrapped lines", keys(LONG_LINES, ["1000G", "zz"], [*"jkwwwwbb" * 8, "o", *TYPED])),
     "search-rust": Scenario("Search in a Rust file", keys(RUST, ["gg"], search("window", 3))),
     "search-big": Scenario("Search in 2 MB of Rust", keys(BIG_RUST, ["gg"], search("self", 3))),
     "picker": Scenario("Find a file by its name", keys(RUST, [], ["\x10", *"srceditor", *["\x7f"] * 4, *"dit", "\x0e", "\x0e", "\x10", ESCAPE])),
@@ -164,6 +243,11 @@ SCENARIOS = {
     "idle": Scenario("Four seconds without a key", idle, timed=False),
     "idle-detached": Scenario("The same in a detached session", detached([], rest=4), timed=False),
     "quit": Scenario("Quit", quit_editor, runs=3),
+    "terminal-open": Scenario("Open a terminal with a short command", open_terminal, runs=3, terminal=True),
+    "terminal-print": Scenario("Print 20 MB in a terminal", print_much, terminal=True),
+    "terminal-type": Scenario("Type beside a program that prints", beside_a_printing_program(TEXT, type_letters), terminal=True),
+    "terminal-scroll": Scenario("Scroll with j beside a program that prints", beside_a_printing_program(SIGNS, scroll_lines), terminal=True),
+    "terminal-idle": Scenario("Four seconds without a key beside 10,000 lines of output", idle_terminal, terminal=True, timed=False),
     "spare-start-lua": Scenario("Start with a Lua file", start(LUA), runs=3, spare=True),
     "spare-type-lua": Scenario("Type in a Lua file", keys(LUA, ["50G", "o"], "local name = other.value "), spare=True),
     "spare-select": Scenario("Select lines and words", keys(RUST, ["300G"], ["v", *"wwwwjjjjjjjjbbbb", ESCAPE, "V", *"jjjjjjjjjjkkkk", ESCAPE]), spare=True),

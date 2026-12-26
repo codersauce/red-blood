@@ -5,9 +5,10 @@ runs its commands in order. `terminal` cases run in a pseudo terminal, where red
 `ci` sets the variable that stops it from asking.
 """
 import contextlib, json, os, pathlib, pty, select, shutil, signal, subprocess, sys, tempfile, time
+from pinned_red import pinned_red
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
-RED = ROOT / ".rust/red-plain/target/release/red"
+RED = pinned_red()
 
 
 def step(*args, answer=None, write=None, **more):
