@@ -118,7 +118,7 @@ Current at every start of an area. The other sessions read this first, and I rea
 - **Install it next to 0.0.20:** `blood toolchain install 0.0.22`, on this Mac that's done. Blood picks the version from `workspace.blood` by itself. **Leave the default at 0.0.20,** because the user's editors have a language server running that a switch would break.
 - **What changes in code:** `Mutex.with_try` is now `with`, and `priv` fields can't be read from another package. `PORTING.md` says what to do instead. `blood check` finds every place, but only the first one of an expression at a time.
 
-**For everybody: the CI is on `main`, and complete test runs happen there from now on, not on this Mac.** Push your branch with `tools/push BRANCH`, then open a PR to `main`. `PLAN.md` has the rules under "The complete test runs happen in the CI", such as three runs a day for each session.
+**For everybody: a paid CI run only starts once everything has passed on the second Mac and in the Linux container** (the user's rule of 2026-12-26). Push your branch with `tools/push BRANCH`, which costs nothing. The first session opens the PRs, with one run each. `PLAN.md` has the rules under "A paid CI run only starts once everything has passed locally".
 
 - **No test should fail on `main` any more.** The three of `phase-10` that failed on Linux are fixed since `phase-11` came in. If your PR shows one, merge `main` first.
 - **`tools/recorder/setup` works again,** also since `phase-11`. Before that it stopped at a change that two patches made.
