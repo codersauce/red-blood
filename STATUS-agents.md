@@ -10,6 +10,7 @@ On branch `agent-runs`, in the worktree `.jobs/g` of `~/code/red-port.agents`, w
 | the agents' terminals in the editor, 31 | **31 of 31** at ee08187c, on the second Mac in 6 runs with `--release`, at most 17.2 GB | 31 of 31 |
 | taking a shared terminal back, and a question after its call, 2, in `shared_terminals/turns_tests.blood`, new | not yet | pass. Both fail with the code before the fix, for the right reason |
 | sessions, previews and quitting around the merges, 67 | **67 of 67** at 1d402df7, 19.6 GB | not run |
+| macros, main loop and suggestions, 45 | **45 of 45** at 1d402df7, 18.7 GB | not run |
 | a command that red runs for Claude, 1, in `agent_terminals/claude_tests.blood`, new | not yet | passes |
 | `red/editor/terminals`, 62, by Port terminals | **62 of 62** at 1d402df7, in one run with 3 other tests, 22.6 GB | 62 of 62, with one test repaired by Port terminals (0096080b) |
 | the other agent tests in the editor, 23 files | **all pass** at 1d402df7, in three runs of 65, 44 and 36 tests with some others among them: 20.5, 17.4 and 22.4 GB | all pass |
