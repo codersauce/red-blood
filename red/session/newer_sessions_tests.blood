@@ -1,0 +1,95 @@
+// --resume beside a session of a newer red, whose journal block has a number that this one doesn't know.
+namespace red.session
+
+/// Writes a session as `past_session` does, and then gives its journal block the number of a red to come.
+priv fn newer_session(
+    sessions: std.path.OsPath,
+    config: std.path.OsPath
+) -> SessionStore needs { red.system.file_io.TestFiles, std.r#test.Asserts } fails { Error, std.sys.IoError, std.Malformed } {
+    let snapshot = crashed_session(config)
+    snapshot.buffers[0].contents = "from a newer red\n"
+    snapshot.saved_at_ms = 9
+    let store = past_session(sessions, "editor-newer", move snapshot, false)?
+    let text = std.sys.Fs.read_text_os(store.latest_path())?
+    let block = "\"$JOURNAL_FIELD\":{\"version\":"
+    let raised = text.replace("${block}1", "$block${SHORT_SNAPSHOT_VERSION + 1}")
+    assert raised != text
+    std.sys.Fs.write_os(store.latest_path(), std.bytes.of_str(raised))?
+    store
+}
+
+/// Every file in the folder with its bytes.
+priv fn contents_of(
+    store: SessionStore
+) -> std.BTreeMap<str, Vec<u8>> needs { std.sys.Fs, std.os.Libc } fails { Error, std.sys.IoError } {
+    let directory = open_read_directory(store)?
+    defer close_directory(move directory)
+    let files = std.BTreeMap.new<str, Vec<u8>>()
+    for name in session_entries(directory)? {
+        files.insert(name.to_str_lossy(), std.sys.Fs.read_os(store.directory.join_path(name))?)
+    }
+    move files
+}
+
+/// What the readable session beside it is.
+@derive(Copy, Eq, Show)
+priv enum Beside {
+    Nothing
+    OlderCrash
+    AllSaved
+    KeptNote
+    /// Unsaved work, and the newer red still has its own session open.
+    CrashWhileOpen
+}
+
+test "a session of a newer red only gives way to unsaved work that's nowhere else" {
+    provide { red.system.file_io.TestFiles, std.sys.Clock.Fixed } {
+        for beside in [Beside.Nothing, .OlderCrash, .AllSaved, .KeptNote, .CrashWhileOpen] {
+            let dir = session_temp()?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let config = std.path.OsPath.from_str(std.sys.Fs.resolve(dir.path())?)
+            let sessions = config.join_str("sessions")
+            std.sys.Fs.create_dir_os(sessions)?
+            let newer = newer_session(sessions, config)?
+            let before = contents_of(newer)?
+            if beside != .Nothing {
+                let snapshot = if beside == .KeptNote { note_session(config, NOTE, 1) } else { crashed_session(config) }
+                snapshot.buffers[0].dirty = beside != .AllSaved
+                if beside == .KeptNote { keep_in_workspace(config, snapshot.clone())? }
+                let _ = past_session(sessions, "editor-readable", move snapshot, false)?
+            }
+            check_resume(sessions, newer, beside)?
+            assert contents_of(newer)? == before
+
+            // A plain start makes a session of its own and leaves both alone.
+            let own = SessionStore.for_owner(sessions, "editor-own")?.for_editor()?
+            EditorClaim.release(move own)?
+            assert contents_of(newer)? == before
+        }
+    }
+}
+
+priv fn check_resume(
+    sessions: std.path.OsPath, newer: SessionStore, beside: Beside
+) needs { red.system.file_io.TestFiles, std.sys.Clock, std.r#test.Asserts } fails { Error, std.sys.IoError } {
+    let folder = newer.directory.to_str_lossy()
+    if beside == .CrashWhileOpen {
+        // Another window has the newer one open. That isn't a session to tell the user about.
+        let held = test_claim(newer)?
+        defer EditorClaim.release(move held)?
+        let (claim, work, passed_over) = SessionStore.resume_for_editor(sessions)?
+        EditorClaim.release(move claim)?
+        assert work.buffers[0].contents == "unsaved text of a file\n" && passed_over.is_empty()
+        return
+    }
+    match move (try SessionStore.resume_for_editor(sessions)) {
+        .Ok(resumed) => {
+            let (claim, work, passed_over) = move resumed
+            EditorClaim.release(move claim)?
+            assert (beside, work.buffers[0].contents.clone()) == (Beside.OlderCrash, "unsaved text of a file\n")
+            assert passed_over == [newer.directory.clone()]
+        },
+        .Err(.Unsupported(reason)) => assert beside != .OlderCrash && reason.contains(folder),
+        .Err(error) => fail error,
+    }
+}

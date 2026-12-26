@@ -15,8 +15,13 @@ priv const CLEANUP_LOCK: str = ".cleanup.lock"
 
 @derive(Copy, Eq, Ord)
 priv struct SessionRank {
+    /// This red can read it, and its unsaved work is nowhere else. So it goes before a session of a newer red, which only
+    /// that one can open. Without such work, `--resume` stops at the newer one instead of hiding it.
+    priv recoverable: bool
     priv interrupted: bool
     priv unsaved: bool
+    /// Unsaved work that isn't in the workspace, too.
+    priv only_here: bool
     priv saved_at_ms: u64
     priv generation: u64
 }
@@ -25,7 +30,11 @@ priv struct PreferredSession {
     priv store: SessionStore
     priv snapshot: SessionSnapshot
     priv rank: SessionRank
+    /// False if the newest one can't be used. Nobody knows what was in it.
+    priv is_newest_snapshot: bool
     priv directory_id: std.sys.FileId
+    /// Sessions of a newer red that it goes before.
+    priv passed_over: Vec<std.path.OsPath>
 }
 
 /// Identity and age observed under a temporary claim. A stale decision
@@ -254,16 +263,27 @@ priv fn preferred_session(
     }
 
     let latest: Option<PreferredSession> = .None
+    let newer: Vec<std.path.OsPath> = []
     let last_error = Error.Invalid("no recoverable session snapshots found")
     for store in move stores {
         let skip = false
         for path in excluded { if path == store.directory { skip = true } }
         if skip { continue }
         let candidate = rank_session(store) catch { error => { last_error = move error; continue } }
+        if !candidate.rank.interrupted && candidate.rank.unsaved && candidate.is_newest_snapshot
+            && is_kept_in_workspace(directory, candidate.store, candidate.snapshot) {
+            candidate.rank.only_here = false
+            candidate.rank.recoverable = false
+        }
+        // One that's open in another window isn't left over. In doubt it's named.
+        if is_from_newer_red(candidate.snapshot) && !((try is_open_elsewhere(candidate.store)) is .Ok(true)) {
+            newer.push(candidate.store.directory.clone())
+        }
         if latest is .Some(current) && current.rank >= candidate.rank { continue }
         latest = .Some(move candidate)
     }
     let .Some(best) = latest else { fail last_error }
+    if best.rank.recoverable { best.passed_over = move newer }
     move best
 }
 
@@ -337,6 +357,7 @@ priv fn rank_if_any(
     let directory = open_read_directory(store)?
     defer close_directory(move directory)
     let .Some(selected) = select(.Recover, directory)? else { return .None }
+    let is_newest_snapshot = selected.is_latest
     let snapshot = move selected.snapshot
     let interrupted = is_interrupted(directory, snapshot)
     let unsaved = if interrupted || selected.passes_over { true }
@@ -345,11 +366,17 @@ priv fn rank_if_any(
         has_unsaved_work(snapshot)
     } else { journal_work(store, snapshot) != .Clean }
     let rank = SessionRank {
-        interrupted, unsaved, saved_at_ms: snapshot.saved_at_ms, generation: snapshot.generation
+        recoverable: unsaved && !is_from_newer_red(snapshot), interrupted, unsaved, only_here: unsaved,
+        saved_at_ms: snapshot.saved_at_ms, generation: snapshot.generation
     }
     let directory_id = open_file_identity(directory.directory)?
-    .Some(PreferredSession { store: store.clone(), snapshot: move snapshot, rank, directory_id })
+    .Some(PreferredSession {
+        store: store.clone(), snapshot: move snapshot, rank, is_newest_snapshot, directory_id, passed_over: []
+    })
 }
+
+/// Its journal block has a number that this red doesn't know.
+priv fn is_from_newer_red(snapshot: SessionSnapshot) -> bool { snapshot.legacy_extensions.contains(JOURNAL_FIELD) }
 
 priv fn has_unsaved_work(snapshot: SessionSnapshot) -> bool {
     snapshot.buffers.any { buffer => buffer.dirty }
@@ -385,7 +412,7 @@ priv fn recheck_session(
     preferred: PreferredSession,
     directory: std.path.OsPath,
     excluded: [std.path.OsPath]
-) -> Option<SessionSnapshot> needs { std.sys.Fs, std.os.Libc } fails { Error } {
+) -> Option<PreferredSession> needs { std.sys.Fs, std.os.Libc } fails { Error } {
     if open_file_identity(claim.directory.directory)? != preferred.directory_id {
         fail .Invalid("session directory was replaced")
     }
@@ -394,7 +421,11 @@ priv fn recheck_session(
     if current.store.directory != preferred.store.directory ||
         current.directory_id != preferred.directory_id { return .None }
     if !excluded.is_empty() && !current.rank.unsaved { fail already_open() }
-    .Some(move current.snapshot)
+    if is_from_newer_red(current.snapshot) {
+        let folder = current.store.directory.to_str_lossy()
+        fail .Unsupported("the unsaved work in $folder is from a newer red, and only that one can open it")
+    }
+    .Some(move current)
 }
 
 priv fn cleanup_candidate(

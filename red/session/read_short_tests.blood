@@ -1,0 +1,114 @@
+// Reading a snapshot that leaves out the saved text of an unchanged file, with the number 2 in its journal block. A version
+// of the port could read these before any version wrote them. What red writes is in short_snapshot_tests.blood.
+namespace red.session
+
+/// `saved` is the text in the file as red knows it.
+priv fn snapshot_of(text: str, saved: str) -> SessionSnapshot {
+    let snapshot = journal_snapshot(0)
+    snapshot.buffers[0].contents = text.clone()
+    snapshot.buffers[0].saved_contents = .Some(saved.clone())
+    snapshot.buffers[0].dirty = text != saved
+    snapshot
+}
+
+/// The same snapshot as a later version writes it. Without a buffer that can do without its saved text, nothing changes.
+priv fn shortened(snapshot: SessionSnapshot) -> Vec<u8> needs { std.r#test.Asserts } fails { Error } {
+    let short = snapshot.clone()
+    let is_short = false
+    for buffer in mut short.buffers {
+        if buffer.dirty || buffer.saved_contents != .Some(buffer.contents.clone()) { continue }
+        buffer.saved_contents = .None
+        is_short = true
+    }
+    let assert .Some(checkpoint) = short.journal.take()
+    short.journal = .Some(.{ version: if is_short { SHORT_SNAPSHOT_VERSION } else { JOURNAL_VERSION }, ..move checkpoint })
+    encode_snapshot(short)?
+}
+
+priv fn shorten(claim: EditorClaim, name: str) needs { std.sys.Fs, std.r#test.Asserts } fails { Error, std.sys.IoError } {
+    let path = claim.store.directory.join_str(name)
+    let whole = std.sys.Fs.read_os(path)?
+    let short = shortened(decode_snapshot(whole)?)?
+    assert short.len() < whole.len()
+    std.sys.Fs.write_os(path, short)?
+}
+
+test "a snapshot that has its text only once reads like a whole one" {
+    let whole = snapshot_of("one\n", "one\n")
+    let more = whole.buffers[0].clone()
+    more.index = 1
+    more.dirty = true
+    more.saved_contents = .None
+    whole.buffers.push(move more)
+    let assert .Some(checkpoint) = whole.journal.take()
+    checkpoint.buffers.push(JournalBuffer.capture(2, 1, whole.buffers[1].undo_history))
+    checkpoint.next_buffer_id = 3
+    whole.journal = .Some(move checkpoint)
+
+    let found = decode_snapshot(shortened(whole)?)?
+    assert !found.journal_is_damaged && test_binding(found).version == JOURNAL_VERSION
+    // With unsaved changes, a missing saved text is still unknown.
+    assert found.buffers[1].saved_contents.is_none()
+    assert encode_snapshot(found)? == encode_snapshot(whole)?
+}
+
+test "a missing saved text stays unknown without the number, and a changed number shows" {
+    let unknown = snapshot_of("one\n", "one\n")
+    let short = std.text.from_utf8(shortened(unknown)?)?.replace("{\"version\":2", "{\"version\":1")
+    assert decode_snapshot(std.bytes.of_str(short))?.journal_is_damaged
+    unknown.buffers[0].saved_contents = .None
+    let bytes = encode_snapshot(unknown)?
+    let found = decode_snapshot(bytes)?
+    assert found.buffers[0].saved_contents.is_none() && !found.journal_is_damaged
+    let raised = std.text.from_utf8(bytes)?.replace("\"$JOURNAL_FIELD\":{\"version\":1", "\"$JOURNAL_FIELD\":{\"version\":2")
+    assert decode_snapshot(std.bytes.of_str(raised))?.journal_is_damaged
+}
+
+test "each of the two snapshots is read by its own number" {
+    provide { red.system.file_io.TestFiles } {
+        for turned in [false, true] {
+            let dir = session_temp()?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let claim = journal_claim(dir.path())?
+            defer EditorClaim.release(move claim)?
+            let (first, second) = if turned { ("two\n", "one\n") } else { ("one\n", "two\n") }
+            // One of them is unchanged, and so it's the short one.
+            let (before, after) = (snapshot_of(first, "one\n"), snapshot_of(second, "one\n"))
+            save_journal_snapshot(claim, mut before)?
+            if !turned { shorten(claim, LATEST)? }
+            save_journal_snapshot(claim, mut after)?
+            if turned { shorten(claim, LATEST)? }
+
+            for (name, text) in [(PREVIOUS, first.clone()), (LATEST, second.clone())] {
+                let found = read_generation(claim.directory, name, .Recover)?
+                assert found.buffers[0].contents == text
+                assert found.buffers[0].saved_contents == .Some("one\n")
+                assert found.buffers[0].dirty == (text != "one\n")
+            }
+            std.sys.Fs.write_os(claim.store.latest_path(), b"{")?
+            let base = chosen(claim)?
+            assert base.buffers[0].contents == first && base.buffers[0].saved_contents == .Some("one\n")
+        }
+    }
+}
+
+test "a short snapshot gets the same rank as a whole one" {
+    provide { red.system.file_io.TestFiles } {
+        for typed in [false, true] {
+            let dir = session_temp()?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let claim = journal_claim(dir.path())?
+            defer EditorClaim.release(move claim)?
+            let snapshot = snapshot_of("one\n", "one\n")
+            save_journal_snapshot(claim, mut snapshot)?
+            let writer = JournalWriter.open(claim, test_binding(snapshot), { _ => () })?
+            defer JournalWriter.close(move writer)?
+            if typed { for sequence in 1..3 { test_append(mut writer, claim, sequence)? } }
+
+            let whole = rank_session(claim.store)?.rank
+            shorten(claim, LATEST)?
+            assert rank_session(claim.store)?.rank == whole
+            assert whole.unsaved == typed
+        }
+    }
+}
