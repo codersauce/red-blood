@@ -809,7 +809,7 @@ From steps 3a and 3b:
 - A motion that goes nowhere, such as `3k` on the first line, draws the cursor again. Rust red shows the terminal's own cursor until the next key.
 - After `0`, `^` or `$` in a first line that's partly scrolled out, no empty or wrongly cut row appears on top (`BUGS.md`).
 - If the last line is taller than the window and there's a `scrolloff`, `G` moves the view up by the margin at once. Rust red does that at its next full paint.
-- The same goes for `p` and other edits that end on such a last line. Rust red paints the view with the margin too, but then puts the cursor on the first row, as if the line started there (`BUGS.md`). The port has it where the line is.
+- The same goes for `p`, `gc` and other edits that end on such a last line. Rust red paints the view with the margin too, but then puts the cursor on the first row, as if the line started there (`BUGS.md`). The port has it where the line is.
 - An edit that changes nothing, such as `:s/x*/$1/` without an `x`, leaves the other windows of the file alone. Rust red moves one whose cursor is below its edge after a split, by whole lines.
 - A `scrolloff` or `sidescrolloff` takes at most half the window, as in Vim, and a `sidescroll` ends before the other margin. With larger ones, Rust red's view jumps back and forth. You approved this (improvement 33).
 - A count before a key whose actions contain `Suspend`, such as `3` before Ctrl-Z, suspends once. Rust red stops three times. You approved this.
@@ -828,7 +828,6 @@ From steps 3c and 3d:
 - A syntax error in `config.toml` has the same line, but its column can differ by a few characters, because the port has another TOML parser.
 - Saving the status line's layout changes only its values in `config.toml`. Rust red writes the table again, without the comments inside it.
 - `:w ~bob/x`, with the home folder of somebody else, only shows a message, as `:e ~bob/x` does. So do `:w new.txt` and `Ctrl-P` after red's starting folder was deleted. Rust red ends there, also with unsaved text, which `red --resume` brings back.
-- On a new line with only automatic indentation, Up and Down remove the indentation, as in Neovim, and Left keeps it. Rust red keeps it after all three, and crashes at the next Escape (`BUGS.md`, top).
 - After changing a selected word with `U`, `~`, `r` or `c`, `gv` selects the word again, as in Neovim. Rust red also selects the character behind it. At the end of a line that's the line break, and `d` then joins two lines (`BUGS.md`).
 - After `O` or Enter below a line that's scrolled away in part, the new first line shows from its start. Rust red starts it in its middle (`BUGS.md`).
 - A settings folder that is a link to a name that isn't UTF-8 (only possible on Linux) can't hold sessions, because Blood's `Fs` can't resolve such a link. Rust red can.

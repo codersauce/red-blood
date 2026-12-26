@@ -198,6 +198,7 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **What happens:** in an indented line, press `o` or Enter in Insert mode, then Left or Up, then Escape. If the new line still has nothing but its automatic indentation, red ends at once. What you changed since the last snapshot of the session is lost.
 - **Shortest test:** a Python file with the line `    a = 1`. Go to that line and press `o`, Left, Escape.
 - **Status:** confirmed with the release build.
+- **Fixed after 0.17.0** with #597. The pin 881ac1915 has the fix, and the port agrees with it in the random runs that differed here before.
 - **Fix:** only clean up while an undo step is open (`self.transaction_active() && self.cleanup_generated_indent()`), as the end of `execute_action_inner_body` already does. The indentation then stays. Neovim keeps it after Left as well, and removes it after Up or Down.
 - **The port** doesn't crash, and it treats the indentation as Neovim does. Found with random editing keys (`tools/compare-keys --edit`).
 
@@ -373,6 +374,7 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **What happens:** the screen shows the line before the last at the top, but the cursor stands on the first row, on text that isn't its own. The next key moves the view back.
 - **Test:** a window of 60x14 with `scrolloff = 3` and `breakindent`, two lines in `a.py`, the second one longer than the window once it's indented. Press `G`, `d`, `d`, `p`. The cursor is on line 2, which starts on the sixth row, and red puts it on the first.
 - **Status:** confirmed with the recorder in the pinned red and in 9ca8e4c1d, and the order of the calls with a debugger. Rare, and the text is right.
+- **Also with `gc`:** a small window makes it less rare. In 881ac1915, `3gcw` on the last line, 121 characters in a window of 13 columns and 8 rows, leaves red with a view that starts one line later than the painted one (random run 130197).
 - **The port** paints the same view and has the cursor on its line.
 
 ### red 0.17.0: Escape doesn't cancel a count
