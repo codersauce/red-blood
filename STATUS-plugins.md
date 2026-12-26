@@ -1,6 +1,8 @@
 # The third port session: phase 7, "Plugins"
 
-On branch `helper-names` in `~/code/red-port.plugins`, on top of `main` a2183ab9. The first session owns `STATUS.md`, `main` and all merges. Last updated 2026-12-26.
+On branch `find-text` in `~/code/red-port.plugins`, on top of `main` 0e4edb64. The first session owns `STATUS.md`, `main` and all merges. Last updated 2026-12-26.
+
+**Files I'm changing on `find-text`:** `red/session/kept_texts.blood`, a few lines in `red/session/old_sessions.blood`, `red/session/workspace_session.blood`, `red/text/undo/history.blood` and `red/startup.blood`, and the check `kept_notes` in `tools/check-editor`. Two ways in which `--resume` could lose sight of a text or delete one, both in Rust red too (`BUGS.md`). Ada's review `kept-texts-review` found four mistakes in it: a text could count for two, a folder listing for a note, a longer undo step for a shorter one, and a session with a damaged newest snapshot could come later. All repaired, each with a test. Next, on a branch of its own: saving (sync, a file replaced by another program, own keys that save and quit, `:w other` after a broken `:w! other`).
 
 **Ready to merge: `helper-names`,** for one of the next PRs. The test of a plugin's helper program names the helper that didn't answer in time and goes on with the others. Only that test changes, and its limit of five seconds stays. It passes on this Mac, and with a limit of 40 ms it names seven helpers. The branch also has the rare programs that only fail when started (`PLAN.md`), and what the next pin means for plugins, files and the file tree (end of `CATCHUP.md`).
 

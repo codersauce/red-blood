@@ -41,6 +41,39 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **In red,** #638 (23ff7163f) is meant to fix it. Not tried with Flare.
 - **The port** ends Visual mode after such a command (improvement 9).
 
+### red: after a crash, `red --resume` may never show the crashed file
+
+- **Where:** `has_unsaved_work` in `src/session.rs:682`. A text without a name always counts as unsaved, also after `:q` has kept it for the next start. So its session wins over every older one.
+- **By hand,** in an empty folder with a file `a.txt`:
+    1. `red`, type a few words, `:q`. It doesn't ask, because the next `red` shows them again.
+    2. `red a.txt`, type something, and close the terminal's window.
+    3. `red`, then `:q`.
+    4. `red --resume` shows only the words from the first step, however often you try. What you typed into `a.txt` is still in `~/.config/red/sessions/`, but no command shows it.
+- **Status:** confirmed with the recorder's copy of 881ac1915 and an empty home, with `kill -HUP` in place of closing the window.
+- **Fix:** offer sessions first whose unsaved work isn't also in the workspace's file.
+- **The port** does that. Found while looking for ways to lose text.
+
+### red: quitting after `red --resume` deletes a text without a name
+
+- **Where:** `src/startup.rs:82`. `--resume` claims the workspace without reading it. Quitting then writes the resumed window's view over it (`persist_workspace_on_quit` in `src/editor/workspace_session.rs`).
+- **By hand,** in an empty folder with a file `a.txt`:
+    1. `red`, type a few words, `:q`.
+    2. `red a.txt`, type something, and close the terminal's window.
+    3. `red --resume`, then `:wq` or `:qa!`.
+    4. `red` shows only `a.txt`. The words from the first step are gone.
+- **Status:** confirmed like the one above.
+- **Fix:** when `--resume` claims the workspace, remember its texts without a name that the resumed session doesn't have, and write them again when it quits.
+- **The port** does that. If it can't read the workspace, it doesn't write to it.
+
+### red: a damaged saved workspace is deleted without a word
+
+- **Where:** `load_optional` and `write_with_fault_and_directory_hook` in `src/session.rs`, from line 594. If `latest.json` can't be read, red takes `previous.json` and says nothing. The next save then removes the damaged file.
+- **By hand,** in an empty folder: `red`, type `apple`, `:q`. Again `red`, type `banana`, `:q`. Cut the last ten bytes off `latest.json` in the newest folder of `~/.config/red/workspace-sessions/`. `red` now shows only `apple`, and after `:q` no file has `banana` any more, although the damaged one still had it.
+- **Status:** confirmed with the recorder's copy of 881ac1915 and with the port, each in an empty home. Found by Ada in the review `kept-texts-review`.
+- **How likely:** red writes the file completely before it gets its name, so it takes a damaged disk or another program.
+- **Fix:** before the save, move the damaged file aside, and say so.
+- **The port** does the same so far, also after `--resume`. For a crashed session with a damaged journal block, it already keeps a copy.
+
 ### red (881ac1915): `:bd` closes a removed file without asking, and its text is gone
 
 - **Where:** `detach_backing_file` in `src/buffer.rs:838`, called at `src/editor.rs:26084`. It doesn't mark the buffer as unsaved, though the message says "Removed file kept open as an unsaved scratch buffer".
@@ -273,7 +306,7 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **Shortest test:** `red`, `iscratch words`, Escape, `:q`. Then `red a`, change it, wait six seconds, kill red. Then `red --resume`, `:wq`, and `red`.
 - **Status:** confirmed with the release build.
 - **Fix:** if the workspace holds unsaved text that the resumed session doesn't have, leave the workspace alone when quitting.
-- **The port** does the same so far. Found by Ada in the review `review-session-hookup`.
+- **The port** keeps them, see "quitting after `red --resume` deletes a text without a name" above. Found by Ada in the review `review-session-hookup`.
 
 ### red 0.17.0: an agent's edit can put lines in the wrong order, and red saves them
 
@@ -690,6 +723,7 @@ None of them loses work, and the port does the same unless noted.
 | `src/config.rs:2723` | Saving the layout of the status line deletes the comments above `[statusline]`, also those at the top of the file if it's the first table. The port only loses the ones directly above it. |
 | `src/config.rs` | Wrong kinds of value, such as `plugin_config = 3`, are ignored without a message. |
 | `src/editor/rendering.rs:3874` | The message of a problem covers the label of a Markdown alert, as in "ℹ Not■ problem 7". |
+| `src/session/workspace.rs`, `save` | Two copies of a text without a name. A plain window shows it, and a second one from `--resume` has it, too. If the plain one quits first, the other adds its copy to the saved workspace. Nothing gets lost. Read in the code by Ada, and the port does the same. |
 | `src/editor.rs`, `--resume` | After a crash, a file that you hadn't changed comes back with its old text if another program changed it meanwhile. After a second `--resume` nothing says that it's old. `:w` refuses, so nothing gets overwritten. |
 | `src/ui/completion.rs:861` | After `co; co`, with the list of suggestions open in between, the list doesn't come back until Enter or Escape. The newer Rust red (9521de7c8) fixes that for typed characters. After Tab or a paste, the emptied list still stays (read in the code, not tried). |
 | Not searched | The first typed character removes the background of the current line. It's back after Enter or Escape. |
