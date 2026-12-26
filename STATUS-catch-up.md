@@ -6,7 +6,11 @@ Port core owns `STATUS.md`, `main` and all merges. Last updated 2026-12-26. What
 
 **`macro-quit` is in `main`** (PR 38). A macro and `.` could end the port after a plugin's command or a suspend.
 
-## Now: Flare (W34)
+## Ready to merge: 7149e8d8 on `changed-rules`
+
+A small repair for `main`. If new rules for wrapping or tabs apply, plugins hear `viewport:changed` also if a frame comes first. Its test fails without the repair. All recordings come out as before.
+
+## Flare (W34)
 
 **Ready to merge: 67f182b5** on the branch `flare`, for a PR of its own. The number 43 went to the fixes for renamed files. Port core builds the PR on `flare-pr`. It stays switched off in a normal build (`red/config/later.blood`), and only recordings and tests switch it on. `main` with PR 42 is merged in (dade5118).
 
@@ -41,6 +45,8 @@ Still to do:
 - Checks with a real shell: `tools/compare-terminals` and `tools/check-editor`.
 - Memory in the Linux container, and the time that its recordings take in the CI.
 - Merge `flare-one-player`, which changes the recordings' player there too.
+
+**The list for the user** before Flare is switched on is started: `BEFORE-FLARE.md` on `flare-terminals`.
 
 **The user decides:** whether red gets a repair for `@@shell` in Flare's draft for the agent (`BUGS.md`) before Flare is switched on.
 
