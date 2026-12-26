@@ -109,7 +109,7 @@ Port syntax starts with W2, W1, W3 and W4, in this order. What changes a shared 
 | W8 | 663159a30 (#569) | The cursor stays on its letter when pasted lines get indented again. | `red/editor/file_vim/apply.blood` | done, see "Done" |
 | W9 | 3d23e0d85 (#572), third part | "Document symbols" opens at once, so what you type goes into its filter and not into the text. Previews show unsaved text for entries that arrive later. | `red/assets/bundled/plugins/lsp_symbols.lua`, `red/ui/picker/` | done by Port plugins, see "Done" |
 | W10 | 3d23e0d85 (#572), fourth part | A key whose plugin is missing or stopped opens a notice that takes the keys until Escape. | new `red/ui/unavailable.blood`, `red/ui/dialogs.blood`, `red/plugin/registry/commands.blood`, `red/editor/plugins/` | done, see "Done" |
-| W11 | 0479d2da8 (#573), second part | A control character shows as a dot in a cell of its own. | `red/text/unicode_utils.blood`, `red/editor/file_vim.blood`, `rendering/segment.blood`, `display_layout/text.blood` | agents (`phase-10`), first (`phase-11`) |
+| W11 | 0479d2da8 (#573), second part | A control character shows as a dot in a cell of its own. | `red/text/unicode_utils.blood`, `red/editor/file_vim.blood`, `rendering/segment.blood`, `display_layout/text.blood` | **Done** on `control-cells`, by Port catch-up. 11 sessions in `lib` agree with red 881ac1915. The tests of `display_layout` need more memory than this Mac may use, so they run on the second one. |
 | W12 | 0479d2da8 (#573), third part | In a small terminal, panels always leave room for the text. | `red/plugin/panel/{docking,placement}.blood`, `red/editor/geometry/window_layout.blood` | done, see "Done" |
 | W13 | 0479d2da8 (#573), fifth part | `o`, `O`, Enter, counts and dot keep Windows line endings. | `red/editor/edit/`, `file_vim/apply.blood` | done, see "Done" |
 | W14 | 0479d2da8 (#573), sixth part | `"a` to `"z`, `"A`, `"0` to `"9`, `"-`, `"_`, `"+` and `"*` select a register, also for dot. Pasting nothing over a selection with `P` keeps the registers. | new `red/editor/file_vim/registers.blood`, `file_vim.blood`, `input/`, `state/input.blood` | done, see "Done" |
@@ -241,7 +241,7 @@ Expected from the code, not measured. The real list comes from recording with th
 | Where | Reason |
 |---|---|
 | `editing`, `unicode`, `test_emoji_handling`, a few in `lib` | Improvement 9: an action does what its key does. |
-| `dialogs`, two in `editing` and `lib` | The palette and the lists of keys: 121 commands instead of 112, 27 keys instead of 23. Not counted yet which ones are missing. |
+| `dialogs`, two in `editing` and `lib` | The palette and the lists of keys. With the pin, red has 122 commands. The port had 112 and has 119 with `panel-copies`, `blood-mode` and `window-size-commands` (four that change a window's size). The last three open Flare (W34) and terminals, so those sessions wait in `later.tsv`. |
 | `lib` | Sessions with Helix, which the port leaves out, and one with Mermaid. |
 | `found`, 9 | A block that a mapping changes with `TransformSelection` or `ReplaceSelection`. Red goes by the columns on the screen now (3d23e0d85, #572). **Done** on `block-columns`, 8 of the 9. The last one differs only in where the last selection began, after a dot that changes nothing. The tests in `red/editor/file_vim` haven't run with it. |
 | `explores`, `noticed`, `requests`, `typed`: 8 or so | Buffer numbers are one higher, because Flare's question box takes one when red starts (W34). The port skips one number at the start, on `flare-traces`. With it, all 77 sessions in `requests` agree and 35 of 36 in `explores`. The last one, `a_review`, runs into its time limit on this Mac, to be played on the second one. |
@@ -256,6 +256,17 @@ Expected from the code, not measured. The real list comes from recording with th
 | `bundled`, `indent_guides_dashboard_lua` | Also reached through the splits: red's known disagreement between `scrolloff` and a last line taller than the window (`BUGS.md`, and `PLAN.md` under the differences). Both show the same rows, but red keeps another first row after drawing. Keeps the port's answer. |
 | `markdown`, `random_10` | The colors of a typed `=*=**`. Red shows the port's colors when it opens the same line as a file, but not after typing it, because tree-sitter starts from the old tree. The port colors as if from scratch (improvement 14). Keeps the port's answer. |
 
+- **`apart` with the pin,** recorded on 2026-12-25, played by the port on `pin-rehearsal`. It has `pin-trial`, the finished branches and the new recordings, and gets deleted afterwards. `movement`, `structure`, `insert`, `colors`, `multi_cursor`, `modal_textarea`, `search_history`, `window_zoom` and `vimlet` pass completely. What's left:
+
+| Where | How many | Reason | What happens |
+|---|---|---|---|
+| `lib`, `editing` | 32 | New sessions with Helix, which the port leaves out | `later.tsv`, "never" |
+| `editing`, `lib` | 5 | They show how many commands the palette has. Flare and two for terminals are missing. | `later.tsv`, "flare" |
+| `lib` | 1 | A diagram (Mermaid) | `later.tsv`, step 8 |
+| `lib`, `a_line_copied_at_the_end_of_a_file_is_pasted_whole` | 4 | Improvement 9: the action `YankCurrentLine` does what `yy` does. | `as-keys.tsv` |
+| `editing`, `unicode`, `test_emoji_handling` | 42 | Improvement 9, already in `as-keys.tsv` | `record-as-keys` records them again at the end |
+
+    Only the four copied lines and some of the Helix sessions are new. 23 Helix sessions and the diagram were there before but aren't on the lists, because the tests don't select them. Only the player's `--all` does. Whether they need a row gets decided with the tests' own selection. The palette's five need one, and four of them passed before. The user approves the lists.
 - **Recording:** `tools/recorder/on-main tools/recorder/record-all apart` in the side lane of the second Mac, and the same with `together` in its big lane, both on `next-recorder`. They run all recorders, say what each one changes, and keep the changed files in `.rust/on-main/.rust/recorded`.
     - `on-main` is needed because the second Mac has no branch checked out, and red shows the branch in its status line.
     - The recorders under `together` create the same folders in `/private/tmp/red` as the port's tests, so they can't run beside them.
