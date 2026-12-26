@@ -13,7 +13,9 @@ Each with my recommendation, as of the morning of 2026-12-26.
 9. **The text "Install plugins and packs again"** at the first start is new, Rust red has nothing like it. The longer "Install your plugins and language packs again" was cut off in a window of 80 columns. Keep the short one.
 10. **New difference: suggestions that arrive while the window changes its size.** Rust red leaves the list three rows away from the cursor, the port puts it right below. Keep the port's.
 11. **New difference, only on Linux: a file on another drive where you may not create a trash folder.** Rust red now copies it to the trash in your home folder, and a change made meanwhile can get lost. The port says "Permission denied", and the file stays. Leave it for the beta.
-12. **May I delete the leftover folder `worktrees/red-port.plugins-registry-rpc` in the jail?** A stopped job left it behind. Nobody has looked inside. Yes, after a look at it.
+12. **New difference: `]f` after an edit in code with syntax errors** can go to a slightly different place. The port updates one syntax tree per file (improvement 15), and Rust red parses the whole file again for each jump. In a file that was just opened, both agree. Accept it, as you did for colors and indents.
+13. **A bug that both have: in Markdown, text below a code block can get the color of code** after scrolling up. `G` and three times Ctrl-U in a window of 80x24 show it, also in the newest red. Should the port fix it? Yes, after the beta.
+14. **May I delete the leftover folder `worktrees/red-port.plugins-registry-rpc` in the jail?** A stopped job left it behind. Nobody has looked inside. Yes, after a look at it.
 
 ## Decided
 
