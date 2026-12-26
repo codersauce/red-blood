@@ -18,6 +18,8 @@ Each with my recommendation, as of the morning of 2026-12-26.
 14. **May the port take keys while it writes its first recovery copy?** With a 60 MB file, the first key is answered 170 ms later than in Rust red, because the port saves that copy first. Rust red does it about five seconds later. A crash in that short moment could then lose what was just typed. Yes, after the beta, with a review by Ada and many forced crashes.
 15. **May quitting save the settings and the session at the same time?** That saves up to 10 of 65 ms (estimate) and touches crash safety. Later, if at all.
 16. **May I delete the leftover folder `worktrees/red-port.plugins-registry-rpc` in the jail?** A stopped job left it behind. Nobody has looked inside. Yes, after a look at it.
+17. **May Port catch-up try Flare with your real Claude Code and Codex?** A few short questions about a test file, with your accounts. So far a stand-in answered. Yes, it's the only way to see whether Flare really works.
+18. **New difference in Flare:** after a code action without a language server, its window stays at the bottom, while Rust red's jumps to the top. Keep it at the bottom.
 
 ## Decided
 
