@@ -2,21 +2,19 @@
 
 For a session that starts fresh. Session Port terminals, branch `terminals`, worktree `/Users/fcoury/code/red-port.terminals`. Last updated 2026-12-26. The plan and the list of C functions are in `TERMINALS.md`.
 
-**Now:** the windows (area E) and the agent's commands in Follow (area F) are written and reviewed, together on branch `terminals`. `main` with PR 37 to 39 is merged in: `:qa` and saved layouts are `main`'s, with only the terminals' parts added. The pull request goes through Port core, and into `main` only when the user has the beta. Nothing is connected in the finished `red` yet
+**Now:** all of red's terminals are in `main` since PR 40 (19c111a1, 2026-12-26), but nothing can open one there. **The branch `terminals-connect` connects them**, in the second worktree `.jobs/fresh`. It contains `agent-runs` and `terminals-licences`.
 
-- **Tests:** all 128 editor tests of the terminals and of what the merge touched pass (2026-12-26), on this Mac with `blood test --release` in 20 GB. Files with the same stand-ins go into one run, with one small file from another folder; otherwise at most 7 tests in a run (`.jobs/run-here.py`). `red/editor/agent`, `agent/lsp` and `inline` need the CI.
-- **`red/terminal_recordings` with `--release`:** 308 s and 21 GB, built anew (`.jobs/fresh.sh`). The CI stops a package after 300 s, so Port syntax and Port core decide how it runs there.
-- **The editor doesn't need Ghostty's library:** 9 window tests pass in a checkout without it.
-- **The PR (2026-12-26):** `main` with PR 38 and 39 is merged in. At 0e09906c, the recordings give the same numbers as before, 156 tests pass (all 62 of the windows, all 28 of `red/editor/detached`, 66 of what the merge touched), and `check-loops` finds nothing on all three platforms. After that only the text for a red without terminals changed, with its test. Port core tries the finished red and opens the PR.
-- **Asked the user on 2026-12-26:** may `a_dialog_over_a_terminal` go into `red/fixtures/later.tsv` until Flare is in? It's in question 8 of `QUESTIONS.md`, together with Flare's ten. Without a yes the CI fails on it.
-- **For the pull request:** when the terminals are switched on in `main`, every row with the step `terminals` has to go from `red/fixtures/later.tsv`. They only say that the palette shows fewer commands without them. There are 15 on 2026-12-26, and nine more come with `flare`.
-- **On the second Mac** (looked at on 2026-12-26, 09:50) this session has no folder of its own outside the shared checkouts. No longer needed: `~/port/big/.jobs/parts.sh` (5 KB). Can go, and comes back by itself: `~/port/big/pkg/ghostty/lib` (27 MB, Port agents' runs use it too) and `~/port/big/.rust/terminals` (42 MB, Ghostty's download for the recorder, not made by a run of this session). The space went into the shared `~/port/big/.blood/store-main` (71 GB), to which this session's test runs added a part that can't be told apart.
-- **To write when `agent-runs` is in:** a test that output of a command opened from Follow wakes red (`Session.has_news`). Port agents' fix covers it, but no test does.
+- **It may only go into `main` after the user has the beta,** because `red` then depends on `pkg/ghostty`. That's the user's decision. The order is `agent-runs`, then this. If Flare is switched on by then, W34e in `CATCHUP.md` on `flare` has to be in before. Port catch-up does that part.
+- **How it's connected:** `red/program_terminals.blood` opens the service for programs and Ghostty's screens, runs their worker beside the editor and ends every program once everything is saved. If the service can't open, red runs without terminals.
+- **Checked with the finished red** on the second Mac: `tools/check-editor` has `terminal` and `ends_terminals`, which pass in Rust red too, and `failed_terminals`. `tools/compare-terminals RUST PORT` plays 60 steps with real programs, and every cell is the same. `tools/check-loops` finds nothing on all three platforms.
+- **Still to do:** a review by Port plugins, `tools/time-red` with and without `--terminals` by Port speed, and then a first try by the user.
+- **The 15 rows with the step `terminals` in `later.tsv`** also need Flare, because the palette counts 122 commands with both. They've left the list on `flare`, so this branch doesn't touch them.
+- **Speed** (Port speed, 5 rounds alone on the second Mac, Rust red to the port): opening 37 to 16 ms, printing 20 MB 11 to 0.2 s, typing 2.6 to 2.9 ms per key, scrolling 4.3 to 4.2 ms. No output gets lost: 200,000 lines arrive the same in both.
+- **For after the beta:** one test of the agent takes 15.5 GB to build with the terminals and 11.7 without. About 2.5 GB came with opening, keys and output, not with the services.
+- **An idea:** the port draws about 35% more pictures than Rust red while a program prints, exactly every 15 ms.
+- **On the second Mac,** this session has `~/port/big/.blood/speed/{rust-terminal,connect,terminal-trial}`.
 
 - **What the recordings can't show:** they call each round of the terminals themselves. So they didn't notice that red would have slept with output left to show. `Session.next_pump` and `terminals_deadline` wake it now, tested in `service_tests.blood` and `session_tests.blood`.
-- **Open, in Port agents' files:** `agent/context.blood` and `inline/target.blood` give the agent text from frozen or finished terminals. Rust red leaves it out (`editor.rs` 8112, 8175, 8380). It has to be fixed before the windows get connected.
-- **Connect the windows only after `agent-runs` is in.** Two places with `todo.port` can be reached as soon as a window exists that was opened from a command in Follow: `mouse.blood:83` (a click in its title row) and `toggle.blood:43` (going to the next terminal). They'd crash red, and `agent-runs` fills them. Until then nobody can reach any of the 15 places, because no terminal opens. Found by Port core.
-- **For connecting them, after the beta:** `Host` gets Ghostty's runtime, `Pty`, `LaunchSystem` and `ProcessInfo` (as on `self-check-terminals`), and the worker of `red/terminal/programs/driver.blood` has to start with red and end at quit, where Rust red calls `end_programs()` last. That needs a test with a real shell, and the main loop a comparison with Rust red in a real terminal.
 - **How the windows get checked:** Rust red plays whole sessions with stand-in programs, and the port has to do the same step by step: `red/fixtures/terminal_windows.jsonl`, 145 recordings with 6,543 steps. `tools/recorder/record-terminal-windows` makes them, in about 3 minutes with less than 8 GB.
 - **Playing them quickly:** `blood build red.terminal_recordings.play --dev -o .jobs/play-terminals` (up to 20 GB, 1 to 3 minutes), then `.jobs/play-terminals [PART OF A NAME]` (14 seconds). `blood test red/terminal_recordings` needs more than 20 GB, so it runs on the second Mac.
 - **The one that fails:** `a_dialog_over_a_terminal` counts 122 commands in the palette, and the port has 121 until Flare's `editor.guide` is in.
@@ -54,7 +52,7 @@ For a session that starts fresh. Session Port terminals, branch `terminals`, wor
 | G, the agent's terminals | Port agents, on top of E and F |
 | H, what may run | done: `red/terminal/approval/`. The part that talks to Codex is open |
 | I, terminals shared with the agent (W36) | Port syntax has started with `shared_terminals.rs` |
-| J, the end | the self-check (W37) is done on `self-check-terminals`. Connecting the windows in `red`, and with them its merge, waits for the beta |
+| J, the end | on `terminals-connect`, with the self-check (W37). Waits for the beta |
 
 **Taken early,** newer than the pin 881ac1915:
 
