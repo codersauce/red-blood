@@ -27,6 +27,16 @@ def start(*arguments, plugins=True):
     return play
 
 
+def start_again(*arguments):
+    """A start in a home that's already in use. In an empty one, the editor has to create its folders first."""
+    def play(editor):
+        editor.open(*arguments)
+        editor.leave()
+        editor.measure()
+        editor.open(*arguments)
+    return play
+
+
 def start_and_move(file):
     """Presses `j` as soon as the text is there, and counts from the start until that's answered, as one time."""
     def play(editor):
@@ -127,6 +137,8 @@ def search(word, times):
 SCENARIOS = {
     "start-empty": Scenario("Start without a file", start(), runs=3),
     "start-text": Scenario("Start with a text file", start(TEXT), runs=3),
+    "start-again-empty": Scenario("Start without a file, for the second time", start_again(), runs=3),
+    "start-again-text": Scenario("Start with a text file, for the second time", start_again(TEXT), runs=3),
     "start-rust": Scenario("Start with a Rust file", start(RUST), runs=3),
     "start-bare": Scenario("Start with a Rust file, no plugins", start(RUST, plugins=False), runs=3),
     "start-big": Scenario("Start with 60 MB of text", start(BIG_TEXT), runs=2),

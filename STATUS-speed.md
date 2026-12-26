@@ -51,7 +51,7 @@ Tried out for the point about linked folders: the settings folder moved while re
 
 1. The complete table with the new pin is in `SPEED.md` (2026-12-26, 5dffc412).
 2. Slower than in Rust red are the starts, quitting, and with 60 MB the first key. The first key and quitting are about crash safety. Both have an entry in `IDEAS.md`, and need the user's approval and a review by Ada and Port core.
-3. The small starts: the port needs less processor time, but more time by the clock. Find out what it waits for, and what could run at the same time.
+3. The small starts are explained in `SPEED.md`, "Where 2x can't be reached": plugins on one thread, folder syncs in a new home, and the first snapshot. Nothing harmless is left to fix there. The new scenarios `start-again-empty` and `start-again-text` measure an everyday start.
 4. Search for suggestions 16 to 64 bytes at a time (`SPEED.md`, "Not tried yet"). `speed-words-2` has a small first step that isn't worth merging by itself.
 5. Measure `wrapped` with the cursor in the middle of the window too, for Port catch-up.
 6. Catching up on skipped parses tries the newest text first, to see whether it has an error. If the tree before had one already, that try is mostly for nothing: go straight to catching up. Measure with `type-block`.
