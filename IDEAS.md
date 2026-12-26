@@ -139,3 +139,13 @@ You want this one, later, as a change of its own in red.
 - **Could break:** the order is there on purpose. One slow disk could hold up both, and an error in one must not hide one in the other.
 - **Effort:** medium, because it touches crash safety: a review by Ada, and `crash-red`.
 - **My advice:** after the beta at the earliest.
+
+## Take keys while the first snapshot is written
+
+- **Where:** the port
+- **Today:** right after the first picture, the port writes a snapshot of the session and takes no key until it's on the disk, because the crash journal builds on it. A `j` pressed at that moment is answered after 29 ms with a small file, and after 126 ms with 60 MB. In Rust red it's 5 and 7 ms. It writes its first snapshot only after about five seconds. (M5 Max, 2026-12-25)
+- **Better:** take keys at once, and keep the journal's records in memory until the snapshot is there. Then write them behind it, in the same order.
+- **Saves:** most of the wait for the first key, so about 20 ms with a small file and 110 ms with 60 MB.
+- **Could break:** a crash in that short time loses what was typed in it. Now nothing can be typed then, and Rust red can lose up to five seconds. If the snapshot fails, the records in memory have to be handled like a journal that couldn't be opened.
+- **Effort:** medium to large, because it touches crash safety: a review by Ada and Port core, and `crash-red`.
+- **My advice:** after the beta. It's the only place where the port keeps somebody waiting clearly longer than Rust red, apart from quitting.
