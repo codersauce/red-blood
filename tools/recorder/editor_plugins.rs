@@ -158,7 +158,7 @@ impl DetachedEditorCore {
                 editor.service_background(screen, runtime).await?;
                 editor.take_deferred_quit()
             }
-            Input::Plugins | Input::Lookup(_) | Input::Set(_) | Input::Write(_) | Input::Explored => anyhow::bail!("this input doesn't work with plugins"),
+            Input::Plugins | Input::Lookup(_) | Input::Set(_) | Input::Write(_) | Input::Explored | Input::Flare(_) | Input::Searched => anyhow::bail!("this input doesn't work with plugins"),
         };
         Ok(quit.then(|| "quit".to_string()))
     }

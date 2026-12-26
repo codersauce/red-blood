@@ -8,6 +8,7 @@ mod dialogs;
 mod editing;
 mod everyday;
 mod explore;
+mod guide;
 mod ipc;
 pub(crate) mod lsp;
 mod main_attach;
@@ -34,7 +35,8 @@ use std::path::Path;
 /// RED_ONLY=agents about the agent layer and what the editor makes of it, RED_ONLY=requests about its inline requests alone,
 /// RED_ONLY=agent-servers about language servers for agents, RED_ONLY=providers about Codex and Claude Code,
 /// RED_ONLY=pictures about pictures and formulas in Markdown, RED_ONLY=ipc about detached sessions, and
-/// RED_ONLY=onboarding about lessons and release notes, RED_ONLY=everyday about comments, reflow, selections and project paths.
+/// RED_ONLY=onboarding about lessons and release notes, RED_ONLY=everyday about comments, reflow, selections and project paths,
+/// RED_ONLY=flare about the parts of Flare.
 pub fn run(root: &Path) -> anyhow::Result<()> {
     // Some questions end red, which is an answer too.
     if std::env::var_os("RED_SHOW_PANICS").is_none() {
@@ -72,6 +74,10 @@ fn parts(root: &Path) -> anyhow::Result<()> {
     }
     if std::env::var("RED_ONLY").is_ok_and(|part| part == "everyday") {
         return everyday::run(root);
+    }
+    if std::env::var("RED_ONLY").is_ok_and(|part| part == "flare") {
+        guide::run(root)?;
+        return crate::editor::recorder::flare::run(root);
     }
     if std::env::var("RED_ONLY").is_ok_and(|part| part == "onboarding") {
         return onboarding::run(root);
@@ -113,6 +119,8 @@ fn parts(root: &Path) -> anyhow::Result<()> {
         crate::editor::recorder::diagnostic_cache::run(&root.join("red/editor/fixtures/diagnostic_cache.jsonl"))?;
         rendered::run(root)?;
         everyday::run(root)?;
+        guide::run(root)?;
+        crate::editor::recorder::flare::run(root)?;
         agents::run(root)?;
         crate::editor::recorder::agents::run(&root.join("red/editor/fixtures"))?;
         providers::run(root)?;
