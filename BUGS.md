@@ -377,6 +377,20 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **Status:** confirmed with the port's copy of these functions, which gives the same frames as red's in every recording.
 - **The port** does the same.
 
+### red 881ac1915: Flare's private folder can be read by others, and can stay behind
+
+- **Where:** `src/guide/voice.rs`, which makes the folder `red-flare-…` for the program behind Flare.
+- **What happens:** the comment calls the folder private, but it gets the usual mode 0755. Claude Code's briefing is in it. And if the editor ends while Codex is still being set up, the folder stays in the temporary folder.
+- **Status:** the mode is read from the code and the folder that stays was seen while the port was written. The briefing has no text of the user's, so it's harmless.
+- **The port** uses mode 0700 and always takes the folder away.
+
+### red 881ac1915: Ctrl-R in Flare's line puts a whole line above the typed text
+
+- **Where:** the line in which you type to Flare, with a register that holds a whole line, such as after `yy`.
+- **What happens:** the line from the register comes before the words that are already there, not at the cursor.
+- **Status:** seen with the recorder's copy. Not compared with Neovim.
+- **The port** does the same.
+
 ### red 0.17.0: the guided tour stops at "press u to undo"
 
 - **Where:** `TutorialSession::observe` in `src/tutorial.rs` waits for `Action::Undo`. Since vimlet, the key `u` arrives as `Action::VimletInput`.
