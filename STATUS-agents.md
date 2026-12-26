@@ -27,6 +27,8 @@ On branch `agent-runs`, in the worktree `.jobs/g` of `~/code/red-port.agents`, w
 
 Run `tools/recorder/setup` once, after merging `main` (9284ad1e or later). It replaces `.rust/red`. Checked on 12-26: nothing of mine is only there. The copy in `.jobs/g` has only what `red.patch` and the copy scripts put in, and the one in the main folder is the same as 1bde618f.
 
+If `setup` ends with `FileExistsError`, `mbx` has cleared the folder that `.rust/red/target` links to. 8f488164 on `small-fixes-2` repairs that (Port plugins).
+
 ## My files on the second Mac
 
 Seen on 2026-12-26 at 09:45. Nothing is deleted: the user decides. I have no folder of my own directly in `~/port`, only these in the shared checkout `~/port/big/.jobs`, and I need none of them any more:
