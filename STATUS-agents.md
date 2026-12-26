@@ -1,12 +1,11 @@
 # The fourth port session: phase 10, "Agents"
 
-On branches `agent-pictures` and `agent-conversation-pictures` in `~/code/red-port.agents`, on top of `next-pin` 9e4fecad (red 881ac191). The first session owns `STATUS.md`, `main` and all merges. Last updated 2026-12-25.
+On branches `agent-pictures` and `agent-conversation-pictures` in `~/code/red-port.agents`, on top of `preview-row` a0bfc0e0 (red 881ac191). The first session owns `STATUS.md`, `main` and all merges. Last updated 2026-12-26.
 
 **Ready to merge:** nothing yet.
 
 - **W19 is finished** and in `pin-final`. The jump targets of the inline history match the new recordings: all 64 tests of `red/agent` pass on 12-26, with the three changed rows of `change_summaries`.
-- **W25 and the providers' half of W33 (`agent-pictures`, 8bdb2082):** written, on `preview-row` a0bfc0e0. See "Pictures" below.
-- **The other half of W33 (`agent-conversation-pictures`, c423ec10 and later, on top of W25):** written, with its recordings. `blood check red` passes.
+- **W25 and W33 (`agent-conversation-pictures`):** written, with their recordings, and read by Port core. Only the tests of `red/editor/agent` are missing. Port core opens the PR. See "Pictures" below. `agent-pictures` (8bdb2082) is W25 without the last fixes, only for reading.
 - The trust of worktrees (red #622) is in `next-pin` (de9aa1df). For `main`, 815be8c5 is in Port core's `merge-32`. PR 32 has part 20, Claude Code's own question about trust, W19's check, and "agents" no longer missing. Parts 1 to 19 are on `main` (PR 30).
 
 ## Pictures (W25 and W33)
@@ -27,7 +26,8 @@ On branches `agent-pictures` and `agent-conversation-pictures` in `~/code/red-po
 - **Memory:** compiling the tests of one file of `red/editor` takes 35 GB and more on this Mac, and my two files more than 42. So here they need `tools/limited --gb 60`, one at a time.
 - **Test runs on this Mac, 12-26, on c423ec10:** no failures in `red/providers` (91), `red/agent` (66), `red/images` (7), `red/ui` (431), `red/system` (207, one more is only for Linux) and `pkg/clipboard` (9). Lint has four pieces of advice, none for my files. `red/plugin`: 733 of 734. "a plugin hears what went wrong with its helper program" failed in the whole package on a very busy Mac and passes alone. It waits five seconds for a real program, so the load is the likely reason, but not a proven one.
 - **On 13d0f278:** `blood check red` is clean. `pkg/clipboard` (11), `red/images` (9) and `red/providers` (91) pass, and lint has no advice for the changed files.
-- **Still to run on 13d0f278:** on the second Mac `red/editor/markdown`, the two new small test files of `red/editor/agent` and four test files next to changed code, then the build with `check-editor` and `check-sessions`. All of `red/editor/agent` waits for the end of the film. The complete set runs in the CI with the PR, which Port core opens (agreed on 12-26).
+- **On the second Mac, 12-26, on 16bf1270 (code of 13d0f278):** `red/editor/markdown` 244 of 244 (peak 34.8 GB), the four files next to changed code 38 of 38, quitting during a paste 1 of 1, pasted paths 2 of 2. The release build passes `check-editor` and `check-sessions`, also as a client of Rust red. With Rust red as the client one check fails, `client_ended_from_outside`, but that Rust red is 0.17.0 and fails it with itself too: its signal handling came later (#588, #593, #605). A Rust red of the pin hasn't been paired with it.
+- **Still to run on 13d0f278:** `red/editor/agent` on this Mac, with up to 60 GB. On the second Mac even a third of it was stopped at the limit of 38 GB, before any test ran. The complete set runs in the CI with the PR, which Port core opens (agreed on 12-26).
 - **Markdown (12-25):** 239 of 244 tests of `red/editor/markdown` passed on the second Mac. The other five are in `questions_tests.blood` and fail only with the old recording: with the one from f51b7a33, which is in `pin-final`, all 12 tests of that file pass.
 - **For the merge:** W33 raises the plugin API to 0.25.0 and takes the bundled agent of red 0.18. Its recordings (`w33-recordings`, 47997d66) are merged into the branch, because both only work together. After a merge, write `red/assets/files.c` anew with `pkg/embed/make-embed`.
 - **Recorded conversations with pictures:** 60 with Codex, 60 with Claude, the transcripts, 400 texts with names of pictures, and 28 pastes. They found a bug: a picture that Claude reads wasn't shown if Claude had refused to stop before (2ff838af).
