@@ -1,6 +1,6 @@
 # Where the speed work stands
 
-For a session that starts fresh. Branch `speed`, worktree `/Users/fcoury/code/red-port.audit/.jobs/speed/tree`. `SPEED.md` has the goal, the table and what was tried.
+For a session that starts fresh. Branch `speed-next`, worktree `/Users/fcoury/code/red-port.audit/.jobs/speed/probe`. Everything from the older branches (`speed`, `speed-memory`, `speed-registry`, `speed-typing`, `speed-limit`, `speed-28`) is in `main`. `SPEED.md` has the goal, the table and what was tried.
 
 **Files I'm changing:** `tools/time-red`, `tools/time_red/`, `SPEED.md`, `red/speed-board.json`, `pkg/rope/scan.blood`, `red/session/`, `red/session_writer.blood`, `red/editor/turn.blood`, `red/editor/run_loop.blood`, `red/editor/perf_trace.blood`, `red/editor/prompt/saves.blood`, `red/onboarding/preferences/saving.blood`, `red/editor/markdown/`, and on a branch of its own, `speed-registry`, on top of Port plugins' work: `red/plugin/registry`, `red/plugin/runtime`, `red/plugin/lua`, `red/editor/display_layout/lines.blood`.
 
@@ -53,9 +53,9 @@ Tried out for the point about linked folders: the settings folder moved while re
 
 **Where to go on** (2026-12-25: big runs only on the second Mac, `ssh m3pro port/run BRANCH COMMAND`, and measurements there with `--alone`. No big runs on this Mac until red 0.18 is out):
 
-1. `speed-28` at 49330ea9 is handed over for PR 29. Without a result on it: the tests in `red/editor/agent`, `red/editor/plugins` and `red/editor/state`, one folder at a time with `--dev` and 48 GB.
-2. `speed-typing` has `speed-registry`, the step for closing words (84eef87f) and the one for the margin check (ec630a89), all three measured and read by a separate Claude, and `main` d5decc15. The step for closing words now catches up on skipped texts in broken code, after the review. Missing before the hand-over: `type-rust` and `type-block` measured again with that (`type-block` without it: Rust red 3,495, before both steps 3,192, with them 2,035 million), a release build of the merged code, `check-editor`, `check-sessions`, the test folders and the recordings. `typing_checks.sh` in my scratch folder does all of it.
-3. Then a full board with `--save`, which also replaces the old table in `SPEED.md`, and the spare scenarios.
+1. The first complete table from the quiet M3 Max is in `SPEED.md` (2026-12-26). It goes into `main` with Port core's `merge-32`.
+2. The same comparison again with the new pin, once that is in `main`. See above for what it needs.
+3. Slower than in Rust red are only quitting and the start with 60 MB. Both are about crash safety, and both have an entry in `IDEAS.md`. They need the user's approval, and a review by Ada and Port core. Until the port is done, nothing else gets faster.
 4. Catching up on skipped parses tries the newest text first, to see whether it has an error. If the tree before had one already, that try is mostly for nothing: go straight to catching up. Measure with `type-block`.
 5. The next ideas from the profile of typing in text: telling the plugins about each key (20%), and system calls in many places (24%).
 6. Port agents' `leave_out_damaged_history` in `red/session_writer.blood` (branch `phase-10-inline-sessions`): read. Run the scenarios for saving, quitting and `--resume` on it after PR 29.
