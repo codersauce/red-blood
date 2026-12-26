@@ -786,6 +786,8 @@ Each phase adds what it finds.
 - Old session folders get deleted (proposal 5).
 - If red's private folder can't be read by its owner, because its permissions were changed by hand, the port reports an error. Rust red resets the permissions.
 - `red --resume` brings back edits made after the last snapshot. Rust red loses those.
+- `red --resume` first offers sessions with unsaved work that's nowhere else. In Rust red, a text without a name that `:q` kept for the next start can hide a crashed file for good (`BUGS.md`). This only changes which session comes first, and clean-ups don't look at it.
+- When a window from `red --resume` quits, the folder's saved workspace keeps its texts without a name, unless the window has the same text or went on with it. Rust red overwrites them (`BUGS.md`). If the workspace can't be read, red says so and doesn't write to it.
 - If only the panes in a session file are damaged, `red --resume` leaves them out and still brings back the text. Rust red takes the snapshot before that.
 - Downloads need `curl`.
 - At most 64 shell commands run at the same time. The next one shows "shell command queue is full" (B3 in the audit).

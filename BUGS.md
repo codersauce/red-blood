@@ -31,6 +31,30 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **In red,** #638 (23ff7163f) is meant to fix it. Not tried with Flare.
 - **The port** ends Visual mode after such a command (improvement 9).
 
+### red: after a crash, `red --resume` may never show the crashed file
+
+- **Where:** `has_unsaved_work` in `src/session.rs:682`. A text without a name always counts as unsaved, also after `:q` has kept it for the next start. So its session wins over every older one.
+- **By hand,** in an empty folder with a file `a.txt`:
+    1. `red`, type a few words, `:q`. It doesn't ask, because the next `red` shows them again.
+    2. `red a.txt`, type something, and close the terminal's window.
+    3. `red`, then `:q`.
+    4. `red --resume` shows only the words from the first step, however often you try. What you typed into `a.txt` is still in `~/.config/red/sessions/`, but no command shows it.
+- **Status:** confirmed with the recorder's copy of 881ac1915 and an empty home, with `kill -HUP` in place of closing the window.
+- **Fix:** offer sessions first whose unsaved work isn't also in the workspace's file.
+- **The port** does that. Found while looking for ways to lose text.
+
+### red: quitting after `red --resume` deletes a text without a name
+
+- **Where:** `src/startup.rs:82`. `--resume` claims the workspace without reading it. Quitting then writes the resumed window's view over it (`persist_workspace_on_quit` in `src/editor/workspace_session.rs`).
+- **By hand,** in an empty folder with a file `a.txt`:
+    1. `red`, type a few words, `:q`.
+    2. `red a.txt`, type something, and close the terminal's window.
+    3. `red --resume`, then `:wq` or `:qa!`.
+    4. `red` shows only `a.txt`. The words from the first step are gone.
+- **Status:** confirmed like the one above.
+- **Fix:** when `--resume` claims the workspace, remember its texts without a name that the resumed session doesn't have, and write them again when it quits.
+- **The port** does that. If it can't read the workspace, it doesn't write to it.
+
 ### red 0.17.0: closing the window or `kill` loses the last words and leaves the terminal broken
 
 - **Where:** there's no handler for it in `src/`.

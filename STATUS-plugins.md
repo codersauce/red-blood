@@ -1,6 +1,8 @@
 # The third port session: phase 7, "Plugins"
 
-On branch `small-fixes-2` in `~/code/red-port.plugins`, on top of `small-fixes` da8188d3. The first session owns `STATUS.md`, `main` and all merges. Last updated 2026-12-26.
+On branch `find-text` in `~/code/red-port.plugins`, on top of `main` ccfbb260. The first session owns `STATUS.md`, `main` and all merges. Last updated 2026-12-26.
+
+**Files I'm changing on `find-text`:** `red/session/kept_texts.blood`, a few lines in `red/session/old_sessions.blood`, `red/session/workspace_session.blood` and `red/startup.blood`, and the check `kept_notes` in `tools/check-editor`. Two ways in which `--resume` could lose sight of a text or delete one, both in Rust red too (`BUGS.md`). Next, on a branch of its own: saving (sync, a file replaced by another program, own keys that save and quit, `:w other` after a broken `:w! other`).
 
 **In Port core's branch for the next PR: 49e957c9 (`pinned-recorder`).** 30f9aa33 on top of it only adds to a help text and can go in later. Every recorder stops if its copy of Rust red isn't the pinned one, or if its replay program is old, and Cargo builds everything again after a new pin. On the second Mac 15 recordings, one or more of each kind, came out as the same files. After the merge everybody runs `tools/recorder/setup` once.
 

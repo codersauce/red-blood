@@ -1,0 +1,246 @@
+// Texts without a name that `:q` keeps for the next start. Behind them, Rust red loses sight of a crashed file (BUGS.md).
+namespace red.session
+
+priv const NOTE: str = "a note without a name\n"
+
+/// A red that has ended, or whose window is gone. With `typed`, its journal goes on after the snapshot.
+priv fn past_session(
+    sessions: std.path.OsPath,
+    name: str,
+    move snapshot: SessionSnapshot,
+    typed: bool
+) -> SessionStore needs { red.system.file_io.TestFiles } fails { Error } {
+    let claim = SessionStore.for_owner(sessions, name)?.for_editor()?
+    defer EditorClaim.release(move claim)?
+    save_journal_snapshot(claim, mut snapshot)?
+    let writer = JournalWriter.open(claim, test_binding(snapshot), { _ => () })?
+    defer JournalWriter.close(move writer)?
+    if typed {
+        // Only the second one says that there's unsaved work.
+        for sequence in 1..3 { test_append(mut writer, claim, sequence)? }
+    }
+    claim.store.clone()
+}
+
+/// A session in this folder with a text without a name, as `:q` saves it.
+priv fn note_session(config: std.path.OsPath, text: str, copies: u64) -> SessionSnapshot {
+    let snapshot = journal_snapshot(0)
+    snapshot.cwd = config.to_str_lossy()
+    snapshot.saved_at_ms = 5
+    snapshot.buffers[0].contents = text.clone()
+    let assert .Some(checkpoint) = snapshot.journal.take()
+    for i in 1..copies {
+        let more = snapshot.buffers[0].clone()
+        more.index = i
+        checkpoint.buffers.push(JournalBuffer.capture(i + 1, i, more.undo_history))
+        snapshot.buffers.push(move more)
+    }
+    checkpoint.next_buffer_id = copies + 1
+    snapshot.journal = .Some(move checkpoint)
+    snapshot
+}
+
+priv fn crashed_session(config: std.path.OsPath) -> SessionSnapshot {
+    let snapshot = note_session(config, "unsaved text of a file\n", 1)
+    snapshot.saved_at_ms = 1
+    snapshot.buffers[0].path = .Some(config.join_str("a.txt").to_str_lossy())
+    snapshot
+}
+
+priv fn keep_in_workspace(
+    config: std.path.OsPath,
+    move snapshot: SessionSnapshot
+) needs { red.system.file_io.TestFiles } fails { Error } {
+    let workspace = WorkspaceSession.new(config, config.clone())
+    defer WorkspaceSession.release(move workspace)?
+    let _ = workspace.claim()?
+    snapshot.journal = .None
+    workspace.save(move snapshot, { => .None })?
+}
+
+/// What `--resume` offers after a crash with an unsaved file and a later red that ended with a text without a name.
+priv fn offered_text(
+    config: std.path.OsPath,
+    move ended: SessionSnapshot,
+    typed: bool
+) -> str needs { red.system.file_io.TestFiles, std.sys.Clock, std.r#test.Asserts } fails { Error, std.sys.IoError } {
+    let sessions = config.join_str("sessions")
+    std.sys.Fs.create_dir_os(sessions)?
+    let _ = past_session(sessions, "editor-crashed", crashed_session(config), false)?
+    let store = past_session(sessions, "editor-ended", move ended, typed)?
+    let before = std.sys.Fs.read_os(store.latest_path())?
+    let (claim, work) = SessionStore.resume_for_editor(sessions)?
+    EditorClaim.release(move claim)?
+
+    // The other session is only offered later. No cleanup may take it for a finished one.
+    let owner = test_claim(store)?
+    defer EditorClaim.release(move owner)?
+    assert inspect_old_session(owner)?.is_none()
+    assert std.sys.Fs.read_os(store.latest_path())? == before
+    work.buffers[0].contents.clone()
+}
+
+test "a text that the workspace keeps doesn't hide a crashed file from --resume" {
+    provide { red.system.file_io.TestFiles, std.sys.Clock.Fixed } {
+        let dir = session_temp()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let config = std.path.OsPath.from_str(std.sys.Fs.resolve(dir.path())?)
+        keep_in_workspace(config, note_session(config, NOTE, 1))?
+        assert offered_text(config, note_session(config, NOTE, 1), false)? == "unsaved text of a file\n"
+    }
+}
+
+test "without another unsaved session --resume still offers the kept text" {
+    provide { red.system.file_io.TestFiles, std.sys.Clock.Fixed } {
+        let dir = session_temp()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let config = std.path.OsPath.from_str(std.sys.Fs.resolve(dir.path())?)
+        keep_in_workspace(config, note_session(config, NOTE, 1))?
+        let sessions = config.join_str("sessions")
+        std.sys.Fs.create_dir_os(sessions)?
+        let clean = crashed_session(config)
+        clean.buffers[0].dirty = false
+        clean.saved_at_ms = 9
+        let _ = past_session(sessions, "editor-clean", move clean, false)?
+        let _ = past_session(sessions, "editor-ended", note_session(config, NOTE, 1), false)?
+        let (claim, work) = SessionStore.resume_for_editor(sessions)?
+        defer EditorClaim.release(move claim)?
+        assert work.buffers[0].contents == NOTE
+    }
+}
+
+/// Why a session's work may be nowhere else.
+@derive(Copy, Eq, Show)
+priv enum Alone { TypedOn, OtherVersion, NoWorkspace, Unreadable, OtherFolder, TwoOfThem, UnsavedPlugins }
+
+test "a session with work of its own is offered first as before" {
+    provide { red.system.file_io.TestFiles, std.sys.Clock.Fixed } {
+        let reasons = [Alone.TypedOn, .OtherVersion, .NoWorkspace, .Unreadable, .OtherFolder, .TwoOfThem, .UnsavedPlugins]
+        for why in reasons {
+            let dir = session_temp()?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let config = std.path.OsPath.from_str(std.sys.Fs.resolve(dir.path())?)
+            if why != .NoWorkspace {
+                keep_in_workspace(config, note_session(config, if why == .OtherVersion { "older\n" } else { NOTE }, 1))?
+            }
+            if why == .Unreadable {
+                let store = SessionStore.for_owner(config.join_str(WORKSPACE_SESSIONS), owner_for(config))?
+                std.sys.Fs.write_os(store.latest_path(), std.bytes.of_str("{"))?
+            }
+            let ended = note_session(config, NOTE, if why == .TwoOfThem { 2 } else { 1 })
+            if why == .OtherFolder { ended.cwd = "/somewhere/else" }
+            ended.plugin_extensions_unsaved = why == .UnsavedPlugins
+            let offered = offered_text(config, move ended, why == .TypedOn)?
+            assert (why, offered) == (why, NOTE.clone())
+        }
+    }
+}
+
+/// What the next plain start shows without a name after a window with `recovered` has quit with `shown`.
+priv fn texts_after_resume(
+    config: std.path.OsPath,
+    recovered: SessionSnapshot,
+    move shown: SessionSnapshot
+) -> Vec<str> needs { red.system.file_io.TestFiles } fails { Error } {
+    let workspace = WorkspaceSession.new(config, config.clone())
+    defer WorkspaceSession.release(move workspace)?
+    workspace.claim_for_recovered(recovered)?
+    shown.journal = .None
+    workspace.save(move shown, { => .None })?
+    workspace_texts(config, config.clone())?
+}
+
+/// Types a word at the start, as a step of its own that undo can take back.
+priv fn type_word(mut image: SessionSnapshot, word: str) needs { std.sys.Clock, std.sys.Random } {
+    let cursor = red.text.undo.CursorSnapshot.new(0, 0, 0)
+    let buffer = std.mem.replace(mut image.buffers[0].contents, move "")
+    image.buffers[0].undo_history.begin_transaction("insert", cursor)
+    let range = red.text.undo.TextRange.insertion(red.text.undo.TextPosition.new(0, 0))
+    image.buffers[0].undo_history.record_replace(range, 0, move "", word.clone())
+    let _ = image.buffers[0].undo_history.commit_transaction(cursor)
+    image.buffers[0].contents = "$word$buffer"
+}
+
+test "a resumed window leaves the texts in the workspace that it doesn't know" {
+    provide { red.system.file_io.TestFiles } {
+        for quits_with_own in [false, true] {
+            let dir = session_temp()?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let config = std.path.OsPath.from_str(std.sys.Fs.resolve(dir.path())?)
+            keep_in_workspace(config, note_session(config, NOTE, 1))?
+            let recovered = crashed_session(config)
+            let shown = recovered.clone()
+            if quits_with_own { append_scratchpads(mut shown, note_session(config, "own\n", 1).buffers.clone())? }
+            let expected: Vec<str> = if quits_with_own { ["own\n", NOTE] } else { [NOTE] }
+            assert texts_after_resume(config, recovered, shown)? == expected
+            // Also after the next one.
+            assert texts_after_resume(config, recovered, recovered.clone())? == expected
+        }
+    }
+}
+
+test "a resumed window replaces the older version of its own text" {
+    provide { red.system.file_io.TestFiles, std.sys.Clock.Fixed, std.sys.Random.Live } {
+        let dir = session_temp()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let config = std.path.OsPath.from_str(std.sys.Fs.resolve(dir.path())?)
+        let older = note_session(config, "\n", 1)
+        type_word(mut older, "apricot")
+        let newer = older.clone()
+        type_word(mut newer, "banana ")
+
+        keep_in_workspace(config, older.clone())?
+        assert texts_after_resume(config, newer, newer.clone())? == ["banana apricot\n"]
+        // What the user has closed in the resumed window stays closed.
+        keep_in_workspace(config, older.clone())?
+        assert texts_after_resume(config, newer, crashed_session(config))?.is_empty()
+        // The other way round, the workspace has the newer version, and nothing says which one to drop.
+        keep_in_workspace(config, newer.clone())?
+        assert texts_after_resume(config, older, older.clone())? == ["apricot\n", "banana apricot\n"]
+    }
+}
+
+test "a workspace that can't be read isn't overwritten after --resume" {
+    provide { red.system.file_io.TestFiles } {
+        let dir = session_temp()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let config = std.path.OsPath.from_str(std.sys.Fs.resolve(dir.path())?)
+        keep_in_workspace(config, note_session(config, NOTE, 1))?
+        let store = SessionStore.for_owner(config.join_str(WORKSPACE_SESSIONS), owner_for(config))?
+        std.sys.Fs.write_os(store.latest_path(), std.bytes.of_str("{"))?
+
+        let workspace = WorkspaceSession.new(config, config.clone())
+        defer WorkspaceSession.release(move workspace)?
+        assert (try workspace.claim_for_recovered(crashed_session(config))).is_err()
+        assert !workspace.owns_workspace()
+        let own = note_session(config, "own\n", 1)
+        own.journal = .None
+        assert (try workspace.save(move own, { => .None })).is_err()
+        assert std.sys.Fs.read_os(store.latest_path())?.eq(std.bytes.of_str("{"))
+    }
+}
+
+test "a second red in the same folder adds its text to those that a resumed window left" {
+    provide { red.system.file_io.TestFiles } {
+        let dir = session_temp()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let config = std.path.OsPath.from_str(std.sys.Fs.resolve(dir.path())?)
+        keep_in_workspace(config, note_session(config, NOTE, 1))?
+        let second = WorkspaceSession.new(config, config.clone())
+        defer WorkspaceSession.release(move second)?
+        let own = note_session(config, "second\n", 1)
+        own.journal = .None
+        {
+            let resumed = WorkspaceSession.new(config, config.clone())
+            defer WorkspaceSession.release(move resumed)?
+            resumed.claim_for_recovered(crashed_session(config))?
+            assert second.claim_and_load(mut [])?.is_none()
+            assert (try second.save(own.clone(), { => .None })).is_err()
+            let shown = crashed_session(config)
+            shown.journal = .None
+            resumed.save(move shown, { => .None })?
+        }
+        second.save(move own, { => .None })?
+        assert workspace_texts(config, config.clone())? == [NOTE, "second\n"]
+    }
+}
