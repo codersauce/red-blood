@@ -306,11 +306,16 @@ Expected from the code, not measured. The real list comes from recording with th
 | `red/commands`: completion after `:w` | 1 | The recorder listed files of its own folder. Recorded again with 4b701ff7. |
 
 - **For the user, on the evening of 2026-12-26,** one line each:
-    1. **15 sessions show how many commands the palette has,** 122 in red and 119 in the port, because Flare and two commands for terminals are missing. `dialogs`: `palette_0`, `_1`, `_2`, each with its `_takes`, and `palette_random_1`, `_2`, `_7`, `_8`. `lib`: two `command_palette_opens_from_…`. `editing`: `learn_red_command_lesson…` twice, and `escape_drops_a_count_whatever_else_it_does-3`. The same reason: three defaults in the config, and the five tools for terminals in 19 messages of `red/agent`.
-    2. **Six new sessions with Helix,** which the port leaves out: `both_windows_of_a_split_keep_the_cursor-5` to `-8`, and two in `lib`.
-    3. **Three Copilot sessions** with `guide_greeted`, until Flare.
-    4. **Five known single cases:** the Mermaid diagram, `random_10`, `indent_guides_dashboard_lua`, step 9 of `undo_and_change_case_of_a_block_that_is_gone`, and four copied lines that are played as keys.
-    5. The 53 sessions with pictures, only if `pictures-next` isn't ready.
+    1. **Red's palette has 122 commands, the port's 119,** because Flare and two commands for terminals are missing. Four things wait for them:
+        - 15 shared sessions that show the number go into `later.tsv`. `dialogs`: `palette_0`, `_1`, `_2`, each with its `_takes`, and `palette_random_1`, `_2`, `_7`, `_8`. `lib`: two `command_palette_opens_from_…`. `editing`: `learn_red_command_lesson…` twice, and `escape_drops_a_count_whatever_else_it_does-3`. Keeping the old answers wouldn't help, because those say 111.
+        - The palette's own recordings leave out the three commands and their keys, and the test compares everything else.
+        - The test of the defaults names the three settings that are missing: `flare_model`, `Alt-g` and `Ctrl-w t`.
+        - 19 messages in `red/agent` that list the tools keep their old answers, without the five for terminals.
+    2. **Six new sessions with Helix,** which the port leaves out: `both_windows_of_a_split_keep_the_cursor-5` to `-8`, and two in `lib`. They go into `later.tsv`.
+    3. **Three Copilot sessions** with `guide_greeted` go into `later.tsv` until Flare.
+    4. **Four copied lines** (`a_line_copied_at_the_end_of_a_file_is_pasted_whole`) are played as keys, so they go into `as-keys.tsv` (improvement 9).
+    5. **Three single cases that fail:** `random_10` in `markdown`, `indent_guides_dashboard_lua` in `bundled`, and step 9 of `undo_and_change_case_of_a_block_that_is_gone` in `found`.
+    6. The 53 sessions with pictures, only if `pictures-next` isn't ready.
 - **Recording:** `tools/recorder/on-main tools/recorder/record-all apart` in the side lane of the second Mac, and the same with `together` in its big lane, both on `next-recorder`. They run all recorders, say what each one changes, and keep the changed files in `.rust/on-main/.rust/recorded`.
     - `on-main` is needed because the second Mac has no branch checked out, and red shows the branch in its status line.
     - The recorders under `together` create the same folders in `/private/tmp/red` as the port's tests, so they can't run beside them.
