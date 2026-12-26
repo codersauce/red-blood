@@ -1,7 +1,11 @@
-// The user's command rules for Codex, which the Codex in use evaluates itself. From src/codex/terminal.rs.
+// The user's command rules for Codex, which the Codex in use evaluates itself. From src/codex/terminal.rs, with the
+// check of a line as in red 73ff1788a (#631), which is newer than the pin.
 namespace red.terminal.approval
 
-priv const RULE_CHECK_TIMEOUT_NS: u64 = 10_000_000_000
+/// For one command of a line.
+priv const COMMAND_CHECK_TIMEOUT_NS: u64 = 10_000_000_000
+/// For all of them, so that a hanging Codex doesn't hold up a long line for minutes.
+priv const LINE_CHECK_TIMEOUT_NS: u64 = 30_000_000_000
 /// Limit stdout and stderr together. A truncated answer cannot grant permission.
 priv const MAX_RULE_OUTPUT: u64 = 1024 * 1024
 
@@ -16,6 +20,8 @@ pub struct RuleChecker {
     pub root: std.path.OsPath
     /// Rules for everybody on this computer. Only tests have others.
     pub system: std.path.OsPath = std.path.OsPath.from_str("/etc/codex")
+    priv command_timeout_ns: u64 = COMMAND_CHECK_TIMEOUT_NS
+    priv line_timeout_ns: u64 = LINE_CHECK_TIMEOUT_NS
 }
 
 /// Every rules file that could apply, sorted and each once. Codex skips some of them, such as those of a
@@ -37,16 +43,42 @@ pub fn RuleChecker.files(checker: RuleChecker) -> Vec<std.path.OsPath> needs { s
     files
 }
 
-/// Asks Codex about every command of the script. Whatever goes wrong is `Unknown`, and gets logged. Waits for up to ten
-/// seconds for each command, so it's for a worker and never for the editor's thread.
+/// The strictest answer for any command of the line. One that can't be checked is a doubt about that command, and never
+/// hides what the rules say about another. Waits for up to 30 seconds, so it's for a worker and never for the editor's
+/// thread.
 pub fn RuleChecker.check(checker: RuleChecker, script: str, logger: red.system.logger.Logger) -> Verdict
     needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc, red.system.children.Programs } {
-    try_check(checker, script) catch {
-        CheckError { message } => {
-            logger.log("Could not check Codex's command rules: $message")
-            .Unknown
+    let files = checker.files() catch {
+        std.sys.IoError { kind, .. } => return doubt(logger, red.system.utils.io_message(kind))
+    }
+    if files.is_empty() { return .Clear }
+
+    let verdict = Verdict.Clear
+    let commands: Vec<Vec<str>> = match move plain_commands(script) {
+        .Some(words) => move words
+        .None => {
+            // Rules match the words of a command, which a real shell script can hide.
+            if rules_may_block(files) { verdict = .Unknown }
+            [[agent_shell(std.sys.Env.var("SHELL")), "-lc", script.clone()]]
         }
     }
+    let end = std.sys.Clock.now() + checker.line_timeout_ns
+    for command in commands {
+        let left = end.saturating_sub(std.sys.Clock.now())
+        if left == 0 { return std.num.max(verdict, doubt(logger, "no time was left for the rest of the line")) }
+        let answer = check_words(checker, files, command, std.num.min(left, checker.command_timeout_ns)) catch {
+            CheckError { message } => doubt(logger, message)
+        }
+        verdict = std.num.max(verdict, answer)
+        if verdict == .Forbidden { break }
+    }
+    verdict
+}
+
+priv fn doubt(logger: red.system.logger.Logger, message: str) -> Verdict
+    needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    logger.log("Could not check Codex's command rules: $message")
+    .Unknown
 }
 
 priv fn codex_home(checker: RuleChecker) -> std.path.OsPath needs { std.sys.Env } fails { std.sys.IoError } {
@@ -87,31 +119,6 @@ priv fn collect_rule(move path: std.path.OsPath, mut files: Vec<std.path.OsPath>
     }
 }
 
-priv fn try_check(checker: RuleChecker, script: str) -> Verdict
-    needs { std.sys.Fs, std.sys.Env, red.system.children.Programs } fails { CheckError } {
-    let files = checker.files() catch {
-        std.sys.IoError { kind, .. } => fail CheckError { message: red.system.utils.io_message(kind) }
-    }
-    if files.is_empty() { return .Clear }
-
-    let verdict = Verdict.Clear
-    let commands: Vec<Vec<str>> = match move plain_commands(script) {
-        .Some(words) => move words
-        .None => {
-            // Rules match the words of a command, which a real shell script can hide.
-            if rules_may_block(files) { verdict = .Unknown }
-            [[agent_shell(std.sys.Env.var("SHELL")), "-lc", script.clone()]]
-        }
-    }
-    // Even after Forbidden, Rust checks the remaining commands. A later error
-    // fails the whole check, which the caller reports as Unknown.
-    for command in commands {
-        let next = check_words(checker, files, command)?
-        verdict = std.num.max(verdict, next)
-    }
-    verdict
-}
-
 priv fn rules_may_block(files: Vec<std.path.OsPath>) -> bool needs { std.sys.Fs } {
     for file in files {
         let text = std.sys.Fs.read_text_os(file) ?? return true
@@ -123,7 +130,8 @@ priv fn rules_may_block(files: Vec<std.path.OsPath>) -> bool needs { std.sys.Fs 
 priv fn check_words(
     checker: RuleChecker,
     files: Vec<std.path.OsPath>,
-    words: Vec<str>
+    words: Vec<str>,
+    timeout_ns: u64
 ) -> Verdict needs { red.system.children.Programs } fails { CheckError } {
     let argv: Vec<std.bytes.Bytes> = [
         rule_argument(checker.command.view_of()), rule_argument("execpolicy"),
@@ -137,7 +145,7 @@ priv fn check_words(
     for word in words { argv.push(rule_argument(word)) }
     let spec = red.system.children.Spec {
         argv: move argv, cwd: .Some(checker.root.clone()), env: .Inherit(checker.environment.clone()),
-        stdin: .Null, timeout_ns: .Some(RULE_CHECK_TIMEOUT_NS)
+        stdin: .Null, timeout_ns: .Some(timeout_ns)
     }
     let output = red.system.children.run_captured(move spec, b"", MAX_RULE_OUTPUT) catch {
         error => fail check_failure(error)

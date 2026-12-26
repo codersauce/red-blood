@@ -1,4 +1,4 @@
-// From src/codex/terminal_tests.rs: the rules of a user, with a stand-in for `codex execpolicy check`.
+// From src/codex/terminal_tests.rs as in red 73ff1788a: the rules of a user, with a stand-in for `codex execpolicy check`.
 namespace red.terminal.approval
 
 priv bundle TestHost = {
@@ -6,7 +6,14 @@ priv bundle TestHost = {
 }
 
 priv const FORBID_CURL: str = r#"case "$*" in *curl*) echo '{"decision":"forbidden"}';; *) echo '{"matchedRules":[]}';; esac"#
-priv const FORBID_THEN_FAIL: str = r#"case "$*" in *curl*) echo '{"decision":"forbidden"}';; *) exit 1;; esac"#
+// Fails for any other command.
+priv const SOME_FAIL: str = r#"case "$*" in
+    *"-- curl "*) echo '{"decision":"forbidden"}';;
+    *"-- git "*) echo '{"decision":"prompt"}';;
+    *"-- make "*) echo oops;;
+    *"-- hang "*) exec sleep 60;;
+    *) exit 1;;
+esac"#
 priv const BLOCKING: str = r#"prefix_rule(pattern=["curl"], decision="forbidden")"#
 priv const ALLOWING: str = r#"prefix_rule(pattern=["cargo"], decision="allow")"#
 
@@ -50,15 +57,19 @@ test "rules are checked for every command, and doubt is reported" {
             ("echo oops", ALLOWING, "cargo test", .Unknown)
             (r#"echo '{"decision":"later"}'"#, ALLOWING, "cargo test", .Unknown)
             (r#"echo '{"decision":"prompt"}'"#, ALLOWING, "cargo test", .Prompt)
+            // A failed check never hides what the rules say about another command.
+            (SOME_FAIL, BLOCKING, "curl x && cargo test", .Forbidden)
+            (SOME_FAIL, BLOCKING, "cargo test && curl x", .Forbidden)
+            (SOME_FAIL, BLOCKING, "make x; curl x", .Forbidden)
+            (SOME_FAIL, BLOCKING, "git push && cargo test", .Prompt)
+            (SOME_FAIL, BLOCKING, "cargo test | git push", .Prompt)
+            (SOME_FAIL, BLOCKING, "git push && curl x", .Forbidden)
             // The following aren't in the Rust tests.
             (r#"echo '{"decision":null}'"#, ALLOWING, "cargo test", .Unknown)
             (r#"echo '{"decision":["allow"]}'"#, ALLOWING, "cargo test", .Unknown)
             (r#"echo '{"decision":"allow"} more'"#, ALLOWING, "cargo test", .Unknown)
             (r#"echo '{"decision":"allow"}'; exit 1"#, ALLOWING, "cargo test", .Unknown)
             ("yes", ALLOWING, "cargo test", .Unknown)
-            // Rust red forgets that something is forbidden when a later check fails (BUGS.md).
-            (FORBID_THEN_FAIL, BLOCKING, "curl x && cargo test", .Unknown)
-            (FORBID_THEN_FAIL, BLOCKING, "cargo test && curl x", .Unknown)
         ]
         let service = red.system.children.Service.open()?
         defer { let _ = try red.system.children.Service.close(move service) }
@@ -87,6 +98,9 @@ test "the rules of a project count too, and Codex gets the words of the command"
         assert asked.starts_with("execpolicy check --resolve-host-executables --rules ")
         assert asked.contains("team.rules -- curl x")
         assert !asked.contains("notes.txt")
+        // After a refusal, nothing else is asked.
+        assert verdict_alone(service, asking, "curl x && cargo test") == .Forbidden
+        assert !std.sys.Fs.read_text("$root/asked")?.contains("cargo")
     }
 }
 
@@ -109,5 +123,47 @@ test "rules count from every parent folder, from Codex's own and from the system
         // The project can be in the folder that Codex calls its home.
         asking.environment[0].value = std.bytes.Bytes.from_vec(std.bytes.of_str("$root/a/.codex"))
         assert asking.files()?.len() == 3
+    }
+}
+
+// The verdict on a line, and what Codex was asked.
+priv fn with_limits(answer: str, script: str, command_ns: u64, line_ns: u64) -> (Verdict, str)
+    needs { TestHost } fails { std.sys.IoError, red.system.children.Error } {
+    let dir = std.r#test.TempDir.new()?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let root = dir.path()
+    let asking = checker(root, answer, BLOCKING)?
+    asking.command_timeout_ns = command_ns
+    asking.line_timeout_ns = line_ns
+    let service = red.system.children.Service.open()?
+    defer { let _ = try red.system.children.Service.close(move service) }
+    let verdict = verdict_alone(service, asking, script)
+    (verdict, std.sys.Fs.read_text("$root/asked") ?? "")
+}
+
+priv const LIMIT: u64 = 5_000_000_000
+
+test "a hanging check hides nothing about the next command" {
+    provide { TestHost } {
+        let (verdict, _) = with_limits(SOME_FAIL, "hang x && curl x", LIMIT, LINE_CHECK_TIMEOUT_NS)?
+        assert verdict == .Forbidden
+    }
+}
+
+test "a hanging check ends when the time for the whole line is up" {
+    provide { TestHost } {
+        let started = std.sys.Clock.now()
+        let (verdict, asked) = with_limits(SOME_FAIL, "git push && hang x && curl x", LIMIT * 100, LIMIT)?
+        assert verdict == .Prompt
+        assert !asked.contains("curl")
+        assert std.sys.Clock.now() - started < LIMIT * 5
+    }
+}
+
+test "what nobody had time to check is a doubt" {
+    provide { TestHost } {
+        let (verdict, asked) = with_limits(FORBID_CURL, "cargo test", LIMIT, 0)?
+        assert verdict == .Unknown
+        assert asked.is_empty()
     }
 }

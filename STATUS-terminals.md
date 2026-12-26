@@ -7,7 +7,6 @@ For a session that starts fresh. Session Port terminals, branch `terminals`, wor
 - **Linux:** the user said tomorrow morning (2026-12-26), before `merge-32`. Port core pushes `terminals-linux` (90867188) then and tells me. Don't change that branch without telling Port core the commit. Afterwards the table in section 7 of `TERMINALS.md` gets filled.
 - **Area C:** Ada's bodies are in, and this session read them against `session.rs`. `tasks/terminal-programs-2.md` has what has to change: quitting always takes half a second, trouble with one terminal ends all of them, and simpler code. Three tests in `red/terminal/programs/quitting_tests.blood` fail until then. Ada works on it, and the code comes on `job/terminal-programs-2`.
 - **Next:** read the changes, then a review by Ada with fresh eyes, because this code ends programs. Its Linux half needs a run in the CI.
-- **Waiting for a commit:** a line with a command that a Codex rule forbids gets refused at once, also when another check fails (the user's decision of 2026-12-25, `BUGS.md`). Rust red gets the same fix before 0.18. When the session that gave the job names the commit, take the behavior and the tests from there, and record the affected decisions again in a commit of its own that gives this reason.
 
 | Area | State |
 |---|---|
@@ -16,6 +15,10 @@ For a session that starts fresh. Session Port terminals, branch `terminals`, wor
 | C, programs | recorded, bodies in, corrections running |
 | H, what may run | done: `red/terminal/approval/`. The part that talks to Codex waits for the pin |
 | D to G, I, J | wait for the pin |
+
+**Taken early,** newer than the pin 881ac1915:
+
+- **73ff1788a (#631), "refuse a line as soon as a Codex rule forbids one of its commands":** all of it, `src/codex/terminal.rs` and its tests, in `red/terminal/approval/rules.blood` and `rules_tests.blood`. The user's decision of 2026-12-25. No recording changed: `approvals.jsonl` hands each answer of the rules to red's decision, and that code is the same before and after. When the pin moves past this commit, nothing is left to do for it.
 
 **Differences from Rust red that stay:**
 

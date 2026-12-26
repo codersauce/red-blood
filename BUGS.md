@@ -874,8 +874,9 @@ None of them loses work, and the port does the same unless noted.
 - **Where:** `RuleChecker::try_check` in `src/codex/terminal.rs`. It asks Codex about each command of a line. An error, such as a check that takes more than ten seconds, leaves the loop with `?` and drops what was found before.
 - **What happens:** for `curl x && cargo test`, with a rule that forbids `curl` and a check of `cargo test` that fails, red says "Red could not check it against your Codex rules" and asks. Without the failure it refuses. If you say yes, the forbidden command runs. Where Codex is set to never ask, red still refuses.
 - **Fix:** a forbidden command decides the line at once. A failed check counts as "unknown" for that command only, and the others still get checked.
-- **Status:** found by Ada and Port terminals, confirmed in Rust red by the session that gives Port terminals its work. Never released. Rust red gets the fix before 0.18.
-- **The port** still does what the pinned commit does. The user decided on 2026-12-25 that it refuses too. It takes the behavior and the tests from Rust red's fix once that's merged, and the affected decisions get recorded again. Until then two cases in `red/terminal/approval/rules_tests.blood` expect the old answer.
+- **Status:** found by Ada and Port terminals, confirmed in Rust red by the session that gives Port terminals its work. Never released.
+- **Fixed in red** with 73ff1788a (#631), which also gives the whole line no more than 30 seconds.
+- **The port** has the fix and its tests (`red/terminal/approval/rules.blood`), though the pin is older.
 
 ## Rust libraries
 
