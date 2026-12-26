@@ -1,9 +1,8 @@
-// Recoverable key bindings and nested prefix merges from src/config.rs.
-// After a failed table, each surviving child can change its parent's binding kind.
+// Recoverable key bindings and merges of nested groups from src/config.rs.
 namespace red.config
 
-/// Try the untagged action before descending into a prefix table. Keep CFG201
-/// and the previous binding on failure, with an explicit error for Felix actions.
+/// Descend to a key, and drop every invalid action below it. Report each as CFG201 and keep the previous binding if
+/// nothing valid is left, with an explicit error for Felix actions.
 priv fn apply_keymap_value(
     mut keys: Keys,
     value: toml.Value,
@@ -13,24 +12,12 @@ priv fn apply_keymap_value(
     source: ConfigDiagnosticSource,
     mut diagnostics: Vec<ConfigDiagnostic>
 ) {
-    let group = path.len() < 3
-    let message = if group { "keymap groups must be TOML tables" } else { "invalid key action" }
-    let fallback = if group { "kept the embedded keymap" } else { "kept the previous valid binding" }
-    let descend = group
-    if !group {
-        let decoded = try {
-            let action = keymap_action(value, names)?
-            merge_key_action_at_path(mut keys, path, move action, names)
+    if path.len() < 3 {
+        let .Table(table) = value else {
+            diagnostics.push(diagnostic_for_path(contents, source.clone(), "CFG201", .Error,
+                path, "keymap groups must be TOML tables", "kept the embedded keymap"))
+            return
         }
-        match decoded {
-            .Ok(true) => return,
-            .Ok(false) => {},
-            .Err(error) if error.message == HELIX_UNAVAILABLE => message = HELIX_UNAVAILABLE,
-            .Err(_) => descend = true,
-        }
-    }
-
-    if descend && value is .Table(table) {
         let child = path.to_vec()
         for i in sorted_table_entries(table) {
             child.push(table[i].key.clone())
@@ -39,28 +26,69 @@ priv fn apply_keymap_value(
         }
         return
     }
-    diagnostics.push(diagnostic_for_path(contents, source.clone(), "CFG201", .Error,
-        path, move message, move fallback))
+
+    // Merge what is left as one group, because the default can have a single action here, which has no place for the
+    // keys of a group.
+    let valid = valid_key_actions(value, path, names, contents, source, mut diagnostics)
+    let .Some(actions) = valid else { return }
+    match (try keymap_action(actions, names)) {
+        .Ok(action) => merge_key_action(mut keys, path, move action),
+        .Err(error) => diagnostics.push(invalid_key_action(path, error, contents, source)),
+    }
 }
 
-/// Only two nested bindings merge recursively. Every other binding replaces.
-priv fn merge_key_action_at_path(
-    mut keys: Keys,
+/// Report every invalid action in `value` and return what is left of it, if anything.
+priv fn valid_key_actions(
+    value: toml.Value,
     path: [str],
-    move action: KeyAction,
-    names: ActionNames
-) -> bool {
-    if path.len() < 3 { return false }
-    let tail = path[2..]
+    names: ActionNames,
+    contents: str,
+    source: ConfigDiagnosticSource,
+    mut diagnostics: Vec<ConfigDiagnostic>
+) -> Option<toml.Value> {
+    let decoded = try keymap_action(value, names)
+    let .Err(error) = decoded else { return .Some(value.clone()) }
+    if value is .Table(table) && !is_helix_action(table) {
+        let valid: Vec<toml.Entry> = []
+        let child = path.to_vec()
+        for i in sorted_table_entries(table) {
+            child.push(table[i].key.clone())
+            if valid_key_actions(table[i].value, child, names, contents, source, mut diagnostics) is .Some(kept) {
+                valid.push(toml.Entry { key: table[i].key.clone(), value: move kept })
+            }
+            child.truncate(path.len())
+        }
+        return if valid.is_empty() { .None } else { .Some(.Table(move valid)) }
+    }
+    diagnostics.push(invalid_key_action(path, error, contents, source))
+    .None
+}
+
+/// An action with arguments, not a group with a key of that name.
+priv fn is_helix_action(table: [toml.Entry]) -> bool { table.len() == 1 && table[0].key.starts_with("Felix") }
+
+priv fn invalid_key_action(
+    path: [str],
+    error: ActionError,
+    contents: str,
+    source: ConfigDiagnosticSource
+) -> ConfigDiagnostic {
+    let message = if error.message == HELIX_UNAVAILABLE { HELIX_UNAVAILABLE } else { "invalid key action" }
+    diagnostic_for_path(contents, source.clone(), "CFG201", .Error, path, message, "kept the previous valid binding")
+}
+
+/// Only two groups merge. Every other binding replaces.
+priv fn merge_key_action(mut keys: Keys, path: [str], move action: KeyAction) {
+    let key = path[2].clone()
     match path[1] {
-        "normal" => merge_binding(mut keys.normal, tail, move action, names),
-        "insert" => merge_binding(mut keys.insert, tail, move action, names),
-        "command" => merge_binding(mut keys.command, tail, move action, names),
-        "visual" => merge_binding(mut keys.visual, tail, move action, names),
-        "visual_line" => merge_binding(mut keys.visual_line, tail, move action, names),
-        "visual_block" => merge_binding(mut keys.visual_block, tail, move action, names),
+        "normal" => merge_binding(mut keys.normal, move key, move action),
+        "insert" => merge_binding(mut keys.insert, move key, move action),
+        "command" => merge_binding(mut keys.command, move key, move action),
+        "visual" => merge_binding(mut keys.visual, move key, move action),
+        "visual_line" => merge_binding(mut keys.visual_line, move key, move action),
+        "visual_block" => merge_binding(mut keys.visual_block, move key, move action),
         // Keys ignores extra mode tables, including the legacy search group.
-        _ => true,
+        _ => {},
     }
 }
 
@@ -74,65 +102,12 @@ priv fn keymap_action(
     KeyAction.from_json(json, names)?
 }
 
-priv fn merge_binding(
-    mut mappings: std.BTreeMap<str, KeyAction>,
-    path: [str],
-    move action: KeyAction,
-    names: ActionNames
-) -> bool {
-    let key: view str = path[0]
-    if path.len() == 1 {
-        if action is .Nested(overrides) && mappings.remove(key) is .Some(.Nested(previous)) {
-            let nested = move previous
-            merge_key_mappings(mut nested, overrides)
-            mappings.insert(key.to_owned(), .Nested(move nested))
-        } else {
-            mappings.insert(key.to_owned(), move action)
-        }
-        return true
-    }
-
-    // Rust validates the enclosing binding again after every recovered child.
-    // A one-entry table may now be a single action, even under a new prefix.
-    let candidate = try {
-        let previous = if mappings.get_view(key) is .Some(binding) {
-            binding.to_json()?
-        } else { std.json.object().finish() }
-        let updated = recover_key_table(previous, path[1..], action, names)?
-        KeyAction.from_json(updated, names)?
-    }
-    let .Ok(binding) = candidate else { return false }
-    mappings.insert(key.to_owned(), move binding)
-    true
-}
-
-priv fn recover_key_table(
-    value: std.json.Value,
-    path: [str],
-    action: KeyAction,
-    names: ActionNames
-) -> std.json.Value fails { ActionError } {
-    // A group replaces a key with a single action, like merge_at_path in merge.blood.
-    let key: view str = path[0]
-    let result = std.json.object()
-    if value is .Object { keys, values } {
-        for i in 0..keys.len() {
-            if keys[i] != key { result.push(keys[i], values[i]) }
-        }
-    }
-
-    if path.len() > 1 {
-        let empty = std.json.object().finish()
-        let child: view std.json.Value = value.get_view(key) ?? empty
-        result.push(path[0], recover_key_table(child, path[1..], action, names)?)
-    } else if action is .Nested(overrides) && value.get_view(key) is .Some(child)
-        && (try KeyAction.from_json(child, names)) is .Ok(.Nested(previous)) {
-        let merged = move previous
-        merge_key_mappings(mut merged, overrides)
-        let binding: KeyAction = .Nested(move merged)
-        result.push(path[0], binding.to_json()?)
+priv fn merge_binding(mut mappings: std.BTreeMap<str, KeyAction>, move key: str, move action: KeyAction) {
+    if action is .Nested(overrides) && mappings.remove(key) is .Some(.Nested(previous)) {
+        let nested = move previous
+        merge_key_mappings(mut nested, overrides)
+        mappings.insert(move key, .Nested(move nested))
     } else {
-        result.push(path[0], action.to_json()?)
+        mappings.insert(move key, move action)
     }
-    result.finish()
 }
