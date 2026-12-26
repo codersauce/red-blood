@@ -200,3 +200,13 @@ You want this one, later, as a change of its own in red.
 - **Effort:** small, but it touches crash safety: a review by Ada and Port core, `crash-red`, and a measurement in red itself.
 - **Looked at and not safe:** only pointing at the file instead of writing its text. Another program can change that file, red's own `:w` overwrites it in place, and a hash would notice this but not bring the text back. A copy-on-write clone of the file only works on the same APFS volume, and still needs a comparison with the text in memory, a sync and a file format of its own.
 - **Approved on 2026-12-26,** for after the beta. It's improvement 35 in `IMPROVEMENTS.md` now, with the user's conditions. It doesn't depend on "Take keys while the first snapshot is written".
+
+## Read a saved file back before saying "written"
+
+- **Where:** the port. Rust red doesn't do this either.
+- **Today:** after a save, red checks that the file is still the same one, but not what's in it. If another program writes into it during the save, red says "written" although the file has something else (`BUGS.md`).
+- **Better:** after the sync, read the file back and compare it with the saved text. If it's different, the text stays unsaved, with a message, as when another program replaces the file.
+- **Costs:** about 0.4 ms for 5 MB and next to nothing for 4 KB, where a save takes 2.2 and 0.4 ms today. Measured with a small Python script outside of red on this Mac, which was in use, so it's only a rough number. The file came from the system's memory. A network drive may have to send it once more, which can take much longer.
+- **Doesn't help:** if the other program writes after the comparison. The watch for changed files has to notice that, as for any later change.
+- **Could break:** a drive that changes texts while it stores them, such as line endings, would never count as saved.
+- **Effort:** small, but it touches crash safety: a review by Ada, and a test in which another program writes into the file at each step of a save.
