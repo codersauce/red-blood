@@ -2,8 +2,11 @@
 
 Several reds one after another in the same folder, with files and with texts without a name. They end with `:q`, `:wq`,
 `:qa!`, SIGKILL, SIGTERM or a closed terminal, and the next one is plain `red`, `red FILE` or `red --resume`. After the last
-one, everything unsaved that turns up in `red` or `red --resume` gets saved with ordinary commands. Then each line that was
-typed has to be in some file, unless the run gave it up on purpose: with `:bd!`, or with `:qa!` for a file that has a name.
+one, two rules hold for each line that was typed, unless the run gave it up on purpose: with `:bd!`, or with `:qa!` for a file
+that has a name.
+  - In half of the runs, the user first only looks: `red`, and then `red --resume` a few times. They save files that have a
+    name, and leave the other texts with `:q`. Each line has to turn up.
+  - Then they save every text that `red` and `red --resume` show. Each line has to be in a file.
 """
 import signal
 
@@ -37,7 +40,8 @@ class Reds:
         window.end(None)
         return False
 
-    def ends_by_itself(self, seconds=1.5):
+    def quits(self, line, seconds):
+        self.user.window.type(f"{self.files.TO_THE_TEXT}{line}\r")
         for _ in range(int(seconds / 0.05)):
             if not self.user.window.read(0.05):
                 assert self.user.window.end(None) == 0, "red ends with an error"
@@ -83,13 +87,25 @@ class Reds:
             assert self.user.window.end(getattr(signal, end)) is not None, f"{end} doesn't end red"
             return
         if end != ":qa!":
-            self.user.command(end[1:])
-            if self.ends_by_itself():
+            if self.quits(end, 1.5):
                 return
             self.tell("  red stays, so :qa!")
         self.give_up([text.words for text in self.open_texts() if text.path and text.dirty])
-        self.user.window.type(f"{self.files.TO_THE_TEXT}:qa!\r")
-        assert self.ends_by_itself(10), "`:qa!` doesn't quit"
+        assert self.quits(":qa!", 10), "`:qa!` doesn't quit"
+
+    def look(self, seen):
+        """Adds every open text to `seen`. Saves files that have a name, and leaves the other texts with `:q`."""
+        for _ in self.open_texts():
+            self.user.window.type(f"{self.files.TO_THE_TEXT}\x1b[18~")  # F7 goes to the next one.
+            self.user.settle()
+            shown, = [text for text in self.open_texts() if text.active]
+            seen.append(shown.words)
+            if shown.path and shown.dirty:
+                self.user.command(f"w! kept-{self.kept}.txt")
+                self.user.settle()
+                self.kept += 1
+        self.tell(f"  shows {[word for word in self.user.typed if any(word in text for text in seen)]} so far, :q")
+        assert self.quits(":q", 10), f"`:q` doesn't quit: {self.files.plain(self.user.window.seen)[-600:]}"
 
     def save_all(self):
         """Saves each unsaved text under a name of its own and quits. Returns how many there were."""
@@ -105,12 +121,11 @@ class Reds:
             self.kept += 1
             count += 1
         self.tell(f"  saves {count} texts")
-        self.user.window.type(f"{self.files.TO_THE_TEXT}:qa!\r")
-        assert self.ends_by_itself(10), "`:qa!` doesn't quit"
+        assert self.quits(":qa!", 10), "`:qa!` doesn't quit"
         return count
 
-    def missing(self):
-        texts = [path.read_text() for path in self.folder.glob("*.txt")]
+    def missing(self, seen=()):
+        texts = [*seen, *(path.read_text() for path in self.folder.glob("*.txt"))]
         return [word for word in self.user.typed if not any(word in text for text in texts)]
 
 
@@ -125,6 +140,15 @@ def run(crash_files, binary, home, rng, windows):
             reds.step()
         reds.finish()
 
+    looks, seen = 0, []
+    if rng.random() < 0.5:
+        assert reds.start(), "plain red doesn't start"
+        reds.look(seen)
+        while looks < count + 3 and reds.missing(seen) and reds.start("--resume"):
+            reds.look(seen)
+            looks += 1
+        assert not reds.missing(seen), f"{reds.missing(seen)} never turn up, after {looks} times --resume:\n" + "\n".join(reds.story)
+
     assert reds.start(), "plain red doesn't start"
     reds.save_all()
     tries = 0
@@ -134,5 +158,5 @@ def run(crash_files, binary, home, rng, windows):
     if reds.missing():
         assert reds.start(), "plain red doesn't start"
         reds.save_all()
-    assert not reds.missing(), f"{reds.missing()} never turn up again, after {tries} times --resume:\n" + "\n".join(reds.story)
-    return {"windows": count, "lines kept": len(reds.user.typed), "times --resume at the end": tries}
+    assert not reds.missing(), f"{reds.missing()} are in no file, after {tries} times --resume:\n" + "\n".join(reds.story)
+    return {"windows": count, "lines kept": len(reds.user.typed), "times --resume to look": looks, "times --resume to save": tries}
