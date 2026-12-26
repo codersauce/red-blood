@@ -6,17 +6,18 @@ On branch `agents-try`, in the worktree `.jobs/t` of `~/code/red-port.agents`, w
 
 **Ready to merge into `terminals-connect`:** branch `agents-try`. It adds the check `agent_terminals` to `tools/check-editor`: a stand-in for Codex runs commands in the finished red's terminals, and none of them outlives red, whether it quits, gets a `kill`, loses its window or gets killed with `kill -9`. Passed 4 of 4 times on the second Mac with the program of 7a399715. With an older program without terminals it fails, as it should. The plan for the try with the real programs is in `tasks/agents-terminals-try.md`. It waits for the user's yes. See "Terminals (W26)". What the runs say on 12-26. Everything in the last column has passed at least once since 991c37ff:
 
-| Tests | As real tests | As a program (`tools/run-bodies`) |
-|---|---|---|
-| `red/agent_terminals`, `red/shared_terminals`, `red/terminal`, `red/agent` | pass | not needed |
-| the agents' terminals in the editor, 31 | **31 of 31** at ee08187c, on the second Mac in 6 runs with `--release`, at most 17.2 GB | 31 of 31 |
-| taking a shared terminal back, and a question after its call, 2, in `shared_terminals/turns_tests.blood`, new | **2 of 2** at 8a2ee89b, together with `service_tests` 22.4 GB | pass. Both fail with the code before the fix, for the right reason |
-| sessions, previews and quitting around the merges, 67 | **67 of 67** at 1d402df7, 19.6 GB | not run |
-| macros, main loop and suggestions, 45 | **45 of 45** at 1d402df7, 18.7 GB | not run |
-| a command that red runs for Claude, 1, in `agent_terminals/claude_tests.blood`, new | **1 of 1** at 8a2ee89b, 18.3 GB. Both `calls_tests` passed again there too, 18.7 GB | passes |
-| `red/editor/terminals`, 62, by Port terminals | **62 of 62** at 1d402df7, in one run with 3 other tests, 22.6 GB | 62 of 62, with one test repaired by Port terminals (0096080b) |
-| the other agent tests in the editor, 23 files | **all pass** at 1d402df7, in three runs of 65, 44 and 36 tests with some others among them: 20.5, 17.4 and 22.4 GB | all pass |
-| `red/editor/detached/input_tests`, 8, about closing red, which this branch touches through `terminals` | **8 of 8** at 9a001a52 on Linux (arm64 container, by Port syntax), at most 18.4 GB without `--release`, on `main` 14.2. Keep the file in a run of its own: the CI has 20 GB. On a Mac it stops at 32 GB, also with `--release` | not run |
+**Checks of `agent-runs`** at 7a45f961 and before, with `main` up to PR 41 (9114c835), on 12-26:
+
+| Check | Result |
+|---|---|
+| `blood check`, `blood lint` at 7a45f961 | fine, two known pieces of advice in files of others |
+| Package tests `red/shared_terminals`, `red/agent_terminals`, `red/terminal`, `red/agent`, `red/providers` at 7a45f961 | 306 of 306 |
+| Six groups of the editor's tests at 61959c4b, second Mac, `--release`: all of `red/editor/agent` and `red/editor/terminals`, sessions, previews, macros, quitting, suggestions | **325 of 325**, 316 of them different, at most 23.5 GB |
+| The whole main loop with `detached/input_tests` at 6bf4e691, on Linux (arm64 container, by Port syntax) | 42 of 42, 22.8 GB, without `turns_tests` 19.9 |
+| `tools/check-loops` at 61959c4b | none on all three platforms, among about 174,700 functions each |
+| `tools/test-parts` with the new run (7a45f961), read by Port syntax | 1,521 tests, each exactly once, 12 runs on each of the two machines |
+
+After 61959c4b, only tools, documents and flags for the Linux packages have changed. If the run of `turns_tests` ever gets 8 or more tests, all from `red/editor/agent`, Blood also builds their neighbors: then add a file from another folder.
 
 **Memory:** a real test run of these files needs 31 GB or more without `--release`, and about half with it (found by Port syntax). Add a test file from another folder, or run at most 7 tests of `red/editor/agent`: otherwise Blood compiles the neighbors too.
 
