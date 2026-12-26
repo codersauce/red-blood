@@ -64,5 +64,5 @@ Cross-device moves still fail, as do moves of non-directories when
 neither exclusive rename nor hard links are available. Copying and
 then removing a live tree can discard concurrent changes.
 
-Ported from [trash 5.2.6](../../third_party/trash/) by Artúr Barnabás
+Ported from [trash 5.4.0](../../third_party/trash/) by Artúr Barnabás
 Kovács. See the [MIT license](LICENSE).
