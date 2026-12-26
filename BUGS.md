@@ -1108,6 +1108,14 @@ Found in 0.0.19. Issues #917, #717 and #1610 are still open in 0.0.22, and #917 
 - **Status:** confirmed. The issue is closed, and the version after 0.0.22 brings the fix.
 - **The port** works around it: the check also compares how many tests ran (`PLAN.md`, "Risks").
 
+### A loop over pairs can calculate with wrong values (Blood's PR #4872)
+
+- **Where:** the compiler of 0.0.21 and 0.0.22, in debug and release builds
+- **What happens:** in `while i < n { let j = i + 1; while j < n { … } }`, `i` carries on while a third loop around both raises `n`. The compiler ends the loop over `i` one step early, so the last index runs again in the next round. Nothing says so.
+- **Shortest test:** `EXAMPLE` in `tools/check-loops`. `s[0]` is 10 in 0.0.20 and 30 in 0.0.22.
+- **Status:** confirmed, and fixed in 0.0.23. There's nothing to report.
+- **The port** isn't affected: `tools/check-loops` found no such loop in `main` de4e223b, on macOS arm64. It runs before every package until the port is on 0.0.23 or newer.
+
 ### Programs for Intel Macs don't build, and neither do Linux programs on a Mac
 
 - **What happens:** `blood build --target` fails for an Intel Mac even with an empty program. For Linux, it fails at linking.
