@@ -926,6 +926,13 @@ None of them loses work, and the port does the same unless noted.
 - **Fixed in red** with 73ff1788a (#631), which also gives the whole line no more than 30 seconds.
 - **The port** has the fix and its tests (`red/terminal/approval/rules.blood`), though the pin is older.
 
+### red 881ac1915: a program can make red believe that a command has ended
+
+- **Where:** the marks of shell integration in `src/embedded_terminal/session.rs`. A mark `OSC 133;D` only counts once the shell is in front again and starts a line with a mark `A`. But the exit code of an earlier `D`, which the command itself may have printed, is kept until then.
+- **What happens:** a command prints `OSC 133;D;99`, and then the shell asks something with `read`, which also prints an `A`. Red reports the command as ended with code 99, while it may still wait for an answer. Only a program that prints such marks itself does this, so it takes a hostile or a very odd one.
+- **Status:** confirmed by Ada with a small test of red's parser. Not tried in a running red.
+- **The port** does the same.
+
 ## Rust libraries
 
 ### unicode-width 0.2.1: two variation selectors keep Arabic lam and alef apart

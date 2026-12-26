@@ -2,12 +2,17 @@
 
 For a session that starts fresh. Session Port terminals, branch `terminals`, worktree `/Users/fcoury/code/red-port.terminals`. Last updated 2026-12-26. The plan and the list of C functions are in `TERMINALS.md`.
 
-**Now:** the user said on 2026-12-26 not to wait for the pin in `main`, but to build the next areas on top of it (`pin-ready`, 1267b5b8). Work happens on `terminals-try`, which is ahead of `terminals`.
+**Now:** area E, the windows, on branch `terminals` with `main` merged (the pin red 881ac1915 is in). The user said on 2026-12-26 to build the next areas right away and to give small tasks to several workers at once.
 
+- **How the windows get checked:** Rust red plays whole sessions with stand-in programs, and the port has to do the same step by step: `red/fixtures/terminal_windows.jsonl`, 145 recordings with 6,543 steps. `tools/recorder/record-terminal-windows` makes them, in about 3 minutes with `CARGO_BUILD_JOBS=2` and less than 8 GB. `red/editor/recordings/terminals.blood` plays them, with plain screens and `red/terminal/programs/scripted.blood` as the programs. Colors need Ghostty's library, so the full comparison goes into `red/emulator` once drawing is ported.
+- **Done in `red/editor/terminals/`:** the state, where a terminal goes, opening one, its name, freezing and thawing.
+- **With workers:** keys (`tasks/terminal-keys.md`), the mouse (`terminal-mouse.md`), endings, the toggle and rounds of background work (`terminal-endings.md`, Ada). Their tests come from Rust red's own.
+- **Then, by this session:** the calls from the editor's shared files. `.jobs/hooks.patch` has the two for keys and the mouse. Those in `process.blood`, `frame.blood`, `service_background.blood` and `render_buffer/cells.blood` wait until Port core's next pull request is in.
+- **Not started:** drawing, the cursor, the status line's TERMINAL, the guards of `:q` and `:bd`, sessions that leave terminals out.
 - **Linux:** everything passes on x86-64 (run 51904747385, commit 58083a395): the library, all 87 tests of `red/terminal` twice, the 438 screens, the keys and real shells. Rust red's own recorder gives the same screens there as on macOS. Only 918 keys with Super held differ, because Ghostty sends no text for them on macOS, so `keys-linux.jsonl` is Rust red's own recording from that run. On arm64, only the library has been built.
-- **Area D, the screen:** done on macOS. All 438 recorded cases give Rust red's 28,484 answers, and the 46,800 keys still do. Nobody else has reviewed it yet.
-- **Area E, the windows:** started in `red/terminal/windows/`. Names, prefix keys and where a new terminal goes match 4,788 recorded answers of Rust red. Next come the inputs for whole-editor recordings, then the parts in `red/editor`.
-- **Codex jobs wait** until Port core says that this Mac is free again. A film is being made on it, so all sessions together may use 8 cores: ask Port core before big runs, and use `BLOOD_JOBS=2` and `nice -n 10`.
+- **Area D, the screen:** done, and reviewed by Ada. All 438 recorded cases give Rust red's 28,484 answers, and the 46,800 keys still do. Ada found that a program elsewhere has three separate ends (it exits, it says nothing more, nobody hears it), a session's first second counted from the wrong moment, and three smaller points. All are fixed, with tests in `session_tests.blood`.
+- **Differences of area D that stay:** `red/emulator/screens.blood` reads eight properties of a screen together, and a drawing that fails halfway drops the whole frame. Both only matter if Ghostty fails on a valid terminal. And `remote_output` accepts a 65th piece although `has_room()` says no, so its caller has to ask first.
+- **Codex jobs:** three at once, each with `BLOOD_JOBS=2 nice -n 10` (Port core, 2026-12-26). Runs above 10 GB need a word with Port core.
 - **Area C:** done on macOS and read against `session.rs` by this session. The second review by Ada was stopped by OpenAI's security filter, after it had shown five differences with small tests. As the project does it, the job isn't sent again in other words. A separate Claude that doesn't know the authors' reasoning reviewed commit b7ab205e instead. It found three of the five again, and more:
   - On macOS, a stubborn program in a pipeline often survived its closed terminal, because the pipeline's first program had ended but wasn't collected yet.
   - A closing window dropped what was typed but not yet written.
@@ -29,9 +34,9 @@ For a session that starts fresh. Session Port terminals, branch `terminals`, wor
 | A, library | done |
 | B, colors, keys, input queue | done: `red/terminal/{sgr,input,terminal}.blood`, `red/emulator/keys.blood` (reviewed by Ada, no difference) |
 | C, programs | done and reviewed, on macOS and Linux |
-| D, the screen | done on macOS and Linux, Ada is reviewing it (`tasks/terminal-screen-review.md`) |
-| E, the windows | started |
-| H, what may run | done: `red/terminal/approval/`. The part that talks to Codex waits for the pin |
+| D, the screen | done and reviewed, on macOS and Linux |
+| E, the windows | about half: see above |
+| H, what may run | done: `red/terminal/approval/`. The part that talks to Codex is open |
 | F, G, I, J | not started |
 
 **Taken early,** newer than the pin 881ac1915:
