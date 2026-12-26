@@ -1,15 +1,17 @@
 # The fourth port session: phase 10, "Agents"
 
-On branch `agent-runs`, in the worktree `.jobs/g` of `~/code/red-port.agents`, with `main` 5dffc412 (PR 36), `terminals` 8c335074 and `shared-jobs` 04eb6b11 merged in. The first session owns `STATUS.md`, `main` and all merges. Last updated 2026-12-26.
+On branch `agent-runs`, in the worktree `.jobs/g` of `~/code/red-port.agents`, with `main` cf09565b (PR 37) and `terminals` 009cc521 merged in. The first session owns `STATUS.md`, `main` and all merges. Last updated 2026-12-26.
 
-**Ready to merge:** nothing yet. `saved-splits` (d6d6a38c) is in PR 37. The agents' own terminals are written, but most of their 23 editor tests have only run as a normal program, not as tests. See "Terminals (W26)". What the runs say on 12-26. Everything in the last column has passed at least once since 991c37ff:
+**Ready to merge:** nothing yet. The agents' own terminals are written, and their 31 editor tests pass as real tests at ee08187c. Left before the merge: `macro-quit` from `main`, and then the other agent tests and the window tests as real tests on this branch. See "Terminals (W26)". What the runs say on 12-26. Everything in the last column has passed at least once since 991c37ff:
 
 | Tests | As real tests | As a program (`tools/run-bodies`) |
 |---|---|---|
 | `red/agent_terminals`, `red/shared_terminals`, `red/terminal`, `red/agent` | pass | not needed |
-| the agents' terminals in the editor, 31 | 5 ran at da3631c9: 4 passed, the fifth found a bug, fixed since. The 31 are queued on the second Mac in 6 runs | 31 of 31 |
-| `red/editor/terminals`, 62, by Port terminals | not yet on this branch | 62 of 62, with one test repaired by Port terminals (0096080b) |
-| the other agent tests in the editor, 23 files | not yet on this branch | all pass |
+| the agents' terminals in the editor, 31 | **31 of 31** at ee08187c, on the second Mac in 6 runs with `--release`, at most 17.2 GB | 31 of 31 |
+| `red/editor/terminals`, 62, by Port terminals | not yet on this branch, planned in one run after `macro-quit` | 62 of 62, with one test repaired by Port terminals (0096080b) |
+| the other agent tests in the editor, 23 files | not yet on this branch, planned in three runs after `macro-quit` | all pass |
+
+**Memory:** a real test run of these files needs 31 GB or more without `--release`, and about half with it (found by Port syntax). Add a test file from another folder, or run at most 7 tests of `red/editor/agent`: otherwise Blood compiles the neighbors too.
 
 
 - **W19 is finished** and in `pin-final`. The jump targets of the inline history match the new recordings: all 64 tests of `red/agent` pass on 12-26, with the three changed rows of `change_summaries`.
@@ -30,7 +32,7 @@ Agreed with Port terminals: they write `red/terminal/`, `red/emulator/`, `pkg/gh
 | Codex runs commands in its sandbox: output, keys, size, end | done (8d65e167), reviewed |
 | What red reads in the output for the agent: questions, addresses, long results, the line below a finished command | done (3241b71b) |
 | G: which terminal a command gets, how it ends, what the agent hears | done in `red/agent_terminals`. All 208 recorded walks pass, and 2,048 more that aren't in the repository. Reviewed by Port syntax, who found one gap: a program whose screen couldn't open ran on (baff69ef) |
-| G: the five calls in the editor, control, titles, keys, mouse, splits, glow | written (57d24c49), in `red/editor/agent/agent_terminals/`, `red/editor/terminals/control.blood` and `title.blood`. As real tests, 4 of the 5 in `calls_tests` pass on the second Mac (36.3 GB), and the fifth found a bug, now fixed. `windows_tests` doesn't fit into 38 GB. The bodies of all 23 pass as a normal program. Port terminals reviewed it and found five differences, all fixed |
+| G: the five calls in the editor, control, titles, keys, mouse, splits, glow | written (57d24c49), in `red/editor/agent/agent_terminals/`, `red/editor/terminals/control.blood` and `title.blood`. All 23 tests pass as real tests at ee08187c. The first real run found a bug, now fixed. Port terminals reviewed it and found five differences, all fixed |
 | G: the user's own terminals, shared with an agent (`shared_terminals.rs`) | by Port syntax, in `red/shared_terminals` and `red/editor/agent/shared_terminals`, merged in. Its 8 editor tests don't fit into 38 GB. Their bodies pass as a normal program |
 
 - **Switched off:** agents get the five tools only after `AgentProvider.offer_terminals()`. The tests call it, the editor doesn't yet. That's one line in `agent_provider_of` (`red/editor/agent/service.blood`).
