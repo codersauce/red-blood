@@ -1,15 +1,15 @@
 # The fourth port session: phase 10, "Agents"
 
-On branch `agent-runs`, in the worktree `.jobs/g` of `~/code/red-port.agents`, with `main` cf09565b (PR 37) and `terminals` 009cc521 merged in. The first session owns `STATUS.md`, `main` and all merges. Last updated 2026-12-26.
+On branch `agent-runs`, in the worktree `.jobs/g` of `~/code/red-port.agents`, with `main` 4f1e8cae (PR 38) and `terminals` 009cc521 merged in. The first session owns `STATUS.md`, `main` and all merges. Last updated 2026-12-26.
 
-**Ready to merge:** nothing yet. The agents' own terminals are written, and their 31 editor tests pass as real tests at ee08187c. Left before the merge: `macro-quit` from `main`, and then the other agent tests and the window tests as real tests on this branch. See "Terminals (W26)". What the runs say on 12-26. Everything in the last column has passed at least once since 991c37ff:
+**Ready to merge:** nothing yet. The agents' own terminals are written, and their 31 editor tests pass as real tests at ee08187c. Left before the merge: the other agent tests and the window tests as real tests on this branch. See "Terminals (W26)". What the runs say on 12-26. Everything in the last column has passed at least once since 991c37ff:
 
 | Tests | As real tests | As a program (`tools/run-bodies`) |
 |---|---|---|
 | `red/agent_terminals`, `red/shared_terminals`, `red/terminal`, `red/agent` | pass | not needed |
 | the agents' terminals in the editor, 31 | **31 of 31** at ee08187c, on the second Mac in 6 runs with `--release`, at most 17.2 GB | 31 of 31 |
-| `red/editor/terminals`, 62, by Port terminals | not yet on this branch, planned in one run after `macro-quit` | 62 of 62, with one test repaired by Port terminals (0096080b) |
-| the other agent tests in the editor, 23 files | not yet on this branch, planned in three runs after `macro-quit` | all pass |
+| `red/editor/terminals`, 62, by Port terminals | not yet on this branch, queued on the second Mac | 62 of 62, with one test repaired by Port terminals (0096080b) |
+| the other agent tests in the editor, 23 files | not yet on this branch, queued on the second Mac in three runs | all pass |
 
 **Memory:** a real test run of these files needs 31 GB or more without `--release`, and about half with it (found by Port syntax). Add a test file from another folder, or run at most 7 tests of `red/editor/agent`: otherwise Blood compiles the neighbors too.
 

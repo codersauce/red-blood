@@ -702,6 +702,7 @@ Codex and Claude Code, the agent pane, inline assist, comments, history, reviews
 Updates, welcome, tutorial, lessons, what's new, self-check and the commands for red's built-in files. Then we catch up with red a second time, package the three platforms, and take over red's name and folder.
 
 - **The beta comes first,** see "The finish line". For it, `later.blood` may still have the terminals and Flare, and red gets built on your Mac instead of being packaged.
+- **Before every package, `tools/check-loops`,** for each platform and on exactly the commit that gets packaged, as long as the port is on Blood 0.0.21 or 0.0.22. Those can compile one kind of loop wrongly (`BUGS.md`, "Blood"). A Mac checks the Linux packages too. If it finds a loop, there's no package until that one is looked at or rewritten.
 - **Done when** `later.blood` is empty and nothing calls `todo.port` any more, all recordings, tests and speed limits pass on all three platforms, sessions from Rust red open, and you've used it for your own work long enough to trust it.
 
 ## Astra and Ada
