@@ -170,7 +170,7 @@ The limit is 16 ms. In the last case red searches the whole text for each reques
 
 **On this Mac:** the recordings run into their own time limit when all sessions work at once (load 40 to 75), and pass when each group runs alone. `check-editor` needs `tools/limited --gb 26`. `blood test --dev` made no difference for a small file of `red/editor` (63 seconds, and 62 optimized). For `red/system` it takes 3 to 5 seconds.
 
-**Tests:** the complete runs happen in the CI. On this Mac I only run `check`, `lint` and the tests of the files I change, one heavy command at a time. Each push to an open PR starts a run that costs money, so I collect commits and plan with three runs a day. `gitleaks` checks the new commits before every push, and no push is forced.
+**Tests:** the complete runs happen in the CI. On this Mac I only run `check`, `lint` and the tests of the files I change, one heavy command at a time. Since 2026-12-26 paid runs only happen when strictly needed: everything has to pass on the second Mac and in the local Linux container first, and only Port core opens and pushes pull requests. `gitleaks` checks the new commits before every push, and no push is forced.
 
 ## Files I'm changing
 
