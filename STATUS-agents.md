@@ -165,7 +165,14 @@ Inline requests go to Codex with this setting too, so they weren't tried again.
 
 ### What's left, prepared but not started
 
-**Waits for the user's OK.** Everything is in `.blood/live-agents`, which Git ignores: `live.py` holds red in a terminal of 150 by 40 and takes orders, `config` is red's own configuration folder, `project` has two pictures. The program will be the finished build of `agent-conversation-pictures`. The limits of 12-25 apply again: default models, low effort, no changes to logins or settings, and nothing gets committed that names an account or a path.
+**Approved by the user on 2026-12-26, through the adviser's session,** for when the tests and the build of `agent-conversation-pictures` are through:
+
+- **Part A:** about six short messages in total, with the two test pictures.
+- **Native Codex:** one message, in a new, empty project. Codex may note in `~/.codex` that this one folder is trusted, and nothing else there may change. Write down here exactly what was added, so that the user can take it out. Don't remove it.
+- **Not approved:** more messages (ask the adviser first if something fails), a yes to Claude Code's question about trust, and Ctrl-V. The last two stay with the user.
+- The adviser gets the result, also if something looks wrong.
+
+Everything is in `.blood/live-agents`, which Git ignores: `live.py` holds red in a terminal of 150 by 40 and takes orders, `config` is red's own configuration folder, `project` has two pictures. The program will be the finished build of `agent-conversation-pictures`. The limits of 12-25 apply again: default models, low effort, no changes to logins or settings, and nothing gets committed that names an account or a path.
 
 **Part A, pictures and worktrees. About six messages, and no settings of the agent programs change:**
 
@@ -182,9 +189,9 @@ Inline requests go to Codex with this setting too, so they weren't tried again.
 
 The two pictures have nothing personal in them. They do go to OpenAI and Anthropic with the messages.
 
-**Part B, each needs an answer of its own from the user:**
+**Part B. Only the first is approved:**
 
-1. **Native Codex, red's default.** red asks for trust and remembers a yes in its own test folder. But Codex may remember it as well, in the user's `~/.codex`, for the repository and its worktrees (red's `docs/AGENT_WORKFLOW.md`), and it may run commands by the user's own rules. In a new repository in a temporary folder the entry would only cover that folder. One message.
+1. **Native Codex, red's default.** red asks for trust and remembers a yes in its own test folder. But Codex may remember it as well, in the user's `~/.codex`, for the repository and its worktrees (red's `docs/AGENT_WORKFLOW.md`), and it may run commands by the user's own rules. In a new, empty project outside of the port's folders the entry only covers that folder. One message. To find the entry, look in `~/.codex/config.toml` for the name of that folder only, and show nothing else of the file.
 2. **Ctrl-V with the real clipboard.** It would replace what the user has on the clipboard. The tests only have a stand-in for the helper programs of Linux, so nothing has read a real picture from the Mac's clipboard yet. The user can try it by hand: copy a picture, then Ctrl-V in the message.
 3. **Yes to Claude's own question about trust.** Only the user can give that, by hand. It leaves an entry for one new folder in Claude Code's record.
 
