@@ -1,0 +1,200 @@
+// The small pictures above a draft to an agent. The first message of a conversation is written in a dialog, later ones in
+// the panel. From src/editor/agent_draft_images.rs.
+namespace red.editor
+
+/// Size of a small picture in cells, and the space after it.
+priv const DRAFT_PICTURE_COLUMNS: u64 = 6
+priv const DRAFT_PICTURE_ROWS: u64 = 3
+priv const DRAFT_PICTURE_GAP: u64 = 1
+/// Pasted pictures are named by their content, which tells nobody anything.
+priv const LONGEST_PICTURE_NAME: u64 = 40
+
+/// The pictures of one draft in the coming frame.
+priv struct DraftPictures {
+    surface: ImageSurface
+    area: red.ui.DraftImageArea
+    /// Whether the terminal can't show pictures and gets their names in one row.
+    only_names: bool
+    pictures: Vec<DraftPicture>
+}
+
+priv struct DraftPicture {
+    number: u64
+    source: ImageSource
+    /// Columns and rows, once the size is known.
+    grid: Option<(u16, u16)> = .None
+    /// What stands in place of the picture.
+    label: Option<str> = .None
+}
+
+/// Reserves the rows for the pictures. Panels have to be laid out after this.
+priv fn reserve_draft_pictures(mut editor: Editor) {
+    if !editor.screen.panels.images().is_empty() { start_headless_pictures(mut editor.markdown) }
+    let panel = draft_picture_rows(editor, editor.screen.panels.draft(red.plugin.AGENT_PANEL))
+    editor.screen.panels.set_draft_image_rows(red.plugin.AGENT_PANEL, panel)
+    let dialog = draft_picture_rows(editor, first_prompt_text(editor.dialogs))
+    let _ = change_first_prompt(mut editor.dialogs) { composer =>
+        composer.set_image_rows(dialog)
+        true
+    }
+}
+
+priv fn draft_picture_rows(editor: Editor, draft: Option<str>) -> u64 {
+    let .Some(text) = draft else { return 0 }
+    if editor.screen.panels.images().in_text(text).is_empty() { return 0 }
+    if draft_presentation(editor) is .Placeholder { 1 } else { DRAFT_PICTURE_ROWS }
+}
+
+priv fn draft_presentation(editor: Editor) -> ImagePresentation {
+    let .Some(images) = editor.markdown.images else { return .Placeholder }
+    ImageRuntime.presentation(images.view(), editor.settings.config.markdown_images)
+}
+
+/// Finds out where the pictures go. Panels have to be laid out before this.
+priv fn place_draft_pictures(mut editor: Editor) -> Vec<DraftPictures> needs { red.syntax.highlighter.Queries } {
+    let drafts: Vec<DraftPictures> = []
+    if editor.screen.panels.images().is_empty() { return drafts }
+    if editor.screen.panels.draft(red.plugin.AGENT_PANEL) is .Some(text) {
+        let (width, height) = editor.screen.size
+        let area = editor.screen.panels.draft_image_area(red.plugin.AGENT_PANEL, width.to_u64(), height.to_u64())
+        if area is .Some(place) { drafts.push(draft_pictures(editor, .Panels, place, text)) }
+    }
+    if editor.dialogs.current_dialog is .Some(.AgentComposer(composer)) && composer.image_area() is .Some(place) {
+        drafts.push(draft_pictures(editor, .Dialog, place, composer.draft().text()))
+    }
+    drafts
+}
+
+priv fn draft_pictures(
+    editor: Editor, surface: ImageSurface, area: red.ui.DraftImageArea, text: str
+) -> DraftPictures {
+    DraftPictures {
+        surface, area, only_names: draft_presentation(editor) is .Placeholder,
+        pictures: [
+            DraftPicture { number: image.number, source: .File(image.file.clone()) }
+            for image in editor.screen.panels.images().in_text(text)
+        ]
+    }
+}
+
+/// Learns the sizes of the pictures, and which ones a draft has given up.
+priv fn prepare_draft_pictures(mut editor: Editor, mut drafts: Vec<DraftPictures>) needs { ImageFiles } {
+    let .Some(boxed) = editor.markdown.images.take() else { return }
+    let images = boxed.take()
+    let previous = std.mem.take(mut images.drafts)
+    for draft in mut drafts {
+        for picture in mut draft.pictures {
+            ImageStore.track(mut images.store, picture.source)
+            describe_draft_picture(images, draft.only_names, mut picture)
+            images.drafts.push(picture.source.clone())
+        }
+    }
+    if images.drafts != previous { prune_image_sources(mut images) }
+    boxed.set(move images)
+    editor.markdown.images = .Some(move boxed)
+}
+
+priv fn describe_draft_picture(images: ImageRuntime, only_names: bool, mut picture: DraftPicture) {
+    let size = ImageStore.size(images.store, picture.source)
+    let failure = ImageStore.failure(images.store, picture.source)
+    if only_names {
+        let detail = if failure is .Some(reason) { reason } else if size is .Some((width, height)) {
+            "${width}x$height"
+        } else { "" }
+        picture.label = .Some("[${picture.number}] ${draft_picture_name(picture.source)} $detail".trim_end())
+        return
+    }
+    if size is .Some((width, height)) {
+        picture.grid = .Some(red.images.image_cell_grid(width, height, DRAFT_PICTURE_COLUMNS, DRAFT_PICTURE_ROWS, images.cell))
+    }
+    if size.is_none() || failure.is_some() {
+        picture.label = .Some(red.text.unicode_utils.fit_display_width("[${picture.number}] ?", DRAFT_PICTURE_COLUMNS))
+    }
+}
+
+priv fn draft_picture_name(source: ImageSource) -> str {
+    let .File(path) = source else { return "image" }
+    let name = std.path.file_name(path) ?? path.clone()
+    if name.len() > LONGEST_PICTURE_NAME { "pasted" } else { name }
+}
+
+/// What the coming frame needs the pixels of.
+priv fn list_draft_pictures(mut shown: Vec<ShownPicture>, draft: DraftPictures) {
+    if draft.only_names { return }
+    for picture in draft.pictures[..fitting_pictures(draft)] {
+        if picture.grid is .Some((cols, rows)) { shown.push(ShownPicture { source: picture.source.clone(), cols, rows }) }
+    }
+}
+
+/// Call right after the panels or the dialog are drawn.
+priv fn paint_draft_pictures(
+    editor: Editor, drafts: Vec<DraftPictures>, surface: ImageSurface, mut buffer: red.ui.RenderBuffer,
+    mut stage: ImageStage
+) {
+    let .Some(images) = editor.markdown.images else { return }
+    let muted = editor.theme().ui_style.muted
+    let presentation = draft_presentation(editor)
+    for draft in drafts {
+        if draft.surface != surface { continue }
+        let fits = fitting_pictures(draft)
+        let x = draft.area.x
+        for picture in draft.pictures[..fits] {
+            paint_draft_picture(images.view(), draft, picture, x, presentation, mut buffer, mut stage)
+            if picture.label is .Some(label) { buffer.set_text(x, draft.area.y, label, muted) }
+            x += draft_picture_width(draft, picture) + DRAFT_PICTURE_GAP
+        }
+        paint_picture_rest(mut buffer, draft.area, draft.pictures.len() - fits, muted)
+        ImageStage.seal(mut stage, buffer)
+    }
+}
+
+priv fn paint_draft_picture(
+    images: ImageRuntime, draft: DraftPictures, picture: DraftPicture, x: u64, presentation: ImagePresentation,
+    mut buffer: red.ui.RenderBuffer, mut stage: ImageStage
+) {
+    let .Some((cols, rows)) = picture.grid else { return }
+    for index in 0..std.num.min(rows.to_u64(), draft.area.rows) {
+        let row = ImageRow {
+            slot: ImageSlot { surface: draft.surface, item: (picture.number, 0) },
+            x, y: draft.area.y + index, cols, rows, index: index.to_u16()
+        }
+        ImageRuntime.paint_row(
+            images, mut stage, mut buffer, picture.source, row, DRAFT_PICTURE_COLUMNS, presentation
+        )
+    }
+}
+
+/// `+2` at the right edge, for the pictures that don't fit.
+priv fn paint_picture_rest(
+    mut buffer: red.ui.RenderBuffer, area: red.ui.DraftImageArea, rest: u64, muted: red.theme.Style
+) {
+    if rest == 0 { return }
+    let text = "+$rest"
+    let x = area.x + area.width.saturating_sub(text.len())
+    buffer.set_text(x, area.y, text, muted)
+}
+
+priv fn draft_picture_width(draft: DraftPictures, picture: DraftPicture) -> u64 {
+    if !draft.only_names { return DRAFT_PICTURE_COLUMNS }
+    red.text.unicode_utils.display_width(picture.label ?? "")
+}
+
+priv fn fitting_pictures(draft: DraftPictures) -> u64 {
+    fitting([draft_picture_width(draft, picture) for picture in draft.pictures], draft.area.width)
+}
+
+/// How many items fit side by side, with room for `+N` when some don't.
+priv fn fitting(widths: [u64], available: u64) -> u64 {
+    let all = count_fitting(widths, available)
+    if all == widths.len() { return all }
+    count_fitting(widths, available.saturating_sub(DRAFT_PICTURE_GAP + "+${widths.len()}".len()))
+}
+
+priv fn count_fitting(widths: [u64], available: u64) -> u64 {
+    let used: u64 = 0
+    for i in 0..widths.len() {
+        used += widths[i] + DRAFT_PICTURE_GAP
+        if used > available + DRAFT_PICTURE_GAP { return i }
+    }
+    widths.len()
+}

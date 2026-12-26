@@ -1,0 +1,124 @@
+// The parts of a message to Claude: its text, then its images. From src/claude/content.rs.
+namespace red.providers
+
+priv const IMAGE_SOURCE: str = "[Image source: "
+/// The longest reason for leaving out an image, to know how much room it needs.
+priv const LONGEST_REASON: str = "a reason that is longer than any that can really happen here"
+
+/// A message to Claude. `content` is a text, or a list of parts.
+priv fn user_message(session: str, id: str, move content: std.json.Value) -> std.json.Value {
+    json_object([
+        ("type", json_text("user")), ("session_id", json_text(session)), ("parent_tool_use_id", .Null),
+        ("uuid", json_text(id)),
+        ("message", json_object([("role", json_text("user")), ("content", move content)]))
+    ])
+}
+
+/// How long the message is without the data of its images. The note about an image that is left out is longer than what
+/// surrounds its data.
+priv fn length_without_images(session: str, id: str, text: str, files: [str]) -> u64 {
+    let sources: Vec<std.json.Value> = [source_part(file) for file in files]
+    let notes: Vec<std.json.Value> = [image_note(file, LONGEST_REASON) for file in files]
+    let content = json_list([text_part(text), json_list(move sources), json_list(move notes)])
+    user_message(session, id, move content).encode().len()
+}
+
+/// The images share the room that the message has left. One that can't be sent is named, because an error here would end
+/// the conversation.
+priv fn image_parts(
+    files: [str], used: u64, cancel: std.tasks.CancelSource
+) -> Vec<std.json.Value> needs { std.sys.Fs } {
+    // Base64 turns three bytes into four, and fills up the last four.
+    let filling = 4 * files.len()
+    let room = CLAUDE_FRAME_LIMIT.saturating_sub(used + filling + 1) / 4 * 3
+    let uploads = red.images.prepare_uploads(files, room, cancel)
+    let parts: Vec<std.json.Value> = []
+    for i in 0..files.len() {
+        parts.push(source_part(files[i]))
+        parts.push(match uploads[i] {
+            .Ok(upload) => json_object([("type", json_text("image")), ("source", json_object([
+                ("type", json_text("base64")), ("media_type", json_text(upload.media_type)),
+                ("data", .Str(std.enc.base64_str(upload.bytes, .Standard)))
+            ]))]),
+            .Err(reason) => image_note(files[i], reason),
+        })
+    }
+    parts
+}
+
+priv fn image_note(file: str, reason: str) -> std.json.Value {
+    text_part("(The image $file could not be attached: $reason)")
+}
+
+/// Tells Claude which file it sees, and red which one to show when the conversation is resumed.
+priv fn source_part(path: str) -> std.json.Value { text_part("$IMAGE_SOURCE$path]") }
+
+/// The files that `source_part` named in a message.
+priv fn image_files(content: std.json.Value) -> Vec<str> {
+    let files: Vec<str> = []
+    for text in text_parts(content) { if image_file(text) is .Some(path) { files.push(move path) } }
+    files
+}
+
+/// The image file that a call of the Read tool opens.
+priv fn picture_read(input: std.json.Value) -> Option<str> {
+    let path = text_at(input, "file_path")?
+    if path.starts_with("/") && red.agent.is_image_name(path) { .Some(path) } else { .None }
+}
+
+/// What a message says besides naming its image files.
+priv fn message_text(content: std.json.Value) -> str {
+    if content.as_str() is .Some(text) { return text }
+    std.text.join([text.clone() for text in text_parts(content) if image_file(text).is_none()], "\n")
+}
+
+priv fn text_parts(content: std.json.Value) -> Vec<str> {
+    let texts: Vec<str> = []
+    for part in blocks_of(content, "text") { if text_at(part, "text") is .Some(text) { texts.push(move text) } }
+    texts
+}
+
+priv fn blocks_of(content: std.json.Value, kind: str) -> Vec<std.json.Value> {
+    let .List(blocks) = content else { return [] }
+    [block.clone() for block in blocks.view_of() if text_at(block, "type") == .Some(kind.clone())]
+}
+
+priv fn image_file(text: str) -> Option<str> {
+    if !text.starts_with(IMAGE_SOURCE) || !text.ends_with("]") { return .None }
+    let path = text[IMAGE_SOURCE.len()..text.len() - 1]
+    if path.starts_with("/") { .Some(path.clone()) } else { .None }
+}
+
+priv const IMAGE_DATA_KEY: str = "\"data\":\""
+
+/// For copying a transcript without its image data, so that a few pictures don't use up the part of a conversation that red
+/// reads.
+@derive(Copy, Default)
+priv struct WithoutImageData {
+    /// How much of the key the last bytes match.
+    matched: u64 = 0
+    skipping: bool = false
+}
+
+priv fn copy_without_images(mut filter: WithoutImageData, bytes: [u8], mut out: std.bytes.Bytes) {
+    for byte in bytes {
+        if filter.skipping {
+            // Base64 has no escapes, so what remains is valid JSON.
+            if is_base64(byte) { continue }
+            filter.skipping = false
+        }
+        out.push_byte(byte)
+        filter.matched = if byte == IMAGE_DATA_KEY.byte(filter.matched) { filter.matched + 1 }
+            else if byte == IMAGE_DATA_KEY.byte(0) { 1 }
+            else { 0 }
+        if filter.matched == IMAGE_DATA_KEY.len() {
+            filter.matched = 0
+            filter.skipping = true
+        }
+    }
+}
+
+priv fn is_base64(byte: u8) -> bool {
+    (byte >= 'a' && byte <= 'z') || (byte >= 'A' && byte <= 'Z') || (byte >= '0' && byte <= '9')
+        || byte == '+' || byte == '/' || byte == '='
+}

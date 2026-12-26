@@ -4,7 +4,7 @@
 
 #define PACKAGE_DIR "red/assets/"
 #define FILES(X) \
-    X(0, "red/assets/bundled/author/host_api.json", 46323, "c664c044b7db5d6964942eca70a92da14467a836f66895d81a0f53d53e9bee99") \
+    X(0, "red/assets/bundled/author/host_api.json", 46323, "a40a7105c9d81c1e8b91bab50c467e1de9ada7d46aedb7df5f7f3c675677f4da") \
     X(1, "red/assets/bundled/author/skills/red-plugin-author/SKILL.md", 4691, "05d75fad8938146dc1bcbb49e129fc3bbe2ad2b80c15df8d7f07afb9fdeacabb") \
     X(2, "red/assets/bundled/author/skills/red-plugin-port/SKILL.md", 2463, "1bb3d9afa934cf2c636adba2cae3361cfc5b085854ed0aedaafff5ee129bcca5") \
     X(3, "red/assets/bundled/author/skills/red-plugin-use/SKILL.md", 1402, "fe00e287e3c61c9dada9ebe3e1dc2b8fc7cdaf87f3dcc257f92db5b9060172b9") \
@@ -23,11 +23,11 @@
     X(16, "red/assets/bundled/author/templates/process.lua", 769, "40361ac07d4ef00bfb5d87ef002be8d7da046b8da1181b02deac66121fe91627") \
     X(17, "red/assets/bundled/author/templates/process.test.lua", 441, "dd8e62757733130599cb42a2c27ec269f2d62945280698614667898da09d5942") \
     X(18, "red/assets/bundled/author/templates/two-buffers.json", 160, "24d44e2d9ba8c2e3ca0926cc5b901e1f4468355b15ba852188298bde759ffa9b") \
-    X(19, "red/assets/bundled/author/types.lua", 4852, "4c4989ca480a58ea9d6071d48a861f101ee666cd22029d4218daf1a8c4a6809b") \
+    X(19, "red/assets/bundled/author/types.lua", 4935, "2cf71c59a10411c2e21a5023e1ed6cf42567f1bd46a6df391e2e2d67045115e6") \
     X(20, "red/assets/bundled/default_config.toml", 28983, "415b5836efddacbba9208fec8d8cb8c5285984a2d09c0fd056afbc380f317638") \
     X(21, "red/assets/bundled/initialize.json", 6862, "2391da046029feaf4744422e426ae2286dec2dc2e06b6c51834bf11bfd3b29c3") \
     X(22, "red/assets/bundled/plugins/agent.lua", 706, "553bf8732e14ce81e3b2a2d5ab4e6f0108c3a270c9a4d6c3c81ae83202dcb261") \
-    X(23, "red/assets/bundled/plugins/agent/activity.lua", 25534, "c9076a0dc2f0a63cd8dd862b9b27e1a1c2fba1a0174ccb7136cf1454258c4ba8") \
+    X(23, "red/assets/bundled/plugins/agent/activity.lua", 26341, "1da702a8c6f4564c0c849c01ea61469d498d34299edb740b2a3614f0472153ce") \
     X(24, "red/assets/bundled/plugins/agent/changes.lua", 7145, "2e94d07cb84a66323fae7d5a615637a76ad30eeb4e483d5e84aa5b3432d8ae76") \
     X(25, "red/assets/bundled/plugins/agent/controller.lua", 2626, "40a50634f3c56593c40e5e1b07abf7c6f2030f1838f36f13b38f547a323e22dd") \
     X(26, "red/assets/bundled/plugins/agent/history.lua", 8249, "25fbd33597794e2aefadbe63e663744364696bd179c128d28c954d9d600fd219") \
@@ -37,7 +37,7 @@
     X(30, "red/assets/bundled/plugins/agent/recovery.lua", 11210, "1f6063e2fa7fc423964573b986e94cee9f7cdc6c6b34175cf53b563c8c06163c") \
     X(31, "red/assets/bundled/plugins/agent/sessions.lua", 19537, "3f3e62c12f70bff00e541ffdbb7f7037a6280b336555cdd0242eaae6b25769df") \
     X(32, "red/assets/bundled/plugins/agent/tests/editor.lua", 280, "30c1a0fc42c79b805e826cd0e73d9ea90a204bac180e686b2bb0a87023822c66") \
-    X(33, "red/assets/bundled/plugins/agent/transcript.lua", 7499, "9d6aaadba013ecff385ab0027514ad0d39565fff0124cdfb6fd7b0a9ed285259") \
+    X(33, "red/assets/bundled/plugins/agent/transcript.lua", 7554, "438cc26c6e674f9cd6bb2800ff5876a8fa1c8fb9be44a328cd737449a6641e0c") \
     X(34, "red/assets/bundled/plugins/agent/turns.lua", 13445, "a01f38976f775f2009793a0fdb79a612117d0d72ccef339d9029dd76a62ff20f") \
     X(35, "red/assets/bundled/plugins/barbecue.lua", 22708, "b61210fc1c6638f7d9706a41e011e209eadc4b20230b4ba54f7ee006c9074b3d") \
     X(36, "red/assets/bundled/plugins/barbecue/tests/editor.lua", 380, "7f5cca150363898f74742853303e5e0473da7933c98bcfead51843ad43ddb87e") \
