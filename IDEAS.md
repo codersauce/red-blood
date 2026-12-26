@@ -148,7 +148,7 @@ You want this one, later, as a change of its own in red.
 - **Saves:** most of the wait for the first key, so about 28 ms with a small file and 175 ms with 60 MB. That's how long the port saves before it takes the key. What would be left is an estimate: about 79 and 100 ms.
 - **Could break:** a crash in that short time loses what was typed in it. Now nothing can be typed then, and Rust red can lose up to five seconds. If the snapshot fails, the records in memory have to be handled like a journal that couldn't be opened.
 - **Effort:** medium to large, because it touches crash safety: a review by Ada and Port core, and `crash-red`.
-- **My advice:** after the beta. Of all scenarios measured so far, only this and quitting take clearly longer than in Rust red.
+- **Decided on 2026-12-26: yes, after the beta.** The user knows that a crash in that moment can lose what was just typed. Conditions: a review by somebody other than the author, crash tests that hit exactly this moment, nothing that was on disk before gets lost or damaged, a later crash recovers as today, and the release notes say what changes.
 
 ## Read the plugins' source code on other threads
 

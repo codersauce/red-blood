@@ -19,8 +19,7 @@ For the terminals and Flare, whose pull requests wait only for this:
 For later:
 
 4. **May Port catch-up try Flare with your real Claude Code and Codex?** That's a few short questions about a test file, with your accounts. So far only a stand-in answered. I recommend yes, because nothing else shows whether Flare really works.
-5. **May the port take keys while it writes its first recovery copy?** It matters at every start, not only with big files as I wrote before. In an everyday start with a small file, the first key is answered after 107 ms in the port and 63 in Rust red, and with 60 MB after about 290 and 94. Most of that is this copy, which Rust red writes about five seconds later. By an estimate, a yes would bring it to about 79 ms, and to about 100 with 60 MB. A crash in that short moment could then lose what was just typed. I recommend yes, after the beta, with a review by Ada and `tools/crash-red`.
-    - **Two more ideas make the first picture come sooner** (`IDEAS.md`), today after 73 ms in the port and 58 in Rust red. Getting the plugins ready on several threads saves about 5 ms and touches nothing that saves your work. Syncing the session's folder beside other work saves up to 4.5 ms and belongs to the change above. I recommend yes to both, after the terminals and Flare.
+5. **May two ideas make the first picture come sooner?** (`IDEAS.md`) Today it's there after 73 ms in the port and 58 in Rust red. Getting the plugins ready on several threads saves about 5 ms and touches nothing that saves your work. Syncing the session's folder beside other work saves up to 4.5 ms, touches crash safety, and would come together with taking keys earlier, which you've approved. I recommend yes to both, after the terminals and Flare.
 6. **Two things in the jail:**
     - **May I look at which credentials the Codex workers can see there?** Only at the names, never the values. Codex warns: "This command will run with unmasked credentials." I recommend yes, before the next big round of jobs. Any change there stays with you.
     - **May I delete the leftover folder `worktrees/red-port.plugins-registry-rpc`?** A stopped job left it behind. I recommend yes, after a look inside.
@@ -56,6 +55,7 @@ For later:
 
 On 2026-12-26:
 
+- **The port may take keys while it writes its first recovery copy: yes, after the beta.** You know the price: a crash in that short moment can lose what was just typed. With a small file, the first key should then work after about 79 ms instead of 107 (an estimate, Rust red needs 63), and with 60 MB after about 100 instead of 293. The conditions: a review by somebody other than the author, crash tests in `tools/crash-red` that hit exactly this moment, nothing that was on disk before gets lost or damaged, a later crash recovers as today, and the release notes say what changes.
 - **With the terminals, one test run in the CI may use up to 24 GB** instead of 20, decided by the user's other Claude session, which had set the rule before it ("smaller groups instead of a higher limit"). The groups are as small as is sensible, and the machines have 64 GB. On the Macs the limits stay. Runs at the same time have to fit together, so at most two. If a group goes above 24 GB, its cause comes first, not a higher limit.
 - **What the port answers differently with the new pin** (red 881ac1915, commit 89680d16), yes to all five:
   - 15 sessions wait for Flare and terminals, because the palette counts 122 commands in red and 119 in the port. The tests name the three missing commands and the three missing settings.
