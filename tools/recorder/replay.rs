@@ -114,6 +114,9 @@ async fn replay(text: &str) -> anyhow::Result<()> {
     let with_plugins = plugins::wanted(&recording);
     let stand_ins = start.folder.is_some() && (!with_plugins || plugins::wants_servers(&recording));
     plugins::begin(stand_ins || with_plugins);
+    if with_plugins && plugins::wants_flare(&recording) {
+        use_scripted_servers();
+    }
     red::buffer::NEXT_BUFFER_ID.store(1, std::sync::atomic::Ordering::Relaxed);
     red::window::NEXT_WINDOW_ID.store(0, std::sync::atomic::Ordering::Relaxed);
     let buffers = if stand_ins {
