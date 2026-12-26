@@ -1,6 +1,6 @@
 # Questions for the next stop
 
-As of the morning of 2026-12-26. Seven need your answer, the ones for the beta first. Everything else is below as "I'd do it like this unless you object".
+As of the morning of 2026-12-26. Eight need your answer, the ones for the beta first. Everything else is below as "I'd do it like this unless you object".
 
 ## Please decide
 
@@ -9,6 +9,12 @@ For the beta:
 1. **Is the beta only for you for now?** Then these can wait: where releases come from, who signs them, the second push to the public repo, and where people report problems. A new version gets installed by hand until then, because `:update` needs an address and a key. I recommend yes.
 2. **May the build of the Linux packages run once in the private repo?** It's `packages.yml`, for x86-64 and arm64. It publishes nothing and stops after 30 minutes each. I recommend yes, otherwise the beta stays on macOS, whose package is there already.
 3. **May the beta for Linux x86-64 need a processor with AVX2?** Rust red doesn't. I recommend yes, and before the release we measure what it costs to go without.
+
+For the terminals and Flare, whose pull requests wait only for this:
+
+8. **May eleven recordings go onto the list of known differences, `red/fixtures/later.tsv`?** I recommend yes. The suite fails without them.
+    - **Ten only count the commands in the palette.** Rust red has 122. The terminals' branch has 121 without Flare's command, which is the one recording `a_dialog_over_a_terminal`. Flare's branch lacks the terminals' commands, and that's nine. These ten rows go again once both are in `main`, because the suite fails on a listed recording that passes.
+    - **One is a visible difference that stays for now:** `lsp_code_action`, explained below under "New differences".
 
 For later:
 
