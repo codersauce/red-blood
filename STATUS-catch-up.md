@@ -8,7 +8,7 @@ Port core owns `STATUS.md`, `main` and all merges. Last updated 2026-12-26. What
 
 ## Now: Flare (W34)
 
-**Ready to merge: 67f182b5** on the branch `flare`, as PR 43. Port core builds the PR on `flare-pr`. It stays switched off in a normal build (`red/config/later.blood`), and only recordings and tests switch it on. `main` with PR 42 is merged in (dade5118).
+**Ready to merge: 67f182b5** on the branch `flare`, for a PR of its own. The number 43 went to the fixes for renamed files. Port core builds the PR on `flare-pr`. It stays switched off in a normal build (`red/config/later.blood`), and only recordings and tests switch it on. `main` with PR 42 is merged in (dade5118).
 
 | Step | State |
 |---|---|
@@ -20,26 +20,26 @@ Port core owns `STATUS.md`, `main` and all merges. Last updated 2026-12-26. What
 
 **The one that differs:** in `lsp_code_action`, without a language server, Rust red draws a "loading" list in the middle of the action, so Flare's window jumps to the top and stays there. In the port it stays at the bottom. Port core adds its row to `later.tsv` on the PR's branch.
 
-### Less memory for PR 43
+### Less memory for Flare's PR
 
 **On the branch `flare-one-player` (8a9d2635),** two commits on top of 67f182b5 that change only tests. Port core can merge it into the PR once Port syntax has measured the groups in the container. The limit in the CI is 24 GB per group.
 
-- **The cause:** Blood compiles the whole main loop once per different set of stand-ins, and Flare's steps can run every command. The same main-loop test (`frames_tests.blood`, this Mac, `--release`, one run each) takes 17.3 GB on `main`, 18.5 with Flare, and 17.0 with Flare but without its steps.
+- **What Flare costs:** about 1.2 GB in the same main-loop test (`frames_tests.blood`, this Mac, `--release`, three runs each): 15.6 to 15.8 GB on `main` 888d003b, 16.9 to 17.0 with Flare. Its steps are only 0.2 GB of that. Where the rest comes from isn't known. Port syntax's lead is the notes that Blood keeps about every type a function can reach.
+- **What the tests cost on top:** Blood compiles the whole main loop once per different set of stand-ins, and Flare's tests had more sets than they needed.
 - **a372b2ca:** recordings with plugins and with Flare share one set. Flare's 256 sessions and the 454 with plugins come out as before.
-- **8a9d2635:** Flare's 11 main-loop tests share one set. They pass in one build with 22.5 GB (this Mac, `--release`).
+- **8a9d2635:** Flare's 11 main-loop tests share one set. In a run of their own they take 19.9 GB in the Linux container (Port syntax). Together with the main loop's other tests it would be 24.6, so the split keeps them apart.
 
 ## Flare and terminals together (W34e)
 
-On `flare-terminals` (081ee647), as PR 45, after PR 43 and PR 44 (`terminals-connect`). Turning Flare on is its last commit, and the user sees the list of what to know and try before that. The 113 sessions in `flare_terminals.jsonl` and the 145 in `terminal_windows` pass at 081ee647. Its tests are in two groups that build with 18.5 GB (`--release`).
+On `flare-terminals` (59eaf0e0), as the PR after Flare's and the one for `terminals-connect`. Turning Flare on is its last commit, and the user sees the list of what to know and try before that. The 113 sessions in `flare_terminals.jsonl` and the 145 in `terminal_windows` pass at 59eaf0e0, and the recordings with plugins and for the rest of the editor come out as before. Its tests are in two groups that build with 18.5 GB (`--release`).
 
-**GPT-Ada reviewed it.** Flare counted a terminal as open while its program was still starting, so after a failed start the next steps ran anyway. The step now waits for the start where the terminal is opened, for at most two seconds, and a failed one leaves nothing behind (081ee647, the third version, with three tests). Two findings in the terminals' own code are fixed on `terminals-connect` (47889fe6). Four faults that Rust red has too are in `BUGS.md` on `flare-terminals`.
+**GPT-Ada reviewed it.** Flare counted a terminal as open while its program was still starting, so after a failed start the next steps ran anyway. The step now waits for the start where the terminal is opened, for at most two seconds, and a failed one leaves nothing behind (081ee647, the third version, with three tests). GPT-Ada's review of that led to 493bcb99: plugins hear of changed rules for wrapping also if a frame comes first, which is wrong on `main` too, and the wait looks at the clock. Two findings in the terminals' own code are fixed on `terminals-connect` (47889fe6). Four faults that Rust red has too are in `BUGS.md` on `flare-terminals`.
 
 Still to do:
 
-- Merge PR 43 and PR 44. A trial shows two small conflicts, in `later.blood` and `terminals/service.blood`.
+- Merge Flare's PR and `terminals-connect` once both are in `main`. A trial shows three conflicts, in `CATCHUP.md`, `later.blood` and `terminals/service.blood`.
 - Checks with a real shell: `tools/compare-terminals` and `tools/check-editor`.
 - Memory in the Linux container, and the time that its recordings take in the CI.
-- GPT-Ada reads 081ee647.
 - Merge `flare-one-player`, which changes the recordings' player there too.
 
 **The user decides:** whether red gets a repair for `@@shell` in Flare's draft for the agent (`BUGS.md`) before Flare is switched on.
