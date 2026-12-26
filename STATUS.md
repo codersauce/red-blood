@@ -229,7 +229,7 @@ They also wait in `QUESTIONS.md`.
 
 - **Phase 3 is finished,** with all of 3a to 3d merged and checked. Its results are below. **Phase 4, "Everyday editing", is finished too:** pickers, the command palette, macros, comments, the mouse, multiple cursors, shell commands, themes and more. Only the comparison of its speed is missing. **Phase 8, "Markdown and images", is running:** the editor draws Markdown and moves in it, with tables, hidden markup, folded front matter, formulas, task lists and the outline. Links can be followed. All 223 Markdown recordings pass. Pictures are being connected. Mermaid diagrams stay as text for now. **Phase 9, "Detach", is almost finished, and phase 11 is running:** see above. Completion works too, from Port syntax, and its Linux run passed.
 - **Try it:** `blood build red.main --release -o red-blood`, then `./red-blood FILE`. It works from any folder, and so does `blood run` inside `red/`. It edits, saves, notices changes on disk, and `--resume` brings the edits back after a crash.
-- **The repository:** `codersauce/red-port`, private. `tools/push` after merges, or `tools/push BRANCH` for a branch of your own, both over HTTPS with GitHub's command-line login, which the user approved. The Git config and the SSH settings stay as they are.
+- **The repository:** `codersauce/red-blood`, private. Until 2026-12-25 it was called `red-port`, and the old address still leads there. So nobody may create a repository called `red-port` in `codersauce` or `fcoury`. The local folders keep their names. `tools/push` after merges, or `tools/push BRANCH` for a branch of your own, both over HTTPS with GitHub's command-line login, which the user approved. The Git config and the SSH settings stay as they are.
 
 ## Results of phase 3
 
