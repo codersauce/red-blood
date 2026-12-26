@@ -1,10 +1,13 @@
 # Questions for the next stop
 
-As of the morning of 2026-12-26. One needs your answer, and it isn't urgent. Everything else is below as "I'd do it like this unless you object".
+As of the afternoon of 2026-12-26. Four are open, and none is urgent. Everything else is below as "I'd do it like this unless you object".
 
 ## Please decide
 
-1. **May two ideas make the first picture come sooner?** (`IDEAS.md`) Today it's there after 73 ms in the port and 58 in Rust red. Getting the plugins ready on several threads saves about 5 ms and touches nothing that saves your work. Syncing the session's folder beside other work saves up to 4.5 ms, touches crash safety, and would come together with taking keys earlier, which you've approved. I recommend yes to both, after the terminals and Flare.
+1. **May one recording get another stand-in for a formatter?** In `a_program_returns_other_bytes` it prints something and ends without reading the text. If it ends too early, red can't write to it any more and reports another error, in Rust red too (`src/syntax/formatter.rs`). So the test sometimes fails in the CI by chance, as in the first run of PR 41. It would read its input first, in `tools/recorder/record-servers`, and gets recorded again with Rust red. What red is expected to do stays the same.
+2. **Should red take keys while it writes its first recovery copy?** On hold: you lean towards yes and wanted a simpler explanation first. Measured since: in 35 of 35 starts, seven of red's own plugins had already asked for something, and then early keys aren't safe. So with the default settings it would save nothing. My advice is to drop it, together with the idea about syncing the session's folder. The first key stays slower than in Rust red then, 107 against 63 ms.
+3. **May Port agents try the agents' terminals with your real Codex and Claude Code?** At most six messages, once the terminals are connected in `main`. The plan is `tasks/agents-terminals-try.md` on `agents-try`. Please also say it in Port agents' own tab.
+4. **May two ideas make the first picture come sooner?** (`IDEAS.md`) Today it's there after 73 ms in the port and 58 in Rust red. Getting the plugins ready on several threads saves about 5 ms and touches nothing that saves your work. Syncing the session's folder beside other work saves up to 4.5 ms, touches crash safety, and would come together with taking keys earlier, which you've approved. I recommend yes to both, after the terminals and Flare.
 
 ## I'd do it like this unless you object
 
@@ -26,13 +29,15 @@ As of the morning of 2026-12-26. One needs your answer, and it isn't urgent. Eve
 - **Blood stays at 0.0.22 for the beta.** 0.0.21 and 0.0.22 can compile one kind of nested loop wrongly (Blood's PR #4872, fixed in 0.0.23). Port syntax searched all the code of the beta de4e223b for all three platforms, and no loop in it is compiled that way. The same check runs before every package. The move to 0.0.23 comes afterwards as work of its own, because it has other breaking changes.
 - The terminals come next. They're the largest part still missing, and only a try by hand shows what recordings can't.
 - The port fixes a bug that both have: in Markdown, text below a code block can get the color of code after scrolling up (`G` and three times Ctrl-U in a window of 80x24).
-- The port gets repaired where a plugin's program can't be started. If a key of yours runs such a command and then does more, Rust red does the rest and the port drops it. Nothing quits or gets lost.
+- **A plugin's program that can't be started** doesn't need the repair that stood here. Port plugins tried it in both editors: a missing program, or one that isn't executable, gives the same notice, and the rest of the key runs. Only rare cases differ, such as a program for another processor: the port first says "is starting" and then drops the rest of the key. Nothing gets lost.
+- **A file that you remove while it's open counts as unsaved,** so `:bd` asks before it closes it. Rust red closes it without a word if nothing was changed before, and the text is gone. It comes with the pull request for Flare.
 - Quitting keeps saving the settings and then the session. Doing both at once would save up to 10 of 65 ms (estimate) and touches crash safety.
 
 ## Decided
 
 On 2026-12-26:
 
+- **A snapshot has an unchanged file's text only once: yes** (in the afternoon, through your other Claude session: "Let's apply the idea, it's cool."). Port speed builds it now on a branch of its own, and it goes into `main` after the beta, between Flare and the terminals. Your conditions are in `IMPROVEMENTS.md`, number 35.
 - **All the open questions of the morning: yes** (about 13:30, through your other Claude session).
   - **The beta is only for you for now.** Signing, a public download and the public repo can wait.
   - **The Linux packages get built once** in the private repo, up to 30 minutes each. Nothing gets published.
