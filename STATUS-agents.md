@@ -1,8 +1,8 @@
 # The fourth port session: phase 10, "Agents"
 
-On branch `agent-terminals` in `~/code/red-port.agents`, on top of `main` bc493d0c (red 881ac191). The first session owns `STATUS.md`, `main` and all merges. Last updated 2026-12-26.
+On branch `agent-terminals` in `~/code/red-port.agents`, with `main` 5dffc412 merged in (PR 36, red 881ac191). The first session owns `STATUS.md`, `main` and all merges. Last updated 2026-12-26.
 
-**Ready to merge:** nothing yet. The beta's part is in `main` (PR 35). The provider side of the terminals is written, reviewed and passes its tests. The editor's tests of `red/editor/agent` still have to run. See "Terminals (W26)".
+**Ready to merge:** nothing yet. The beta's part is in `main` (PR 35). The provider side of the terminals is written, reviewed and passes its tests. 44 of the 101 tests of `red/editor/agent` still have to run. See "Terminals (W26)".
 
 - **W19 is finished** and in `pin-final`. The jump targets of the inline history match the new recordings: all 64 tests of `red/agent` pass on 12-26, with the three changed rows of `change_summaries`.
 - **W25 and W33 (`agent-conversation-pictures`):** finished: written, with their recordings, read by Port core, tested, and tried with the real agent programs. In PR 35. See "Pictures" and "The live test" below. `agent-pictures` (8bdb2082) is W25 without the last fixes, only for reading.
@@ -14,7 +14,7 @@ Agreed with Port terminals: they write `red/terminal/`, `red/emulator/`, `pkg/gh
 
 | Part | State |
 |---|---|
-| `command` and `lasting` in an approval, `$ command`, the button "Allow" | done (b62eaf26). Its 13 tests in `red/ui/confirmation` pass. Those of `edit_decision_tests` haven't run yet: compiling them went over 38 GB on the second Mac, and they run there in two parts now |
+| `command` and `lasting` in an approval, `$ command`, the button "Allow" | done (b62eaf26). Its 13 tests in `red/ui/confirmation` pass. Those of `edit_decision_tests` haven't run yet: in two parts, their half went over 42 GB on the second Mac |
 | The commands that agents run themselves, with their output, as events for Follow | done (8645d794), equal to the recordings in 202 steps |
 | Recorder and recordings | done (05521a2b, 11a3baa5). W26 explains every difference: 19 error texts that list the tools, one new row of definitions, one instruction text, two new files, and 202 steps whose commands are among the events now |
 | The five tools, how they read, their titles and definitions | done (8d65e167) |
@@ -25,6 +25,7 @@ Agreed with Port terminals: they write `red/terminal/`, `red/emulator/`, `pkg/gh
 
 - **Switched off:** `terminals: bool = false` in `CodexLaunch` and `ClaudeLaunch`. Until G, the editor also refuses the five calls.
 - **Checks on 12-26:** `blood check` of the whole workspace, lint without findings for the branch's files in `red/`, and 199 tests of `red/agent`, `red/providers` and `red/terminal/approval`. The four mistakes that the review said no test would notice each fail one now: I tried them.
+- **`red/editor/agent` on the second Mac, on 8d65e167:** 57 of 57 in the first half. The other 44, with `edit_decision_tests`, stopped at the memory limit while compiling. All run again in four parts, on the merge with PR 36.
 - **Never done yet:** a try with the real Codex and Claude. The approved live test is used up, so I'd ask the user first.
 
 ## Pictures (W25 and W33)
@@ -342,8 +343,8 @@ Parts 6 and 7 run on the program service, against scripted stand-ins with a home
 | A panel finds the files behind its pictures before it lays out its text, once per changed block | Rust asks for the home folder while it lays out. Here the layout stays a calculation without any services. | 18b7ab6f |
 | One gate for the commands of both providers. A command is held in the runner, and only its question can get out before a yes | Improvement 25. In Rust each provider has its own. | 8d65e167 |
 | After a yes, the command goes to the editor under a new ticket | A second answer to the same question can't reach it. | 8d65e167 |
-| A worker of its own checks the user's rules, one command after the other, and a stopped turn ends that at once | It can take 30 seconds. Rust uses a task per check, so there two can run side by side. | 8d65e167, then the review's fixes |
-| `Lost` waits until the editor has taken what Codex's programs printed | In Rust the output is already in the screens' channels. | the review's fixes |
+| A worker of its own checks the user's rules, one command after the other, and a stopped turn ends that at once | It can take 30 seconds. Rust uses a task per check, so there two can run side by side. | 8d65e167, 7b130f5c |
+| `Lost` waits until the editor has taken what Codex's programs printed | In Rust the output is already in the screens' channels. | 7b130f5c |
 | Output for all screens is in one queue. With 64 entries waiting, red stops reading from Codex | In Rust each screen has a channel of its own, and a full one holds up the same loop. | 8d65e167 |
 | Rust's test for a plugin's text above a picture uses an overlay | `BufferText` is left out of the port (PLAN.md) | 18b7ab6f |
 
