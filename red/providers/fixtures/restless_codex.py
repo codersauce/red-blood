@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """A Codex for `tools/crash-agents` that calls red's tools at random, with good and with impossible arguments.
 
-It keeps every line that starts with "user-", as a careful agent would, and changes all others. Sometimes it writes to the
+It keeps every line with "user-" in it, as a careful agent would, and changes all others. Sometimes it writes to the
 disk itself, as an agent with tools of its own does, and sometimes it dies in the middle of a call. Inline requests get a
 new text for their target, or notes, after a moment. AGENT_SEED chooses what it does. With AGENT_MOVES it may also move the user's cursor and view, so nothing can be said about the text then.
 """
@@ -47,7 +47,7 @@ def changed(text):
     """The text with other lines of the agent's, and all lines of the user's."""
     lines = []
     for line in text.split("\n"):
-        if line.startswith("user-") or rng.random() < 0.7:
+        if "user-" in line or rng.random() < 0.7:
             lines.append(line)
         if rng.random() < 0.2:
             lines.append(agent_line())
@@ -59,7 +59,7 @@ def edits(text):
     lines = text.split("\n")
     found = []
     for n, line in enumerate(lines):
-        if not line.startswith("user-") and rng.random() < 0.3:
+        if "user-" not in line and rng.random() < 0.3:
             end = len(line.encode("utf-16-le")) // 2
             new = rng.choice(["", agent_line(), agent_line() + "\n" + agent_line()])
             found.append({"start": {"line": n, "character": 0}, "end": {"line": n, "character": end}, "old_text": line, "new_text": new})
