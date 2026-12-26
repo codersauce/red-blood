@@ -62,7 +62,7 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **Status:** confirmed with the recorder's copy of 881ac1915 and with the port, each in an empty home. Found by Ada in the review `kept-texts-review`.
 - **How likely:** red writes the file completely before it gets its name, so it takes a damaged disk or another program.
 - **Fix:** before the save, move the damaged file aside, and say so.
-- **The port** does the same so far, also after `--resume`. For a crashed session with a damaged journal block, it already keeps a copy.
+- **The port** moves the damaged file to `damaged.json` next to it, before anything replaces it, and says so in red. It keeps only the last one per folder.
 
 ### red (881ac1915): `:bd` closes a removed file without asking, and its text is gone
 
