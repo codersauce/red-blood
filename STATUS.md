@@ -23,7 +23,7 @@ The user decided on 2026-12-25 how the port gets finished: first a beta without 
   - **Speed numbers** say which Mac they come from.
 - **Terminals use `libghostty-vt` 1.0.1,** Ghostty's own C library. The user's conditions are in `QUESTIONS.md` under "Decided".
   - **What to pin:** the values are in `GHOSTTY.lock` of the crate `ghostty-vt-sys` 0.9.0 (`~/.cargo/registry/src/…/ghostty-vt-sys-0.9.0+ghostty-vt.1.0.1`). That's the xcframework for macOS, and for Linux the source archive and the one with its dependencies. The licence is `LICENSE-GHOSTTY` there.
-- **For the beta's release: which Linux systems can run the port?** Red's releases need glibc 2.34. **A build on the CI's Ubuntu 24.04 needs glibc 2.38** (PR 33, 2026-12-26), so it wouldn't start on Ubuntu 22.04 or Debian 12, for example. Only one function asks for that, `fmod`. The rest is fine with 2.34, so a small workaround as in red's `src/glibc.rs` is enough. `:blood` can add `hypotf`.
+- **For the beta's release: which Linux systems can run the port?** Red's releases need glibc 2.34. **A build on the CI's Ubuntu 24.04 needs glibc 2.38** (PR 33, 2026-12-26), so it wouldn't start on Ubuntu 22.04 or Debian 12, for example. Only one function asks for that, `fmod`. The rest is fine with 2.34. **`beta-packages` changes that:** `pkg/lua/old_glibc.c` calls the first `fmod`, and `:blood` no longer uses `hypotf` (2.35). Checked with a C program around Lua on Linux arm64: it needs 2.34, with the same results. Not checked yet: x86-64, and the port itself built on Linux. `needed-glibc` now fails above 2.34, so the CI run of the next PR shows it.
   - **The CI says it from now on:** `tools/linux/check` makes a release build, and `tools/linux/needed-glibc` prints the version and each function that needs more than 2.34. It fails nothing yet.
   - **Also to check then:** Blood asks for a processor with AVX2 on Linux (`RESEARCH.md`), and red's releases don't.
 - **The CI's test of the editor** runs on two machines, with small parts bundled (PR 31). It takes 8 minutes instead of 28.
@@ -37,9 +37,10 @@ The user decided on 2026-12-25 how the port gets finished: first a beta without 
 | Pictures for the agent (W25, W33) | Port agents | the editor's tests, then one PR with the packages |
 | The last differences that random keys find with the new pin | Port syntax | – |
 | No questions about pictures inside tmux (#632) | Port plugins | – |
-| The comparison of the speed with the new pin | Port speed | room on the second Mac's disk |
-| Packages for macOS arm64, Linux x86-64 and Linux arm64, with a note at the start that agent terminals and Flare are missing, and a draft of the installer | Port syntax | – |
-| A Linux build that needs glibc 2.34 instead of 2.38, and an answer about AVX2, see below | Port syntax, with the packages | – |
+| The comparison of the speed with the new pin | Port speed | the runs for the next PR on the second Mac |
+| Packages for Linux x86-64 and Linux arm64. The one for macOS arm64 is built and tried: `tools/package` took under 3 minutes on the second Mac, and `install/install.sh` puts it into an empty home, where it starts, says what's missing, saves a file and quits | Port syntax | the user's yes to packages, then `.github/workflows/packages.yml` |
+| A Linux build that needs glibc 2.34 instead of 2.38 | Port syntax, with the packages | a build on Linux |
+| Does the port need AVX2 on Linux x86-64, as Rust red doesn't? For the beta yes, and the installer says so. `BLOOD_CPU=generic` builds without it, but Blood's guide only mentions that for arm64. Before the release, measure what it costs | Port syntax, then the user | the beta |
 | One complete run on Linux arm64 | Port core | the packages |
 | Where the releases come from, who signs them, and the second push to the public repository | the user | – |
 

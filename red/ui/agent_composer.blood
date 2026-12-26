@@ -10,6 +10,9 @@ priv const EMPTY_TIPS: [str; 3] = [
 // Below this width a tip would break into single words.
 priv const MIN_TIP_WIDTH: u64 = 12
 
+/// Rows of text that stay visible next to images.
+priv const MIN_TEXT_ROWS: u64 = 2
+
 /// Who gets the finished prompt: a plugin that listens for an event, or one that passed a callback.
 pub enum ComposerTarget {
     Legacy { owner: str, id: i32 }
@@ -29,6 +32,8 @@ pub struct AgentComposer {
     priv dialog: DialogFrame
     priv prompt: PromptBuffer
     priv problem: Option<ComposerProblem>
+    /// Rows above the draft for the images in it.
+    priv image_rows: u64
     priv surface: SurfaceView
 }
 
@@ -53,12 +58,63 @@ pub fn AgentComposer.new(
         dialog: DialogFrame.new(move title, x, y, width, height, .Popup),
         prompt,
         problem: if too_long { .Some(.TooLong) } else { .None },
+        image_rows: 0,
         surface,
     }
 }
 
 pub fn AgentComposer.composer_handle(composer: AgentComposer) -> Option<red.config.ComposerHandle> {
     if composer.target is .Callback(handle) { .Some(handle) } else { .None }
+}
+
+pub fn AgentComposer.draft(composer: AgentComposer) -> view PromptBuffer from { composer } { composer.prompt }
+
+/// Puts a picture into the draft.
+pub fn AgentComposer.insert_image(
+    mut composer: AgentComposer, mut images: red.agent.AttachedImages, file: str
+) {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        if insert_image(mut images, mut composer.prompt, file) { composer.problem = .None }
+    }
+}
+
+/// Whether the event deleted a whole reference to a picture. Then the draft needs nothing else from it.
+pub fn AgentComposer.remove_reference(
+    mut composer: AgentComposer, images: red.agent.AttachedImages, event: tty.Event
+) -> bool {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let removed = remove_whole_reference(images, mut composer.prompt, event)
+        if removed { composer.problem = .None }
+        removed
+    }
+}
+
+/// Clears up after an event that cut a reference. `before` is the draft before it.
+pub fn AgentComposer.remove_leftovers(
+    mut composer: AgentComposer, images: red.agent.AttachedImages, before: str
+) {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        if remove_leftovers(images, mut composer.prompt, before) { composer.problem = .None }
+    }
+}
+
+/// Reserves rows above the draft. Takes effect with the next frame.
+pub fn AgentComposer.set_image_rows(mut composer: AgentComposer, rows: u64) { composer.image_rows = rows }
+
+/// Where the images go, if there is room for them.
+pub fn AgentComposer.image_area(composer: AgentComposer) -> Option<DraftImageArea> {
+    let rows = composer.visible_image_rows()
+    if rows == 0 { return .None }
+    .Some(DraftImageArea { x: composer.dialog.x + 1, y: composer.dialog.y + 1, width: composer.dialog.width, rows })
+}
+
+/// The draft comes first when the prompt is short.
+priv fn AgentComposer.visible_image_rows(composer: AgentComposer) -> u64 {
+    if composer.image_rows + MIN_TEXT_ROWS <= composer.body_height() { composer.image_rows } else { 0 }
+}
+
+priv fn AgentComposer.text_height(composer: AgentComposer) -> u64 {
+    composer.body_height() - composer.visible_image_rows()
 }
 
 impl Component for AgentComposer {
@@ -69,7 +125,7 @@ impl Component for AgentComposer {
         if c.prompt.text().is_empty() {
             draw_composer_welcome(c.dialog, body_height, mut buffer, theme)
         } else {
-            draw_composer_text(c, body_height, mut buffer, theme)
+            draw_composer_text(c, mut buffer, theme)
         }
         if c.dialog.height > body_height {
             let actions = Component.surface_actions(c)
@@ -117,7 +173,13 @@ impl Component for AgentComposer {
             UiAction.new("cancel", "Esc", if normal { "cancel" } else { "normal" }).with_priority(.Essential),
         ]
         if c.problem.is_none() {
-            if !normal { actions.push(UiAction.new("newline", "Ctrl+J", "new line")) }
+            if !normal {
+                actions.push(UiAction.new("newline", "Ctrl+J", "new line"))
+                actions.push(
+                    UiAction.new(PASTE_IMAGE.clone(), "Ctrl+V", "paste image")
+                        .with_description("Attach the picture on the clipboard").with_priority(.Secondary)
+                )
+            }
             actions.push(
                 UiAction.new("history", "Ctrl+P/N", "history").with_compact_key("^P/N").with_priority(.Secondary)
             )
@@ -130,9 +192,9 @@ impl Component for AgentComposer {
 
     fn cursor_position(c: Self) -> Option<(u64, u64)> {
         let position = c.wrapped_text().position(c.prompt.cursor()) ?? red.text.text_layout.DisplayPosition { row: 0, column: 0 }
-        let scroll = position.row.saturating_sub(c.body_height().saturating_sub(1))
+        let scroll = position.row.saturating_sub(c.text_height().saturating_sub(1))
         let x = c.dialog.x + 1 + position.column
-        let y = c.dialog.y + 1 + position.row - scroll
+        let y = c.dialog.y + 1 + c.visible_image_rows() + position.row - scroll
         .Some((
             std.num.min(x, c.surface.width.saturating_sub(1)),
             std.num.min(y, c.surface.height.saturating_sub(1)),
@@ -196,16 +258,17 @@ priv fn draw_composer_welcome(
 /// The wrapped prompt, scrolled so far that the cursor's row shows.
 priv fn draw_composer_text(
     composer: AgentComposer,
-    body_height: u64,
     mut buffer: RenderBuffer,
     theme: red.theme.Theme
 ) {
+    let height = composer.text_height()
+    let top = composer.dialog.y + 1 + composer.visible_image_rows()
     let wrapped = composer.wrapped_text()
     let cursor_row = if wrapped.position(composer.prompt.cursor()) is .Some(position) { position.row } else { 0 }
-    let scroll = cursor_row.saturating_sub(body_height - 1)
+    let scroll = cursor_row.saturating_sub(height - 1)
     let rows = wrapped.rows()
-    for i in scroll..std.num.min(rows.len(), scroll + body_height) {
-        buffer.set_text(composer.dialog.x + 1, composer.dialog.y + 1 + i - scroll, rows[i].text, theme.ui_style.popup)
+    for i in scroll..std.num.min(rows.len(), scroll + height) {
+        buffer.set_text(composer.dialog.x + 1, top + i - scroll, rows[i].text, theme.ui_style.popup)
     }
 }
 
