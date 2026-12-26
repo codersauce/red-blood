@@ -66,7 +66,7 @@ How fast the Blood port is next to Rust red, step by step. **The goal is twice a
 - **Typing in a text file** is at 0.94, which is within what counts as "the same". Since the new pin, both editors look for suggestions at each new word, also after a word that had none left. The port was at 0.86, and long wrapped lines at 0.84, until it drew the letter before the search, see "What was tried".
 - **Processor time** is 1.55 times less than Rust red's, instructions are 1.49 times fewer.
 - **Drawing** didn't change with the new tables for the widths of characters: scrolling, half pages, searching and Markdown take the same instructions as at 62c2b3f3, to within 1%.
-- **Kept aside** (`--spare`, three rounds): 1.44 for instructions and 1.13 for the time. Slower by the clock are the start with a Lua file (0.64) and selecting (0.89). Typing in Lua is at 0.98.
+- **Kept aside** (`--spare`, three rounds): 1.44 for instructions and 1.13 for the time. Slower by the clock are the start with a Lua file (0.64) and selecting (0.89). Typing in Lua is at 0.98. **Since then** (seven rounds, load 2 to 5): selecting is at 1.34 and typing in Lua at 1.01, so only the start with a Lua file is still slower (0.67).
 - **How exact the times are:** the same program twice came out at 0.95 to 1.01 in four scenarios, and at 0.89 for quitting. So a time between about 0.9 and 1.1 means "the same". Instructions were at 0.98 to 1.01.
 - **What else ran there:** nothing of ours, load 1 to 4, no swap in use.
 
@@ -121,6 +121,7 @@ How fast the Blood port is next to Rust red, step by step. **The goal is twice a
 | **Suggestions: look at a word's first letter before cutting it out of the text** (`speed-words-2`, 9bba7f91) | Most of what the search still costs | Instructions 1.03 and 1.05, time 1.05 and 1.00. The profile shows why: the loop looks at one byte after the other, and that's still 60% of the work for a letter that starts a search | not by itself, but it led to the block search below |
 | **Plugins: hand over their 160 editor calls at once** when they load, instead of one by one (`speed-plugins`, fdc7051b) | 3 ms per start: in a timing test, these calls took 4.2 of the 31 ms that a first round of loading takes | Instructions 1.00, time 0.97 to 1.01 in four kinds of start, five rounds each. Building the list costs as much as the calls it saves | no |
 | **Suggestions: look for the beginnings of words 64 bytes at a time** (3352b2a3), and read only the words that begin with the right letter | Clearly faster typing in text, because the search was about 60% of the work at the letters that start one | Five rounds against the same code without it: typing text 1.39 in instructions and 1.19 in time, wrapped lines 1.75 and 1.24, Rust 1.13 and 1.11, whole blocks 1.07 and 1.04, Markdown 1.02 and 1.00. **Against Rust red: typing text 1.17 in time, wrapped lines 1.38.** Before that they were at 0.94 and 1.07 | yes |
+| **Selecting: work out readable colors once per run of equal cells** (dbdc0ee5, `speed-select`). For each selected cell, red looks for a text color that stays readable on the selection's background, in up to 32 steps. With several lines selected that was 76% of a key | Less than half the processor time for `j` and `k` with a selection | Seven rounds against the same code without it: 1.60 in instructions and 1.44 in time. Against Rust red, 0.92 → **1.34** in time and 1.41 → 2.23 in instructions. `j` and `k` with lines selected went from 1.38 to 0.88 ms of processor time, so 36% less and not half. Five other scenarios stayed the same (0.99 to 1.09) | yes |
 
 ## Where 2x can't be reached
 
@@ -169,5 +170,6 @@ From profiles of Rust red at the old pin, a9af0d1f. None of them has been tried 
 - **Session snapshots:** every five seconds Rust red reads and decodes the last snapshot in full before it writes the next one, only to see that it's good. It could remember the file's stamp from when it wrote it. With 60 MB open that's about half of the work.
 - **Typing: the parse for the indentation** runs for each letter of a line's first word. In the bundled languages a word like `let` can never close a block, so it could be skipped.
 - **Markdown tables** are all laid out again after each key, and that's about 40% of the time for a key in a file with many tables. The port now moves the rows of unchanged tables over.
+- **Selecting: the readable color** is looked for again in each selected cell (`apply_selection_for_points`), though most cells have the same style as the one before. In the port that was most of a key's work with several lines selected. Rust red has the same loop, but I haven't measured its share there.
 - **A build with profile data (PGO)**, for the release only.
 
