@@ -1,0 +1,154 @@
+// A plugin or a language server renames or removes a file that's open, and then red crashes. Rust red has no journal, but
+// its next snapshot has the new name. The port's journal has to have it at once.
+namespace red.editor
+
+priv bundle RenameCrashHost = { ReplayServices, std.sys.Env.TestControl, std.tasks.Tasks, std.r#test.Asserts }
+
+@derive(Copy, Eq)
+priv enum FileMove {
+    File
+    FolderAbove
+    Removal
+    /// The server also adds "new " at the start of the text.
+    ServerRename
+}
+
+@derive(Copy, Eq)
+priv enum LifeEnd {
+    /// Before the next snapshot.
+    Crash
+    /// The same, with more typed after the move.
+    TypeAndCrash
+    /// After the time for the next snapshot, with nothing typed since the move.
+    SnapshotAndCrash
+    Quit
+}
+
+test "session a file that a plugin renames has its new name after a crash" {
+    provide { LateHost, std.tasks.PoolTasks } { provide { LateRoom } { check_moved_file(.File, "/moved/b.zz", "two one\n")? } }
+}
+
+test "session a file whose folder a plugin renames has its new name after a crash" {
+    provide { LateHost, std.tasks.PoolTasks } { provide { LateRoom } { check_moved_file(.FolderAbove, "/other/a.zz", "two one\n")? } }
+}
+
+test "session a file that a plugin removes has no name after a crash" {
+    provide { LateHost, std.tasks.PoolTasks } { provide { LateRoom } { check_moved_file(.Removal, "", "two one\n")? } }
+}
+
+test "session a file that a language server renames and edits has both after a crash" {
+    provide { LateHost, std.tasks.PoolTasks } { provide { LateRoom } { check_moved_file(.ServerRename, "/moved/b.zz", "new two one\n")? } }
+}
+
+/// `place` is where the file is afterwards, below the test's folder. It's empty if the buffer has lost its name.
+priv fn check_moved_file(
+    change: FileMove, place: str, text: str
+) needs { RenameCrashHost } fails { Error, std.sys.IoError, red.text.buffer.Error } {
+    let ends: [LifeEnd] = [.Crash, .TypeAndCrash, .SnapshotAndCrash, .Quit]
+    for end in ends {
+        let dir = save_test_directory()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let folder = std.sys.Fs.resolve(dir.path())?
+        for name in ["config", "moved", "src"] { std.sys.Fs.create_dir("$folder/$name")? }
+        let config = std.path.OsPath.from_str("$folder/config")
+        let stage = late_stage("$folder/src")?
+        let host = SessionHost.new()
+        let lived = try live_with_move(mut stage.editor, host, config, folder, change, end)
+        SessionHost.close(move host)?
+        (move lived)?
+
+        let snapshot = resumed_session(config)?
+        let image: view red.session.SessionBufferSnapshot = snapshot.buffers[0]
+        let expected = if end == .TypeAndCrash { "three $text" } else { text.clone() }
+        std.r#test.assert_eq_str(expected, image.contents, "$end")
+        let path = if place.is_empty() { "" } else { "$folder$place" }
+        std.r#test.assert_eq_str(path, image.path.clone() ?? "", "$end")
+        assert image.dirty
+    }
+}
+
+priv fn live_with_move(
+    mut editor: Editor, host: SessionHost, config: std.path.OsPath, folder: str, change: FileMove, end: LifeEnd
+) needs { RenameCrashHost } fails { Error } {
+    let services = save_test_services()
+    services.session = .Some(host)
+    let root = config.join_str("sessions")
+    let store = red.session.SessionStore.for_owner(root, "editor-moved") catch { error => fail session_error(error) }
+    let claim = store.for_editor() catch { error => fail session_error(error) }
+    editor.set_session_store(services, move claim, config, root, .None, .Initial)?
+    let requests: view std.sync.Channel<WriterRequest> = host.requests
+    let replies = host.replies.sink()
+    defer std.sync.Sink.release(move replies)
+    assert requests.try_send(.Start(host.writer()?)).is_ok()
+    scope {
+        let task = fork { write_whole_snapshots(requests, replies) }
+        defer std.tasks.Task.join_ok(move task)
+        defer requests.close()
+        start_session_after_draw(mut editor, services)
+        insert_as_action(mut editor, services, "two ")
+        move_on_disk(folder, change) catch { std.sys.IoError { path, .. } => fail Error { message: "can't move $path" } }
+        move_in_editor(mut editor, folder, change, services)?
+        finish_journal_action(mut editor, services)
+        match end {
+            .Crash => (),
+            .TypeAndCrash => insert_as_action(mut editor, services, "three "),
+            .SnapshotAndCrash => {
+                services.now.monotonic += DEFAULT_SESSION_SNAPSHOT_INTERVAL
+                persist_session_snapshot(mut editor, services, .Periodic)?
+                receive_session_writer(mut editor, services, true)?
+            },
+            .Quit => finish_session_writes(mut editor, services),
+        }
+    }
+}
+
+priv fn move_on_disk(folder: str, change: FileMove) needs { std.sys.Fs } fails { std.sys.IoError } {
+    match change {
+        .File | .ServerRename => std.sys.Fs.rename("$folder/src/a.zz", "$folder/moved/b.zz")?,
+        .FolderAbove => std.sys.Fs.rename("$folder/src", "$folder/other")?,
+        .Removal => std.sys.Fs.remove("$folder/src/a.zz")?,
+    }
+}
+
+priv fn move_in_editor(
+    mut editor: Editor, folder: str, change: FileMove, services: Services
+) needs { RenameCrashHost } fails { Error } {
+    let (old, new) = ("$folder/src/a.zz", "$folder/moved/b.zz")
+    let outcome = red.plugin.filesystem.FileOperationOutcome {}
+    match change {
+        .File => outcome.renames = [(std.path.OsPath.from_str(old), std.path.OsPath.from_str(new))],
+        .FolderAbove =>
+            outcome.renames = [(std.path.OsPath.from_str("$folder/src"), std.path.OsPath.from_str("$folder/other"))],
+        .Removal => outcome.removals = [std.path.OsPath.from_str(old)],
+        .ServerRename => return rename_by_server(mut editor, old, new, services)?,
+    }
+    reconcile_plugin_file_operation(mut editor, outcome, services)?
+}
+
+priv fn rename_by_server(
+    mut editor: Editor, old: str, new: str, services: Services
+) needs { RenameCrashHost } fails { Error } {
+    let before = editor.documents.buffers[0].contents_snapshot().to_owned()
+    let id = editor.documents.buffers[0].id()
+    let revision = editor.documents.buffers[0].revision()
+    let document = red.lsp.PreparedWorkspaceDocument {
+        origin: .Some(red.lsp.WorkspaceOrigin { index: 0, buffer: id, revision }),
+        original_uri: .Some(document_uri(old)), uri: document_uri(new),
+        contents: before.clone(), original_contents: move before, text_changed: true,
+        edit_batches: [[red.lsp.PreparedWorkspaceTextEdit { start: 0, end: 0, new_text: "new " }]]
+    }
+    let _ = edit_prepared_documents(mut editor, [document], "rename", services)?
+}
+
+priv fn resumed_session(
+    config: std.path.OsPath
+) -> red.session.SessionSnapshot needs { SessionStorage, std.sys.Random } fails { Error } {
+    let root = config.join_str("sessions")
+    let (owner, base) = red.session.SessionStore.resume_for_editor(root) catch { error => fail session_error(error) }
+    let recovered = try recover_session_journal(owner, config, red.text.buffer.BufferIds.new(), move base, { _ => () })
+    red.session.EditorClaim.release(move owner) catch { error => fail session_error(error) }
+    match move recovered {
+        .Ok((snapshot, _)) => move snapshot,
+        .Err(error) => fail session_error(error),
+    }
+}
