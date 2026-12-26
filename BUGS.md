@@ -374,7 +374,7 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **What happens:** the screen shows the line before the last at the top, but the cursor stands on the first row, on text that isn't its own. The next key moves the view back.
 - **Test:** a window of 60x14 with `scrolloff = 3` and `breakindent`, two lines in `a.py`, the second one longer than the window once it's indented. Press `G`, `d`, `d`, `p`. The cursor is on line 2, which starts on the sixth row, and red puts it on the first.
 - **Status:** confirmed with the recorder in the pinned red and in 9ca8e4c1d, and the order of the calls with a debugger. Rare, and the text is right.
-- **Also with `gc`:** a small window makes it less rare. In 881ac1915, `3gcw` on the last line, 121 characters in a window of 13 columns and 8 rows, leaves red with a view that starts one line later than the painted one (random run 130197).
+- **Also with `gc`:** a small window makes it less rare. In 881ac1915, `3gcw` on the last line, 121 characters in a window of 13 columns and 8 rows, does it too (random run 130197). The recording shows it: red paints line 145 at the top and the cursor's line 146 on the sixth row, but says that its view starts with line 146, and puts the cursor on the first row. That `draw_cursor` moves the view here as well comes from reading red's code, without a debugger.
 - **The port** paints the same view and has the cursor on its line.
 
 ### red 0.17.0: Escape doesn't cancel a count
