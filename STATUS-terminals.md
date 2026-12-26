@@ -23,7 +23,7 @@ For a session that starts fresh. Session Port terminals, branch `terminals`, wor
 |---|---|
 | A, library | done, except Linux |
 | B, colors, keys, input queue | done: `red/terminal/{sgr,input,terminal}.blood`, `red/emulator/keys.blood` (reviewed by Ada, no difference) |
-| C, programs | done on macOS, second review running. Nothing has run on Linux yet |
+| C, programs | done on macOS and reviewed. Nothing has run on Linux yet |
 | H, what may run | done: `red/terminal/approval/`. The part that talks to Codex waits for the pin |
 | D to G, I, J | wait for the pin |
 
