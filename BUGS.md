@@ -35,6 +35,18 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **Fix:** don't count a second hangup, and give red a second to save after the first signal in any case. After that, a second `kill` or Ctrl-C can still end the wait.
 - **The port** does it that way. The cases `hangups` and `hangup and kill` of `ended_from_outside` in `tools/check-editor` check it.
 
+### red 0.18 (1fee481a7): a paste during the start can run as keys
+
+- **Where:** `give_back` in `src/images/terminal/asked.rs`, together with `scanner.rs` in detty 0.2.0. What's typed while red asks the terminal is given back read by read. If a read ends right after the first byte of a paste, Escape, then Escape counts as a key, and everything after it too: `ESC`, then `[200~x ESC[201~`.
+- **Why it matters:** in Normal mode, pasted text that runs as commands can change the file. It takes a paste within the first half second and a connection that cuts it at exactly this byte.
+- **Status:** suspected in red. Ada showed that detty keeps this cut, and that the port's parser, which works like crossterm's, makes keys of it. The newer red itself didn't run.
+- **The port** forgets a cut inside the two marks around a paste.
+
+### red 0.18 (1fee481a7): two rare cases where pictures are sent although they can't be shown
+
+- **An old `TMUX_PANE`:** detty finds the pane by its process, but `tmux_colors.rs` takes the variable. If they name different panes, one can count for Kitty and the other for the exact colors. Suspected, the port does the same.
+- **`LC_TERMINAL=iTerm2` that came through ssh into Zellij:** iTerm2 pictures stay on after Zellij has said its name. Suspected, the port does the same.
+
 ### red 0.17.0: Ctrl-O and Ctrl-I stop working after "Go to definition" without a language server
 
 - **Where:** `Action::GoToDefinition` in `src/editor.rs:20293` and `completed_definition` in `:10045`. Without a server that knows definitions, the request gets the number 0, and red waits for its answer forever. If a server answers with an error, red never forgets the request either.
