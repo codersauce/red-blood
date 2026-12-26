@@ -16,6 +16,9 @@ For a session that starts fresh. Session Port terminals, branch `terminals`, wor
 - **The user has a build to try** since 2026-12-26, `~/red-blood-terminals`, from 47889fe6. Agents are switched off there.
 - **Linux arm64** (Port syntax, 39175a23, in a container): the package builds with 16 GB and passes the self-check, `terminal`, `ends_terminals` and `agent_terminals`. Not tried there: the other 46 checks and other shells than `sh` and `bash`. x86-64 is open.
 - **`check-loops`** at 83c5017c, with PR 43 in: nothing on all three platforms.
+- **One paid CI run for the pull request** (the user, 2026-12-26). Before Port core opens it, the state with the repairs for `red --resume` and saving has to pass locally: all tests on the second Mac, with the finished program's checks, and in the Linux container `tools/linux/check packages` and the editor's runs with terminals. Start the container with `docker run --init`, or two tests in `trouble_tests.blood` fail for no reason.
+- **Never push `terminals-linux` or `terminals-library` without the user's OK.** Each push starts a paid run.
+- **On Linux arm64 at ef4f8206:** `red/terminal` 113 of 113, `red/emulator` 3, `red/terminal_check` 6, `pkg/ghostty` 10.
 - **Still to do:** the finished program from the merged state with all its checks (`connect-43` on the second Mac), `main` once more after the repairs for `red --resume` and saving, `tools/time-red` with and without `--terminals` (Port speed). Port core wants this to go on without waiting for Flare.
 - **The 15 rows with the step `terminals` in `later.tsv`** also need Flare, because the palette counts 122 commands with both. They've left the list on `flare`, so this branch doesn't touch them.
 - **Speed** (Port speed, 5 rounds alone on the second Mac, Rust red to the port): opening 37 to 16 ms, printing 20 MB 11 to 0.2 s, typing 2.6 to 2.9 ms per key, scrolling 4.3 to 4.2 ms. No output gets lost: 200,000 lines arrive the same in both.

@@ -151,4 +151,4 @@ Building twice gives different files, although the folder, the sources and Zig a
 
 On x86-64 all 220 lines of the trial are the same as with red's own crate. A frame of 200x50 takes 99 µs, and writing goes at 603 MB/s. Nobody has run the arm64 file yet.
 
-**When the file has expired** (on 2027-03-26): push the branch `terminals-library`, which runs the workflow again and also the trial. Its sums will be new, so put them and the run's number into the table and into `library.txt`.
+**When the file has expired** (on 2027-03-26): push the branch `terminals-library` (a paid run, so only with the user's OK), which runs the workflow again and also the trial. Its sums will be new, so put them and the run's number into the table and into `library.txt`.
