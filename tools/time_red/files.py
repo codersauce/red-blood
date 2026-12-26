@@ -16,6 +16,8 @@ MARKDOWN = "guide.md"  # 6,000 lines, with tables, lists and code
 TEXT = "notes.txt"  # 5,000 lines
 LONG_LINES = "letters.txt"  # 2,000 paragraphs, each a single line that takes several rows
 BIG_TEXT = "big.txt"  # 60 MB
+SIGNS = "signs.txt"  # 3,000 lines, and each begins with another letter than its neighbours. ASCII has none of them.
+LETTERS = "".join(map(chr, range(0x100, 0x130)))
 WORDS = ("the editor keeps every line of your text safe while you type and draws only what has changed on screen since "
          "the last key so that long files feel as quick as short ones").split()
 
@@ -29,11 +31,12 @@ def prepare(folder):
     (folder / MARKDOWN).write_text("".join(chapter(chance, number) for number in range(200)))
     other = random.Random(2)  # so that the files above and below stay the same
     (folder / LONG_LINES).write_text("".join(paragraph(other) for _ in range(2000)))
+    (folder / SIGNS).write_text("".join(f"{LETTERS[number % len(LETTERS)]} {prose(other)}" for number in range(3000)))
     with (folder / BIG_TEXT).open("w") as big:
         part = "".join(prose(chance) for _ in range(20_000))
         while big.tell() < 60e6:
             big.write(part)
-    (folder / ".gitignore").write_text(BIG_TEXT + "\n")
+    (folder / ".gitignore").write_text(f"{BIG_TEXT}\n{SIGNS}\n")
     git = ["/usr/bin/git", "-c", "user.name=Speed", "-c", "user.email=speed@example.com", "-c", "core.fsmonitor=false"]
     for command in (["init", "-q", "-b", "main"], ["add", "."], ["commit", "-q", "-m", "All files"]):
         subprocess.run([*git, *command], cwd=folder, check=True)

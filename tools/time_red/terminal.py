@@ -87,6 +87,29 @@ class Editor:
         self.began = time.perf_counter()
         self.answer_to(keys if isinstance(keys, bytes) else keys.encode(), quiet, most)
 
+    def press_until(self, keys, sign, most=20):
+        """Presses keys and waits for the end of the first picture that shows `sign`, a pattern for bytes.
+
+        For windows where a program keeps printing, because no picture there is the last one. The sign has to be
+        something that only these keys can bring to the screen."""
+        self.began = time.perf_counter()
+        rest = memoryview(keys.encode())
+        seen = b""
+        while not (shown := sign.search(seen)) or FRAME_END not in seen[shown.end():]:
+            if time.perf_counter() - self.began > most:
+                raise SystemExit(f"{self.binary} didn't show {sign.pattern!r} within {most} seconds")
+            readable, writable, _ = select.select([self.terminal], [self.terminal] if rest else [], [], 0.5)
+            if writable:
+                rest = rest[os.write(self.terminal, rest[:4096]):]
+            if readable:
+                data = self.read()
+                if not data:
+                    raise SystemExit(f"{self.binary} ended after {keys[:20]!r}")
+                seen = (seen if shown else seen[-16:]) + data
+        took = (time.perf_counter() - self.began) * 1000
+        self.first.append(took)
+        self.done.append(took)
+
     def answer_to(self, keys, quiet, most):
         first = done = last = None
         rest = memoryview(keys or b"")
