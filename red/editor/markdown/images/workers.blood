@@ -1,0 +1,189 @@
+// The threads that load pictures for the editor, from src/images/store.rs, and the one that asks tmux who is looking.
+namespace red.editor
+
+// Jobs in each queue. One active decoder and one queued reply bound transient pixel memory.
+priv const IMAGE_JOB_LIMIT: u64 = 8
+// Rust red has no limit.
+priv const DOWNLOADS_AT_ONCE: u64 = 8
+
+pub bundle ImageFiles = { std.sys.Fs }
+pub bundle ImageWorker = { ImageFiles, red.system.children.Programs, red.system.children.Native, std.tasks.Tasks }
+
+/// Improvement 19. Limit queued jobs and completed RGBA allocations.
+/// What doesn't fit waits in the store until the next wake.
+pub fn ImageHost.open() -> ImageHost {
+    let pending = Mutex.new(Vec.new_linear<PendingImage>())
+    ImageHost {
+        pending: move pending, downloads: std.sync.Channel.new(IMAGE_JOB_LIMIT),
+        decodes: std.sync.Channel.new(IMAGE_JOB_LIMIT), replies: std.sync.Channel.new(1),
+        panes: std.sync.Channel.new(1), viewers: std.sync.Channel.new(1)
+    }
+}
+
+/// Whether a job is waiting for the workers, which start with the first one.
+pub fn ImageHost.has_jobs(host: ImageHost) -> bool {
+    host.downloads.len() > 0 || host.decodes.len() > 0 || host.panes.len() > 0
+}
+
+/// Improvement 19. Try admission without waiting. Share cancellation with the pending job only on success.
+/// Gives back the picture's bytes if the queue is full.
+pub fn ImageHost.submit(
+    host: ImageHost,
+    job: u64,
+    source: ImageSource,
+    move encoded: Option<Vec<u8>>
+) -> Result<(), Option<Vec<u8>>> {
+    let cancelled = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move cancelled)
+    let downloads = source is .Url(_) && encoded.is_none()
+    host.pending.with { pending =>
+        let next = ImageJob { job, source: source.clone(), encoded: encoded.take(), cancelled: cancelled.share() }
+        let sent = if downloads { host.downloads.try_send(move next) } else { host.decodes.try_send(move next) }
+        match move sent {
+            .Ok(_) => {
+                pending.push_linear(PendingImage { job, cancelled: cancelled.share() })
+                .Ok(())
+            },
+            .Err(.Full(refused)) | .Err(.Closed(refused)) => .Err(release_image_job(move refused)),
+        }
+    }
+}
+
+/// Improvement 19. Load outside the editor's thread, then wake its reader.
+/// Check cancellation before I/O, between chunks and after decoding.
+pub fn ImageHost.serve(host: ImageHost, wake: std.sys.Waker) needs { ImageWorker } {
+    scope {
+        let downloading = fork { serve_downloads(host, wake) }
+        let looking = fork { serve_viewers(host, wake) }
+        serve_decodes(host, wake)
+        std.tasks.Task.join_ok(move looking)
+        std.tasks.Task.join_ok(move downloading)
+    }
+}
+
+/// Several at once, because one server that doesn't answer takes five seconds. The others only start with the first job.
+priv fn serve_downloads(host: ImageHost, wake: std.sys.Waker) needs { ImageWorker } {
+    let .Ok(first) = try host.downloads.recv() else { return }
+    scope {
+        let others: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        for _ in 1..DOWNLOADS_AT_ONCE { others.push_linear(fork { download_pictures(host, wake) }) }
+        if finish_download(host, wake, move first) { download_pictures(host, wake) }
+        Vec.drain_with(move others) { move other => std.tasks.Task.join_ok(move other) }
+    }
+}
+
+priv fn download_pictures(host: ImageHost, wake: std.sys.Waker) needs { ImageWorker } {
+    while (try host.downloads.recv()) is .Ok(next) {
+        if !finish_download(host, wake, move next) { return }
+    }
+}
+
+/// Passes what arrived on to the other worker, so that only one picture is decoded at a time. Returns false once the
+/// queues are closed.
+priv fn finish_download(host: ImageHost, wake: std.sys.Waker, move job: ImageJob) -> bool needs { ImageWorker } {
+    // There's room again for a job that waits in the store.
+    wake.wake()
+    if job.cancelled.is_cancelled() {
+        let _ = release_image_job(move job)
+        return true
+    }
+    let bytes = try download_picture(job)
+    if bytes is .Err(error) { return answer_image_job(host, wake, move job, .Err(error.clone())) }
+    job.encoded = (move bytes).ok()
+    match host.decodes.send(move job) {
+        .Ok(_) => true,
+        .Err(.Full(refused)) | .Err(.Closed(refused)) => {
+            let _ = release_image_job(move refused)
+            false
+        },
+    }
+}
+
+priv fn serve_decodes(host: ImageHost, wake: std.sys.Waker) needs { ImageWorker } {
+    while (try host.decodes.recv()) is .Ok(next) {
+        let job = move next
+        wake.wake()
+        if job.cancelled.is_cancelled() {
+            let _ = release_image_job(move job)
+            continue
+        }
+        let result = try load_image(job.source, job.encoded)
+        if !answer_image_job(host, wake, move job, move result) { return }
+    }
+}
+
+/// Asks tmux who is looking, whenever somebody may have attached.
+priv fn serve_viewers(host: ImageHost, wake: std.sys.Waker) needs { ImageWorker } {
+    while (try host.panes.recv()) is .Ok(pane) {
+        if host.viewers.send(ask_tmux(pane)).is_err() { return }
+        wake.wake()
+    }
+}
+
+/// Returns false once the editor doesn't listen any more.
+priv fn answer_image_job(
+    host: ImageHost,
+    wake: std.sys.Waker,
+    move job: ImageJob,
+    move result: Result<DecodedImage, Error>
+) -> bool {
+    let ImageJob { job: number, source, encoded, cancelled } = move job
+    let wanted = !cancelled.is_cancelled()
+    std.tasks.CancelSource.close(move cancelled)
+    if !wanted { return true }
+    let reply = ImageReply { job: number, source: move source, encoded: move encoded, result: move result }
+    if host.replies.send(move reply).is_err() { return false }
+    wake.wake()
+    true
+}
+
+/// Improvement 19. Revoke a job when its picture was replaced or nobody shows it any more.
+/// The store ignores a late reply by its number even when the address has been used again.
+pub fn ImageHost.cancel(host: ImageHost, job: u64) {
+    host.pending.with { pending =>
+        for i in 0..pending.len_linear() {
+            if pending[i].job != job { continue }
+            let assert .Some(entry) = pending.try_remove(i)
+            entry.cancelled.cancel()
+            release_pending_image(move entry)
+            break
+        }
+    }
+}
+
+/// Improvement 19. Cancel pending work and unblock all queues before join.
+pub fn ImageHost.shutdown(host: ImageHost) {
+    host.pending.with { pending =>
+        while (try pending.pop_linear()) is .Ok(entry) {
+            entry.cancelled.cancel()
+            release_pending_image(move entry)
+        }
+        host.downloads.close()
+        host.decodes.close()
+        host.replies.close()
+        host.panes.close()
+        host.viewers.close()
+    }
+}
+
+/// Improvement 19. Release channels and cancellation handles after join.
+pub fn ImageHost.close(move host: ImageHost) {
+    let ImageHost { pending, downloads, decodes, replies, panes, viewers } = move host
+    Vec.drain_with(Mutex.into_inner(move pending)) { move entry => release_pending_image(move entry) }
+    std.sync.Channel.close_drain(move downloads) { move job => let _ = release_image_job(move job) }
+    std.sync.Channel.close_drain(move decodes) { move job => let _ = release_image_job(move job) }
+    std.sync.Channel.close_drain(move replies) { move _ => () }
+    std.sync.Channel.close_drain(move panes) { move _ => () }
+    std.sync.Channel.close_drain(move viewers) { move _ => () }
+}
+
+priv fn release_pending_image(move entry: PendingImage) {
+    let PendingImage { cancelled, .. } = move entry
+    std.tasks.CancelSource.close(move cancelled)
+}
+
+priv fn release_image_job(move job: ImageJob) -> Option<Vec<u8>> {
+    let ImageJob { encoded, cancelled, .. } = move job
+    std.tasks.CancelSource.close(move cancelled)
+    encoded
+}
