@@ -144,6 +144,7 @@ Port syntax starts with W2, W1, W3 and W4, in this order. What changes a shared 
 | W43 | 1fee481a7 (#622) | Claude Code works in the worktrees of a repository that the user trusts (`src/claude/trust.rs`). | `red/providers/claude/` | done by Port agents, in `next-pin` (de9aa1df) |
 | W44 | #623, in the pin 881ac1915 | Suggestions after `.`, and red asks a server again after "content modified". | `red/editor/completion/`, `red/lsp/` | Port core, once it's merged. **The pin comes after it** |
 | W45 | 4c391cf55 (#599) and 9ca8e4c1d (#587), parts without Flare and terminals | Questions with choices (install, trust, an agent's edit): they ignore letters and Enter that come too early, are held down or belong to words still being typed. They use the whole window instead of the pane, scroll by page and with the wheel, say how many lines are out of sight, and an agent's edit can only be allowed after its end was in sight. Overlooked until 2026-12-25. | `red/ui/confirmation/`, `red/ui/surface*`, `red/editor/agent/edit_decision.blood` | in progress, for the pin, on `careful-questions` |
+| W46 | 9ca8e4c1d (#587), the providers' part | A Codex approval carries the command and whether the permission lasts, and the question shows the command as `$ command`, highlighted. Left out of W45, because only Codex approvals use it. | `red/providers/codex/`, `red/editor/agent/`, `red/ui/confirmation/` | Port agents, after W25 |
 
 ## Already right in the port
 
