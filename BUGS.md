@@ -8,6 +8,15 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 
 - **Five of the 12 problems in red 0.17.0** listed in [PLAN.md](PLAN.md#problems-in-rust-red-that-the-port-fixes): a stuck language server freezes the editor, a reload during a save loses that save and makes `:q` hang, a plugin that can't save ends the editor, a crash while saving can empty the settings file, and a stuck plugin helper holds up quitting. The first three are confirmed with `probes/redproblems/run.py`, the last two suspected.
 
+### red 0.17.0 and newer: joining lines from Visual mode by a command ends the editor, and Flare can do it
+
+- **Where:** `join_line_range` in `src/editor.rs`. It clears `selection` and `selection_start`, but red stays in Visual mode. The next drawing sets a selection without a start, and the one after that ends at `self.selection_start.unwrap()` in `update_selection_end`.
+- **With Flare** (881ac1915, and the same code is in 519f91520): select a line with `V` or some text with `v`, press Alt-g and ask to join lines. As soon as the model answers with `edit.join 2`, red panics.
+- **Without Flare:** a key of your own for `JoinLines` or `JoinLinesKeepSpaces` in Visual mode, without `EnterMode = "Normal"` after it. red ends with the next key. The default keys `J` and `gJ` have it and are safe.
+- **Status:** confirmed. The key with the installed red 0.17.0 (`[keys.visual_line]`, `"F5" = { JoinLines = 2 }`), Flare with the recorder's copy of 881ac1915 and a stand-in for the model. Not tried with a real model, or with 519f91520.
+- **Fix:** end Visual mode in `join_line_range`, or let `update_selection_end` start at the cursor if there's no start.
+- **The port** ends Visual mode after such a command (improvement 9).
+
 ### red 0.17.0: closing the window or `kill` loses the last words and leaves the terminal broken
 
 - **Where:** there's no handler for it in `src/`.
