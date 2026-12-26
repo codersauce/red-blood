@@ -463,6 +463,15 @@ Read in the code by Ada, not tried in red.
 - **Fix:** `tools/recorder/red-suggestions.patch`. Opening and closing suggestions leaves the engine alone, and an arrow key or Delete gives Insert back to it. That's about 15 lines.
 - **The port** does the same as the patch. After an accepted suggestion, the count is still lost, as in Rust red. Found by `tools/compare-sessions` and random sessions with completions.
 
+### red's `main`, since b6baa4b75 (#601): after an arrow key, the next letter replaces the selected place of a snippet
+
+- **Where:** `execute_file_or_native_action` in `src/editor/file_vim.rs:355`. An arrow key in Insert mode goes to the Vim engine and returns before `finish_snippet_after_action` runs (`src/editor.rs:23088`). So the snippet's place stays selected, also when the cursor is elsewhere. Red 0.17.0 doesn't have this, because the arrow keys did nothing there (see above).
+- **What happens:** you accept `turn(left, right)`, and `left` is selected. Left, then `x` gives `turn(x, right)` instead of `turnx(left, right)`: a word disappears that isn't at the cursor. `u` brings it back. Also, after Up to another line, Tab jumps back into the snippet.
+- **Shortest test:** the recording `leaving_a_snippet` in `red/fixtures/completions.jsonl`, from step 10.
+- **Status:** confirmed by playing that recording with red 119a2d73e, with and without the line below. The code is the same in e139aa0c2.
+- **Fix:** call `finish_snippet_after_action` after such a key, too, with a motion if it was an arrow, Home or End. `tools/recorder/red-suggestions.patch` on `next-recorder` does that.
+- **The port** has always done it right.
+
 ### red 0.17.0: `gv` selects one character too many after a change
 
 - **Where:** `capture_last_visual_selection` in `src/editor.rs:26177`. The end of the selection is a mark on its last character. An edit that replaces that character moves the mark behind the new text (`src/undo.rs:157`).
@@ -674,7 +683,7 @@ None of them loses work, and the port does the same unless noted.
 | `src/editor.rs:5860`, `horizontal_scroll_settings` | The same happens sideways if `sidescrolloff` is about half the window's width. |
 | `src/editor.rs:22613` | After `0` or `^` in a first line that's partly scrolled out, with a `scrolloff`, an empty row appears on top, until the view moves again. |
 | `src/editor.rs:5546`, `layout_for_window` | In Markdown, the last line of the window can stay empty until the view moves. It happens if the window starts with a table row or picture that `skipcol` hides, for example with `wrap = false` after moving past a picture. red reads as many lines as the window has rows, and the hidden one counts too. The port does the same (`hidden_row_1` in `markdown_motions.jsonl`). |
-| `src/editor/rendering.rs:1670` | If the last line is taller than the window and there's a `scrolloff`, `G` shows it from its start, and the next full paint moves the view up by the margin. |
+| `src/editor/rendering.rs:1670` | If the last line is taller than the window and there's a `scrolloff`, `G` shows it from its start, and the next full paint moves the view up by the margin. In red 119a2d73e, a window of 4 rows then draws from one line earlier than it says it does, so the cursor sits on the wrong line until the view moves (a trial recording: `G`, Ctrl-w `s`, `gg`, Ctrl-w `j`). The port draws the cursor on its line. |
 | `src/editor.rs`, motions | A movement that goes nowhere, such as `3k` on the first line, takes away the cursor that red draws and shows the terminal's instead, until the next key. |
 | `src/main.rs:319` | If red ends with a panic, the terminal keeps sending mouse and color reports, because the panic hook forgets those two. |
 | `src/editor/save.rs:969` | A binding such as `["Save", { Quit = true }]` quits even if the save failed, and the changes are lost. It takes a binding of your own. `:wq` waits for the save. |
