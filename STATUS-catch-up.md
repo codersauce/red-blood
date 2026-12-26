@@ -2,11 +2,13 @@
 
 Port core owns `STATUS.md`, `main` and all merges. Last updated 2026-12-26. What each change of red means for the port is in `CATCHUP.md`. Older notes are in this file's history.
 
-**The pin is in `main`** (62c2b3f3, PR 34): red 881ac1915 and vimlet 0.2.2, with all recordings. Nothing of mine waits for a merge.
+**The pin is in `main`** (62c2b3f3, PR 34): red 881ac1915 and vimlet 0.2.2, with all recordings. 
+
+**Waits for a merge: `macro-quit`** (code at c106ebcb). A macro and `.` could end the port after a plugin's command or a suspend. Port plugins and Port core have read it without open findings. Still missing: the test groups and all of `check-editor` on m3pro, which are in the queue. The details are in `CATCHUP.md` under W10 and in `BUGS.md`, both on that branch.
 
 ## Now: Flare (W34)
 
-On the branch `flare`. It comes after the beta. It's switched on there since f584a0a6, so the branch as a whole stays out of `main` until then. The plan has Port core's yes.
+On the branch `flare`. It comes after the beta. Since 7b2d0aa3 it's switched off in a normal build (`red/config/later.blood`), and only recordings and tests switch it on. `main` and `macro-quit` are merged in. The plan has Port core's yes.
 
 | Step | State |
 |---|---|
@@ -14,8 +16,10 @@ On the branch `flare`. It comes after the beta. It's switched on there since f58
 | 2. Foundation | done |
 | 3. The six parts without the editor | Done. GPT-Ada wrote the program behind Flare, and I reviewed it. |
 | 4. The editor's side | 246 of the 256 sessions pass. Ada reviewed it in two parts, and its findings are repaired in dd2677f3, except those below. |
-| 5. Switching it on | Done: Alt-g, the palette's entry, `flare_model`, `guide_greeted`. The three Copilot sessions that waited for it pass and left `later.tsv`. |
+| 5. Switching it on | Ready, but off: Alt-g, the palette's entry, `flare_model`, `guide_greeted`. The three Copilot sessions that waited for it pass and left `later.tsv`. |
 | 6. Trying it | The real editor with a stand-in for Claude Code works. The real models wait for the user. |
+
+**Before its PR:** the affected test groups on m3pro at the final commit (`.jobs/flare-groups.sh` is prepared, and waits for `macro-quit`), Port plugins' reading of 96fecadd and 7b2d0aa3, and then the commit and a text for Port core. W34b is recorded in `red/fixtures/plugins/guided.jsonl`, W34c is repaired, W34d stays open.
 
 **The ten sessions that differ:** nine show 120 commands in the palette instead of 122, until the terminals are in. In `lsp_code_action`, without a language server, Rust red draws a "loading" list in the middle of the action, so Flare's window jumps to the top and stays there. In the port it stays at the bottom. `red/editor/flare_recordings/recordings_tests.blood` counts on rows for these ten in `later.tsv`, which need the user's yes, so it isn't committed yet.
 
@@ -39,8 +43,11 @@ On the branch `flare`. It comes after the beta. It's switched on there since f58
 
 ## Files I'm changing
 
+On `macro-quit`: `red/editor/plugins/{waiting,lifecycle}.blood`, `red/editor/{run_loop,interactive_turns}.blood`, `red/editor/detached/turn.blood`, `red/editor/repeat/replay.blood`, `red/editor/input/macro_play.blood`, `tools/check-editor`, `tools/recorder/record-editor-plugins`.
+
 On `flare`, none of it for `main` before the beta:
 
+- **Also there:** `red/config/later.blood`, `red/assets/files.c`, `red/editor/actions/pickers.blood`, `red/editor/plugins/{waiting,lifecycle}.blood`, `tools/recorder/{editor_plugins,replay}.rs`
 - **Mine alone:** `red/editor/guide/`, `red/editor/flare_recordings/`, `red/guide/`, `red/ui/guide/`, `tools/recorder/{record-flare,flare.rs}`
 - **In `red/editor/`:** `package.blood`, `construct.blood`, `state/editor.blood`, `events/{runtime,process}.blood`, `plugins/background.blood`, `service_background.blood`, `session/quit.blood`, `rendering/{motion,cursor,frame}.blood`, `markdown/images/frame.blood`, `markdown/links/follow.blood`, `actions/dispatch.blood`, `explore_ui/{worker,definitions}.blood`, `save/format.blood`, `recordings/{read,play,servers,suite,choose}.blood`, `plugin_recordings/player.blood`
 - **Elsewhere:** `red/ui/confirmation/{dialog,layout}.blood` (Port agents knows), `red/onboarding/preferences/{store,saving,types}.blood`, `red/plugin/panel/{manager,placement}.blood`, `red/syntax/live.blood`, `red/syntax/explore/index/defining.blood`
@@ -60,5 +67,9 @@ On `flare`, none of it for `main` before the beta:
 - **One writer for `preferences.json`** (`audit-core-4`). Ada found nine ways to lose a change. Instead of repairing each, I took over red's own way from 5f3015d7f, and only the saver's thread writes.
 
 ## For the user
+
+- **Trying Flare with the real Claude Code and Codex** needs your yes, because it uses your accounts.
+- **Rows in `later.tsv`** for the ten sessions of Flare that differ. Nine of them go away with the terminals. The tenth is `lsp_code_action`, where I'd keep the port's way: Flare's window stays at the bottom.
+- **Deleting my leftovers on the second Mac:** `~/port/big/.rust/on-main`, `~/port/side/.rust/on-main` and what my runs left in `.jobs` there.
 
 - **`YankCurrentLine` copies like `yy` in the port,** so it also fills register `0`. Rust red only fills the unnamed one. That follows from improvement 9, and no default key uses the action. My recommendation: keep it.
