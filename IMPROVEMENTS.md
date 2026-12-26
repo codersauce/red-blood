@@ -233,6 +233,19 @@ You approved these two from `IDEAS.md`. Their line numbers start at red's root f
 - **In the port:** The search goes line by line from the cursor and stops at the first match. The highlights only read the visible lines. All matches are still collected if the status line shows their number, or if the pattern can match a line feed. Done: the slowest keys take 0.6 ms instead of 6 ms in a file of 2 MB.
 - **Keep:** Every answer, in both directions, with and without wrapping. 120 random texts with 18 patterns give the same as the list of all matches.
 
+## Approved on 2026-12-26
+
+### 35. A snapshot has an unchanged file's text only once
+
+- **Today:** A snapshot has each buffer's text as `contents` and once more as `saved_contents`, even if both are the same. A text of 61 MB makes a snapshot of 124 MB. Rust red does it too.
+- **In the port:** `saved_contents` stays out if both texts were compared and are the same, and the buffer counts as unchanged. Every sync, the reading back and all checks stay. Not built yet. It goes into `main` after the beta, when it fits between Flare and the terminals.
+- **Keep:** What comes back after a crash, and what counts as saved. Your conditions before it goes in:
+  - Restoring after a crash understands the shorter copy, also when it repeats the journal.
+  - Rust red can really open it, tried and not only read in the code.
+  - Going back to an older version of the port after a crash has a test.
+  - Another model or session reviews it. The time (175 ms with 60 MB) and the disk space get measured again.
+- **More:** the numbers, the risks and the ways that aren't safe are in `IDEAS.md`, under "Write an unchanged file's text only once in a snapshot".
+
 ## Small ones
 
 These get fixed along the way, and aren't counted in the estimates.

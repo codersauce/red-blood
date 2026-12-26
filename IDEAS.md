@@ -1,6 +1,6 @@
 # Ideas from the port
 
-Simpler designs that came up while porting, for the port, red or vimlet. **None of them is approved.** Nothing here gets built until the user says so. An approved idea moves to `IMPROVEMENTS.md` and `PLAN.md`, with a number and a check of its own.
+Simpler designs that came up while porting, for the port, red or vimlet. **None of them is approved, unless its entry says so.** Nothing here gets built until the user says so. An approved idea moves to `IMPROVEMENTS.md` and `PLAN.md`, with a number and a check of its own.
 
 Bugs go in `BUGS.md`. Line numbers are those of the commits pinned in `PLAN.md`.
 
@@ -148,7 +148,7 @@ You want this one, later, as a change of its own in red.
 - **Saves:** most of the wait for the first key, so about 28 ms with a small file and 175 ms with 60 MB. That's how long the port saves before it takes the key. What would be left is an estimate: about 79 and 100 ms.
 - **Could break:** a crash in that short time loses what was typed in it. Now nothing can be typed then, and Rust red can lose up to five seconds. If the snapshot fails, the records in memory have to be handled like a journal that couldn't be opened.
 - **Effort:** medium to large, because it touches crash safety: a review by Ada and Port core, and `crash-red`.
-- **Decided on 2026-12-26: yes, after the beta.** The user knows that a crash in that moment can lose what was just typed. Conditions: a review by somebody other than the author, crash tests that hit exactly this moment, nothing that was on disk before gets lost or damaged, a later crash recovers as today, and the release notes say what changes.
+- **Decided on 2026-12-26: yes, after the beta.** The user knows that a crash in that moment can lose what was just typed. Conditions: a review by somebody other than the author, crash tests that hit exactly this moment, nothing that was on disk before gets lost or damaged, a later crash recovers as today, and the release notes say what changes. **On hold since that afternoon:** the user wants a simpler explanation first, see `QUESTIONS.md`.
 
 ## Read the plugins' source code on other threads
 
@@ -181,3 +181,22 @@ You want this one, later, as a change of its own in red.
 - **Could break:** nothing can be lost as long as the wait comes before the first key, because nobody has typed anything until then. But a sync that fails is noticed later, when the terminal is already taken over, and has to end the start with the same message as today. If the power goes in these milliseconds, the folder can be missing, and there's nothing in it yet.
 - **Effort:** small to medium, but it touches crash safety: a review by Ada and Port core, and `crash-red`.
 - **My advice:** only together with "Take keys while the first snapshot is written", because both change the same order of steps. By itself, 4.5 ms aren't worth it.
+
+## Write an unchanged file's text only once in a snapshot
+
+- **Where:** the port. Rust red's snapshots also have the text twice.
+- **Today:** a snapshot has each buffer's text as `contents` and once more as `saved_contents`, even if both are the same. With a text of 61 MB, the snapshot has 124 MB. (The third copy, `disk_contents`, is only there for files up to 8 MB.)
+- **Better:** leave `saved_contents` out if it's the same text. All syncs, the reading back and every check stay.
+- **Saves at the start:** with 60 MB, about 45 of the 175 ms that pass before the first key, and next to nothing with small files. This is an estimate: a script that writes, syncs, reads and hashes the same bytes outside of red takes 131 ms for the whole snapshot and 86 for half of it (M3 Max, alone, medians of 15 rounds, 2026-12-26). The spread is wide, 46 to 59 ms for writing the whole one.
+- **Saves later:** every later snapshot of a big unchanged file gets smaller too. This comes from the size above and from reading the code, not from a measurement:
+  - **Space:** a session keeps two snapshots, so about 124 instead of 248 MB.
+  - **Wear:** each later snapshot writes both files in full, the new one and the copy of the last one. That's also about 124 instead of 248 MB each time. Moving the cursor is enough for a new one, at most every five seconds, so up to 1.5 instead of 3 GB a minute.
+  - **Nothing** while the file has unsaved changes. Then both texts are needed.
+- **The safest form:** the writer leaves the field out only if it has compared both texts itself and the buffer also counts as unchanged. The `dirty` flag alone is never enough. It has to be off as well, because that's how a reader tells "the same text" from "saved text unknown". The port already compares them (`Buffer.is_as_saved` and `encode_buffer`), so this costs nothing new.
+- **Could break:**
+  - Repeating the journal takes a missing `saved_contents` literally (`replay_document_image` in `red/editor/session/replay_journal.blood`). For the snapshot's own buffers it would have to mean "the same text", and for the journal's records it has to stay literal. If this goes wrong, a restored file can count as saved when it isn't, or a good journal can be refused.
+  - A port from before this change would read the new snapshots literally too, so going back to an older version after a crash needs a test or a new version number.
+- **Before anybody builds it:** Rust red has to restore such a snapshot, tried and not only read. By its code it can (`from_session_snapshot` in `src/buffer.rs`).
+- **Effort:** small, but it touches crash safety: a review by Ada and Port core, `crash-red`, and a measurement in red itself.
+- **Looked at and not safe:** only pointing at the file instead of writing its text. Another program can change that file, red's own `:w` overwrites it in place, and a hash would notice this but not bring the text back. A copy-on-write clone of the file only works on the same APFS volume, and still needs a comparison with the text in memory, a sync and a file format of its own.
+- **Approved on 2026-12-26,** for after the beta. It's improvement 35 in `IMPROVEMENTS.md` now, with the user's conditions. It doesn't depend on "Take keys while the first snapshot is written".
