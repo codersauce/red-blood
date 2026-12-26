@@ -1,0 +1,383 @@
+// Pictures in drafts to an agent. From src/editor/agent_draft_images/tests.rs.
+namespace red.editor
+
+/// This computer's clipboard, which can hold pictures. The tests answer for the worker that reads them.
+priv layer Clipboard.WithPictures: Clipboard, Interrupts {
+    fn pressed() -> bool { false }
+    fn is_available() -> bool { true }
+    fn has_pictures() -> bool { true }
+    fn read_text() -> Option<str> { .None }
+    fn copy_text(_text: str, mut _output: std.bytes.Bytes) -> red.system.clipboard.CopyOutcome { .Written }
+    fn uses_saved_yank() -> bool { false }
+    fn primary_selection() -> red.system.clipboard.PrimarySelection { .Unavailable }
+    fn read_primary() -> Option<str> { .None }
+    fn copy_for_edit(_text: str, _primary: bool, mut _output: std.bytes.Bytes) {}
+}
+
+priv bundle DraftTestHost = { CopyTestHost, std.sys.Clock.Test, std.tasks.Tasks.Deterministic, Clipboard.WithPictures }
+
+/// An editor with the agent's panel, whose draft has the keyboard.
+priv fn draft_test_editor(
+    services: Services, mode: red.config.MarkdownImagesMode = .Kitty
+) -> Editor needs { ActionServices } fails { Error } {
+    let buffer = red.text.buffer.Buffer.new(services.buffer_ids, .None, "")
+    let config = red.config.Config.default()
+    config.markdown_images = mode
+    let editor = Editor.test_with_size(services, 100, 30, move config, red.theme.Theme.default(), [move buffer])?
+    editor.screen.panels.create_text_panel(red.plugin.AGENT_PANEL.clone(), .{
+        side: .Right, width: 40, composer: .Some(.{ placeholder: "Ask", rows: 3 })
+    }, services.buffer_ids)
+    let _ = editor.screen.panels.focus_text_panel_composer(red.plugin.AGENT_PANEL)
+    move editor
+}
+
+priv fn open_first_prompt(mut editor: Editor, services: Services, text: str) {
+    editor.dialogs.current_dialog = .Some(.AgentComposer(red.ui.AgentComposer.new(
+        services.buffer_ids, red.ui.SurfaceView { width: 100, height: 30 }, .Some("Agent prompt"), text, [],
+        .Legacy { owner: "agent", id: 1 }
+    )))
+}
+
+priv fn panel_draft(editor: Editor) -> str { editor.screen.panels.draft(red.plugin.AGENT_PANEL) ?? "no draft" }
+
+priv fn first_prompt(editor: Editor) -> str { first_prompt_text(editor.dialogs) ?? "no prompt" }
+
+priv fn control_v() -> tty.Event {
+    .Key(tty.KeyEvent { code: .Char(std.text.Char('v')), modifiers: tty.KeyModifiers.CONTROL, kind: .Press })
+}
+
+priv fn draft_key(code: tty.KeyCode) -> tty.Event {
+    .Key(tty.KeyEvent { code, modifiers: tty.KeyModifiers.NONE, kind: .Press })
+}
+
+priv fn draft_test_host() -> PictureClipboard { PictureClipboard.new(std.path.OsPath.from_str("/agent-images")) }
+
+/// Presses Ctrl-V, and answers for the worker. Returns whether the key asked for a picture.
+priv fn paste_picture(
+    mut editor: Editor, services: Services, host: PictureClipboard, move file: Result<Option<str>, str>
+) -> bool needs { DraftTestHost, std.r#test.Asserts } fails { Error } {
+    let _ = process_scheduled_event(mut editor, control_v(), services)?
+    let .Ok(job) = host.jobs.try_recv() else { return false }
+    assert host.replies.try_send(PictureReply { number: job.number, file: move file }).is_ok()
+    assert service_picture_paste(mut editor, services)
+    true
+}
+
+priv fn save_test_picture(path: str, width: u32, height: u32) needs { std.sys.Fs, std.r#test.Asserts } {
+    let pixels = Vec.filled<u8>(width.to_u64() * height.to_u64() * 4, 200)
+    let assert .Ok(png) = try image.png_encode(image.Image { w: width, h: height, pixels: move pixels })
+    let assert .Ok(_) = try std.sys.Fs.write(path, png)
+}
+
+priv fn shown_message(editor: Editor) -> str {
+    if editor.notifications.transient_message is .Some(shown) { shown.text.clone() } else { "" }
+}
+
+/// Draws until every picture has loaded.
+priv fn draw_drafts(mut editor: Editor, services: Services) needs { DraftTestHost } {
+    for _ in 0..2 { let _ = draw_once(mut editor, services) }
+}
+
+/// Draws one frame, and loads what it asked for. Returns what the terminal gets for its pictures.
+priv fn draw_once(mut editor: Editor, services: Services) -> str needs { DraftTestHost } {
+    let frame = Frame.new(services.now)
+    let painter = Painter.new(100, 30)
+    note_change(mut editor.changes, .Everything)
+    prepare_whole_frame(mut editor, mut frame, services.now)
+    editor.paint_headless(frame, mut painter)
+    let sent = send_pictures(mut editor)
+    let _ = finish_loading_pictures(mut editor)
+    sent
+}
+
+/// Painting without a terminal sends nothing, and then red has nothing to delete later.
+priv fn send_pictures(mut editor: Editor) -> str {
+    let .Some(boxed) = editor.markdown.images.take() else { return "" }
+    let images = boxed.take()
+    let sent = ImageRuntime.graphics_payload(mut images, false)
+    boxed.set(move images)
+    editor.markdown.images = .Some(move boxed)
+    sent
+}
+
+/// Columns and rows of the pictures on the screen.
+priv fn picture_sizes(editor: Editor) -> Vec<(u16, u16)> {
+    let .Some(images) = editor.markdown.images else { return [] }
+    [(placement.cols, placement.rows) for placement in images.view().shown.placed.values_view()]
+}
+
+test "Ctrl-V attaches the picture on the clipboard" {
+    provide { DraftTestHost } {
+        let host = draft_test_host()
+        defer PictureClipboard.close(move host)
+        let services = input_services()
+        services.picture_clipboard = .Some(host)
+        let editor = draft_test_editor(services)?
+        assert paste_picture(mut editor, services, host, .Ok(.Some("/a.png")))?
+        assert panel_draft(editor) == "[Image #1] "
+        assert editor.screen.panels.images().in_text(panel_draft(editor))[0].file == "/a.png"
+
+        // The worker keeps the files that a draft names.
+        let _ = process_scheduled_event(mut editor, control_v(), services)?
+        let assert .Ok(job) = host.jobs.try_recv()
+        assert job.keep == ["/a.png"]
+    }
+}
+
+test "Ctrl-V without a picture stays with the text field" {
+    provide { DraftTestHost } {
+        let host = draft_test_host()
+        defer PictureClipboard.close(move host)
+        let services = input_services()
+        let editor = draft_test_editor(services)?
+        // Without access to a clipboard, at once.
+        assert !paste_picture(mut editor, services, host, .Ok(.None))?
+        services.picture_clipboard = .Some(host)
+        assert paste_picture(mut editor, services, host, .Ok(.None))?
+        let events: std.VecDeque<tty.Event> = std.VecDeque.new()
+        events.push_back(.FocusGained)
+        PicturePaste.release_into(mut editor.picture_paste, mut events)
+        assert events.pop_front() == .Some(control_v()) && events.pop_front() == .Some(.FocusGained)
+        assert !paste_picture(mut editor, services, host, .Ok(.None))?
+
+        // In Normal mode the key selects a block, also with a picture at hand.
+        let _ = process_scheduled_event(mut editor, draft_key(.Esc), services)?
+        assert !paste_picture(mut editor, services, host, .Ok(.Some("/a.png")))?
+        editor.screen.panels.focus_editor()
+        assert !paste_picture(mut editor, services, host, .Ok(.Some("/a.png")))?
+        assert panel_draft(editor) == ""
+    }
+}
+
+test "typed text waits for a slow picture and lands behind it" {
+    provide { DraftTestHost } {
+        let host = draft_test_host()
+        defer PictureClipboard.close(move host)
+        let services = input_services()
+        services.picture_clipboard = .Some(host)
+        let editor = draft_test_editor(services)?
+        open_first_prompt(mut editor, services, "see")
+        let _ = process_scheduled_event(mut editor, control_v(), services)?
+        for character in "ok".chars() {
+            let _ = process_scheduled_event(mut editor, draft_key(.Char(character)), services)?
+        }
+        let events: std.VecDeque<tty.Event> = std.VecDeque.new()
+        assert !service_picture_paste(mut editor, services)
+        PicturePaste.release_into(mut editor.picture_paste, mut events)
+        assert first_prompt(editor) == "see" && events.is_empty()
+
+        // The loop wakes up to say what it waits for, and then to give up.
+        assert PicturePaste.deadline(editor.picture_paste) == .Some(300_000_000)
+        services.now.monotonic = 300_000_000
+        assert service_picture_paste(mut editor, services) && !service_picture_paste(mut editor, services)
+        assert shown_message(editor) == "Pasting the picture"
+        assert PicturePaste.deadline(editor.picture_paste) == .Some(10_000_000_000)
+
+        let assert .Ok(job) = host.jobs.try_recv()
+        assert host.replies.try_send(PictureReply { number: job.number, file: .Ok(.Some("/a.png")) }).is_ok()
+        assert service_picture_paste(mut editor, services)
+        assert shown_message(editor) == "Picture pasted"
+        events.push_back(draft_key(.Char(std.text.Char('!'))))
+        PicturePaste.release_into(mut editor.picture_paste, mut events)
+        while events.pop_front() is .Some(event) {
+            let _ = process_scheduled_event(mut editor, event, services)?
+        }
+        assert first_prompt(editor) == "see [Image #1] ok!"
+    }
+}
+
+test "a clipboard that fails or never answers leaves the draft alone" {
+    provide { DraftTestHost } {
+        let host = draft_test_host()
+        defer PictureClipboard.close(move host)
+        let services = input_services()
+        services.picture_clipboard = .Some(host)
+        let editor = draft_test_editor(services)?
+        assert paste_picture(mut editor, services, host, .Err("no access to the clipboard"))?
+        assert panel_draft(editor) == "" && editor.picture_paste.running.is_none()
+
+        let _ = process_scheduled_event(mut editor, control_v(), services)?
+        let assert .Ok(late) = host.jobs.try_recv()
+        services.now.monotonic = 10_000_000_000
+        assert service_picture_paste(mut editor, services)
+        assert editor.picture_paste.running.is_none() && panel_draft(editor) == ""
+
+        // Its picture must not end up in place of a later one.
+        assert host.replies.try_send(PictureReply { number: late.number, file: .Ok(.Some("/late.png")) }).is_ok()
+        let _ = process_scheduled_event(mut editor, control_v(), services)?
+        assert !service_picture_paste(mut editor, services)
+        assert panel_draft(editor) == "" && editor.picture_paste.running.is_some()
+    }
+}
+
+test "a pasted image path attaches the file and other text does not" {
+    provide { DraftTestHost } {
+        let services = input_services()
+        let editor = draft_test_editor(services)?
+        save_test_picture("/my shot (1).png", 4, 2)
+        for paste in [
+            "'/my shot (1).png'", "\"/my shot (1).png\"\n", "/my shot (1).png", "/my\\ shot\\ \\(1\\).png",
+            "file:///my%20shot%20%281%29.png"
+        ] {
+            assert pasted_image_file(paste) == .Some("/my shot (1).png")
+        }
+        std.sys.write_text("/notes.png", "text")?
+        std.sys.Fs.make_dir_all("/folder.png")?
+        for paste in [
+            "", "see '/my shot (1).png'", "'/my shot (1).png'\n'/my shot (1).png'", "'/notes.png'", "'/folder.png'",
+            "'/missing.png'", "shot.png", "https://example.com/shot.png"
+        ] {
+            assert pasted_image_file(paste).is_none()
+        }
+        let _ = process_scheduled_event(mut editor, .Paste("'/my shot (1).png'"), services)?
+        assert panel_draft(editor) == "[Image #1] "
+        let _ = process_scheduled_event(mut editor, .Paste("just text"), services)?
+        assert panel_draft(editor) == "[Image #1] just text"
+    }
+}
+
+test "the pictures follow the text and the rest is counted" {
+    provide { DraftTestHost } {
+        let services = input_services()
+        let editor = draft_test_editor(services)?
+        for size in 1u32..=8 {
+            save_test_picture("/$size.png", 20 * size, 20)
+            attach_to_draft(mut editor, "/$size.png")
+        }
+        draw_drafts(mut editor, services)
+        let shown = picture_sizes(editor)
+        assert shown.len() >= 3 && shown.len() < 8
+        for (cols, rows) in shown { assert cols <= 6 && rows <= 3 }
+        let area = editor.screen.panels.draft_image_area(red.plugin.AGENT_PANEL, 100, 30).get()?
+        let assert .Some(grid) = editor.screen()
+        let row = markdown_painted_text(grid.cells[area.y * 100..area.y * 100 + area.x + area.width])
+        assert row.trim_end().ends_with("+${8 - shown.len()}")
+
+        // Without the references there are neither pictures nor rows for them.
+        let _ = editor.screen.panels.clear_text_panel_composer(red.plugin.AGENT_PANEL, services.buffer_ids)
+        assert draw_once(mut editor, services).contains("a=d")
+        assert picture_sizes(editor).is_empty()
+        assert editor.screen.panels.draft_image_area(red.plugin.AGENT_PANEL, 100, 30).is_none()
+        // Nobody names the files any more, so their pixels go too.
+        assert editor.markdown.images is .Some(images) && images.view().store.entries.is_empty()
+    }
+}
+
+test "terminals without pictures get names in one row" {
+    provide { DraftTestHost } {
+        let services = input_services()
+        let editor = draft_test_editor(services)?
+        start_headless_pictures(mut editor.markdown)
+        show_pictures_as_text(mut editor)
+        let pasted = "/${"0".repeat(64)}.png"
+        for file in ["/shot.png", pasted] {
+            save_test_picture(file, 4, 2)
+            attach_to_draft(mut editor, file)
+        }
+        draw_drafts(mut editor, services)
+        assert screen_text(editor).contains("[1] shot.png 4x2 [2] pasted 4x2")
+        assert editor.screen.panels.draft_image_area(red.plugin.AGENT_PANEL, 100, 30).get()?.rows == 1
+        std.sys.Fs.remove("/shot.png")?
+        draw_drafts(mut editor, services)
+        assert screen_text(editor).contains("[1] shot.png not found")
+    }
+}
+
+test "the first prompt takes images like the panel" {
+    provide { DraftTestHost } {
+        let host = draft_test_host()
+        defer PictureClipboard.close(move host)
+        let services = input_services()
+        services.picture_clipboard = .Some(host)
+        let editor = draft_test_editor(services)?
+        save_test_picture("/a.png", 40, 20)
+        open_first_prompt(mut editor, services, "see")
+        assert paste_picture(mut editor, services, host, .Ok(.Some("/a.png")))?
+        assert first_prompt(editor) == "see [Image #1] "
+        // The panel behind it stays as it is.
+        assert panel_draft(editor) == ""
+
+        let without = first_prompt_cursor(editor)
+        draw_drafts(mut editor, services)
+        // The dialog covers images below it, but not its own.
+        assert picture_sizes(editor).len() == 1
+        let assert .Some(.AgentComposer(composer)) = editor.dialogs.current_dialog
+        let area = composer.image_area().get()?
+        assert first_prompt_cursor(editor) == (without.0, without.1 + area.rows)
+        assert first_prompt_cursor(editor).1 == area.y + area.rows
+
+        for _ in 0..2 { let _ = process_scheduled_event(mut editor, draft_key(.Backspace), services)? }
+        assert first_prompt(editor) == "see "
+        draw_drafts(mut editor, services)
+        assert picture_sizes(editor).is_empty()
+    }
+}
+
+priv fn first_prompt_cursor(editor: Editor) -> (u64, u64) {
+    let assert .Some(dialog) = editor.dialogs.current_dialog
+    let assert .Some(position) = red.ui.Component.cursor_position(dialog)
+    position
+}
+
+test "the first prompt covers the pictures of the panel" {
+    provide { DraftTestHost } {
+        let services = input_services()
+        let editor = draft_test_editor(services)?
+        save_test_picture("/a.png", 40, 60)
+        attach_to_draft(mut editor, "/a.png")
+        draw_drafts(mut editor, services)
+        assert picture_sizes(editor) == [(4, 3)]
+
+        open_first_prompt(mut editor, services, "")
+        draw_drafts(mut editor, services)
+        assert picture_sizes(editor) != [(4, 3)]
+        let assert .Some(grid) = editor.screen()
+        let covered = grid.overlay_rects.clone()
+        let assert .Some(images) = editor.markdown.images
+        for place in images.view().shown.placed.values_view() {
+            let rect = red.ui.ScreenRect {
+                x: place.x.to_u64(), y: place.y.to_u64(), width: place.cols.to_u64(), height: place.rows.to_u64()
+            }
+            assert !image_hidden_by_overlays(rect, covered)
+        }
+    }
+}
+
+test "the agent gets the files that the message names" {
+    provide { DraftTestHost } {
+        let services = input_services()
+        let editor = draft_test_editor(services, .Off)?
+        attach_to_draft(mut editor, "/a.png")
+        attach_to_draft(mut editor, "/b.png")
+        assert named_pictures(mut editor.screen.panels, "only [Image #2]") == ["/b.png"]
+        // A number that a sent message names without a file is never given to another picture.
+        assert named_pictures(mut editor.screen.panels, "and [Image #3]").is_empty()
+        attach_to_draft(mut editor, "/c.png")
+        assert panel_draft(editor).contains("[Image #4]")
+    }
+}
+
+test "as many items fit as leave room for the count" {
+    assert fitting([6, 6, 6], 20) == 3
+    assert fitting([6, 6, 6], 19) == 2
+    // +2 needs room as well.
+    assert fitting([6, 6, 6], 15) == 1
+    assert fitting([6], 5) == 0
+    assert fitting([], 0) == 0
+}
+
+test "a draft shows a picture anew when its file changes" {
+    provide { DraftTestHost } {
+        let services = input_services()
+        let editor = draft_test_editor(services)?
+        save_test_picture("/a.png", 100, 60)
+        attach_to_draft(mut editor, "/a.png")
+        draw_drafts(mut editor, services)
+        let before = picture_sizes(editor)
+        assert before.len() == 1
+        save_test_picture("/a.png", 60, 200)
+        draw_drafts(mut editor, services)
+        let after = picture_sizes(editor)
+        assert after.len() == 1 && after != before
+    }
+}

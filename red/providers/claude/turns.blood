@@ -5,7 +5,7 @@ namespace red.providers
 pub fn ClaudeSession.run(mut session: ClaudeSession, move command: red.agent.Command, now: u64) {
     // Time limits start here, and `advance` may have been long ago.
     session.now = now
-    if session.change.is_some() { return session.waiting.push_back(move command) }
+    if session.is_busy() { return session.waiting.push_back(move command) }
     match move command {
         .Prompt { turn, prompt, .. } => session.start_turn(turn, prompt),
         .Stop { turn, .. } => session.stop_turn(turn),
@@ -14,14 +14,50 @@ pub fn ClaudeSession.run(mut session: ClaudeSession, move command: red.agent.Com
     }
 }
 
+/// Whether commands have to wait for something.
+priv fn ClaudeSession.is_busy(session: ClaudeSession) -> bool { session.change.is_some() || session.unsent.is_some() }
+
+/// Goes on with the commands that waited.
+pub fn ClaudeSession.run_waiting(mut session: ClaudeSession) {
+    while !session.is_busy() {
+        let .Some(command) = session.waiting.pop_front() else { return }
+        session.run(move command, session.now)
+    }
+}
+
 priv fn ClaudeSession.start_turn(mut session: ClaudeSession, turn: red.agent.TurnId, prompt: red.agent.Prompt) {
+    let text = prompt_text(prompt)
+    if prompt.images.is_empty() { return session.send_prompt(turn, json_text(text)) }
+    session.unsent = .Some(UnsentMessage { turn, text, images: prompt.images.clone() })
+}
+
+priv fn ClaudeSession.send_prompt(
+    mut session: ClaudeSession, turn: red.agent.TurnId, move content: std.json.Value
+) {
     let permit = session.tools.permits.issue()
     session.turn = ClaudeTurn { id: .Some(turn), permit, approvals: Approvals.new() }
-    let message = json_object([("role", json_text("user")), ("content", json_text(prompt_text(prompt)))])
-    session.send(json_object([
-        ("type", json_text("user")), ("session_id", json_text(session.id)), ("parent_tool_use_id", .Null),
-        ("uuid", json_text(turn.text())), ("message", move message)
-    ]))
+    session.send(user_message(session.id, turn.text(), move content))
+}
+
+/// Reading and scaling pictures takes a while, so a worker does it.
+pub fn ClaudeSession.send_when_ready(mut session: ClaudeSession) needs { AgentFiles } {
+    // A command that waited can bring the next message with pictures.
+    while session.unsent.take() is .Some(taken) {
+        let message = move taken
+        let job = message.job ?? {
+            let used = length_without_images(session.id, message.turn.text(), message.text, message.images)
+            AgentFiles.start(.Pictures(PictureJob { files: message.images.clone(), used }))
+        }
+        let .Some(answer) = AgentFiles.take(job) else {
+            message.job = .Some(job)
+            session.unsent = .Some(move message)
+            return
+        }
+        let parts: Vec<std.json.Value> = [text_part(message.text)]
+        if move answer is .Pictures(ready) { parts.append_move(move ready) }
+        session.send_prompt(message.turn, json_list(move parts))
+        session.run_waiting()
+    }
 }
 
 /// Claude gets one text, with the editor's context at its end.
