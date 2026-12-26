@@ -14,6 +14,16 @@ const CASES: [&str; 2] = [
     ".rust/red-plain/docs/filetype-detection/probes.jsonl",
 ];
 
+/// Known since red 77c52609, which corrects two mistakes of Neovim: a new file from RPM, and XHTML without an extension.
+const CORRECTED: [(&str, &str); 6] = [
+    ("/etc/app.toml.rpmnew", ""),
+    ("/etc/app.toml.rpmsave", ""),
+    ("/etc/a.json.rpmnew.orig", ""),
+    ("page", "<!DOCTYPE html PUBLIC \"-//W3C//DTD XHTML 1.0 Transitional//EN\">\n"),
+    ("page", "<!DOCTYPE html PUBLIC \"-//W3C//DTD HTML 4.01//EN\">\n"),
+    ("page", "<!DOCTYPE html PUBLIC \"-//W3C//DTD  XHTML\t1.1//EN\">\n"),
+];
+
 /// The files around the document, as a case describes them. `hare` is the depth at which a Hare module is found.
 #[derive(Clone, Copy, Default)]
 struct Facts {
@@ -104,6 +114,10 @@ pub fn record() {
         }
     }
     record_random(&setups, &paths, &texts);
+    for (path, text) in CORRECTED {
+        let facts = Facts::default();
+        show(&setups, Case { path, text, input: "local", setup: "plain", preferences: BTreeMap::new(), term: "", facts });
+    }
 }
 
 fn record_random(setups: &BTreeMap<String, Setup>, paths: &[String], texts: &[String]) {

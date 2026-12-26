@@ -3,7 +3,7 @@
 use std::time::{Duration, Instant};
 
 use super::{Parser, ESCAPE_TIMEOUT};
-use crate::event::{sys::unix::parse::parse_event, Event, InternalEvent, KeyCode, KeyEvent};
+use crate::event::{sys::parse::parse_event, Event, InternalEvent, KeyCode, KeyEvent};
 
 /// What terminals send, and some that look like it.
 const KNOWN: [&[u8]; 62] = [
@@ -16,6 +16,12 @@ const KNOWN: [&[u8]; 62] = [
     b"\x1b[M0\x60\x70", b"\x1b[<0;20;10M", b"\x1b[<0;20;10;m", b"\x1b[32;30;40;M", b"\x1b[200~on\x1b[2D\r\x1b[201~",
     b"\x1b[200~\xff\xe4\xb8\x1b[201~", b"\x1b]11;rgb:ffff/ffff/ffff\x07", b"\x1b]11;rgb:1e1e/1e1e/2e2e\x1b\\", b"\x1b]1",
     b"\xe4\xb8x",
+];
+
+/// Known since red 77c52609. They only get asked alone, because the streams draw from `KNOWN` by its length.
+const FLAGS: [&[u8]; 10] = [
+    b"\x1b[?u", b"\x1b[?0u", b"\x1b[?15u", b"\x1b[?31u", b"\x1b[?255u", b"\x1b[?256u", b"\x1b[?+5u", b"\x1b[?-1u", b"\x1b[?1;2u",
+    b"\x1b[?xu",
 ];
 
 /// Prints one JSON object per line: first what single inputs mean, then what comes out of whole streams.
@@ -64,6 +70,7 @@ pub fn output() {
 
 fn single_inputs() -> Vec<Vec<u8>> {
     let mut all: Vec<Vec<u8>> = KNOWN.iter().flat_map(|known| (1..=known.len()).map(|end| known[..end].to_vec())).collect();
+    all.extend(FLAGS.map(<[u8]>::to_vec));
     for byte in 0..=255u8 {
         all.extend([vec![byte], vec![0x1b, byte], vec![0x1b, b'[', byte], vec![0x1b, b'O', byte]]);
         all.push(vec![0x1b, b'[', b'M', byte, 60, 70]);

@@ -1,19 +1,17 @@
 # The third port session: phase 7, "Plugins"
 
-On branch `panel-copies` in `~/code/red-port.plugins`, on top of `next-pin`. The first session owns `STATUS.md`, `main` and all merges. Last updated 2026-12-25.
+On branch `blood-mode` in `~/code/red-port.plugins`, from `next-pin`. The first session owns `STATUS.md`, `main` and all merges. Last updated 2026-12-25.
 
-**Ready for the pin: `panel-copies`**, three rows of `CATCHUP.md`:
+**Ready to merge: `:blood`, branch `blood-mode`** (W42, red #619, 98d2961a6):
 
-- **W16, copies:** a copy from a text panel is confirmed in the panel ("Copied 3 lines"), and letting go of a drag copies the text. `clipboard.copy_on_select = false` turns that off.
-- **W17, jumps:** when a question has scrolled out of sight, the top row shows it above its answer. Alt-u goes to the start of the answer, then to the one before, and Alt-d to the latest output. A label on the last row says that there's more below.
-- **W18:** a jump key that you chose wins over the pane's fixed keys, such as Alt-f.
-- **Tests:** all of Rust's for the three changes.
-- **Checked against `next-pin`** in 12 areas on the second Mac: 171 panel tests, 159 plugin tests and 20 tests of keys pass. The 96 walks of `red/plugin/fixtures/next/panels.jsonl` are recorded again (34 changed).
-- **What the pin has to record again because of this branch:**
-  - the default settings (`copy_on_select`, Alt-u, Alt-d), the palette's two new entries, and the messages between a window and its session;
-  - three conversations in `red/fixtures/plugins/surfaces.jsonl`: `conversation` (step 20) and `narrow_conversation` (step 6) show the question in the top row, and `conversation_text` (step 7) shows "Jump to bottom". I compared the condition for each with Rust's code, not with a recording of the new red.
+- **The spill** is in a package of its own, `red/blood_mode`. All 20,481 recorded cells have Rust's text and colors. The recording has a sample every 23 steps, and each sample starts from Rust's own state, because Blood and Rust round `exp`, `sin` and `pow` differently in the last bit.
+- **The command,** its palette entry, the theme and the drawing are connected. Rust's tests are ported, also pictures in Kitty inside tmux.
+- **Checked at f6b0dbcf on the second Mac:** all 41 checks of `tools/check-editor`, with `blood_mode` as a new one (39 frames a second, ends by itself, gives every cell back). 13 test areas fail only where `next-pin` does, apart from the lists below.
+- **With `pictures-next`:** adapted on `blood-pictures`, one line in `red/editor/blood_mode.blood` and the picture test. It goes in together with the pictures.
+- **Left out:** the line in `guide/undo.rs`, which belongs to Flare.
+- **To record again:** the lists of themes (135 instead of 134, in `colors`, `dialogs`, `lib` and `rare`), actions, commands and palette entries. Without `blood.json`, the theme tests pass to the end, and `rare` differs in the same three sessions as `next-pin`.
 
-**On their own branches:** `plugin-purge` (#574 and #614, in Port core's `merge-32`) and `blood-mode` (W42, `:blood`). Their status files say how far they are.
+**On their own branches:** `plugin-purge` (merged into `merge-32`), and `panel-copies` (W16 to W18, ready for the pin).
 
 **Waits for the pin:** the second part of W9 (179a881b on `symbols-after-pin`). "Document symbols" opens at once, so what you type goes into its filter. It changes the shared recording `lsp_symbols_document`.
 
@@ -56,8 +54,7 @@ Before that:
 
 Before each area I read the same list at the top of `STATUS.md` and `STATUS-syntax.md`.
 
-- **`panel-copies`:** `red/plugin/panel/`, `red/editor/plugins/{panel_*,transcript_jumps,surface_drawing}.blood`, a few lines in `red/editor/{input/key_to_action,actions/dispatch,events/runtime,detached/input,mouse/gestures}.blood` and `red/editor/plugins/background.blood`, `red/system/clipboard.blood`, `red/commands/command_palette/builtin/windows.blood`, `red/assets/bundled/default_config.toml`
-- **`plugin-purge`:** `red/onboarding/preferences/`, `red/plugin/package/update.blood`, `red/plugin/author/worker.blood`, `red/system/save/saver.blood`, `tools/compare-purge`
+- **`blood-mode`:** `red/blood_mode/`, `red/editor/{blood_mode,turn,service_background}.blood`, a few lines in `red/editor/rendering/{frame,cells}.blood`, `red/editor/state/{screen,settings}.blood`, `red/editor/actions/app.blood` and `red/editor/prompt/ex_commands.blood`, the numbers in `red/config/action/`, `red/commands/{colon.blood,command_palette/builtin/editing.blood}`, `red/theme/{color,style}.blood`, `red/assets/`
 
 The fourth session, `phase-10` in `/Users/fcoury/code/red-port.agents`, writes `red/agent` and `red/providers`. I read its list in `STATUS-agents.md` too. Agents' calls and events are its area.
 

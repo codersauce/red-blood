@@ -3,10 +3,12 @@ use std::{fs, path::Path};
 
 use serde_json::{json, Value};
 
-use super::{event, settings, short, succeed, told, trust, Program, PATIENCE};
+use super::{event, history::with_pictures, settings, short, succeed, told, trust, Program, PATIENCE};
 use crate::agent_backend::{backend::AgentBackend, events::*, ids::*, types::*};
 
 pub const SAVED: &str = "0123abcd-0000-4000-8000-000000000001";
+/// A conversation with pictures. Its row has the transcript.
+const PICTURED: &str = "0123abcd-0000-4000-8000-000000000003";
 
 /// One start: what's special about it, what red is asked for, and what Claude answers.
 struct Case {
@@ -18,7 +20,7 @@ struct Case {
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
-enum Ask { New, Resume, ResumeUnknown, Default, Models }
+enum Ask { New, Resume, ResumePictures, ResumeUnknown, Default, Models }
 
 const VERSION: (&str, u8) = ("2.1.322 (Claude Code)", 0);
 
@@ -62,6 +64,7 @@ fn cases() -> Vec<Case> {
         case("a request without an id", Ask::New, None, vec![json!({"say": {"type": "control_request", "request": {}}})]),
         case("ends at once", Ask::New, None, vec![json!({"end": 1})]),
         case("ends before the models", Ask::Models, None, vec![json!({"end": 1})]),
+        case("resumed with pictures", Ask::ResumePictures, None, good()),
     ]
 }
 
@@ -85,6 +88,7 @@ fn save_transcript(work: &Path) -> anyhow::Result<()> {
         json!({"type": kind, "entrypoint": "red", "cwd": root, "sessionId": SAVED, "uuid": id, "message": {"content": content}}).to_string() + "\n"
     };
     let text = line("user", "u1", json!("Question")) + &line("assistant", "a1", json!([{"type": "text", "text": "Answer"}]));
+    fs::write(folder.join(format!("{PICTURED}.jsonl")), with_pictures(work, &root, PICTURED))?;
     Ok(fs::write(folder.join(format!("{SAVED}.jsonl")), text)?)
 }
 
@@ -101,6 +105,7 @@ async fn start(work: &Path, number: usize, case: Case) -> anyhow::Result<Value> 
     match case.ask {
         Ask::New => backend.new_session(&folder, model.clone()),
         Ask::Resume => backend.restore(&folder, &saved(SAVED)),
+        Ask::ResumePictures => backend.restore(&folder, &saved(PICTURED)),
         Ask::ResumeUnknown => backend.restore(&folder, &saved("0123abcd-0000-4000-8000-000000000002")),
         Ask::Default => backend.default_model(QueryId(1), &folder),
         Ask::Models => backend.list_models(QueryId(1)),
@@ -132,7 +137,7 @@ async fn start(work: &Path, number: usize, case: Case) -> anyhow::Result<Value> 
         frames.push(wire.frame().await?.unwrap());
         ids.push(frames[0]["request_id"].as_str().unwrap().into());
     } else {
-        let count = if matches!(case.ask, Ask::New | Ask::Resume) && case.answers.len() >= 2 && case.answers.last().unwrap().get("ok").is_some() { 2 } else { 1 };
+        let count = if matches!(case.ask, Ask::New | Ask::Resume | Ask::ResumePictures) && case.answers.len() >= 2 && case.answers.last().unwrap().get("ok").is_some() { 2 } else { 1 };
         for _ in 0..count {
             let told = event(&mut backend).await?;
             events.push(told::event(&told));
@@ -145,10 +150,11 @@ async fn start(work: &Path, number: usize, case: Case) -> anyhow::Result<Value> 
     let session = events.iter().find(|event| event[0] == "created").map(|event| event[1].as_str().unwrap().to_string());
     let arguments = wire.arguments().unwrap_or_default();
     let session = session.or_else(|| arguments.iter().position(|word| word == "--session-id").map(|at| arguments[at + 1].clone()));
-    let row = json!({
+    let mut row = json!({
         "name": case.name, "version": case.version, "ask": format!("{:?}", case.ask), "model": model, "answers": case.answers, "runs": runs,
         "arguments": arguments, "cwd": wire.cwd().unwrap_or_default(), "environment": wire.environment().unwrap_or_default(), "frames": frames, "events": events,
     });
+    if case.ask == Ask::ResumePictures { row["transcript"] = json!(with_pictures(work, &folder, PICTURED)) }
     backend.shutdown();
     let mut text = row.to_string().replace(work.to_str().unwrap(), "WORK");
     if let Some(session) = session { text = text.replace(&session, "SESSION") }

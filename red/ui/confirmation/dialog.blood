@@ -12,8 +12,24 @@ pub struct Confirmation {
     priv footer: Vec<UiAction>
     priv scroll: u64
     priv destructive: bool
+    /// Only the safe option works until the whole message was in sight.
+    priv must_be_read: bool
+    /// Rows from the top that were in sight.
+    priv read_rows: u64
+    /// Selected when the dialog opened.
+    priv opened_on: u64
+    /// A key that was pressed too early. Holding it down doesn't make it an answer.
+    priv early_key: Option<EarlyKey>
     /// Monotonic deadline in the same nanoseconds as the event timestamp.
     priv armed_at: Option<u64>
+}
+
+/// A key that came too early to be an answer, and when it came last.
+@derive(Copy)
+priv struct EarlyKey {
+    priv code: tty.KeyCode
+    priv last_ns: u64
+    priv repeats: bool
 }
 
 priv enum ConfirmationTarget {
@@ -30,6 +46,11 @@ priv enum ConfirmationTarget {
 /// A choice dialog that opens unprompted ignores keys this soon after it appears, so
 /// keystrokes meant for the buffer cannot pick an option.
 priv const CHOICE_ARMING_DELAY_NS: u64 = 350_000_000
+/// The longest pause within a word, and before a key that is held down repeats. Many
+/// terminals send repeats that look like new presses.
+priv const TYPING_GAP_NS: u64 = 700_000_000
+/// The longest pause between two repeats, with room for a busy computer.
+priv const REPEAT_GAP_NS: u64 = 300_000_000
 
 pub fn Confirmation.new_callback<H: SurfaceSource>(
     host: H,
@@ -133,6 +154,14 @@ pub fn Confirmation.destructive(move confirmation: Confirmation) -> Confirmation
     updated
 }
 
+/// Keeps every option but the safe one from working until the user has scrolled to
+/// the end, for a message whose end could change the answer.
+pub fn Confirmation.must_be_read(move confirmation: Confirmation) -> Confirmation {
+    let updated = move confirmation
+    updated.must_be_read = true
+    updated
+}
+
 pub fn Confirmation.picker_handle(confirmation: Confirmation) -> Option<red.config.PickerHandle> {
     if confirmation.target is .Callback(handle) { .Some(handle) } else { .None }
 }
@@ -140,10 +169,15 @@ pub fn Confirmation.picker_handle(confirmation: Confirmation) -> Option<red.conf
 impl Component for Confirmation {
     fn draw(c: Self, mut buffer: RenderBuffer, theme: red.theme.Theme) {
         let selected: Option<u64> = if c.target is .Prompt(_) { .None } else { .Some(c.selected) }
-        let destructive: Option<u64> = if c.destructive { .Some(0) } else { .None }
+        // The option that isn't the safe one.
+        let accept: u64 = if c.cancel_index() == 0 { 1 } else { 0 }
+        let destructive: Option<u64> = if c.destructive { .Some(accept) } else { .None }
         c.layout.draw(mut buffer, theme, c.footer, selected, destructive)
         c.layout.draw_body(mut buffer, theme, c.message, c.rows, c.scroll)
+        c.layout.draw_note(mut buffer, theme, c.max_scroll() - c.scroll, c.is_unread())
     }
+
+    fn uses_full_editor_viewport(c: Self) -> bool { true }
 
     fn handle_event(move c: Self, event: tty.Event, now_ns: u64, mut reply: DialogReply) -> Self {
         let updated = move c
@@ -154,10 +188,17 @@ impl Component for Confirmation {
     fn resize(move c: Self, width: u64, height: u64, mut changed: bool) -> Self {
         let updated = move c
         let title = Component.shortcut_context(updated)
+        let read_to = updated.read_to()
         updated.layout = ConfirmationLayout.new(
             width, height, title, updated.message, updated.rows, updated.footer
         )
-        updated.scroll = std.num.min(updated.scroll, updated.max_scroll())
+        updated.read_rows = 0
+        for line in wrap_message(updated.message, updated.layout.body.width) {
+            if line.source.1 > read_to { break }
+            updated.read_rows += 1
+        }
+        let row = updated.scroll
+        updated.scroll_to(row)
         changed = true
         updated
     }
@@ -185,7 +226,7 @@ impl Component for Confirmation {
             actions.push(UiAction.new("navigate", "← / → / Shift+Tab", "Choose an option")
                 .with_priority(.Reference))
         }
-        actions.push(UiAction.new("scroll", "↑ / ↓", "Scroll the message")
+        actions.push(UiAction.new("scroll", "↑ / ↓ / PageUp / PageDown", "Scroll the message")
             .with_priority(.Reference).with_enabled(c.max_scroll() > 0))
         actions
     }
@@ -214,10 +255,13 @@ priv fn confirmation_with_target(
         for control in controls { actions.push(control.clone()) }
     }
     let layout = ConfirmationLayout.new(surface.width, surface.height, title, message, rows, actions)
-    Confirmation {
+    let confirmation = Confirmation {
         layout, message: move message, rows: move rows, selected, target: move target,
-        footer: move actions, scroll: 0, destructive: false, armed_at,
+        footer: move actions, scroll: 0, destructive: false, must_be_read: false, read_rows: 0,
+        opened_on: selected, early_key: .None, armed_at,
     }
+    confirmation.scroll_to(0)
+    confirmation
 }
 
 priv fn Confirmation.cancel_index(confirmation: Confirmation) -> u64 {
@@ -244,9 +288,61 @@ priv fn Confirmation.terminal_action(confirmation: Confirmation, index: u64) -> 
     .Multiple([.App(.CloseDialog), move action])
 }
 
+/// Runs an option, unless the user can't know yet what it would allow.
+priv fn Confirmation.choose(confirmation: Confirmation, index: u64) -> DialogReply {
+    if index != confirmation.cancel_index() && confirmation.is_unread() {
+        return .Action(.Single(.App(.Refresh)))
+    }
+    .Action(confirmation.terminal_action(index))
+}
+
+priv fn Confirmation.total_rows(confirmation: Confirmation) -> u64 {
+    wrap_message(confirmation.message, confirmation.layout.body.width).len() + confirmation.rows.len()
+}
+
 priv fn Confirmation.max_scroll(confirmation: Confirmation) -> u64 {
+    confirmation.total_rows().saturating_sub(confirmation.layout.body.height)
+}
+
+priv fn Confirmation.scroll_to(mut confirmation: Confirmation, row: u64) {
+    let top = std.num.min(row, confirmation.max_scroll())
+    confirmation.scroll = top
+    // Rows that a wider dialog moved past the view were not seen.
+    if top <= confirmation.read_rows {
+        confirmation.read_rows = std.num.max(confirmation.read_rows, top + confirmation.layout.body.height)
+    }
+}
+
+/// Where the last row of the message that was in sight ends.
+priv fn Confirmation.read_to(confirmation: Confirmation) -> u64 {
     let lines = wrap_message(confirmation.message, confirmation.layout.body.width)
-    (lines.len() + confirmation.rows.len()).saturating_sub(confirmation.layout.body.height)
+    let read = std.num.min(confirmation.read_rows, lines.len())
+    if read == 0 { 0 } else { lines[read - 1].source.1 }
+}
+
+priv fn Confirmation.is_unread(confirmation: Confirmation) -> bool {
+    confirmation.must_be_read && confirmation.read_rows < confirmation.total_rows()
+}
+
+/// Whether a key is part of what the user did before they saw the options: one that
+/// came too early, is held down, or belongs to words still being typed.
+priv fn Confirmation.is_early(mut confirmation: Confirmation, key: tty.KeyEvent, now_ns: u64) -> bool {
+    // Arrows and Tab only move, so holding them down is fine.
+    if !(confirmation.target is .Choices { .. }) || !(key.code is .Char(_) | .Enter) { return false }
+    let is_held = key.kind == .Repeat
+    if confirmation.early_key is .Some(early) && early.code == key.code {
+        // It takes a while until a key begins to repeat. Then it does so quickly.
+        let gap = if early.repeats { REPEAT_GAP_NS } else { TYPING_GAP_NS }
+        is_held = is_held || now_ns.saturating_sub(early.last_ns) < gap
+    }
+    let is_unarmed = confirmation.arms_after(now_ns).is_some()
+    // Whoever is still typing gets the whole delay again.
+    if is_unarmed { confirmation.armed_at = .Some(now_ns + CHOICE_ARMING_DELAY_NS) }
+    let is_early = is_held || is_unarmed
+    confirmation.early_key = if is_early {
+        .Some(EarlyKey { code: key.code, last_ns: now_ns, repeats: is_held })
+    } else { .None }
+    is_early
 }
 
 /// When the choices start to count, if that's still ahead.
@@ -255,36 +351,71 @@ pub fn Confirmation.arms_after(dialog: Confirmation, now_ns: u64) -> Option<u64>
 }
 
 priv fn handle_confirmation_event(mut dialog: Confirmation, event: tty.Event, now_ns: u64) -> DialogReply {
-    let armed = dialog.armed_at.is_none() || (dialog.armed_at is .Some(at) && now_ns >= at)
+    let armed = dialog.arms_after(now_ns).is_none()
     if dialog.layout.clicked(event) is .Some(index) {
         if dialog.footer[index].event() is .Some(.Key(key)) {
-            return confirmation_key(mut dialog, key, armed)
+            return confirmation_key(mut dialog, key, armed, now_ns)
         }
         // Unbound choices (trust, save, allow) need deliberate confirmation.
         if armed { dialog.selected = index }
         return .Action(.Single(.App(.Refresh)))
     }
-    let .Key(key) = event else { return .Unhandled }
-    confirmation_key(mut dialog, key, armed)
+    match event {
+        .Key(key) => confirmation_key(mut dialog, key, armed, now_ns),
+        .Mouse(mouse) => confirmation_wheel(mut dialog, mouse.kind),
+        _ => .Unhandled,
+    }
 }
 
-priv fn confirmation_key(mut dialog: Confirmation, key: tty.KeyEvent, armed: bool) -> DialogReply {
+priv fn confirmation_wheel(mut dialog: Confirmation, kind: tty.MouseEventKind) -> DialogReply {
+    let row = match kind {
+        .ScrollUp => dialog.scroll.saturating_sub(1),
+        .ScrollDown => dialog.scroll + 1,
+        _ => return .Unhandled,
+    }
+    dialog.scroll_to(row)
+    .Action(.Single(.App(.Refresh)))
+}
+
+priv fn confirmation_key(
+    mut dialog: Confirmation,
+    key: tty.KeyEvent,
+    armed: bool,
+    now_ns: u64
+) -> DialogReply {
     if key.code is .Esc || (key.code is .Char('c') && key.modifiers == tty.KeyModifiers.CONTROL) {
         return .Action(dialog.terminal_action(dialog.cancel_index()))
     }
     if dialog.layout.buttons.is_empty() { return .Unhandled }
+    let row = dialog.scroll
+    let page = std.num.max(dialog.layout.body.height.saturating_sub(1), 1)
     match key.code {
-        .Up => dialog.scroll = dialog.scroll.saturating_sub(1),
-        .Down => dialog.scroll = std.num.min(dialog.scroll.saturating_add(1), dialog.max_scroll()),
-        _ if dialog.target is .Prompt(_) => return confirmation_prompt(dialog, key.code, armed),
-        _ if !armed => return .Action(.Single(.App(.Refresh))),
-        .Enter => return .Action(dialog.terminal_action(dialog.selected)),
+        .Up => dialog.scroll_to(row.saturating_sub(1)),
+        .Down => dialog.scroll_to(row + 1),
+        .PageUp => dialog.scroll_to(row.saturating_sub(page)),
+        .PageDown => dialog.scroll_to(row + page),
+        _ => return confirmation_answer(mut dialog, key, armed, now_ns),
+    }
+    .Action(.Single(.App(.Refresh)))
+}
+
+/// A key that can move between the options or pick one.
+priv fn confirmation_answer(
+    mut dialog: Confirmation,
+    key: tty.KeyEvent,
+    armed: bool,
+    now_ns: u64
+) -> DialogReply {
+    if dialog.target is .Prompt(_) { return confirmation_prompt(dialog, key.code, armed) }
+    if dialog.is_early(key, now_ns) || !armed { return .Action(.Single(.App(.Refresh))) }
+    match key.code {
+        .Enter => return dialog.choose(dialog.selected),
         .Left | .BackTab | .Char('h' | 'k') => dialog.selected = dialog.selected.saturating_sub(1),
         .Right | .Tab | .Char('j' | 'l') => {
             let last = if dialog.target is .Choices { choices, .. } { choices.len() - 1 } else { 1 }
             dialog.selected = std.num.min(dialog.selected + 1, last)
         },
-        .Char(typed) => return confirmation_hotkey(dialog, typed),
+        .Char(typed) => return confirmation_hotkey(mut dialog, typed, now_ns),
         _ => return .Unhandled,
     }
     .Action(.Single(.App(.Refresh)))
@@ -300,14 +431,16 @@ priv fn confirmation_prompt(dialog: Confirmation, code: tty.KeyCode, armed: bool
     .Unhandled
 }
 
-priv fn confirmation_hotkey(dialog: Confirmation, typed: std.text.Char) -> DialogReply {
+priv fn confirmation_hotkey(mut dialog: Confirmation, typed: std.text.Char, now_ns: u64) -> DialogReply {
     if dialog.target is .Choices { choices, .. } {
         for i in 0..choices.len() {
-            if choices[i].hotkey is .Some(key) && key == typed {
-                return .Action(dialog.terminal_action(i))
-            }
+            if choices[i].hotkey is .Some(key) && key == typed { return dialog.choose(i) }
         }
-        return .Unhandled
+        // Words, so the letters before and after it are no answer either.
+        let moved = dialog.selected != dialog.opened_on
+        dialog.selected = dialog.opened_on
+        dialog.armed_at = .Some(now_ns + TYPING_GAP_NS)
+        return if moved { .Action(.Single(.App(.Refresh))) } else { .Unhandled }
     }
     match typed {
         'y' | 'Y' => .Action(dialog.terminal_action(0)),

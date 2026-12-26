@@ -153,4 +153,7 @@ pub(in crate::lsp) fn postpone(client: &mut RealLspClient, by: Duration, back: b
     let moved = |time: &mut Instant| if back { *time += by } else { *time -= by };
     client.pending_responses.values_mut().for_each(|request| moved(&mut request.timestamp));
     client.pending_diagnostics.values_mut().for_each(moved);
+    // When red asks again after a server broke off a question, and the changes that make a question outdated.
+    client.broken_off.questions.values_mut().filter_map(|question| question.retry_at.as_mut()).for_each(moved);
+    client.broken_off.changes.values_mut().for_each(moved);
 }
