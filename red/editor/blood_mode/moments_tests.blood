@@ -1,0 +1,317 @@
+// Deleted text and saved files bleed. Ported from src/editor/blood_mode/tests.rs and moments.rs.
+namespace red.editor
+
+priv const BLOOD_PAGE_OF_CODE: str = "fn main() {\n    let one = 1;\n    let two = 2;\n}\n\nend\n"
+
+priv bundle BloodTest = { InputTestHost, std.sys.Env.TestControl, std.r#test.Asserts, Terminal, InputSource }
+
+/// A terminal that nobody sees.
+priv layer QuietBloodTerminal: Terminal, InputSource {
+    fn size() -> (u16, u16) { (60, 20) }
+    fn enter() -> red.editing.keyboard.KeyboardProtocol { red.editing.keyboard.KeyboardProtocol.default() }
+    fn leave(protocol: red.editing.keyboard.KeyboardProtocol) {}
+    fn write(bytes: [u8]) {}
+    fn now() -> red.config.NotificationTime {
+        red.config.NotificationTime { monotonic: 0, wall: std.time.Timestamp { ns: 0 } }
+    }
+    fn read(timeout_ns: u64) -> Option<tty.Event> { .None }
+}
+
+priv struct BloodStage {
+    editor: Editor
+    services: Services
+    frame: Frame
+    painter: Painter
+}
+
+priv fn blood_stage(text: str) -> BloodStage needs { BloodTest } fails {
+    Error, red.theme.Error, std.Malformed
+} {
+    let services = input_services()
+    let editor = blood_test_editor(services, text)?
+    editor.screen.output.terminal_output_enabled = true
+    let frame = Frame.new(services.now)
+    let stage = BloodStage { editor: move editor, services: move services, frame: move frame, painter: Painter.new(60, 20) }
+    let _ = next_blood_frame(mut stage)?
+    stage
+}
+
+/// The same in blood mode, after the spill.
+priv fn bleeding_stage(text: str) -> BloodStage needs { BloodTest } fails {
+    Error, red.theme.Error, std.Malformed
+} {
+    let stage = blood_stage(text)?
+    blood_test_command(mut stage.editor, stage.services)?
+    end_spill(mut stage)?
+    stage
+}
+
+priv fn end_spill(mut stage: BloodStage) needs { BloodTest } fails { Error } {
+    stage.editor.screen.blood.start = .None
+    stage.editor.screen.blood.motion = .None
+    let _ = next_blood_frame(mut stage)?
+    assert !blood_is_moving(stage.editor.screen)
+}
+
+/// Does what the main loop does for blood, a thirtieth of a second later. Returns the frame without blood.
+priv fn next_blood_frame(mut stage: BloodStage) -> red.ui.RenderBuffer needs { BloodTest } fails { Error } {
+    stage.services.now.monotonic += 33_000_000
+    let now = stage.services.now.monotonic
+    watch_errors(mut stage.editor, now)
+    watch_first_file(mut stage.editor, now)
+    note_change(mut stage.editor.changes, .Everything)
+    blood_test_frame(mut stage.editor, stage.services, mut stage.frame, mut stage.painter)?
+}
+
+priv fn blood_range(start: (u64, u64), end: (u64, u64)) -> red.text.undo.TextRange {
+    red.text.undo.TextRange.new(
+        red.text.undo.TextPosition { line: start.0, character: start.1 },
+        red.text.undo.TextPosition { line: end.0, character: end.1 }
+    )
+}
+
+priv fn blood_cut(mut stage: BloodStage, start: (u64, u64), end: (u64, u64)) needs { BloodTest } fails { Error } {
+    let id = current_buffer(stage.editor.documents).id()
+    let _ = stage.editor.edit(id, blood_range(start, end), "", "cut", .User, stage.services)?
+}
+
+/// The letters that fall with the next frame.
+priv fn letters_that_fall(screen: Screen) -> str {
+    let gone = ""
+    for happening in screen.blood.happened {
+        if happening.moment is .Some(.Cut(letters)) { for letter in letters { gone.push(letter.glyph) } }
+    }
+    gone
+}
+
+test "a deleted line falls apart without covering the text" {
+    provide { InputTestHost } {
+        provide { QuietBloodTerminal } { for calm in [false, true] { check_deleted_line(calm)? } }
+    }
+}
+
+priv fn check_deleted_line(calm: bool) needs { BloodTest } fails { Error, red.theme.Error, std.Malformed } {
+    let stage = bleeding_stage(BLOOD_PAGE_OF_CODE)?
+    stage.editor.settings.config.calm_blood = calm
+    blood_cut(mut stage, (1, 0), (2, 0))?
+    let gone = letters_that_fall(stage.editor.screen)
+    assert gone == "letone=1;"
+
+    let frames: u64 = 0
+    let letters: u64 = 0
+    let stains: u64 = 0
+    while blood_is_moving(stage.editor.screen) {
+        let live = next_blood_frame(mut stage)?
+        let (more_letters, more_stains) = check_bloody_frame(stage.editor, live, gone)
+        letters += more_letters
+        stains += more_stains
+        frames += 1
+        assert frames < 220
+    }
+    assert letters > 20 && stains > 100
+    // Drawing ends together with the blood, and nothing is left behind.
+    assert blood_deadline(stage.editor.screen) == std.u64.MAX
+    let live = next_blood_frame(mut stage)?
+    assert blood_differences(stage.editor.screen, live).0 == 0
+}
+
+/// Every word stays where it is and easy to read. Returns the letters and the stains.
+priv fn check_bloody_frame(
+    editor: Editor,
+    live: red.ui.RenderBuffer,
+    gone: str
+) -> (u64, u64) needs { std.r#test.Asserts } {
+    let assert .Some(shown) = editor.screen.previous_render_buffer
+    let letters: u64 = 0
+    let stains: u64 = 0
+    for index in 0..live.cells.len() {
+        let was: view red.ui.Cell = live.cells[index]
+        let now: view red.ui.Cell = shown.cells[index]
+        if now == was { continue }
+        if was.text != " " {
+            assert now.text == was.text
+            let (fg, bg) = red.theme.resolve_cell_colors(now.style, editor.themes.theme.style)
+            assert red.theme.contrast_ratio(fg, bg) > 4.4
+        } else if now.text != " " {
+            if "▘▝▀▖▌▞▛▗▚▐▜▄▙▟█".contains(now.text) {
+                stains += 1
+                continue
+            }
+            assert gone.contains(now.text)
+            // A letter beside a word would become a part of it.
+            let column = index % 60
+            for near in column.saturating_sub(2)..std.num.min(column + 3, 60) {
+                assert live.cells[index / 60 * 60 + near].text == " "
+            }
+            letters += 1
+        }
+    }
+    (letters, stains)
+}
+
+test "only text that really goes away bleeds" {
+    provide { InputTestHost } { provide { QuietBloodTerminal } { check_what_bleeds()? } }
+}
+
+priv fn check_what_bleeds() needs { BloodTest } fails { Error, red.theme.Error, std.Malformed } {
+    let word = blood_range((1, 4), (1, 7))
+    let letter = blood_range((1, 4), (1, 5))
+    assert bleeds(word, "") { _ => }? && bleeds(letter, "") { _ => }?
+    // Blank space, one letter while typing, replaced text and a word that is not seen.
+    assert !bleeds(blood_range((1, 0), (1, 4)), "") { _ => }?
+    assert !bleeds(letter, "") { mut editor => editor.input.mode = .Insert }?
+    assert bleeds(word, "") { mut editor => editor.input.mode = .Insert }?
+    assert !bleeds(word, "var") { _ => }?
+    assert !bleeds(word, "") { mut editor => editor.settings.config.agent.reduced_motion = true }?
+    assert !bleeds(word, "") { mut editor => editor.screen.blood.remote = true }?
+    assert !bleeds(word, "") { mut editor => editor.themes.worn_blood = .None }?
+}
+
+priv fn bleeds(
+    range: red.text.undo.TextRange,
+    text: str,
+    prepare: (mut Editor) -> ()
+) -> bool needs { BloodTest } fails { Error, red.theme.Error, std.Malformed } {
+    let stage = bleeding_stage(BLOOD_PAGE_OF_CODE)?
+    prepare(mut stage.editor)
+    let id = current_buffer(stage.editor.documents).id()
+    assert stage.editor.edit(id, range, text, "edit", .User, stage.services)?
+    blood_is_moving(stage.editor.screen)
+}
+
+test "a second deletion before the next frame doesn't bleed" {
+    // A macro can edit thousands of times before the next frame.
+    provide { InputTestHost } {
+        provide { QuietBloodTerminal } {
+            let stage = bleeding_stage(BLOOD_PAGE_OF_CODE)?
+            blood_cut(mut stage, (0, 0), (1, 0))?
+            blood_cut(mut stage, (0, 0), (1, 0))?
+            assert letters_that_fall(stage.editor.screen) == "fnmain(){"
+        }
+    }
+}
+
+test "moments stay in their window and out of a spill" {
+    provide { InputTestHost } {
+        provide { QuietBloodTerminal } {
+            let stage = bleeding_stage(BLOOD_PAGE_OF_CODE)?
+            blood_cut(mut stage, (0, 0), (3, 0))?
+            assert check_blood_inside(mut stage)? > 50
+
+            blood_test_command(mut stage.editor, stage.services)?
+            blood_test_command(mut stage.editor, stage.services)?
+            let _ = next_blood_frame(mut stage)?
+            blood_cut(mut stage, (0, 0), (1, 0))?
+            let _ = next_blood_frame(mut stage)?
+            let assert .Some(motion) = stage.editor.screen.blood.motion
+            assert motion.area.is_none() && motion.blood.falling() == 0
+        }
+    }
+}
+
+test "a second window of the same file stays clean" {
+    provide { InputTestHost } {
+        provide { QuietBloodTerminal } {
+            let stage = bleeding_stage(BLOOD_PAGE_OF_CODE)?
+            let _ = stage.editor.execute(.Windows(.SplitVertical), stage.services)?
+            let _ = next_blood_frame(mut stage)?
+            assert moment_area(stage.editor.documents, stage.editor.screen).width < 40
+            blood_cut(mut stage, (1, 0), (2, 0))?
+            assert check_blood_inside(mut stage)? > 50
+        }
+    }
+}
+
+/// Draws until the blood is gone. No cell outside the active window may change. Returns how many did inside.
+priv fn check_blood_inside(mut stage: BloodStage) -> u64 needs { BloodTest } fails { Error } {
+    let area = moment_area(stage.editor.documents, stage.editor.screen)
+    let painted: u64 = 0
+    while blood_is_moving(stage.editor.screen) {
+        let live = next_blood_frame(mut stage)?
+        let assert .Some(shown) = stage.editor.screen.previous_render_buffer
+        for index in 0..live.cells.len() {
+            if shown.cells[index] == live.cells[index] { continue }
+            assert area.contains(index % 60, index / 60)
+            painted += 1
+        }
+    }
+    painted
+}
+
+test "holding a delete key keeps one small puddle" {
+    provide { InputTestHost } {
+        provide { QuietBloodTerminal } { for calm in [false, true] { check_held_key(calm)? } }
+    }
+}
+
+priv fn check_held_key(calm: bool) needs { BloodTest } fails { Error, red.theme.Error, std.Malformed } {
+    let lines = ""
+    for _ in 0..300 { lines.push("    let blood = pump(heart, 96);\n") }
+    let stage = bleeding_stage(lines)?
+    stage.editor.settings.config.calm_blood = calm
+    let most: u64 = if calm { 200 } else { 900 }
+    for left in 0..300 {
+        blood_cut(mut stage, (0, 0), (1, 0))?
+        let _ = next_blood_frame(mut stage)?
+        let assert .Some(motion) = stage.editor.screen.blood.motion
+        assert motion.blood.falling() <= red.blood_mode.MAX_LETTERS && motion.blood.drops() <= most
+        assert current_buffer(stage.editor.documents).len() == 299 - left
+    }
+}
+
+test "a saved file beats twice at the cursor" {
+    provide { InputTestHost } {
+        provide { QuietBloodTerminal } {
+            let stage = bleeding_stage(BLOOD_PAGE_OF_CODE)?
+            bleed_saved(mut stage.editor)
+            assert blood_is_moving(stage.editor.screen)
+            assert check_blood_inside(mut stage)? > 5
+            // Undone and saved outside of blood mode, nothing moves.
+            blood_test_command(mut stage.editor, stage.services)?
+            end_spill(mut stage)?
+            bleed_saved(mut stage.editor)
+            assert !blood_is_moving(stage.editor.screen)
+        }
+    }
+}
+
+test "a slow terminal gets a pause" {
+    provide { InputTestHost } {
+        provide { QuietBloodTerminal } {
+            let stage = bleeding_stage(BLOOD_PAGE_OF_CODE)?
+            blood_cut(mut stage, (0, 0), (1, 0))?
+            let _ = next_blood_frame(mut stage)?
+            let now = stage.services.now.monotonic
+            for slow in [true, true, false, true, true] {
+                note_blood_frame(mut stage.editor.screen, now, now + (if slow { 90_000_000 } else { 2_000_000 }))
+                assert stage.editor.screen.blood.motion.is_some()
+            }
+            note_blood_frame(mut stage.editor.screen, now, now + 90_000_000)
+            assert stage.editor.screen.blood.motion.is_none()
+            assert blood_rests(stage.editor.screen.blood.watch, now + BLOOD_REST / 2)
+            assert !blood_rests(stage.editor.screen.blood.watch, now + BLOOD_REST)
+            // What's deleted now is gone without a drop.
+            blood_cut(mut stage, (0, 0), (1, 0))?
+            let _ = next_blood_frame(mut stage)?
+            assert !blood_is_moving(stage.editor.screen)
+        }
+    }
+}
+
+test "one setting makes all blood calm" {
+    provide { InputTestHost } {
+        provide { QuietBloodTerminal } {
+            for calm in [false, true] {
+                let stage = bleeding_stage(BLOOD_PAGE_OF_CODE)?
+                stage.editor.settings.config.calm_blood = calm
+                blood_cut(mut stage, (1, 0), (2, 0))?
+                for _ in 0..3 {
+                    let _ = next_blood_frame(mut stage)?
+                    let assert .Some(motion) = stage.editor.screen.blood.motion
+                    assert motion.blood.is_calm() == calm
+                    blood_test_command(mut stage.editor, stage.services)?
+                }
+            }
+        }
+    }
+}

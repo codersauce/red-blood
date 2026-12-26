@@ -69,12 +69,12 @@ assert unicode.word_ends("can't stop") == [5, 6, 10]
 
 | Operation | Rust source | Unicode version | Licence files |
 | --- | --- | --- | --- |
-| Widths | [unicode-width 0.2.1](../../third_party/unicode-width/tables.rs) | 16.0.0 | [unicode-width](licenses/unicode-width/) |
+| Widths | [unicode-width 0.2.3](../../third_party/unicode-width/gen/tables.rs) | 18.0.0 | [unicode-width](licenses/unicode-width/) |
 | Line breaks | [unicode-linebreak 0.1.5](../../third_party/unicode-linebreak/lib.rs) | 15.0.0 | [unicode-linebreak](licenses/unicode-linebreak/) |
 | Identifiers | [unicode-ident 1.0.26](../../third_party/unicode-ident/tables.rs) | 18.0.0 | [unicode-ident](licenses/unicode-ident/) |
-| Words | what unicode-segmentation 1.13.3 answers, in [word-kinds.txt](fixtures/word-kinds.txt) | 17.0.0 | - |
+| Words | what unicode-segmentation 1.14.0 answers, in [word-kinds.txt](fixtures/word-kinds.txt) | 18.0.0 | - |
 
-The generators read the vendored `tables.rs` files offline. Line breaking also
+The generators read the vendored Rust files offline. Line breaking also
 uses the class names and flags in [shared.rs](../../third_party/unicode-linebreak/shared.rs).
 The width generator selects the non-CJK tables. The identifier generator keeps
 only the bitmaps used by `XID_Continue`.

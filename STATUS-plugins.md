@@ -1,19 +1,18 @@
 # The third port session: phase 7, "Plugins"
 
-On branch `blood-mode` in `~/code/red-port.plugins`, from `next-pin`. The first session owns `STATUS.md`, `main` and all merges. Last updated 2026-12-25.
+On branch `first-use` in `~/code/red-port.plugins`, on top of `next-pr` 2085e95a. The first session owns `STATUS.md`, `main` and all merges. Last updated 2026-12-26.
 
-**Ready to merge: `:blood`, branch `blood-mode`** (W42, red #619, 98d2961a6):
+**In PR 35:** `blood-moments` (red #630, #635 and #636) and `tmux-title` (M7).
 
-- **The spill** is in a package of its own, `red/blood_mode`. All 20,481 recorded cells have Rust's text and colors. The recording has a sample every 23 steps, and each sample starts from Rust's own state, because Blood and Rust round `exp`, `sin` and `pow` differently in the last bit.
-- **The command,** its palette entry, the theme and the drawing are connected. Rust's tests are ported, also pictures in Kitty inside tmux.
-- **Checked at f6b0dbcf on the second Mac:** all 41 checks of `tools/check-editor`, with `blood_mode` as a new one (39 frames a second, ends by itself, gives every cell back). 13 test areas fail only where `next-pin` does, apart from the lists below.
-- **With `pictures-next`:** adapted on `blood-pictures`, one line in `red/editor/blood_mode.blood` and the picture test. It goes in together with the pictures.
-- **Left out:** the line in `guide/undo.rs`, which belongs to Flare.
-- **To record again:** the lists of themes (135 instead of 134, in `colors`, `dialogs`, `lib` and `rare`), actions, commands and palette entries. Without `blood.json`, the theme tests pass to the end, and `rare` differs in the same three sessions as `next-pin`.
+**Ready to merge: 3e6f9d65 (`first-use`),** checked with its 130 tests and tried as a release program. It's what a first user of the beta would stumble over in panels, plugins, onboarding and `:blood`. I walked through both editors side by side, each with an empty home of its own: first start, tour, Learn Red, help, tree, Git screen, pickers, agent pane, language packs, blood mode, small windows, mouse, and the commands in the shell.
 
-**On their own branches:** `plugin-purge` (merged into `merge-32`), and `panel-copies` (W16 to W18, ready for the pin).
+- **The file name above the text was gone after the tour.** Fixed. After a lesson of Learn Red, Rust red loses it too (`BUGS.md`).
+- **A click on "Follow" in the agent's header did nothing,** and "new", "clear" and "sessions" left the preview of an edit open. Fixed. `Alt-f` always worked.
+- **Nothing said that plugin packages and language packs have to be installed again.** The first start now has a message for that, which stays until it's dismissed and has the commands for up to three of each. That's new and not in Rust red, so the user may want to see the text.
+- **Two small oddities of Rust red** in the tour are in `BUGS.md`. The port does the first one too.
+- **Everything else looked the same,** except for what's known: the start says what isn't ported yet, and there are fewer commands without terminals.
 
-**Waits for the pin:** the second part of W9 (179a881b on `symbols-after-pin`). "Document symbols" opens at once, so what you type goes into its filter. It changes the shared recording `lsp_symbols_document`.
+**Already in `pin-ready`:** `panel-copies` (W16 to W18), `blood-mode`, `blood-pictures`, `symbols-after-pin` and `plugin-purge`.
 
 **The view differences 1344 and 3324** stay, and are in `PLAN.md`: in 3324 Rust red puts the cursor on a wrong row (`BUGS.md`), and in 1344 it moves another window after an edit that changes nothing. 2102 and 2312 match.
 
@@ -54,7 +53,7 @@ Before that:
 
 Before each area I read the same list at the top of `STATUS.md` and `STATUS-syntax.md`.
 
-- **`blood-mode`:** `red/blood_mode/`, `red/editor/{blood_mode,turn,service_background}.blood`, a few lines in `red/editor/rendering/{frame,cells}.blood`, `red/editor/state/{screen,settings}.blood`, `red/editor/actions/app.blood` and `red/editor/prompt/ex_commands.blood`, the numbers in `red/config/action/`, `red/commands/{colon.blood,command_palette/builtin/editing.blood}`, `red/theme/{color,style}.blood`, `red/assets/`
+- **`first-use`:** `red/editor/onboarding/parked.blood`, `red/editor/plugins/{events,commands,panel_keys}.blood`, `red/plugin/package/reinstall.blood` (new), a few lines in `red/program.blood` and `red/startup.blood`, and tests next to them.
 
 The fourth session, `phase-10` in `/Users/fcoury/code/red-port.agents`, writes `red/agent` and `red/providers`. I read its list in `STATUS-agents.md` too. Agents' calls and events are its area.
 
@@ -133,7 +132,7 @@ On 2026-12-24 the user let me decide some things alone until morning. Each one i
 
 ## Questions for you
 
-- **A leftover in the jail:** a stopped job left the folder `worktrees/red-port.plugins-registry-rpc` there, and `codex-job clean` doesn't see it any more. It only takes space. I renamed the task instead of going around the script.
+- **A leftover in the jail:** a stopped job left the folder `worktrees/red-port.plugins-registry-rpc` there, and `codex-job clean` doesn't see it any more. It only takes space. I renamed the task instead of going around the script. Nobody has looked inside: the script can't list a folder. Port core has it on the list for the user.
 
 ## Where it stands
 
