@@ -1,0 +1,218 @@
+// Vim's Insert-mode keys that delete backwards or insert a register, from src/editor/insert_keys.rs.
+// Text that the running insertion typed is taken back as with Backspace, so dot, counts and the rows of a block
+// insertion repeat what is left. Older text and registers with whole lines or blocks are edits of their own.
+namespace red.editor
+
+/// Whether a dialog such as a picker gets the keys. Suggestions leave them to the file.
+priv fn dialog_takes_keys(dialogs: Dialogs) -> bool {
+    dialogs.current_dialog.is_some() && !dialog_accepts_passthrough(dialogs)
+}
+
+/// Closes the suggestions first when a key other than Escape leaves Insert mode.
+priv fn leaving_insert(dialogs: Dialogs, move action: red.config.KeyAction) -> red.config.KeyAction {
+    if dialogs.current_dialog.is_some() && action is .Single(.App(.EnterMode(.Normal))) {
+        return .Multiple([.App(.CloseDialog), .App(.EnterMode(.Normal))])
+    }
+    move action
+}
+
+/// The key that `Ctrl-h`, `Ctrl-j`, `Ctrl-m`, `Ctrl-i` or `Ctrl-[` stands for, unless it is mapped.
+priv fn insert_key_alias(editor: Editor, event: tty.Event) -> Option<tty.Event> {
+    let .Key(key) = event else { return .None }
+    // Dialogs such as pickers have their own meanings for these keys.
+    if key.modifiers != tty.KeyModifiers.CONTROL || !inline_editor_focused(editor)
+        || editor.input.insert_register_pending || editor.input.waiting_key_action.is_some()
+        || editor.settings.config.editing_model != .Vim || dialog_takes_keys(editor.dialogs) { return .None }
+    let code: tty.KeyCode = match key.code {
+        .Char('h') => .Backspace,
+        .Char('j' | 'm') => .Enter,
+        .Char('i') => .Tab,
+        .Char('[') => .Esc,
+        _ => return .None,
+    }
+    if key_string_for_event(event) is .Some(name)
+        && editor.settings.config.keys.insert.get_view(name).is_some() { return .None }
+    let alias = key
+    alias.code = code
+    alias.modifiers = tty.KeyModifiers.NONE
+    .Some(.Key(alias))
+}
+
+/// Handles the key after `Ctrl-r`, which names the register.
+priv fn insert_register_input(mut editor: Editor, event: tty.Event) -> Option<red.config.KeyAction> {
+    if !editor.input.insert_register_pending { return .None }
+    if !inline_editor_focused(editor) || dialog_takes_keys(editor.dialogs) {
+        cancel_insert_register(mut editor.input)
+        return .None
+    }
+    let key = match event {
+        .Key(pressed) if !(pressed.kind is .Release) => pressed,
+        .Paste(_) => {
+            cancel_insert_register(mut editor.input)
+            return .None
+        },
+        .Mouse(mouse) if !(mouse.kind is .Moved) => {
+            cancel_insert_register(mut editor.input)
+            return .None
+        },
+        _ => return .None,
+    }
+    if key.code is .Char(name) && red.editing.keyboard.types_character(key.modifiers) {
+        cancel_insert_register(mut editor.input)
+        return .Some(.Single(.Edits(.InsertFromRegister(name))))
+    }
+    // In Vim these say how to insert the text. Red always inserts it unchanged.
+    if red.editing.keyboard.modal_key(key) is .Some(.Ctrl('r' | 'o' | 'p')) { return .Some(.None) }
+    cancel_insert_register(mut editor.input)
+    .Some(.None)
+}
+
+priv fn cancel_insert_register(mut input: Input) {
+    input.insert_register_pending = false
+    input.waiting_command = .None
+}
+
+priv fn run_insert_key(
+    mut editor: Editor,
+    action: red.config.Edits,
+    services: Services,
+    mut step: ActionStep
+) needs { ActionServices } fails { Error } {
+    if !is_insert(editor.input.mode) { return }
+    editor.completion.scheduled = .None
+    if editor.dialogs.current_dialog.is_some() && dialog_accepts_passthrough(editor.dialogs) {
+        let _ = editor.execute(.App(.CloseDialog), services)?
+    }
+    step.damage = .Everything
+    match action {
+        .InsertRegister => {
+            editor.input.insert_register_pending = true
+            editor.input.waiting_command = .Some("Ctrl-r")
+        },
+        .DeletePreviousWord => delete_backwards(mut editor, .Word, services, mut step)?,
+        .DeleteToLineStart => delete_backwards(mut editor, .Line, services, mut step)?,
+        .InsertFromRegister(name) => insert_from_register(mut editor, name, services, mut step)?,
+        _ => {},
+    }
+}
+
+priv fn delete_backwards(
+    mut editor: Editor,
+    kind: Backwards,
+    services: Services,
+    mut step: ActionStep
+) needs { ActionServices } fails { Error } {
+    // Undo brings back what the key deletes, but keeps what was typed before.
+    let index = active_index(editor.documents)
+    let _ = pause_edit_transaction(mut editor.documents.buffers[index], editor.screen)
+    begin_transaction(mut editor.documents.buffers[index], editor.screen, "insert")
+    if selected_snippet_range(editor.documents, editor.input.mode, editor.marks) is .Some(range)
+        && range.start != range.end {
+        let _ = editor.execute(.Completion(.DeleteSnippetPlaceholder), services)?
+        return
+    }
+    if multi_cursor_is_inserting(editor.documents, editor.screen, editor.multi_cursor) {
+        let id = current_buffer(editor.documents).id()
+        with_document_edit(mut editor, id, .Siblings) { mut target =>
+            delete_backwards_at_multi_cursors(mut target, kind)
+        }
+        return
+    }
+    freeze_insertion_stop(editor.documents, editor.screen, mut editor.input)
+    let cursor = cursor_text_position(editor.documents, editor.screen)
+    let stop = stop_of_insertion(editor.input)
+    let .Some(target) = backwards_target(current_buffer(editor.documents), kind, cursor, stop) else { return }
+    if !file_insertion_is_running(editor) {
+        edit_insertion_natively(mut editor, .Delete(kind))
+        return
+    }
+    if typed_text_start(editor.documents, editor.input) is .Some(start)
+        && !(compare_text_positions(target, start) is .Less) {
+        take_back_typed_text(mut editor, target, services, mut step)?
+        return
+    }
+    run_insert_edit(mut editor, .Delete(kind), services, mut step)?
+}
+
+/// For an insertion that vimlet doesn't record, such as after an accepted suggestion.
+priv fn edit_insertion_natively(
+    mut editor: Editor,
+    edit: InsertEdit
+) needs { red.filetype.Callback, std.sys.Clock, std.sys.Fs } {
+    let id = current_buffer(editor.documents).id()
+    with_document_edit(mut editor, id, .Siblings) { mut target => apply_insert_edit(mut target, edit, 1) }
+}
+
+priv fn insert_from_register(
+    mut editor: Editor,
+    name: std.text.Char,
+    services: Services,
+    mut step: ActionStep
+) needs { ActionServices } fails { Error } {
+    let register = register_to_insert(editor.settings, mut editor.registers, editor.input.file_vim, name) catch {
+        error => {
+            set_legacy_message(mut editor.notifications, .Some(error.message.clone()), services.now.monotonic)
+            return
+        },
+    }
+    let text = red.text.unicode_utils.normalize_newlines(register.text()).into_str()
+    if text.is_empty() { return }
+    let index = active_index(editor.documents)
+    begin_transaction(mut editor.documents.buffers[index], editor.screen, "insert")
+    if multi_cursor_is_inserting(editor.documents, editor.screen, editor.multi_cursor) {
+        let content = content_for_cursors(editor.registers, name, register) ?? red.editing.Content.charwise(move text)
+        let id = current_buffer(editor.documents).id()
+        with_document_edit(mut editor, id, .Siblings) { mut target =>
+            insert_register_at_multi_cursors(mut target, content)
+        }
+        return
+    }
+    let edit: InsertEdit = match register.shape() {
+        .Line => .Lines(move text),
+        .Block(_) => .Block(move text),
+        .Character => {
+            type_text_literally(mut editor, move text, services, mut step)?
+            return
+        },
+    }
+    if file_insertion_is_running(editor) {
+        run_insert_edit(mut editor, move edit, services, mut step)?
+    } else {
+        edit_insertion_natively(mut editor, edit)
+    }
+}
+
+/// The rows that several cursors yanked go back to one cursor each. The clipboard can hold something else by now than
+/// what red stored.
+priv fn content_for_cursors(
+    registers: Registers,
+    name: std.text.Char,
+    register: vimlet.Register
+) -> Option<red.editing.Content> {
+    for stored in [std.text.lower_char(name), DEFAULT_REGISTER] {
+        if registers.values.get_view(stored) is .Some(content) && content.kind == .Blockwise
+            && vim_register(content) == register { return .Some(content.to_owned()) }
+    }
+    .None
+}
+
+priv fn type_text_literally(
+    mut editor: Editor,
+    move text: str,
+    services: Services,
+    mut step: ActionStep
+) needs { ActionServices } fails { Error } {
+    if file_insertion_is_running(editor) {
+        type_in_file_insertion(mut editor, move text, services, mut step)?
+        return
+    }
+    let cursor = cursor_text_position(editor.documents, editor.screen)
+    let range = take_selected_snippet_range(mut editor) ?? red.text.undo.TextRange.insertion(cursor)
+    let lines = with_line_ending_near(current_buffer(editor.documents), text, range.start.line)
+    let end = current_buffer(editor.documents).range_for_text(range.start, lines).end
+    let id = current_buffer(editor.documents).id()
+    with_document_edit(mut editor, id, .Siblings) { mut target =>
+        replace_at_cursor(mut target, range, lines)
+        go_to_text_position(mut target, end, true)
+    }
+}
