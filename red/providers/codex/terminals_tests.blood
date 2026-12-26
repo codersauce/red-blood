@@ -1,0 +1,218 @@
+// Commands that Codex runs for red's terminals. From src/codex/terminal_tests.rs:440.
+namespace red.providers
+
+priv const STARTED: str = "{'thread':{'id':'thread'},'approvalPolicy':'never','sandbox':{'type':'readOnly'}}"
+
+/// A worker that runs a turn in a new thread, and the names of the tools that the thread got.
+priv fn terminal_worker(checks_rules: bool, requirements: str) -> (CodexWorker, Vec<str>)
+    needs { LimitNeeds, std.r#test.Asserts } {
+    let worker = CodexWorker.new(CodexPolicy { native: true }, 1, 0)
+    let root = std.path.OsPath.from_str("/w")
+    if checks_rules {
+        worker.checker = .Some(
+            red.terminal.approval.RuleChecker.new(std.path.OsPath.from_str("/nonexistent"), [], root.clone())
+        )
+    }
+    worker.run(.NewSession { cwd: root, model: .None })
+    answer_next(mut worker, "{'config':{'mcp_servers':{}}}")
+    answer_next(mut worker, "{'requirements':$requirements}")
+    let assert .Some(start) = worker.next_frame()
+    let names: Vec<str> = []
+    for tool in items_at(start, "params/dynamicTools") ?? [] { names.push(text_at(tool, "name") ?? "") }
+    worker.receive(parsed("{'id':'${text_at(start, "id") ?? ""}','result':$STARTED}"))
+    let assert .Ok(turn) = try numbered_turn(1)
+    worker.run(.Prompt {
+        session: session_id("thread"), turn, prompt: red.agent.Prompt { text: "hi", context: .None, recap: .None }
+    })
+    answer_next(mut worker, "{'turn':{'id':'turn'}}")
+    while worker.next_event().is_some() {}
+    (move worker, move names)
+}
+
+priv fn start_of(program: str) -> ProgramStart {
+    ProgramStart {
+        session: "thread", program: program.clone(), shell: "/bin/zsh"
+        command: red.agent.TerminalCommand {
+            command: "cargo test", directory: std.path.OsPath.from_str("/w/sub"), cols: 80, rows: 24
+        }
+    }
+}
+
+priv fn sent(mut worker: CodexWorker) -> std.json.Value needs { std.r#test.Asserts } {
+    let assert .Some(frame) = worker.next_frame()
+    move frame
+}
+
+priv fn news(mut worker: CodexWorker) -> Option<(str, ProgramNews)> { worker.next_program_news() { _ => true } }
+
+test "terminals are offered only where Codex leaves the rules to red" {
+    provide { std.sys.Host, FilesNever } {
+        for (checks_rules, requirements, offered) in [
+            (true, "null", true), (true, "{'allowedSandboxModes':['read-only']}", false),
+            (true, "{'featureRequirements':{'hooks':true}}", false), (false, "null", false)
+        ] {
+            let (worker, names) = terminal_worker(checks_rules, requirements)
+            for name in ["run_in_terminal", "read_terminal", "stop_terminal", "list_terminals", "request_terminal"] {
+                assert names.contains(name) == offered
+            }
+            assert names.contains("read_file")
+            worker.receive(tool_call("1", "read_terminal"))
+            let refused = worker.next_frame() is .Some(answer) && answer.encode().contains("use your own shell")
+            assert refused != offered
+        }
+    }
+}
+
+test "without a sandbox or red's windows, no Codex checks commands" {
+    let program = std.path.OsPath.from_str("codex")
+    let root = std.path.OsPath.from_str("/w")
+    for (native, terminals) in [(false, false), (false, true), (true, false), (true, true)] {
+        let launch = CodexLaunch { command: "codex", version: "0", policy: CodexPolicy { native }, terminals }
+        assert launch.checker(program, root).is_some() == (native && terminals)
+    }
+}
+
+test "a command streams through Codex with the sandbox of its thread" {
+    provide { std.sys.Host, FilesNever } {
+        let (worker, _) = terminal_worker(true, "null")
+        // The user changed the sandbox after the conversation started.
+        let changed = "'approvalPolicy':'on-request','sandboxPolicy':{'type':'workspaceWrite','networkAccess':false}"
+        worker.receive(parsed(
+            "{'method':'thread/settings/updated','params':{'threadId':'thread','threadSettings':{$changed}}}"
+        ))
+        worker.start_program(start_of("red-1"))
+        let request = sent(mut worker)
+        assert text_at(request, "method") == .Some("command/exec")
+        for (path, expected) in [
+            ("command", "['/bin/zsh','-lc','cargo test']"), ("cwd", "'/w/sub'"), ("size", "{'cols':80,'rows':24}"),
+            ("sandboxPolicy", "{'type':'workspaceWrite','networkAccess':false}"), ("tty", "true"),
+            ("disableTimeout", "true"), ("disableOutputCap", "true"), ("processId", "'red-1'"),
+            ("env", "{'PAGER':'cat','GIT_PAGER':'cat','GH_PAGER':'cat','COLORTERM':'truecolor'}")
+        ] { assert value_or_null(request, "params/$path") == parsed(expected) }
+
+        for (control, method) in [
+            (red.terminal.ProcessControl.Input(std.bytes.of_str("y\r")), "command/exec/write"),
+            (.Resize { cols: 90, rows: 20 }, "command/exec/resize"), (.Stop, "command/exec/terminate")
+        ] {
+            worker.control_program("red-1", control)
+            let message = sent(mut worker)
+            assert text_at(message, "method") == .Some(method.clone())
+            assert text_at(message, "params/processId") == .Some("red-1")
+        }
+
+        let printed = std.enc.base64_str(std.bytes.of_str("ok\r\n"), .Standard)
+        // The second is another client's command, and red can't read the third.
+        for (program, delta) in [("red-1", printed), ("other", "eA=="), ("red-1", "?")] {
+            let params = "{'processId':'$program','deltaBase64':'$delta'}"
+            worker.receive(parsed("{'method':'command/exec/outputDelta','params':$params}"))
+        }
+        assert news(mut worker) == .Some(("red-1", .Output(std.bytes.of_str("ok\r\n"))))
+        assert news(mut worker).is_none()
+        worker.receive(parsed("{'id':'${text_at(request, "id") ?? ""}','result':{'exitCode':101}}"))
+        assert news(mut worker) == .Some(("red-1", .Ended(.Some(red.terminal.ExitStatus { code: 101 }))))
+
+        // Nothing is sent about a command that's over.
+        worker.control_program("red-1", .Stop)
+        assert worker.next_frame().is_none()
+    }
+}
+
+test "an error is explained, and closing the conversation ends what still runs" {
+    provide { std.sys.Host, FilesNever } {
+        let (worker, _) = terminal_worker(true, "null")
+        worker.start_program(start_of("red-1"))
+        let request = sent(mut worker)
+        worker.receive(parsed("{'id':'${text_at(request, "id") ?? ""}','error':{'message':'no sandbox'}}"))
+        let assert .Some((_, .Output(told))) = news(mut worker)
+        assert std.text.from_utf8_slice(told)? == "Codex could not run this command: no sandbox\r\n"
+        assert news(mut worker) == .Some(("red-1", .Ended(.Some(red.terminal.ExitStatus { code: 126 }))))
+
+        worker.start_program(start_of("red-2"))
+        let _ = sent(mut worker)
+        worker.run(.Close { session: session_id("thread") })
+        let methods: Vec<str> = []
+        while worker.next_frame() is .Some(frame) { methods.push(text_at(frame, "method") ?? "") }
+        assert methods == ["turn/interrupt", "command/exec/terminate"]
+        assert news(mut worker) == .Some(("red-2", .Ended(.None)))
+        // Without its conversation there's no sandbox to run in.
+        worker.start_program(start_of("red-3"))
+        assert worker.next_frame().is_none()
+        assert news(mut worker) == .Some(("red-3", .Ended(.None)))
+    }
+}
+
+test "a screen that's behind holds up its own program, and then all that Codex says" {
+    provide { std.sys.Host, FilesNever } {
+        let (worker, _) = terminal_worker(true, "null")
+        for name in ["slow", "fast"] {
+            worker.start_program(start_of(name))
+            let _ = sent(mut worker)
+        }
+        let say = "{'method':'command/exec/outputDelta','params':{'deltaBase64':'eA=='"
+        worker.receive(parsed("$say,'processId':'slow'}}"))
+        worker.receive(parsed("$say,'processId':'fast'}}"))
+        let assert .Some((name, _)) = worker.next_program_news() { program => program != "slow" }
+        assert name == "fast"
+        assert worker.next_program_news() { program => program != "slow" }.is_none()
+        for _ in 1..MAX_PROGRAM_NEWS {
+            assert !worker.is_held_up()
+            worker.receive(parsed("$say,'processId':'slow'}}"))
+        }
+        assert worker.is_held_up()
+        assert news(mut worker).is_some() && !worker.is_held_up()
+    }
+}
+
+/// Codex calls red's tool in the running turn.
+priv fn codex_wants(mut worker: CodexWorker, command: str) needs { LimitNeeds } {
+    let arguments = "{'command':'$command','terminal':'@shell'}"
+    let params = "{'threadId':'thread','turnId':'turn','tool':'run_in_terminal','arguments':$arguments}"
+    worker.receive(parsed("{'id':'1','method':'item/tool/call','params':$params}"))
+    worker.advance(0)
+}
+
+test "a call of Codex goes through the rules, and through the settings that count at that time" {
+    provide { std.sys.Host, RulesSay(.Some(.Clear)) } {
+        // The conversation started with "never".
+        let (worker, _) = terminal_worker(true, "null")
+        codex_wants(mut worker, "rm -rf x")
+        assert worker.next_request().is_none()
+        assert sent(mut worker).encode().contains("set to never ask")
+
+        let changed = "'approvalPolicy':'on-request','sandboxPolicy':{'type':'workspaceWrite'}"
+        worker.receive(parsed(
+            "{'method':'thread/settings/updated','params':{'threadId':'thread','threadSettings':{$changed}}}"
+        ))
+        codex_wants(mut worker, "rm -rf x")
+        let assert .Some((_, request)) = worker.next_request()
+        assert request.call is .ApproveNative { command: .Some("rm -rf x"), lasting: false, .. }
+        codex_wants(mut worker, "ls")
+        // The question comes first.
+        assert worker.next_request().is_none()
+    }
+    provide { std.sys.Host, RulesSay(.Some(.Forbidden)) } {
+        let (worker, _) = terminal_worker(true, "null")
+        codex_wants(mut worker, "ls")
+        assert worker.next_request().is_none()
+        assert sent(mut worker).encode().contains("rules forbids")
+    }
+}
+
+test "a finished call shows how the command ended" {
+    for (result, status, title) in [
+        ("{'status':'exited','exit_code':0}", red.agent.ToolStatus.Completed, "Exit 0 · $$ make"),
+        ("{'status':'exited','exit_code':1}", .Failed, "Exit 1 · $$ make"),
+        ("{'status':'running'}", .Completed, "Still running · $$ make"),
+        ("{'ok':false,'declined':true}", .Cancelled, "$$ make")
+    ] {
+        let item = json_object([
+            ("type", json_text("dynamicToolCall")), ("id", json_text("1")), ("tool", json_text("run_in_terminal")),
+            ("arguments", parsed("{'command':'make'}")), ("success", .Bool(true)), ("status", json_text("completed")),
+            ("contentItems", json_list([
+                json_object([("type", json_text("inputText")), ("text", json_text(parsed(result).encode()))])
+            ]))
+        ])
+        let assert .Some(.ToolFinished(tool)) = item_activity(item, true, std.path.OsPath.from_str("/w"))
+        assert tool.status == status && tool.full_title == title
+    }
+}

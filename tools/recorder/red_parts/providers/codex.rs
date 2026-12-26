@@ -1,6 +1,6 @@
 //! Random conversations between an editor, red's Codex worker and a stand-in for the app-server, step by step.
 //!
-//! Each line of `codex_sessions.jsonl` is `{"policy": …, "steps": [{"do": …, "frames": …, "events": …, "commands": …, "asks": …, "stale": …}]}`.
+//! Each line of `codex_sessions.jsonl` is `{"policy": …, "steps": [{"do": …, "frames": …, "events": …, "asks": …, "stale": …}]}`.
 //! `do` is `["command", …]`, `["message", …]` from the app-server, `["answer", number, …]` to an editor tool, or
 //! `["oversized", id, bytes]`. The rest is what red did about it: frames it wrote, events, new calls of editor tools, and
 //! the numbers of the calls that the editor may drop. `WORK` stands for the folder that `folders` makes.
@@ -213,11 +213,10 @@ impl Session {
     /// Notes what red did about a step.
     pub async fn note(&mut self, step: Value) -> anyhow::Result<Value> {
         let mut seen = self.settle().await?;
-        let commands = told::take_commands(&mut seen.events);
         let mut stale: Vec<u64> = self.held.iter().filter(|(_, call)| call.response.is_expired()).map(|(number, _)| *number).collect();
         stale.sort_unstable();
         let mut noted = json!({"do": self.shown(short(step))});
-        for (name, list) in [("frames", json!(seen.frames)), ("events", json!(seen.events)), ("commands", json!(commands)), ("asks", json!(seen.asks)), ("stale", json!(stale))] {
+        for (name, list) in [("frames", json!(seen.frames)), ("events", json!(seen.events)), ("asks", json!(seen.asks)), ("stale", json!(stale))] {
             if list != json!([]) { noted[name] = list }
         }
         Ok(noted)

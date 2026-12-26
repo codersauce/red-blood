@@ -18,7 +18,7 @@ pub fn ClaudeSession.take_request(
         "mcp_message" => is_tool_call(frame) && session.call_tool(frame)?,
         _ => false,
     }
-    if !handled { session.send(plain_answer(frame)?) }
+    if !handled { session.send(plain_answer(frame, session.terminals)?) }
 }
 
 priv fn is_tool_call(frame: std.json.Value) -> bool {
@@ -46,12 +46,23 @@ priv fn ClaudeSession.ask_user(mut session: ClaudeSession, frame: std.json.Value
     let message = "Allow Claude Code to use $name once?\n${input.encode()}\nWorkspace $workspace"
     if message.len() > MAX_QUESTION_BYTES { return false }
     let permit = session.turn.approvals.ask(mut session.tools.permits, id, tool, move input)
+    if session.terminals && is_red_terminal_tool(name) {
+        // Red asks about the command itself before it runs one.
+        session.answer_question(id, permit, true)
+        return true
+    }
     let caller = session.caller(permit)
     session.tools.start_editor_call(
         caller, .ApproveNative { message: move message, command: .None, lasting: false }, session.now,
         .Question { request: move id, permit }
     )
     true
+}
+
+priv fn is_red_terminal_tool(name: str) -> bool {
+    if !name.starts_with("mcp__red__") { return false }
+    let tool = name["mcp__red__".len()..].clone()
+    red.agent.is_terminal_tool(tool)
 }
 
 /// A field that's missing doesn't matter, but one that says something else does.
@@ -105,7 +116,11 @@ priv fn ClaudeSession.call_tool(
         request, rpc, tool: tool.clone(), activity, error_context: red.agent.error_context(arguments)
     }
     let caller = session.caller(session.turn.permit)
-    session.tools.start(caller, tool, arguments, session.now, .Tool(move call))
+    if session.terminals && red.agent.is_terminal_tool(tool) {
+        session.tools.start_terminal_call(caller, tool, arguments, .Claude, session.now, .Tool(move call))
+    } else {
+        session.tools.start(caller, tool, arguments, session.now, .Tool(move call))
+    }
     true
 }
 
@@ -135,27 +150,29 @@ priv fn ClaudeSession.finish_tool(
     revoked: bool
 ) {
     let call = move made
-    let text = match move result {
-        .Ok(_) if revoked => failed_call(mut call, "Editor tool cancelled", revoked),
+    let answer: Result<str, str> = match move result {
+        .Ok(_) if revoked => .Err(failed_call(mut call, "Editor tool cancelled", revoked)),
         .Ok(value) => finished_call(mut call, value, elapsed_ns),
-        .Err(reason) => failed_call(mut call, reason, revoked),
+        .Err(reason) => .Err(failed_call(mut call, reason, revoked)),
     }
-    // Claude only counts what didn't work or was declined as an error.
-    let is_error = call.activity.status != .Completed
+    // For Claude, an error is what didn't work or was declined. A command that failed is a result, though.
+    let is_error = answer.is_err() || (!red.agent.is_terminal_tool(call.tool) && call.activity.status != .Completed)
+    let text = match move answer { .Ok(told) | .Err(told) => move told }
     session.tell_turn(.Activity(.ToolFinished(call.activity.clone())))
     session.send(mcp_reply(call.request, call.rpc, mcp_text(text, is_error)))
 }
 
-/// Notes how it went, and returns what Claude reads.
-priv fn finished_call(mut call: ClaudeToolCall, value: std.json.Value, elapsed_ns: u64) -> str {
+/// Notes how it went, and returns what Claude reads: the result, or why there's none.
+priv fn finished_call(mut call: ClaudeToolCall, value: std.json.Value, elapsed_ns: u64) -> Result<str, str> {
     let text = red.system.sorted_json(value).encode()
     if text.len() > red.agent.MAX_TOOL_CONTENT_BYTES {
-        return failed_call(mut call, "Editor tool result too large", false)
+        return .Err(failed_call(mut call, "Editor tool result too large", false))
     }
     call.activity.status = .Completed
     call.activity.detail = "${elapsed_ns / 1_000_000} ms"
     call.activity.show_edit_outcome(value)
-    text
+    if red.agent.is_terminal_tool(call.tool) { call.activity.show_terminal_outcome(value) }
+    .Ok(move text)
 }
 
 /// Notes why there's no result, and returns what Claude reads about it.

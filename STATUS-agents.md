@@ -1,12 +1,31 @@
 # The fourth port session: phase 10, "Agents"
 
-On branches `agent-pictures` and `agent-conversation-pictures` in `~/code/red-port.agents`, on top of `preview-row` a0bfc0e0 (red 881ac191). The first session owns `STATUS.md`, `main` and all merges. Last updated 2026-12-26.
+On branch `agent-terminals` in `~/code/red-port.agents`, on top of `main` bc493d0c (red 881ac191). The first session owns `STATUS.md`, `main` and all merges. Last updated 2026-12-26.
 
-**Ready to merge:** nothing. All of my work is in PR 35, which Port core opened on 12-26.
+**Ready to merge:** nothing yet. The beta's part is in `main` (PR 35). The provider side of the terminals is written, reviewed and passes its tests. The editor's tests of `red/editor/agent` still have to run. See "Terminals (W26)".
 
 - **W19 is finished** and in `pin-final`. The jump targets of the inline history match the new recordings: all 64 tests of `red/agent` pass on 12-26, with the three changed rows of `change_summaries`.
 - **W25 and W33 (`agent-conversation-pictures`):** finished: written, with their recordings, read by Port core, tested, and tried with the real agent programs. In PR 35. See "Pictures" and "The live test" below. `agent-pictures` (8bdb2082) is W25 without the last fixes, only for reading.
 - The trust of worktrees (red #622) is in `next-pin` (de9aa1df). For `main`, 815be8c5 is in Port core's `merge-32`. PR 32 has part 20, Claude Code's own question about trust, W19's check, and "agents" no longer missing. Parts 1 to 19 are on `main` (PR 30).
+
+## Terminals (W26)
+
+Agreed with Port terminals: they write `red/terminal/`, `red/emulator/`, `pkg/ghostty` and `red/editor/terminals/` (parts E, F, I and J). I write the agent's side: the rest of H, then G.
+
+| Part | State |
+|---|---|
+| `command` and `lasting` in an approval, `$ command`, the button "Allow" | done (b62eaf26). Its 13 tests in `red/ui/confirmation` pass. Those of `edit_decision_tests` haven't run yet: compiling them went over 38 GB on the second Mac, and they run there in two parts now |
+| The commands that agents run themselves, with their output, as events for Follow | done (8645d794), equal to the recordings in 202 steps |
+| Recorder and recordings | done (05521a2b, 11a3baa5). W26 explains every difference: 19 error texts that list the tools, one new row of definitions, one instruction text, two new files, and 202 steps whose commands are among the events now |
+| The five tools, how they read, their titles and definitions | done (8d65e167) |
+| Who decides about a command: the user's rules and Codex's settings, or the user, once for each command of Claude | done (8d65e167), reviewed |
+| Codex runs commands in its sandbox: output, keys, size, end | done (8d65e167), reviewed |
+| What red reads in the output for the agent: questions, addresses, long results, the line below a finished command | done (3241b71b) |
+| G: the editor runs the five calls in its terminals | waits for Port terminals' part E |
+
+- **Switched off:** `terminals: bool = false` in `CodexLaunch` and `ClaudeLaunch`. Until G, the editor also refuses the five calls.
+- **Checks on 12-26:** `blood check` of the whole workspace, lint without findings for the branch's files in `red/`, and 199 tests of `red/agent`, `red/providers` and `red/terminal/approval`. The four mistakes that the review said no test would notice each fail one now: I tried them.
+- **Never done yet:** a try with the real Codex and Claude. The approved live test is used up, so I'd ask the user first.
 
 ## Pictures (W25 and W33)
 
@@ -105,6 +124,7 @@ The limit is 16 ms. In the last case red searches the whole text for each reques
 Before each area I read the same list in `STATUS.md`, `STATUS-syntax.md` and `STATUS-plugins.md`.
 
 - `red/agent/` and `red/providers/`
+- **For W26:** `red/ui/confirmation/`, `red/editor/agent/{edit_decision,tool_calls,events}.blood`, `tools/recorder/red_parts/{providers,agents}/`. In Port terminals' files, agreed: `red/terminal/approval/rules.blood` with its tests, and one `pub` in `red/terminal/windows/words.blood`
 - **For W25:** `red/ui/{draft_images,agent_composer}.blood`, `red/ui/prompt_buffer/buffer.blood` and `red/editing/textarea/area.blood` (two functions each), `pkg/clipboard`, `red/plugin/panel/` (the draft, on top of `panel-copies`), later `red/images` (new)
 - **For W25 in the editor:** `red/editor/agent/{draft_paste,draft_pictures,clipboard_pictures,pasted_path}.blood` (new), `red/editor/markdown/images/` (a picture can be in a window, a panel or a dialog; agreed with Port syntax), and a few lines each in `red/editor/{service_background,interactive_turns,keyboard_shortcuts}.blood`, `events/{process,runtime}.blood`, `plugins/{background,panel_keys,surface_drawing}.blood`, `rendering/frame.blood`, `detached/turn.blood`, `edit/system_clipboard.blood` and `state/{children,editor,services}.blood`
 - **For W33:** `red/images/cells.blood` (new), `red/ui/markdown/{pictures,renderer,lines,types}.blood`, `red/ui/render_buffer/cells.blood`, `red/plugin/panel/{pictures,text_panel/,render/}`, `red/editor/agent/conversation_pictures.blood` (new), `red/editor/plugins/{requests,panel_requests}.blood`, the bundled agent's `activity.lua` and `transcript.lua` with `red/assets/files.c`, the plugin API's version (0.25.0), and one line each in `red/plugin/overlay.blood`, `red/plugin/workspace/render_frame.blood` and `red/ui/onboarding/`
@@ -320,6 +340,11 @@ Parts 6 and 7 run on the program service, against scripted stand-ins with a home
 | An answer to a paste that red gave up on is ignored | Its picture could otherwise land in place of a later one. In Rust each paste has a channel of its own. | 43462d50 |
 | `CellPixels`, `image_cell_grid` and `MAX_IMAGE_ROWS` are in `red.images`, and `percent_decode` in `red.system.utils` | The text of a conversation needs both to leave room for its pictures, and `red.ui` can't use `red.editor` | 18b7ab6f |
 | A panel finds the files behind its pictures before it lays out its text, once per changed block | Rust asks for the home folder while it lays out. Here the layout stays a calculation without any services. | 18b7ab6f |
+| One gate for the commands of both providers. A command is held in the runner, and only its question can get out before a yes | Improvement 25. In Rust each provider has its own. | 8d65e167 |
+| After a yes, the command goes to the editor under a new ticket | A second answer to the same question can't reach it. | 8d65e167 |
+| A worker of its own checks the user's rules, one command after the other, and a stopped turn ends that at once | It can take 30 seconds. Rust uses a task per check, so there two can run side by side. | 8d65e167, then the review's fixes |
+| `Lost` waits until the editor has taken what Codex's programs printed | In Rust the output is already in the screens' channels. | the review's fixes |
+| Output for all screens is in one queue. With 64 entries waiting, red stops reading from Codex | In Rust each screen has a channel of its own, and a full one holds up the same loop. | 8d65e167 |
 | Rust's test for a plugin's text above a picture uses an overlay | `BufferText` is left out of the port (PLAN.md) | 18b7ab6f |
 
 ## Rules for the editor's part
@@ -387,3 +412,4 @@ The first four areas overlap: I worked on them side by side.
 | 20. Claude Code's own question about trust | 110 | 12-25, afternoon | me | None in the port. That it never asked: the live test. The new check took red's lookup of the models for a conversation: the second Mac |
 | 21. Pictures in drafts (W25) | about 700 without tests | 12-25, evening | me | A changed file was only noticed while a Markdown file was open: a new test. Pasted paths kept some white space: the review by another Claude model. The tests themselves had no home folder and sent nothing to the terminal, so they had never proved anything before |
 | 22. Pictures in the conversation (W33) | about 450 without tests | 12-25, evening | me | Three found by the review: a damaged picture made the text jump and was read over and over, a picker in front made red load the pictures again, and every frame looked at every file. The version in `host_api.json` and the new field in `types.lua` were missing: the existing tests |
+| 23. The agent's side of the terminals (W26), without the editor | about 900 without tests | 12-26, 03:50 to 04:30 | me | A stopped call still moved one step on when the rules answered at that moment, without reaching the editor: a new test. Three found by the review of another Claude model, none of them a way around the decision: Codex's rows never showed how a command ended, a hanging check of the rules held up an agent's reads, and the last output got lost if Codex died. Four important mistakes would have passed my tests. The first review, by Codex, didn't happen: its safety filter stopped it |
