@@ -2,9 +2,13 @@
 
 On branch `small-fixes-2` in `~/code/red-port.plugins`, on top of `small-fixes` da8188d3. The first session owns `STATUS.md`, `main` and all merges. Last updated 2026-12-26.
 
-**Ready to merge: 585b2478 (`small-fixes-2`),** one file, `tools/recorder/pinned_red.py`. Recorders say at the end if the status lines show another branch than `main`.
+**Ready to merge: e48d40f5 (`removed-files`), for PR 43,** on top of `journal-renames` (f6c021da), with PR 42 merged in.
 
-**In `main`:** the check that a recorder uses the pinned Rust red (`pinned-recorder`, PR 39), and the repair of `setup` for a `target` folder that a Cargo cache has cleared (8f488164). `setup` has run in this checkout.
+- An open file that a plugin or a language server renames, moves or removes has its new name after a crash. Until now the old one could stay, also after a normal quit. The same goes for a "save as" that fails or gets cancelled.
+- An open file that was removed counts as unsaved, so `:bd` asks first. Rust red closes it without asking if nothing was changed before, and the text is gone (`BUGS.md`).
+- Ten new tests, which all fail without the changes. The related tests pass on this Mac: sessions, journal, saving, servers, plugins and the text buffer. No test covers one line in `finish_save`, which only runs if the current folder is gone.
+
+**In `main`:** the check that a recorder uses the pinned Rust red (`pinned-recorder`, PR 39), the repair of `setup` for a `target` folder that a Cargo cache has cleared (8f488164), and the warning of recorders if the status lines show another branch than `main` (585b2478). `setup` has run in this checkout.
 
 **In PR 35:** `blood-moments` (red #630, #635 and #636) and `tmux-title` (M7).
 
@@ -21,11 +25,11 @@ On branch `small-fixes-2` in `~/code/red-port.plugins`, on top of `small-fixes` 
 
 **Reviewed: the terminal windows (area E, e5672ca3).** Eight differences from Rust red, found by reading and not run. Port terminals has fixed theirs in f8bd1fb5, which I've read. The one in Port agents' files, terminal output in the agent's context, is fixed on `agent-terminals`, which I haven't read.
 
-**Reviewed for Port catch-up, by reading only:** `macro-quit` (c106ebcb) and Flare up to 194bfdde on `flare`. What I found is repaired, or in `CATCHUP.md` (W10 and W34d).
+**Reviewed for Port catch-up, by reading only:** `macro-quit` (c106ebcb) and Flare up to dade5118 on `flare`, with the terminals and PR 42 merged in. Nothing has to change before PR 43. Two places where Flare doesn't tell terminals from files yet still have to go into `CATCHUP.md` (W34e): `guide_file_windows`, and `file.save_all` in `outcome.blood`.
 
 **Reviewed for Port syntax, by reading only:** the editor's half of the user's shared terminals (1d402df7 on `agent-runs`). One real bug: the agent's command can still start in the same turn in which the user takes the terminal back. That and two small findings are fixed in 9a001a52, which I've read too. Port terminals reviews the editor's half of the agents' own terminals.
 
-**Next:** a review of Flare's last commit, once Port catch-up names it. Then `terminals` after its merge of `main`, if Port terminals asks. After the beta, `self-check-terminals` goes in together with the terminal windows.
+**Next:** nothing is waiting for me. After PR 43, a look at `terminals` if Port terminals asks. After the beta, `self-check-terminals` goes in together with the terminal windows.
 
 **On the second Mac** I have no files of my own any more: Port core has cleaned up there on 2026-12-26. The shared copy for recordings, `side/.rust/on-main`, is still there, with the pinned Rust red. The one in the big lane is gone, so `tools/recorder/on-main tools/recorder/setup` has to run before anyone records there.
 
