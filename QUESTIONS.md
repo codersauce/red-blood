@@ -30,7 +30,7 @@ For later:
 - **Suggestions that arrive while the window changes its size** appear right below the cursor. Rust red leaves the list three rows away.
 - **`]f` after an edit in code with syntax errors** can go to a slightly different place. The port updates one syntax tree per file (improvement 15), and Rust red parses the whole file again for each jump. In a file that was just opened, both agree. You accepted the same for colors and indents.
 - **Linux: a file on another drive where you may not create a trash folder** stays, with "Permission denied". Rust red now copies it to the trash in your home folder, and a change made meanwhile can get lost.
-- **Flare, not in the beta:** after a code action without a language server, its window stays at the bottom. Rust red's jumps to the top.
+- **Flare, not in the beta:** if you ask Flare for a code action and no language server is running, Flare's window stays at the bottom in the port. In Rust red it jumps to the top. The recording `lsp_code_action` shows it, and it gets a row in `later.tsv`.
 - **Terminals, not in the beta:** if red closes a terminal whose program it may not end, such as `sudo`, text that the program hasn't read yet is lost. Rust red still delivers it. That's rare, and waiting would hold up closing.
 
 **After the beta**
