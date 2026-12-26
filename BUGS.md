@@ -484,11 +484,20 @@ Read in the code by Ada, not tried in red.
 ### red 0.17.0: `gv` selects one character too many after a change
 
 - **Where:** `capture_last_visual_selection` in `src/editor.rs:26177`. The end of the selection is a mark on its last character. An edit that replaces that character moves the mark behind the new text (`src/undo.rs:157`).
-- **What happens:** select the last word of a line, change it with `U`, `~`, `rx` or `c`, then press `gv`. The selection now has the line break too, so `d` joins the line with the next one.
+- **What happens:** select the last word of a line, change it with `U`, `~`, `rx` or `c`, then press `gv`. The selection now has the line break too, so `d` joins the line with the next one. It's the same after `J` if the selected line was empty behind the cursor (`V`, Escape, `Jgv` on a line with only `#`): red goes to the end of the joined line, and Neovim and the port to its start.
 - **Shortest test:** a file with the lines `one bee` and `two`, and the keys `wveUgvd`. red leaves `one two`, Neovim leaves `one ` and `two`.
 - **Status:** confirmed with the release build and with Neovim 0.12.2.
 - **Fix:** keep the mark on the last character of the new text, for example by moving a mark right behind the selection instead, and stepping back one character for `gv`.
 - **The port** does what Neovim does, also in the middle of a line, where Rust red selects one character too many (`veUgvd`). Found by `tools/compare-keys --edit`.
+
+### red 0.17.0: Markdown below a code block can lose its colors after scrolling up
+
+- **Where:** `viewport_highlight_spans` in `src/editor.rs:6322`. For its colors, red parses the window and as many lines above it. If that starts inside a code block, the block's last line looks like the start of another block, and everything below counts as code. `markdown_fence_start` is there to prevent that, but it looks from the top of the window and not from where the parse starts.
+- **What happens:** headings, bold text, links and code below the block all get the one color of a code block. Ctrl-L doesn't bring the colors back.
+- **Shortest test:** a Markdown file with 15 lines of text, a Python block of 20 lines (it ends in line 38) and 60 more lines of text, in a terminal of 80 by 24. After `G` and three times Ctrl-U, everything on the screen is green.
+- **Status:** confirmed with red's own code in the recorder. The code is the same in the newest red, 519f91520.
+- **Fix, not tried:** call `markdown_fence_start(buffer, parse_start)`.
+- **The port** does the same. Found by `tools/compare-keys --explore`, seed 170199.
 
 ### red 0.17.0: a new line above can leave the first line starting in its middle
 
