@@ -20,6 +20,9 @@ Each with my recommendation, as of the morning of 2026-12-26.
 16. **May I delete the leftover folder `worktrees/red-port.plugins-registry-rpc` in the jail?** A stopped job left it behind. Nobody has looked inside. Yes, after a look at it.
 17. **May Port catch-up try Flare with your real Claude Code and Codex?** A few short questions about a test file, with your accounts. So far a stand-in answered. Yes, it's the only way to see whether Flare really works.
 18. **New difference in Flare:** after a code action without a language server, its window stays at the bottom, while Rust red's jumps to the top. Keep it at the bottom.
+19. **Should the terminals come next, right after the beta?** They're the largest part still missing, and only a try by hand shows what recordings can't. Yes.
+20. **New difference in terminals:** if red closes a terminal whose program it may not end, such as `sudo`, text that the program hasn't read yet is lost. Rust red still delivers it. Keep the port's way: it's rare, and waiting would hold up closing.
+21. **May somebody look at which credentials the Codex workers can see in the jail?** Codex warns there: "Credential masking is unavailable because a protected shell snapshot could not be created. This command will run with unmasked credentials." The workers have no internet, and nobody has checked yet what's there. Yes, with a look at names only, before the next big round of jobs. Any change to the jail stays with you.
 
 ## Decided
 
