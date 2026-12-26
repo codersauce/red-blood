@@ -1,12 +1,20 @@
-"""The unchanged Rust red in .rust/red-plain. After the pin has moved, the build of the old one is still there."""
-import re, sys
+#!/usr/bin/env python3
+"""Checks the copies of Rust red in .rust. After the pin has moved, the old ones are still there.
+
+    tools/recorder/pinned_red.py plain       stops if .rust/red-plain isn't the pinned red
+    tools/recorder/pinned_red.py recorder    stops if `setup` has to run again for .rust/red, .rust/vimlet and .rust/crossterm
+    tools/recorder/pinned_red.py note        notes what these three are made from. `setup` does that last
+"""
+import hashlib, re, sys
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[2]
+RECORDER = Path(__file__).resolve().parent
+ROOT = RECORDER.parents[1]
+MADE_FROM = ROOT / ".rust/red/target/made-from"  # `setup` replaces everything in there but target
 
 
-def pinned_commit():
-    return re.search(r"^red=(\w+)", (ROOT / "tools/recorder/setup").read_text(), re.M)[1]
+def pinned_commit(name="red"):
+    return re.search(rf"^{name}=(\w+)", (RECORDER / "setup").read_text(), re.M)[1]
 
 
 def pinned_red():
@@ -17,3 +25,31 @@ def pinned_red():
     if found != commit:
         sys.exit(f".rust/red-plain has to be Rust red {commit[:9]}, and it's {found}. `tools/recorder/record-all red-plain` builds it.")
     return ROOT / ".rust/red-plain/target/release/red"
+
+
+def sources():
+    """The pins, and a digest that also changes with a patch. The recorders' own files aren't in it, so they can be tried out."""
+    files = [RECORDER / "setup", *sorted(RECORDER.glob("*.patch"))]
+    digest = hashlib.sha256(b"".join(file.read_bytes() for file in files)).hexdigest()[:12]
+    return f"red {pinned_commit()[:9]}, vimlet {pinned_commit('vimlet')[:9]}, setup and patches {digest}"
+
+
+def check_recorder():
+    wanted = sources()
+    found = MADE_FROM.read_text().strip() if MADE_FROM.exists() else "nothing says what it's made from"
+    if found != wanted:
+        sys.exit(f".rust/red is old. Needed: {wanted}. There: {found}. Run `tools/recorder/setup`. "
+                 "It replaces .rust/red, so save changes of your own with `tools/recorder/save-patch` first.")
+
+
+def note():
+    MADE_FROM.parent.mkdir(exist_ok=True)
+    MADE_FROM.write_text(sources() + "\n")
+
+
+if __name__ == "__main__":
+    asked = {"plain": pinned_red, "recorder": check_recorder, "note": note}
+    if not sys.argv[1:] or not set(sys.argv[1:]) <= set(asked):
+        sys.exit(__doc__)
+    for name in sys.argv[1:]:
+        asked[name]()
