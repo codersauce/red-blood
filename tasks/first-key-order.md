@@ -48,7 +48,7 @@ A to D stay as they are. Then the main thread doesn't wait:
 2. **The snapshot holds nothing that a record repeats.** When it's frozen, no action may be open and no record may be waiting. Otherwise a replay would do the same edit twice. Plugins can't cause that today, because their requests are only handled after L. If something is there all the same, the journal starts over first, as it does after a late start (`start_journal_over`).
 3. **While the journal isn't open yet, that's no error.** Today a record without a journal counts as a failure: it warns, and tries again after five seconds (`flush_journal`, "journal is not open"). This needs a state of its own, with no warning, no second attempt and no second snapshot.
 4. **A record is only dropped if the snapshot failed,** and never without the warning.
-5. **Before red changes a file, it waits for step M.** That's for every save, because of this case: `:w` writes the new text, red crashes, and the snapshot has the old text and calls it saved. `--resume` would show the old text with a warning, and the next `:w` would write it over the newer file. Today that can't happen, because the edits are in the journal before the save.
+5. **Before red changes a file, it waits for step M.** That's for every save and rename, because of this case: `:w` writes the new text, red crashes, and the snapshot has the old text and calls it saved. `--resume` would show the old text with a warning, and the next `:w` would write it over the newer file. Today that can't happen, because the edits are in the journal before the save.
 6. **Before red quits or suspends, it waits for step M,** also on a signal or after an error.
 7. **After one second, red waits as it does today.** The user approved "that short moment". On a slow disk or a network folder, it could be many seconds. The limit counts from step D, and macros have to respect it too.
 8. **No sync goes away,** and none moves behind something that needs it.
@@ -87,7 +87,7 @@ A to D stay as they are. Then the main thread doesn't wait:
 ## Questions for the review
 
 1. **Is rule 2 enough?** Can anything reach the frozen copy and the records, for example an insert that began before the freeze, the release notes, or the welcome page?
-2. **Is rule 5 complete?** Saving goes through `write_document` in `red/editor/save/write.blood`. What else changes a file on disk that `--resume` compares with later: the file tree, a shell command, a formatter, an agent?
+2. **Is rule 5 complete?** Three places change files that are open: saving (`write_document` in `red/editor/save/write.blood`), the plugins' file requests, such as a rename in the file tree (`red/editor/plugins/file_requests.blood`), and a rename by a language server (`red/editor/language_servers/edits.blood`). All three have to wait. Is there a fourth, and do programs that red starts, such as a shell command or an agent, have to wait too?
 3. **Does H to K between the actions of a macro cause trouble?** Today, a snapshot's answer is only read between turns.
 4. **Is one second right,** and what should happen with keys that arrive after that?
 5. **Is it right to leave H to J on the main thread at first?**
