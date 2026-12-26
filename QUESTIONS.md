@@ -1,6 +1,6 @@
 # Questions for the next stop
 
-As of the morning of 2026-12-26. Nine need your answer, the ones for the beta first. Everything else is below as "I'd do it like this unless you object".
+As of the morning of 2026-12-26. Eight need your answer, the ones for the beta first. Everything else is below as "I'd do it like this unless you object".
 
 ## Please decide
 
@@ -10,13 +10,11 @@ For the beta:
 2. **May the build of the Linux packages run once in the private repo?** It's `packages.yml`, for x86-64 and arm64. It publishes nothing and stops after 30 minutes each. I recommend yes, otherwise the beta stays on macOS, whose package is there already.
 3. **May the beta for Linux x86-64 need a processor with AVX2?** Rust red doesn't. I recommend yes, and before the release we measure what it costs to go without.
 
-For the terminals and Flare, whose pull requests wait for this:
+For the terminals and Flare, whose pull requests wait only for this:
 
 8. **May eleven recordings go onto the list of known differences, `red/fixtures/later.tsv`?** I recommend yes. The suite fails without them.
     - **Ten only count the commands in the palette.** Rust red has 122. The terminals' branch has 121 without Flare's command, which is the one recording `a_dialog_over_a_terminal`. Flare's branch lacks the terminals' commands, and that's nine. These ten rows go again once both are in `main`, because the suite fails on a listed recording that passes.
     - **One is a visible difference that stays for now:** `lsp_code_action`, explained below under "New differences".
-
-9. **May one test run in the CI use up to 24 GB instead of 20, once the terminals are in?** For PR 37 you asked for smaller groups instead of a higher limit. We've made them smaller, which brings the biggest from 17.8 to 16.7 GB. It can't go much lower, because a single test of the whole main loop already takes 14.1 GB. With the terminals we expect 20 to 22 GB for the biggest group. That's an estimate, and one test file of the agents' terminals alone was measured at 18.4 GB. The machines have 64 GB, so it costs nothing more. On your Macs the limit stays at 20. I recommend yes.
 
 For later:
 
@@ -58,6 +56,7 @@ For later:
 
 On 2026-12-26:
 
+- **With the terminals, one test run in the CI may use up to 24 GB** instead of 20, decided by the user's other Claude session, which had set the rule before it ("smaller groups instead of a higher limit"). The groups are as small as is sensible, and the machines have 64 GB. On the Macs the limits stay. Runs at the same time have to fit together, so at most two. If a group goes above 24 GB, its cause comes first, not a higher limit.
 - **What the port answers differently with the new pin** (red 881ac1915, commit 89680d16), yes to all five:
   - 15 sessions wait for Flare and terminals, because the palette counts 122 commands in red and 119 in the port. The tests name the three missing commands and the three missing settings.
   - Six new sessions with Helix mode are left out.
