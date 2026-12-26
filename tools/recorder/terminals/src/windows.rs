@@ -130,14 +130,16 @@ fn pane(random: &mut Random, buffer_id: BufferId) -> TerminalPane {
 /// exactly at a limit, or one beside it.
 pub fn spots() {
     let mut random = Random(11);
-    for _ in 0..3000 {
+    for round in 0..3000 {
+        let small = round % 2 == 1; // too small for a split, so that the other rules decide
         let panes = random.below(5);
         let count = random.below(5) + 1;
         let mut editor = Editor::default();
         editor.terminals.panes = (0..panes).map(|at| pane(&mut random, 100 + at)).collect();
         for id in 0..count {
-            let width = one_of(&mut random, &[20, 59, 60, 119, 120, 121, 200]);
-            let height = one_of(&mut random, &[4, 13, 14, 15, 16, 17, 30, 60]);
+            let (widths, heights): (&[usize], &[usize]) =
+                if small { (&[20, 59, 60, 119], &[4, 13, 14, 15]) } else { (&[20, 60, 119, 120, 121, 200], &[4, 14, 15, 16, 17, 30, 60]) };
+            let (width, height) = (one_of(&mut random, widths), one_of(&mut random, heights));
             let terminal = match random.below(3) {
                 0 => None,
                 _ if panes == 0 => None,
