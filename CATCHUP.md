@@ -232,3 +232,40 @@ Expected from the code, not measured. The real list comes from recording with th
 **My copy of the recorder is older than `tools/recorder`.** It can't play sessions with Copilot yet, among others, so seven recordings in `copilot.jsonl` can't be compared before the pin changes. `tools/recorder/next.patch` has to be adapted for that anyway.
 
 **A consequence of the order:** as long as the pin stays, some shared recordings expect the old answers of N1 and N3. On my branch they fail, and I list each one with its reason. They change together with the pin.
+
+## The second move: red 881ac1915 to 519f91520
+
+`519f91520` is the finished code of 0.18, eleven commits after the pin. By Port plugins, on 2026-12-26. I read all eleven and looked for each in the port at `pin-final` (17cb749a). Nothing is played or recorded yet, so "changes" in the last column means "expected from the code". The sizes are the new and changed lines of Rust without tests.
+
+| | Commit | What it changes | Does the port need it? | Size | Who | Recordings that change |
+|---|---|---|---|---|---|---|
+| M1 | 4dc3eb854 (#627) | The first Alt-o in a Markdown file no longer fails on a busy computer, because the time limit leaves out compiling a query. | **No.** It's Helix mode, which the port leaves out. | 9 | – | none |
+| M2 | 7a61be724 (#626) | Git status, its picker and the Git plugin leave out folders whose repository is in another place. | **No.** `APPLIES` in `src/git_scope.rs` is only true on Windows and in Rust's tests. Elsewhere the arguments of Git stay the same. | about 700 | – | none |
+| M3 | a7c22aee3 (#628) | A test of the terminals waits for a new prompt. | **No,** a test. Whoever ports that test takes the newer one. | 0 | Port terminals | none |
+| M4 | 5c2cefd65 (#629) | Red starts on Linux with glibc 2.34 again. `hypotf` needs 2.35 and `atan2f` 2.43 if the build machine is newer. | **To check when packaging.** `red/blood_mode` calls `std.f32.hypot` and `std.f32.atan2`. I haven't checked where Blood takes them from on Linux. `objdump -T` on the release build shows which glibc it needs. | 10 | Port plugins, with the packaging | none |
+| M5 | 21177f2ad (#630) | **While blood mode is on, a few moments bleed:** deleted text turns red and falls off the page, a new error drips and closes again when it's fixed, and saving makes the cursor beat twice. Not over SSH, not for single letters in Insert mode, and with a pause of ten seconds if the terminal is slow. The fluid is split into `flow` (how it moves) and the painting. | **Yes, and before M10 and M11,** which build on it. | about 950 | Port plugins | `red/blood_mode/fixtures/spills.jsonl`, all of it, and new ones for moments |
+| M6 | 73ff1788a (#631) | A line for a shared terminal is refused as soon as a Codex rule forbids one of its commands, even if another command can't be checked. 10 seconds for each command, 30 for the line. | **Yes, with the terminals** (W26). The port has no check of these rules yet. | 60 | Port terminals | none |
+| M7 | f55a71a0a (#632), first part | Inside tmux, red doesn't ask the terminal its questions about pictures, because tmux takes one of them for a new title of the pane. | **Yes, and it doesn't need to wait.** The port asks there too: `Detection.can_be_asked` in `red/editor/markdown/images/detection.blood` only looks at the terminal around tmux. | 10 | Port core, or Port plugins | none, but `typed_at_start` in `tools/check-editor` should get a case in tmux |
+| M8 | f55a71a0a (#632), second part | Without Codex, Flare says how to go on with Claude Code. | **Yes, with Flare** (W34). | 13 | Port catch-up | none |
+| M9 | 57c9d644f (#634) | Before you hand over a terminal, red says that Claude Code's rules for Bash don't apply there, and the question has to be read to its end. | **Yes, with the terminals** (W26). The port has `must_be_read` already. | 15 | Port terminals | none |
+| – | 5ab34c53f (#633) | Revide paints blood mode as a liquid. | **No.** The part in `src/editor` only tells a window what bleeds (`native_window`, `passed_on`, `bleeds_in`). In a terminal nothing changes. | 0 for the port | – | none |
+| M10 | 2e5f74f36 (#635) | **`calm_blood = true`** gives slow trails and fewer drops. By default, `:blood` flashes red over large parts of the window, which can be dangerous for people with photosensitive epilepsy. The default stays, but `default_config.toml` now says so. | **Yes.** I'd want it in the port before many people try `:blood`. | about 310, and 190 for a test that counts flashes | Port plugins | the ones of M5, and everything that holds a complete configuration, see below |
+| M11 | 519f91520 (#636) | The first `.blood` file that the user opens bleeds once by itself, always calm, and flows back. The theme stays. Not with `reduced_motion`, over SSH or in a detached session. An empty file `first-blood` next to `preferences.json` remembers it. | **Yes.** | about 260 | Port plugins | none of the shared ones: no recorded session opens a `.blood` file |
+
+**What the new setting does to the recordings.** `calm_blood` is a part of every complete configuration, and their names are computed from their content. So these change without a change in behavior:
+
+| Recordings | What changes |
+|---|---|
+| `red/config/fixtures/default.json` | one line more |
+| `red/config/fixtures/settings.jsonl` | about 13 rows more, as for `log_file` and other single settings |
+| `red/fixtures/configs.json` (324 of 330 entries), `red/fixtures/plugins/configs.json` (all 55), and `red/fixtures/next/configs.json` | one value more in each, and a new name |
+| the sessions in `red/fixtures/`, with `plugins/` and `next/`, that name such a configuration | only the names |
+| `red/fixtures/plugins/{requests,typed}.jsonl` | one value more in the 2 answers that hold a whole configuration |
+
+**So the second move needs no complete new recording because of a behavior,** as far as I can see from the code. If the recordings are made again anyway, a comparison without `calm_blood` and the names has to show no difference at all.
+
+**The order that I suggest:**
+
+1. M7 now, on a branch of its own.
+2. M5, M10 and M11 together on `blood-moments`, which starts from `pin-final`. They have their own recordings, so only the setting has to wait for the move. Until then, the tests of the configuration name `calm_blood` as the one difference.
+3. M6 and M9 with the terminals, M8 with Flare, M4 with the packaging.
