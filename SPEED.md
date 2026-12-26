@@ -61,6 +61,7 @@ How fast the Blood port is next to Rust red, step by step. **The goal is twice a
 
 **What the table says.** It's from the quiet M3 Max (2026-12-26, from 5:00 to 5:21), with the port at 5dffc412 and Rust red at the new pin, 881ac191. **2x isn't reached yet:** the time is 1.04 times as fast. With the old pin it was 1.30. The port didn't get slower, Rust red got faster:
 
+- **Since this table, typing in text is no longer slower than in Rust red:** 1.17 in time with 3352b2a3 ("What was tried"). The next complete table will have it.
 - **Starting:** Rust red no longer waits 60 ms for the terminal. The port before the new pin and after it start equally fast (1.01 to 1.05, five pairs), with the same instructions. Both editors ask the terminal the same questions, and neither waits for a missing answer. Of the nine scenarios that are slower by the clock, seven are starts.
 - **Typing in a text file** is at 0.94, which is within what counts as "the same". Since the new pin, both editors look for suggestions at each new word, also after a word that had none left. The port was at 0.86, and long wrapped lines at 0.84, until it drew the letter before the search, see "What was tried".
 - **Processor time** is 1.55 times less than Rust red's, instructions are 1.49 times fewer.
@@ -117,8 +118,9 @@ How fast the Blood port is next to Rust red, step by step. **The goal is twice a
 | **A faster hash than SHA-256** to recognize a snapshot that was copied | 30 ms less for each 60 MB | Trial: 43 → 13 ms, but only 4% fewer instructions, and all of it in the background. Not worth a weaker check | no |
 | **Suggestions: look at plain ASCII byte by byte** (2a24b4a2), instead of decoding each character | Most of the search, which I took for 20 million instructions at each new word | Instructions: typing text 1.10, wrapped lines 1.14. Time 1.02 and 1.05. Less than expected | yes |
 | **Suggestions: the typed letter is drawn first,** then comes the search, as in Rust red (4934aaea, 700ca4cc) | The first letter of a word after 2 ms instead of 8 to 11 | Time: typing text 1.06, wrapped lines 1.30. Instructions 0.97 and 0.99, because there's one picture more | yes |
-| **Suggestions: look at a word's first letter before cutting it out of the text** (`speed-words-2`, 9bba7f91) | Most of what the search still costs | Instructions 1.03 and 1.05, time 1.05 and 1.00. The profile shows why: the loop looks at one byte after the other, and that's still 60% of the work for a letter that starts a search | not by itself, see "Not tried yet" |
+| **Suggestions: look at a word's first letter before cutting it out of the text** (`speed-words-2`, 9bba7f91) | Most of what the search still costs | Instructions 1.03 and 1.05, time 1.05 and 1.00. The profile shows why: the loop looks at one byte after the other, and that's still 60% of the work for a letter that starts a search | not by itself, but it led to the block search below |
 | **Plugins: hand over their 160 editor calls at once** when they load, instead of one by one (`speed-plugins`, fdc7051b) | 3 ms per start: in a timing test, these calls took 4.2 of the 31 ms that a first round of loading takes | Instructions 1.00, time 0.97 to 1.01 in four kinds of start, five rounds each. Building the list costs as much as the calls it saves | no |
+| **Suggestions: look for the beginnings of words 64 bytes at a time** (3352b2a3), and read only the words that begin with the right letter | Clearly faster typing in text, because the search was about 60% of the work at the letters that start one | Five rounds against the same code without it: typing text 1.39 in instructions and 1.19 in time, wrapped lines 1.75 and 1.24, Rust 1.13 and 1.11, whole blocks 1.07 and 1.04, Markdown 1.02 and 1.00. **Against Rust red: typing text 1.17 in time, wrapped lines 1.38.** Before that they were at 0.94 and 1.07 | yes |
 
 ## Where 2x can't be reached
 
@@ -153,7 +155,6 @@ The highest amount in each scenario, in MB, medians of three runs each on 2026-1
 
 ## Not tried yet
 
-- **Suggestions: find the ends of words 16 to 64 bytes at a time,** as `pkg/rope/scan.blood` does for line breaks. Typing in text would get clearly faster than in Rust red, because the search is about 60% of the work at the letters that start one.
 - **Starting: take keys while the first snapshot is written.** See `IDEAS.md`.
 - **Quitting: save the preferences and the last snapshot at the same time.** See `IDEAS.md`.
 - **No SHA-256 for snapshots that the writer still has.** It could compare the file with the bytes it holds. A quarter of the time of a start with 60 MB is hashing, all of it in the background.
