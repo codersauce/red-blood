@@ -8,8 +8,10 @@ On branch `agent-runs`, in the worktree `.jobs/g` of `~/code/red-port.agents`, w
 |---|---|---|
 | `red/agent_terminals`, `red/shared_terminals`, `red/terminal`, `red/agent` | pass | not needed |
 | the agents' terminals in the editor, 31 | **31 of 31** at ee08187c, on the second Mac in 6 runs with `--release`, at most 17.2 GB | 31 of 31 |
+| a command that red runs for Claude, 1, in `agent_terminals/claude_tests.blood`, new | not yet | passes |
 | `red/editor/terminals`, 62, by Port terminals | not yet on this branch, queued on the second Mac | 62 of 62, with one test repaired by Port terminals (0096080b) |
 | the other agent tests in the editor, 23 files | not yet on this branch, queued on the second Mac in three runs | all pass |
+| `red/editor/detached/input_tests`, 8, about closing red, which this branch touches through `terminals` | **open**: stops at 32 GB, also with `--release`. One test alone takes 19.7 GB, and a part of the CI has 20. Port syntax tries them one by one | not run |
 
 **Memory:** a real test run of these files needs 31 GB or more without `--release`, and about half with it (found by Port syntax). Add a test file from another folder, or run at most 7 tests of `red/editor/agent`: otherwise Blood compiles the neighbors too.
 
