@@ -1,15 +1,16 @@
 # The third port session: phase 7, "Plugins"
 
-On branch `blood-moments` in `~/code/red-port.plugins`, from `pin-ready`. The first session owns `STATUS.md`, `main` and all merges. Last updated 2026-12-26.
+On branch `first-use` in `~/code/red-port.plugins`, on top of `next-pr` 2085e95a. The first session owns `STATUS.md`, `main` and all merges. Last updated 2026-12-26.
 
-**In progress: `blood-moments`** (M5, M10 and M11 in `CATCHUP.md`, red #630, #635 and #636, up to 519f91520). It isn't for the beta, and it isn't checked yet:
+**In PR 35:** `blood-moments` (red #630, #635 and #636) and `tmux-title` (M7).
 
-- **Deleted text, new errors and saved files bleed** while blood mode is on, `calm_blood = true` makes all of it calmer, and the first `.blood` file bleeds once by itself.
-- **`spills.jsonl` is recorded again** from 519f91520, in a commit of its own, with calm blood and all four kinds of moments. In a first run, the port matched every sample of it.
-- **The one difference in the settings:** the pinned red doesn't know `calm_blood`. `red/config/recordings_tests.blood` names it, until the next pin.
-- **Not ported:** what only Revide needs (the liquid, and telling a window what bleeds).
+**In progress: `first-use`,** what a first user of the beta would stumble over in panels, plugins, onboarding and `:blood`. I walked through both editors side by side, each with an empty home of its own: first start, tour, Learn Red, help, tree, Git screen, pickers, agent pane, language packs, blood mode, small windows, mouse, and the commands in the shell.
 
-**After that: M7,** no questions about pictures inside tmux, on a branch of its own.
+- **The file name above the text was gone after the tour.** Fixed. After a lesson of Learn Red, Rust red loses it too (`BUGS.md`).
+- **A click on "Follow" in the agent's header did nothing,** and "new", "clear" and "sessions" left the preview of an edit open. Fixed. `Alt-f` always worked.
+- **Nothing said that plugin packages and language packs have to be installed again.** The message about the copied settings now names up to three of each, with the command. That's new and not in Rust red, so the user may want to see the text.
+- **Two small oddities of Rust red** in the tour are in `BUGS.md`. The port does the first one too.
+- **Everything else looked the same,** except for what's known: the start says what isn't ported yet, and there are fewer commands without terminals.
 
 **Already in `pin-ready`:** `panel-copies` (W16 to W18), `blood-mode`, `blood-pictures`, `symbols-after-pin` and `plugin-purge`.
 
@@ -52,7 +53,7 @@ Before that:
 
 Before each area I read the same list at the top of `STATUS.md` and `STATUS-syntax.md`.
 
-- **`blood-moments`:** `red/blood_mode/`, `red/editor/blood_mode/`, `red/editor/blood_mode.blood`, a few lines each in `red/editor/{turn,service_background}.blood`, `red/editor/{documents/changes,edit/replace_range,events/process,rendering/frame,save/write,agent/write}.blood`, `red/startup.blood`, `red/system/clipboard/transport.blood`, `red/onboarding/preferences/store.blood`, `red/config/schema/config.blood`, `red/ui/render_buffer/cells.blood` and `red/assets/`, and `tools/check-editor`, `tools/recorder/{blood_mode.rs,record-blood}`
+- **`first-use`:** `red/editor/onboarding/parked.blood`, `red/editor/plugins/{events,commands,panel_keys}.blood`, `red/plugin/package/reinstall.blood` (new), a few lines in `red/program.blood` and `red/startup.blood`, and tests next to them.
 
 The fourth session, `phase-10` in `/Users/fcoury/code/red-port.agents`, writes `red/agent` and `red/providers`. I read its list in `STATUS-agents.md` too. Agents' calls and events are its area.
 
@@ -131,7 +132,7 @@ On 2026-12-24 the user let me decide some things alone until morning. Each one i
 
 ## Questions for you
 
-- **A leftover in the jail:** a stopped job left the folder `worktrees/red-port.plugins-registry-rpc` there, and `codex-job clean` doesn't see it any more. It only takes space. I renamed the task instead of going around the script.
+- **A leftover in the jail:** a stopped job left the folder `worktrees/red-port.plugins-registry-rpc` there, and `codex-job clean` doesn't see it any more. It only takes space. I renamed the task instead of going around the script. Nobody has looked inside: the script can't list a folder. Port core has it on the list for the user.
 
 ## Where it stands
 
