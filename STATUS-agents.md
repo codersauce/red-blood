@@ -28,8 +28,8 @@ On branches `agent-pictures` and `agent-conversation-pictures` in `~/code/red-po
 - **Memory:** compiling the tests of one file of `red/editor` takes 35 GB and more on this Mac, and my two files more than 42. So here they need `tools/limited --gb 60`, one at a time.
 - **With the pin (`pin-final` f81929c9, 12-25):** W25 merges without conflicts. W33 has one in `red/assets/files.c`, which `pkg/embed/make-embed` writes anew, and `blood check red` and both picture test files pass on the result.
 - **Markdown (12-25):** 239 of 244 tests of `red/editor/markdown` passed on the second Mac. The other five are in `questions_tests.blood` and fail only with the old recording: with the one from f51b7a33, which is in `pin-final`, all 12 tests of that file pass.
-- **For the merge:** W33 raises the plugin API to 0.25.0 and takes the bundled agent of red 0.18. New recordings of `red plugin` need W33, and W33 needs them: until then 10 groups of registry walks fail on the version in one message, and four tests of `red plugin` stop at a version, `lsp_symbols` or a list of calls.
-- **Recordings that change with the pin** (all on Port catch-up's list): four walks of `codex_sessions` (each restored message lists its pictures), `composers` F1 and `rare` step 4 (one more entry in the help), three rows of `change_summaries`, `claude_starts` 0 to 8, and panel snapshots with `"images": {"files": []}`.
+- **For the merge:** W33 raises the plugin API to 0.25.0 and takes the bundled agent of red 0.18. Its recordings (`w33-recordings`, 47997d66) are merged into the branch, because both only work together. After a merge, write `red/assets/files.c` anew with `pkg/embed/make-embed`.
+- **Recorded conversations with pictures:** 60 with Codex, 60 with Claude, the transcripts, 400 texts with names of pictures, and 28 pastes. They found a bug: a picture that Claude reads wasn't shown if Claude had refused to stop before (2ff838af).
 
 **What it has:**
 
