@@ -8,7 +8,7 @@ On branch `first-use` in `~/code/red-port.plugins`, on top of `next-pr` 2085e95a
 
 - **The file name above the text was gone after the tour.** Fixed. After a lesson of Learn Red, Rust red loses it too (`BUGS.md`).
 - **A click on "Follow" in the agent's header did nothing,** and "new", "clear" and "sessions" left the preview of an edit open. Fixed. `Alt-f` always worked.
-- **Nothing said that plugin packages and language packs have to be installed again.** The message about the copied settings now names up to three of each, with the command. That's new and not in Rust red, so the user may want to see the text.
+- **Nothing said that plugin packages and language packs have to be installed again.** The first start now has a message for that, which stays until it's dismissed and has the commands for up to three of each. That's new and not in Rust red, so the user may want to see the text.
 - **Two small oddities of Rust red** in the tour are in `BUGS.md`. The port does the first one too.
 - **Everything else looked the same,** except for what's known: the start says what isn't ported yet, and there are fewer commands without terminals.
 
