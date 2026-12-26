@@ -1,0 +1,195 @@
+// The user's command rules for Codex, which the Codex in use evaluates itself. From src/codex/terminal.rs, with the
+// check of a line as in red 73ff1788a (#631), which is newer than the pin.
+namespace red.terminal.approval
+
+/// For one command of a line.
+priv const COMMAND_CHECK_TIMEOUT_NS: u64 = 10_000_000_000
+/// For all of them, so that a hanging Codex doesn't hold up a long line for minutes.
+priv const LINE_CHECK_TIMEOUT_NS: u64 = 30_000_000_000
+/// Limit stdout and stderr together. A truncated answer cannot grant permission.
+priv const MAX_RULE_OUTPUT: u64 = 1024 * 1024
+
+priv struct CheckError { priv message: str }
+
+/// What it takes to evaluate the user's rules with the Codex in use.
+pub struct RuleChecker {
+    pub command: std.path.OsPath
+    /// Set on top of Red's own environment.
+    pub environment: Vec<std.sys.EnvEntryBytes>
+    /// Codex anchors the sandbox here, whatever directory a command starts in.
+    pub root: std.path.OsPath
+    /// Rules for everybody on this computer. Only tests have others.
+    pub system: std.path.OsPath = std.path.OsPath.from_str("/etc/codex")
+    priv command_timeout_ns: u64 = COMMAND_CHECK_TIMEOUT_NS
+    priv line_timeout_ns: u64 = LINE_CHECK_TIMEOUT_NS
+}
+
+/// Every rules file that could apply, sorted and each once. Codex skips some of them, such as those of a
+/// project it does not trust, so this can only be stricter.
+pub fn RuleChecker.files(checker: RuleChecker) -> Vec<std.path.OsPath> needs { std.sys.Fs, std.sys.Env }
+    fails { std.sys.IoError } {
+    let files: Vec<std.path.OsPath> = []
+    let folder = checker.root.clone()
+    loop {
+        collect_rules(folder.join_str(".codex"), mut files)?
+        let .Some(parent) = folder.parent() else { break }
+        folder = std.path.OsPath.from_bytes(parent)
+    }
+    collect_rules(codex_home(checker)?, mut files)?
+    collect_rules(checker.system, mut files)?
+
+    files.sort_by { a, b => std.bytes.cmp(a.view_of(), b.view_of()) }
+    files.dedup_by { a, b => a.view_of().eq(b.view_of()) }
+    files
+}
+
+/// The strictest answer for any command of the line. One that can't be checked is a doubt about that command, and never
+/// hides what the rules say about another. Waits for up to 30 seconds, so it's for a worker and never for the editor's
+/// thread.
+pub fn RuleChecker.check(checker: RuleChecker, script: str, logger: red.system.logger.Logger) -> Verdict
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc, red.system.children.Programs } {
+    let files = checker.files() catch {
+        std.sys.IoError { kind, .. } => return doubt(logger, red.system.utils.io_message(kind))
+    }
+    if files.is_empty() { return .Clear }
+
+    let verdict = Verdict.Clear
+    let commands: Vec<Vec<str>> = match move plain_commands(script) {
+        .Some(words) => move words
+        .None => {
+            // Rules match the words of a command, which a real shell script can hide.
+            if rules_may_block(files) { verdict = .Unknown }
+            [[agent_shell(std.sys.Env.var("SHELL")), "-lc", script.clone()]]
+        }
+    }
+    let end = std.sys.Clock.now() + checker.line_timeout_ns
+    for command in commands {
+        let left = end.saturating_sub(std.sys.Clock.now())
+        if left == 0 { return std.num.max(verdict, doubt(logger, "no time was left for the rest of the line")) }
+        let answer = check_words(checker, files, command, std.num.min(left, checker.command_timeout_ns)) catch {
+            CheckError { message } => doubt(logger, message)
+        }
+        verdict = std.num.max(verdict, answer)
+        if verdict == .Forbidden { break }
+    }
+    verdict
+}
+
+priv fn doubt(logger: red.system.logger.Logger, message: str) -> Verdict
+    needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    logger.log("Could not check Codex's command rules: $message")
+    .Unknown
+}
+
+priv fn codex_home(checker: RuleChecker) -> std.path.OsPath needs { std.sys.Env } fails { std.sys.IoError } {
+    // Last override wins, just as in the child's environment. Even an empty
+    // override shadows Red's CODEX_HOME before falling back to the home directory.
+    let home: Option<std.bytes.Bytes> = .None
+    for entry in checker.environment {
+        if entry.key.view_of().eq("CODEX_HOME") { home = .Some(entry.value.clone()) }
+    }
+    if home.is_none() { home = std.sys.Env.var_bytes("CODEX_HOME") }
+    if home is .Some(path) && !path.is_empty() { return std.path.OsPath.from_bytes(path) }
+    // On Unix Rust can consult the account database without HOME. Env cannot,
+    // so don't conclude that the user has no rules in that case.
+    let .Some(user) = std.sys.Env.var_bytes("HOME") else {
+        fail std.sys.IoError { kind: .NotFound, path: "HOME" }
+    }
+    std.path.OsPath.from_owned_bytes(move user).join_str(".codex")
+}
+
+priv fn collect_rules(folder: std.path.OsPath, mut files: Vec<std.path.OsPath>)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let rules = folder.join_str("rules")
+    let path = rules.to_str() catch {
+        std.Malformed { .. } => fail std.sys.IoError { kind: .Invalid, path: rules.to_str_lossy() }
+    }
+    let listing = std.sys.Fs.list_lossless(path) catch { error => {
+        if error.kind is .NotFound | .NotDir { return }
+        fail error
+    } }
+    for entry in listing.entries { collect_rule(rules.join_str(entry.name), mut files) }
+    for name in listing.invalid { collect_rule(rules.join(name), mut files) }
+}
+
+priv fn collect_rule(move path: std.path.OsPath, mut files: Vec<std.path.OsPath>) needs { std.sys.Fs } {
+    // Path::is_file follows links and treats metadata failures as false.
+    if path.extension() is .Some(extension) && extension.eq("rules") && red.system.utils.is_file(path) {
+        files.push(move path)
+    }
+}
+
+priv fn rules_may_block(files: Vec<std.path.OsPath>) -> bool needs { std.sys.Fs } {
+    for file in files {
+        let text = std.sys.Fs.read_text_os(file) ?? return true
+        if text.contains("prompt") || text.contains("forbid") { return true }
+    }
+    false
+}
+
+priv fn check_words(
+    checker: RuleChecker,
+    files: Vec<std.path.OsPath>,
+    words: Vec<str>,
+    timeout_ns: u64
+) -> Verdict needs { red.system.children.Programs } fails { CheckError } {
+    let argv: Vec<std.bytes.Bytes> = [
+        rule_argument(checker.command.view_of()), rule_argument("execpolicy"),
+        rule_argument("check"), rule_argument("--resolve-host-executables")
+    ]
+    for file in files {
+        argv.push(rule_argument("--rules"))
+        argv.push(rule_argument(file.view_of()))
+    }
+    argv.push(rule_argument("--"))
+    for word in words { argv.push(rule_argument(word)) }
+    let spec = red.system.children.Spec {
+        argv: move argv, cwd: .Some(checker.root.clone()), env: .Inherit(checker.environment.clone()),
+        stdin: .Null, timeout_ns: .Some(timeout_ns)
+    }
+    let output = red.system.children.run_captured(move spec, b"", MAX_RULE_OUTPUT) catch {
+        error => fail check_failure(error)
+    }
+    if output.too_long { fail CheckError { message: "the check returned too much output" } }
+    check_completion(output.completion)?
+    rule_answer(output.stdout)?
+}
+
+priv fn rule_argument(bytes: [u8]) -> std.bytes.Bytes {
+    let arg = std.bytes.Bytes.new()
+    arg.push_bytes(bytes)
+    arg
+}
+
+priv fn check_completion(end: red.system.children.Completion) fails { CheckError } {
+    if end.error is .Some(error) { fail check_failure(error) }
+    if end.input_error is .Some(error) { fail check_failure(error) }
+    if end.stdout_error is .Some(error) { fail CheckError { message: "$error" } }
+    if end.stderr_error is .Some(error) { fail CheckError { message: "$error" } }
+    if end.cleanup != .Reaped { fail CheckError { message: "could not reap the check" } }
+    let .Some(status) = end.status else { fail CheckError { message: "missing exit status" } }
+    if !(status is .Code(0)) { fail CheckError { message: "it failed with ${red.system.exit_status(status)}" } }
+}
+
+priv fn check_failure(error: red.system.children.Error) -> CheckError {
+    let message = match error {
+        .TimedOut => "the check took too long"
+        .Spawn(code) | .Io(code) => red.system.utils.io_message(std.sys.io_of(code, "").kind)
+        .Poll(kind) => red.system.utils.io_message(kind)
+        .Invalid | .Full | .Gone | .Cancelled | .Rejected => "$error"
+    }
+    CheckError { message }
+}
+
+priv fn rule_answer(bytes: [u8]) -> Verdict fails { CheckError } {
+    let answer = std.json.Value.parse_bytes(bytes) catch { error => {
+        fail CheckError { message: red.system.json_problem(error, bytes) }
+    } }
+    let .Some(decision) = answer.get_view("decision") else { return .Clear }
+    match decision.as_str_view() ?? "" {
+        "allow" => .Clear
+        "prompt" => .Prompt
+        "forbidden" => .Forbidden
+        _ => .Unknown
+    }
+}

@@ -1,0 +1,127 @@
+// PTY ownership and setup from src/embedded_terminal/session.rs and portable-pty/src/unix.rs.
+namespace red.terminal.programs
+
+/// Native PTY operations shared by the poller and short, live editor queries.
+pub shareable extern service Pty {
+    /// Create the master without acquiring a controlling terminal.
+    fn open(flags: i32) -> i32 fails { std.os.Errno } = "posix_openpt"
+    /// Grant access to the slave.
+    fn grant(fd: i32) -> i32 fails { std.os.Errno } = "grantpt"
+    /// Allow the slave to be opened.
+    fn unlock(fd: i32) -> i32 fails { std.os.Errno } = "unlockpt"
+    /// Write the name into caller-owned storage. Darwin uses TIOCPTYGNAME.
+    @target(os: "linux")
+    fn name(fd: i32, @ptr mut out: [u8], size: u64) -> i32 = "ptsname_r"
+    /// Current foreground group of this terminal.
+    fn foreground(fd: i32) -> i32 fails { std.os.Errno } = "tcgetpgrp"
+    /// Read the platform termios into aligned storage.
+    fn modes(fd: i32, mut out: Modes) -> i32 fails { std.os.Errno } = "tcgetattr"
+    /// Discard unread input on the slave.
+    fn flush(fd: i32, which: i32) -> i32 fails { std.os.Errno } = "tcflush"
+    /// Identify a foreground leader that still belongs to the original session.
+    fn session(pid: i32) -> i32 fails { std.os.Errno } = "getsid"
+    /// Check the group of the candidate leader.
+    fn group(pid: i32) -> i32 fails { std.os.Errno } = "getpgid"
+}
+
+/// Storage for struct termios on macOS and Linux, as in ptyprobe.
+@repr(C)
+pub struct Modes { priv words: [u64; 9] }
+
+priv linear struct Descriptor { priv raw: i32 }
+priv linear struct Leader { priv pid: i32 }
+
+priv struct Pair {
+    priv master: Descriptor
+    priv slave: Option<Descriptor>
+    priv name: str
+}
+
+/// Own both ends above stdio, set the initial winsize and make only the master
+/// nonblocking. Hold WatchedSpawn on Darwin through CLOEXEC or failure cleanup.
+/// Use atomic O_CLOEXEC on Linux. No fallible step leaves an unowned fd.
+priv fn open_pty(size: (u16, u16)) -> Pair needs { Worker } fails { Error } {
+    let master = open_master()?
+    errdefer close_descriptor(.Some(move master))
+    let name = prepare_master(master.raw) catch { error => fail system_error(error) }
+    let side = std.os.Libc.open(name, std.os.O_RDWR | NOCTTY | std.os.O_CLOEXEC, 0) catch {
+        error => fail system_error(error)
+    }
+    let slave = own_terminal(side)?
+    errdefer close_descriptor(.Some(move slave))
+    resize_pty(master.raw, size)?
+    Pair { master: move master, slave: .Some(move slave), name: move name }
+}
+
+/// Consume an unregistered descriptor exactly once, including on setup failure.
+priv fn close_descriptor(move fd: Option<Descriptor>) needs { std.os.Libc } {
+    if move fd is .Some(handle) {
+        let Descriptor { raw } = move handle
+        std.sys.close_raw(raw)
+    }
+}
+
+/// TIOCSWINSZ with zero pixel dimensions. The kernel sends SIGWINCH.
+priv fn resize_pty(master: i32, size: (u16, u16)) needs { std.os.Libc } fails { Error } {
+    let value = std.os.SockValue { bytes: [0; 128] }
+    value.put_u32_le(0, size.1.to_u32() | (size.0.to_u32() << 16))
+    let _ = std.os.Libc.ioctl(master, SET_SIZE, mut value) catch { error => fail system_error(error) }
+}
+
+// ioctl requests and fcntl flags from ttycom.h and Linux asm-generic.
+priv const SET_SIZE: u64 = if std.os.linux() { 0x5414 } else { 0x80087467 }
+priv const GET_SLAVE_NAME: u64 = 0x40807453
+priv const NOCTTY: i32 = if std.os.linux() { 256 } else { 0x20000 }
+priv const DUPFD_CLOEXEC: i32 = if std.os.linux() { 1030 } else { 67 }
+
+priv fn system_error(error: std.os.Errno) -> Error {
+    Error { message: "${error.message()} (os error ${error.code})" }
+}
+
+// Only posix_openpt on Darwin needs a second call to protect the descriptor.
+priv fn open_master() -> Descriptor needs { Worker } fails { Error } {
+    let flags = std.os.O_RDWR | NOCTTY
+    if std.os.target() is .Linux {
+        let raw = Pty.open(flags | std.os.O_CLOEXEC) catch { error => fail system_error(error) }
+        return own_terminal(raw)?
+    }
+    let held = std.sys.WatchedSpawn.hold()
+    defer std.sys.WatchedSpawn.release(move held)
+    let raw = Pty.open(flags) catch { error => fail system_error(error) }
+    own_terminal(raw)?
+}
+
+priv fn own_terminal(raw: i32) -> Descriptor needs { Worker } fails { Error } {
+    let handle = Descriptor { raw }
+    errdefer close_descriptor(.Some(move handle))
+    if raw <= 2 {
+        let fd = std.os.Libc.fcntl(raw, DUPFD_CLOEXEC, 3) catch { error => fail system_error(error) }
+        close_descriptor(.Some(move handle))
+        return Descriptor { raw: fd }
+    }
+    if std.os.target() is .MacOs {
+        std.sys.close_on_exec(raw) catch { error => fail system_error(error) }
+    }
+    move handle
+}
+
+priv fn prepare_master(fd: i32) -> str needs { Worker } fails { std.os.Errno } {
+    let _ = Pty.grant(fd)?
+    let _ = Pty.unlock(fd)?
+    std.os.fcntl_nonblocking(fd, true)?
+    let name = std.os.SockValue { bytes: [0; 128] }
+    if std.os.target() is .Linux {
+        let code = Pty.name(fd, mut name.bytes, 128)
+        if code != 0 { fail std.os.Errno { code } }
+    } else {
+        let _ = std.os.Libc.ioctl(fd, GET_SLAVE_NAME, mut name)?
+    }
+    let end = std.bytes.find_byte(name.bytes, 0, 128, 0)
+    std.text.from_utf8_lossy(name.bytes[..end])
+}
+
+priv fn close_pair(move pair: Pair) needs { std.os.Libc } {
+    let Pair { master, slave, .. } = move pair
+    close_descriptor(move slave)
+    close_descriptor(.Some(move master))
+}

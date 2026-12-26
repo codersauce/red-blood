@@ -1,0 +1,252 @@
+// One terminal: a screen, and the program behind it. From src/embedded_terminal/session.rs.
+//
+// The emulator owns the screen, and the worker in red/terminal/programs the program. This is what lies between them:
+// whose turn it is to type, what the program is called, and when it has ended. The rest is in session_output.blood,
+// session_input.blood and session_text.blood. Close every session, or its shell goes on without a window.
+namespace red.terminal
+
+priv const NO_FOREGROUND: red.theme.Color = .Rgb { r: 0xd0, g: 0xd0, b: 0xd0 }
+priv const NO_BACKGROUND: red.theme.Color = .Rgb { r: 0, g: 0, b: 0 }
+
+pub struct Session {
+    priv screen: Screen
+    /// The place where red's own programs run, from the first one until `close`.
+    priv terminal: Option<red.terminal.programs.Terminal> = .None
+    priv default_colors: DefaultColors
+    /// Red's own program, unless `remote` has one, or only the output of a program is known.
+    priv own: Option<OwnProgram> = .None
+    priv remote: Option<RemoteProgram> = .None
+    /// What that program has to do, until somebody passes it on.
+    priv requests: Vec<ProcessControl> = []
+    /// Keys, pastes and the mouse do not reach the program. It still gets answers to its own questions about the
+    /// terminal, which many programs wait for.
+    priv read_only: bool = true
+    priv title: str = ""
+    /// Percentage from the program's own progress reports.
+    priv progress: Option<u8> = .None
+    priv size: (u16, u16)
+    priv focused: bool = false
+    priv hold_started: Option<u64> = .None
+    /// Drawing is owed, either for new output or for a scroll or resize.
+    priv dirty: bool = true
+    priv exited: Option<(ExitStatus, u64)> = .None
+    priv exit_reported: bool = false
+    priv marks: ShellMarks
+    priv shell: Shell = .Starting
+    /// Bytes of answers to a program elsewhere since a moment.
+    priv answers: (u64, u64)
+    /// The user typed since the prompt was last known to be clear.
+    priv was_typed_in: bool = false
+    /// What went wrong and has nobody to tell. The editor writes it into its log.
+    priv problems: Vec<str> = []
+}
+
+@derive(Copy)
+priv struct OwnProgram {
+    priv id: red.terminal.programs.Id
+    /// An interactive shell, which waits at a prompt between programs.
+    priv interactive: bool
+}
+
+/// The program that waits at the prompt, which `exec` can replace with another one.
+@derive(Eq)
+priv enum Shell {
+    /// Nobody has typed yet. It can still be a script that becomes the shell, and even `/bin/sh` is one on macOS.
+    Starting
+    /// Someone typed before there was a prompt.
+    TypedAhead
+    /// Its name, where the system tells.
+    Known(Option<std.path.OsPath>)
+}
+
+/// A screen without a program: it shows what `feed` gives it.
+pub fn Session.screen(options: ScreenOptions) -> Session needs { Emulator, std.sys.Clock } fails { Error } {
+    let size = (std.num.max(options.cols, 1), std.num.max(options.rows, 1))
+    let screen = Emulator.open(size.0, size.1, options.scrollback_lines)?
+    let session = Session {
+        screen, size, marks: ShellMarks {}, answers: (std.sys.Clock.now(), 0)
+        default_colors: DefaultColors { foreground: NO_FOREGROUND, background: NO_BACKGROUND }
+    }
+    session.set_colors(options.colors)
+    session
+}
+
+/// Opens a terminal and runs a program in it, or closes the screen again.
+pub fn Session.spawn(options: SpawnOptions) -> Session needs { Terminals } fails { Error } {
+    let session = Session.screen(options.screen)?
+    let started = try session.run(options)
+    if started is .Err(error) {
+        session.close()
+        fail error.clone()
+    }
+    session
+}
+
+/// Runs a program on this screen, at its current size. After another one, call `begin` first. The program starts a
+/// moment later, and `pump` says so if it can't. What the user types until then waits for it.
+pub fn Session.run(mut session: Session, options: SpawnOptions) needs { TerminalPrograms } fails { Error } {
+    let terminal = match session.terminal {
+        .Some(open) => open,
+        .None => TerminalPrograms.open()?,
+    }
+    session.terminal = .Some(terminal)
+    let id = TerminalPrograms.run(terminal, options, session.size.0, session.size.1)?
+    session.own = .Some(OwnProgram { id, interactive: options.command.is_none() })
+    session.remote = .None
+    session.read_only = options.for_agent
+}
+
+/// Ends the program and what an agent's commands left behind, and forgets the screen.
+pub fn Session.close(mut session: Session) needs { Emulator, TerminalPrograms } {
+    session.stop()
+    if session.terminal.take() is .Some(terminal) { TerminalPrograms.release(terminal) }
+    session.own = .None
+    session.remote = .None
+    Emulator.close(session.screen)
+}
+
+/// Ends the program. Its last output and exit still arrive.
+pub fn Session.stop(mut session: Session) needs { TerminalPrograms } {
+    if session.exited.is_some() { return }
+    if session.own is .Some(program) { TerminalPrograms.stop(program.id) }
+    ask_remote(mut session, .Stop)
+}
+
+/// Makes room for another program after one that ended. It starts on a clean page, where a program that redraws the
+/// screen cannot touch what the last ones left in the history above.
+pub fn Session.begin(mut session: Session) needs { Emulator, TerminalPrograms } fails { Error } {
+    session.stop()
+    if session.terminal is .Some(terminal) {
+        // One that still runs keeps its place until it has ended, so the next one gets another.
+        if (try TerminalPrograms.begin(terminal)).is_err() {
+            TerminalPrograms.release(terminal)
+            session.terminal = .None
+        }
+    }
+    session.own = .None
+    session.remote = .None
+    session.exited = .None
+    session.exit_reported = false
+    session.read_only = true
+    session.title = ""
+    let used = session.tidy()?
+    // Line feeds at the bottom move the used rows, and no blank ones, up and out.
+    let turn = "\x1b[${session.size.1};1H${"\n".repeat(used)}\x1b[H"
+    Emulator.write(session.screen, std.bytes.of_str(turn))
+    // A taller window must not pull them back above the new output.
+    Emulator.keep_history(session.screen)?
+    Emulator.set_mark(session.screen, 0)?
+    session.dirty = true
+}
+
+/// Ends the output of a program with a line of red's own.
+pub fn Session.close_chapter(mut session: Session, line: str) needs { Terminals } fails { Error } {
+    let _ = session.tidy()?
+    session.feed("\x1b[2m$line\x1b[0m\n")
+}
+
+/// Turns off what a program that ended, or crashed, may have left on: margins, origin and insert mode, reverse video,
+/// mouse and focus reports, bracketed paste, keyboard protocols, a hidden or restyled cursor, line drawing, links,
+/// colors and progress.
+priv fn leftovers() -> str {
+    let modes = "\x1b[!p\x1b[0m\x1b(B\x1b)B\x0f\x1b>\x1b[4l\x1b[r\x1b[?69l\x1b[?6l\x1b[?1l\x1b[?5l\x1b[?7h"
+    for mode in [9u64, 1000, 1002, 1003, 1005, 1006, 1015, 1016, 1004, 2004, 2026, 2048] { modes.push("\x1b[?${mode}l") }
+    modes.push("\x1b[=0;1u\x1b[>4;0m\x1b[?25h\x1b[0 q\x1b]8;;\x1b\\")
+    for color in ["104", "110", "111", "112", "9;4;0"] { modes.push("\x1b]$color\x1b\\") }
+    modes
+}
+
+/// Undoes what a program can leave behind, and puts the cursor on the first free row below its output. Returns how
+/// many rows of the screen are used.
+priv fn Session.tidy(mut session: Session) -> u64 needs { Emulator } fails { Error } {
+    // It can stop in the middle of an escape sequence, which would swallow the rest.
+    session.write("\x18\x1b\\")
+    for leave in ["\x1b[?1049l", "\x1b[?1047l", "\x1b[?47l"] {
+        if is_full_screen(session) { session.write(leave) }
+    }
+    session.write(leftovers())
+    session.progress = .None
+    session.hold_started = .None
+    let state = Emulator.state(session.screen)?
+    let used = state.cursor_y + if state.cursor_x > 0 { 1 } else { 0 }
+    let y = session.size.1.to_u64()
+    while y > used {
+        y -= 1
+        if Emulator.row_has_text(session.screen, y, session.size.0.to_u64())? { used = y + 1 }
+    }
+    // The last row may be used too, so go below it with a line feed.
+    session.write("\x1b[${std.num.max(used, 1)};1H${if used > 0 { "\n" } else { "" }}")
+    Emulator.scroll(session.screen, .End)
+    used
+}
+
+/// Writes to the screen for red. Nothing hears the answers.
+priv fn Session.write(mut session: Session, sequence: str) needs { Emulator } {
+    Emulator.write(session.screen, std.bytes.of_str(sequence))
+    let _ = Emulator.take_events(session.screen)
+    session.dirty = true
+}
+
+pub fn Session.resize(mut session: Session, cols: u16, rows: u16) needs { Terminals } {
+    let size = (std.num.max(cols, 1), std.num.max(rows, 1))
+    if size == session.size { return }
+    session.size = size
+    if (try Emulator.resize(session.screen, size.0, size.1)) is .Err(error) {
+        session.problems.push("terminal resize failed: ${error.message}")
+    }
+    if session.own is .Some(program) {
+        if (try TerminalPrograms.resize(program.id, size.0, size.1)) is .Err(error) {
+            session.problems.push("PTY resize failed: ${error.message}")
+        }
+    }
+    ask_remote(mut session, .Resize { cols: size.0, rows: size.1 })
+    session.dirty = true
+    // An in-band size report is queued like any other reply.
+    apply_events(mut session, mut Pumped.default())
+}
+
+pub fn Session.set_colors(mut session: Session, colors: TerminalColors) needs { Emulator } {
+    session.default_colors = DefaultColors {
+        foreground: colors.foreground ?? NO_FOREGROUND, background: colors.background ?? NO_BACKGROUND
+    }
+    if (try Emulator.set_colors(session.screen, session.default_colors, colors.ansi)) is .Err(error) {
+        session.problems.push("terminal colors were not applied: ${error.message}")
+    }
+    session.dirty = true
+}
+
+/// Every visible cell, and the cursor. Nothing if the emulator fails.
+pub fn Session.draw(mut session: Session) -> Drawing needs { Emulator } {
+    Emulator.draw(session.screen, session.default_colors) catch { error => {
+        session.problems.push("terminal frame failed: ${error.message}")
+        Drawing.default()
+    } }
+}
+
+pub fn Session.size(session: Session) -> (u16, u16) { session.size }
+
+pub fn Session.title(session: Session) -> view str from { session } { session.title }
+
+pub fn Session.progress(session: Session) -> Option<u8> { session.progress }
+
+pub fn Session.is_read_only(session: Session) -> bool { session.read_only }
+
+/// Keeps the user's keys out while the agent has their shell.
+pub fn Session.set_read_only(mut session: Session, read_only: bool) { session.read_only = read_only }
+
+/// Lets the user type into a program the agent started.
+pub fn Session.take_control(mut session: Session) fails { Error } {
+    if !has_program(session) || session.exited.is_some() { fail Error { message: "the program is not running" } }
+    session.read_only = false
+}
+
+/// What went wrong since the last call, for the log.
+pub fn Session.take_problems(mut session: Session) -> Vec<str> { std.mem.take(mut session.problems) }
+
+priv fn has_program(session: Session) -> bool { session.own.is_some() || session.remote.is_some() }
+
+priv fn screen_state(session: Session) -> ScreenState needs { Emulator } {
+    Emulator.state(session.screen) ?? ScreenState.default()
+}
+
+priv fn is_full_screen(session: Session) -> bool needs { Emulator } { screen_state(session).full_screen }

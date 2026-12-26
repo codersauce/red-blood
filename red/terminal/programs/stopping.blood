@@ -1,0 +1,221 @@
+// Waiting, hangup and agent leftovers from src/embedded_terminal/session.rs.
+// The worker owns the grace list independently of windows and output queues.
+namespace red.terminal.programs
+
+/// Time from the first SIGHUP to SIGKILL, including during shutdown.
+priv const HANGUP_GRACE_NS: u64 = 500_000_000
+
+@derive(Copy)
+priv enum Authority {
+    // The first group only while we own the waitable child.
+    Pinned(Id)
+    // Another group in the session of this first program.
+    Session(i32)
+    Leftover
+}
+
+@derive(Copy)
+priv struct Ending {
+    priv group: i32
+    priv authority: Authority
+    priv since: u64
+}
+
+/// Arm kqueue NOTE_EXIT or pidfd and probe immediately to cover an early exit.
+/// If no watch can be armed use the regular probe deadline.
+priv fn watch_leader(mut poller: std.sys.Poller, mut process: Process) needs { Worker } {
+    let .Some(fd) = (try exit_watch(process.session)).ok() else { return }
+    // Check the gap between exec and arming the watch before lending the PID.
+    let .Ok(.None) = try child_exit(process.session, std.sys.WNOWAIT) else {
+        return close_descriptor(.Some(move fd))
+    }
+    process.probe_at = std.sys.Clock.now() + PROBE_NS
+    let token = std.sys.Token { raw: process.watch_token }
+    let result = try std.sys.Poll.register(mut poller, fd.raw, token, std.sys.Interest.of(.Readable))
+    if result.is_err() { return close_descriptor(.Some(move fd)) }
+    close_descriptor(std.mem.replace(mut process.watch, move .Some(move fd)))
+}
+
+// A one-shot NOTE_EXIT may precede a waitable status. Probe once on launch,
+// then only without a watch, at most once per interval after a negative probe.
+priv fn needs_probe(process: Process) -> bool {
+    process.leader.is_some() && process.watch.is_none()
+}
+
+/// Withdraw the borrowed PID before reaping, even with a full output queue.
+/// A failed wait belongs to this terminal alone.
+priv fn probe_leader(service: Service, mut driver: Driver, i: u64) needs { Worker } {
+    let id = driver.processes[i].id
+    let pid = driver.processes[i].session
+    driver.processes[i].probe_at = std.sys.Clock.now() + PROBE_NS
+    let result = try child_exit(pid, std.sys.WNOWAIT)
+    if result is .Ok(.None) { return }
+    service.state.with { state =>
+        let index = run_index(state, id)
+        if state.runs[index].live is .Some(live) {
+            state.runs[index].live = .Some(Live { pid: .None, ..live })
+        }
+    }
+    let code: u32 = 1
+    if result.is_ok() {
+        let reaped = try child_exit(pid, 0)
+        if reaped is .Ok(.None) { return }
+        if reaped is .Ok(.Some(status)) && status.exit is .Code(value) { code = value.to_u32() }
+    }
+    relinquish(driver.processes[i].leader.take())
+    for item in mut driver.ending {
+        if item.authority is .Pinned(run) && run == id { item.authority = .Leftover }
+    }
+
+    let leftover = driver.processes[i].for_agent && !driver.processes[i].stopping && is_leftover(pid)
+    publish_exit(service, id, pid, code, leftover)
+}
+
+// Record agent groups before begin or release can see a finished run.
+priv fn publish_exit(service: Service, id: Id, pid: i32, code: u32, leftover: bool) {
+    service.state.with { state =>
+        let index = run_index(state, id)
+        if leftover && !state.runs[index].stop {
+            let terminal = state.runs[index].terminal
+            for window in mut state.windows {
+                if window.terminal == terminal { window.leftovers.push(pid) }
+            }
+        }
+        if state.runs[index].launch is .Started {
+            state.runs[index].status = .Some(red.terminal.ExitStatus { code })
+            state.runs[index].notify = true
+        }
+    }
+}
+
+/// Ends the child the way closing a terminal does, then insists. Sample the
+/// foreground before HUP, deduplicate both groups and exclude numbers <= 1.
+priv fn hang_up(mut driver: Driver, i: u64) needs { Worker } {
+    let id = driver.processes[i].id
+    if driver.processes[i].stopping { return }
+    driver.processes[i].stopping = true
+    let pid = driver.processes[i].session
+    let first: Authority = if driver.processes[i].leader.is_some() { .Pinned(id) } else { .Leftover }
+    let foreground = Pty.foreground(driver.processes[i].pair.master.raw) ?? -1
+    end_group(mut driver, pid, first)
+    if foreground != pid { end_group(mut driver, foreground, .Session(pid)) }
+}
+
+/// Whether a group outlived its leader. A leader present after reap is a stranger.
+priv fn is_leftover(group: i32) -> bool needs { std.sys.ProcSys } {
+    if group <= 1 { return false }
+    let leader = try std.sys.ProcSys.send_signal(group, 0)
+    leader is .Err(error) && error.code == std.os.ESRCH && std.sys.ProcSys.kill(-group, 0) == 0
+}
+
+/// A foreground group can outlive the first program. Its leader must still
+/// lead that group in the original session, or have ended with others of the group surviving.
+priv fn may_signal(driver: Driver, group: i32, authority: Authority) -> bool needs { Control } {
+    if group <= 1 { return false }
+    let session = match authority {
+        .Leftover => return is_leftover(group),
+        .Session(pid) => pid,
+        .Pinned(id) => {
+            let .Some(i) = driver.processes.find_index({ p => p.id == id }) else { return false }
+            let process: view Process = driver.processes[i]
+            if group != process.session { return false }
+            // Without a leader, or if somebody else took its exit status, only what's left of the group is ours.
+            return process.leader.is_some() && (try child_exit(group, std.sys.WNOWAIT)).is_ok() || is_leftover(group)
+        },
+    }
+    if session <= 1 || group == session { return false }
+    if leads(group, session, try Pty.session(group), try Pty.group(group)) is .Some(answer) { return answer }
+    // No leader, or on macOS one that ended and wasn't collected yet. As long as anybody is in the group, the system
+    // gives its number to nobody else. It counts only those that still run.
+    std.sys.ProcSys.kill(-group, 0) == 0
+}
+
+/// Whether the leader still leads `group` in `session`, or None if it has ended, maybe between the two questions.
+priv fn leads(
+    group: i32,
+    session: i32,
+    its_session: Result<i32, std.os.Errno>,
+    its_group: Result<i32, std.os.Errno>
+) -> Option<bool> {
+    if its_session is .Ok(found) && found != session { return .Some(false) }
+    if its_group is .Ok(found) && found != group { return .Some(false) }
+    if its_session.is_ok() && its_group.is_ok() { .Some(true) } else { .None }
+}
+
+/// Send SIGHUP once and record the worker clock after sending it.
+priv fn end_group(mut driver: Driver, group: i32, authority: Authority) needs { Worker } {
+    if driver.ending.find_index({ item => item.group == group }).is_some() { return }
+    if !may_signal(driver, group, authority) { return }
+    let _ = std.sys.ProcSys.kill(-group, std.os.SIGHUP)
+    driver.ending.push(Ending { group, authority, since: std.sys.Clock.now() })
+}
+
+/// Forget vanished groups promptly. Try SIGKILL once after the grace, and don't ask what the system says to it.
+priv fn kill_the_rest(mut driver: Driver, now: u64) -> bool needs { Worker } {
+    let i = driver.ending.len()
+    while i > 0 {
+        i -= 1
+        let item = driver.ending[i]
+        if !may_signal(driver, item.group, item.authority) {
+            let _ = driver.ending.try_remove(i)
+            continue
+        }
+        // A program that red may not signal doesn't end by waiting, so red doesn't.
+        let allowed = std.sys.ProcSys.kill(-item.group, 0) == 0
+        if allowed && now < item.since + HANGUP_GRACE_NS { continue }
+        if allowed { let _ = std.sys.ProcSys.kill(-item.group, std.sys.SIGKILL) }
+        let _ = driver.ending.try_remove(i)
+        if item.authority is .Pinned(id) {
+            let .Some(index) = driver.processes.find_index({ p => p.id == id }) else { continue }
+            driver.processes[index].killed_at = .Some(now)
+            if needs_drain(driver.processes[index]) {
+                let interest = driver.processes[index].interest.with(.Readable)
+                update_interest(mut driver.poller, mut driver.processes[index], interest)
+            }
+        }
+    }
+    !driver.ending.is_empty()
+}
+
+priv fn relinquish(move leader: Option<Leader>) {
+    if move leader is .Some(token) { let Leader { .. } = move token }
+}
+
+// A stolen wait status must not authorize a signal to a reused PID.
+priv fn child_exit(pid: i32, options: i32) -> Option<std.sys.WaitIdInfo>
+    needs { std.sys.ProcSys } fails { std.os.Errno } {
+    let flags = std.sys.WEXITED | std.sys.WNOHANG | options
+    let info = std.sys.WaitSigInfo.zero()
+    loop {
+        let result = try std.sys.ProcSys.waitid(std.sys.P_PID, pid.to_u32(), mut info, flags)
+        if result is .Err(error) && error.code == std.os.EINTR { continue }
+        if result is .Err(error) { fail error }
+        return std.sys.decode_waitid_siginfo(std.os.linux(), info)
+    }
+}
+
+// Linux arm64 and x86_64 syscall number and Darwin sys/event.h.
+priv const PIDFD_OPEN: i64 = 434
+priv const EVFILT_PROC: i16 = -5
+priv const NOTE_EXIT: u32 = 0x80000000
+
+priv fn exit_watch(pid: i32) -> Descriptor needs { Worker } fails { std.os.Errno } {
+    if std.os.target() is .Linux {
+        let fd = red.system.children.Native.pidfd(PIDFD_OPEN, pid.to_i64(), 0).to_i32()
+        if fd < 0 { fail std.os.Errno { code: std.os.ENOSYS } }
+        return Descriptor { raw: fd }
+    }
+    let held = std.sys.WatchedSpawn.hold()
+    defer std.sys.WatchedSpawn.release(move held)
+    let raw = std.os.KqueueSys.kqueue()?
+    let watch = Descriptor { raw }
+    errdefer close_descriptor(.Some(move watch))
+    std.sys.close_on_exec(raw)?
+    let change = std.os.Kevent64 {
+        ident: pid.to_u64(), filter: EVFILT_PROC, flags: std.os.EV_ADD | std.os.EV_ONESHOT,
+        fflags: NOTE_EXIT, udata: 0
+    }
+    let none = std.os.Kevent64 { ident: 0, filter: 0, flags: 0, udata: 0 }
+    std.os.KqueueSys.kevent64_one(raw, change, 1, mut none, 0, 0, .None)?
+    move watch
+}
