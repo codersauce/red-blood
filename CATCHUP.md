@@ -280,7 +280,7 @@ Expected from the code, not measured. The real list comes from recording with th
 | `pictures` | 53 | W24, W27 and W35. All 146 pass with `pictures-next` (tried on `pictures-trial` ae811543). The old answers hold for only 13 of the 53. | Goes with `pictures-next`, a group of its own until that's decided |
 | `packages`, `install_fails` | 1 | Plugin API 0.25.0 (W33). The old answer holds. | Keeps the old answer |
 | `rare`, `composer` | 1 | `F1 +3`, a key for attaching a picture (W25). The old answer holds. | Keeps the old answer |
-| `lookups`, `*_broken_off` | 3 | The recorder forgot a time that #623 added | Recorded again with 093e77c9 |
+| `lookups`, `*_broken_off` | 3 | The recorder forgot a time that #623 added | Recorded again with 093e77c9, to be played |
 | `copilot` | 3 | Recorded again, and 131 of 134 pass. `a_choice_that_is_not_saved`, `a_hint` and `saving_the_choice` have `"guide_greeted": false` in `preferences.json`, which the port never writes. The user agreed to that. | `later.tsv` with step flare, if the user says yes |
 | `markdown` `random_10`, `bundled` `indent_guides_dashboard_lua`, `found` step 9 of `undo_and_change_case_of_a_block_that_is_gone` | 3 | Known, see the first table | The user decides |
 
@@ -294,16 +294,23 @@ Expected from the code, not measured. The real list comes from recording with th
 | `red/plugin`: `lifecycle` 6, 28, 40, 76, 117 | 5 | The line of a Lua wrapper in red's source. **Done** on `plugin-rows`. |
 | `red/plugin`: `lifecycle` 2, 4, 5, 10, 11, 15, 18, 19, 26, 38, 41, 43, 59, 79, 92, 94, 108, 115 | 18 | Plugin API 0.25.0 (W33). Recorded with `record-parts --without-pictures`, so they stay as they are. |
 | `red/plugin`: `calls` 131 | 1 | `images` in the panels' snapshot (W33). Keeps the old answer. |
-| `red/providers`, all old rows | 0 | The recorder leaves out what terminals add (W26) and empty lists of pictures (W25), so the rows should stay as they are. To be confirmed by the real recording. |
-| `red/providers`, new rows: 60 in each of the two `_sessions`, 4 in `claude_history`, 1 in `claude_starts` | 125 | Written for pictures in the conversation (W25). Checked one by one before they wait for it. |
+| `red/providers`, all old rows | 0 | Confirmed with the real recording: all 520 conversations equal the old ones and pass. What terminals show (W26) is apart in `commands`, 119 steps with Claude and 83 with Codex, and a test counts them. |
+| `red/providers`, new rows: 60 in each of the two `_sessions`, 4 in `claude_history`, 1 in `claude_starts` | 125 | Written for pictures in the conversation (W25). 8 of the 120 conversations pass already (Claude 260, 310, 312, Codex 262, 268, 295, 300, 308), and the others differ first in a picture. The tests play all of them and name those 8. |
+| `red/providers`: `codex_texts` | 1 | Red's instructions for a model mention terminals (W26). Keeps the old answer. No test had read this file, `texts_tests.blood` does now. |
 | `red/config`, the defaults | 3 | `agent.flare_model`, `Alt-g` for `Guide`, `Ctrl-w t` for `ToggleTerminal` (W34, W26). In one line for the user, with the palette's count. |
 | `red/editor`: `agent_calls` | 72 | Nothing but the process's own numbers for buffers and windows, which the test leaves out. The old file stays. |
-| `red/editor`: `agent_context` | 45 | The recorder set a selection without the place where it began, which a block needs since 3d23e0d85 (#572). Recorded again. |
+| `red/editor`: `agent_context` | 2 | Rows 197 and 227: a block's text follows the display columns (N2). The other 43 were a gap in the recorder, which didn't say where a selection began, and equal the old ones again. |
 | `red/editor`: `agent_preview` | 18 | All have the new message "Following the agent" (#587), which red shows without terminals too. **Done** on `follow-message` 443a6937. Seven also have a lower pane (10, 17, 24, 31, 32, 38, 45): panes leave seven rows to the text (W12), which the port has. The test is still to run. |
 | `red/editor`: `agent_servers`, `inline_comments`, `inline_requests`, and `questions` for Markdown | 31, 62, 8, 831 | Not sorted yet, their tests need the big lane |
 | `red/agent`: `calls` | 19 | The list of tools has the five for terminals (W26). Keep their old answers, in the same line for the user. |
 | `red/commands`: completion after `:w` | 1 | The recorder listed files of its own folder. Recorded again with 4b701ff7. |
 
+- **For the user, on the evening of 2026-12-26,** one line each:
+    1. **15 sessions show how many commands the palette has,** 122 in red and 119 in the port, because Flare and two commands for terminals are missing. `dialogs`: `palette_0`, `_1`, `_2`, each with its `_takes`, and `palette_random_1`, `_2`, `_7`, `_8`. `lib`: two `command_palette_opens_from_…`. `editing`: `learn_red_command_lesson…` twice, and `escape_drops_a_count_whatever_else_it_does-3`. The same reason: three defaults in the config, and the five tools for terminals in 19 messages of `red/agent`.
+    2. **Six new sessions with Helix,** which the port leaves out: `both_windows_of_a_split_keep_the_cursor-5` to `-8`, and two in `lib`.
+    3. **Three Copilot sessions** with `guide_greeted`, until Flare.
+    4. **Five known single cases:** the Mermaid diagram, `random_10`, `indent_guides_dashboard_lua`, step 9 of `undo_and_change_case_of_a_block_that_is_gone`, and four copied lines that are played as keys.
+    5. The 53 sessions with pictures, only if `pictures-next` isn't ready.
 - **Recording:** `tools/recorder/on-main tools/recorder/record-all apart` in the side lane of the second Mac, and the same with `together` in its big lane, both on `next-recorder`. They run all recorders, say what each one changes, and keep the changed files in `.rust/on-main/.rust/recorded`.
     - `on-main` is needed because the second Mac has no branch checked out, and red shows the branch in its status line.
     - The recorders under `together` create the same folders in `/private/tmp/red` as the port's tests, so they can't run beside them.
