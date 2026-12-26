@@ -50,7 +50,7 @@ A to D stay as they are. Then the main thread doesn't wait:
 4. **A record is only dropped if the snapshot failed,** and never without the warning.
 5. **Before red changes a file, it waits for step M.** That's for every save and rename, because of this case: `:w` writes the new text, red crashes, and the snapshot has the old text and calls it saved. `--resume` would show the old text with a warning, and the next `:w` would write it over the newer file. Today that can't happen, because the edits are in the journal before the save.
 6. **Before red quits or suspends, it waits for step M,** also on a signal or after an error.
-7. **After one second, red waits as it does today.** The user approved "that short moment". On a slow disk or a network folder, it could be many seconds. The limit counts from step D, and macros have to respect it too.
+7. **After one second, red waits as it does today.** Keys that come later wait in the terminal, and none get lost. The user approved "that short moment". On a slow disk or a network folder, it could be many seconds. The limit counts from step D, and macros have to respect it too.
 8. **No sync goes away,** and none moves behind something that needs it.
 
 ## What happens when
@@ -65,6 +65,7 @@ A to D stay as they are. Then the main thread doesn't wait:
 | **The snapshot is there, but the journal can't be opened** | The same | The same. `latest.json` has the text as it was opened |
 | **The writer ends without an answer** | The same | The same |
 | **`--resume` of an old session** | Waits until the marker is gone and the journal is open | Unchanged (rule 1) |
+| **`--resume` right after a crash in that moment** | Its own first snapshot takes the place of `latest.json` only once it's complete, and the old one stays as `previous.json`. A second crash before that changes nothing | Unchanged (rule 1) |
 | **A second red on the same file** | Has a session folder of its own. Only the file is shared, and red notices changes to it | Unchanged |
 | **A second red with `--resume` in that moment** | Can't get the lock of the folder, or finds no snapshot in it, and looks for another session with unsaved work | Unchanged |
 | **A plugin edits text right after the start** | Its record goes into the journal | Its record waits in memory, like that of a key |
@@ -89,7 +90,7 @@ A to D stay as they are. Then the main thread doesn't wait:
 1. **Is rule 2 enough?** Can anything reach the frozen copy and the records, for example an insert that began before the freeze, the release notes, or the welcome page?
 2. **Is rule 5 complete?** Three places change files that are open: saving (`write_document` in `red/editor/save/write.blood`), the plugins' file requests, such as a rename in the file tree (`red/editor/plugins/file_requests.blood`), and a rename by a language server (`red/editor/language_servers/edits.blood`). All three have to wait. Is there a fourth, and do programs that red starts, such as a shell command or an agent, have to wait too?
 3. **Does H to K between the actions of a macro cause trouble?** Today, a snapshot's answer is only read between turns.
-4. **Is one second right,** and what should happen with keys that arrive after that?
+4. **Can the limit of one second be kept,** also inside a macro?
 5. **Is it right to leave H to J on the main thread at first?**
 6. **Which crash isn't in the table?**
 
