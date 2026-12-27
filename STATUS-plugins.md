@@ -2,7 +2,16 @@
 
 On the branches `find-text` and, on top of it, `safe-saves` in `~/code/red-port.plugins`. The first session owns `STATUS.md`, `main` and all merges. Last updated 2026-12-26.
 
-**Ready to merge: the head of `safe-saves`,** with `find-text` d46f60eb in it. The code is that of 6724f32f. Reviewed twice, and repaired both times. On this Mac 462 editor and start-up tests pass, in parts with `--gb 24`: `workspace_session_tests` and `resume_twice_tests` took 21.0 and 21.2 GB, over the usual limit of 20. Still open: `tools/check-editor` with an optimized build and the complete editor tests, once, with the final commit of `next-repairs`.
+**In pull request 45 (`next-repairs`, 38f9a085): the code of `safe-saves` and `find-text`.** Only documents on `safe-saves` came after it. Nobody pushes to `next-repairs` any more.
+
+**The complete run of 38f9a085 on the second Mac found nothing to repair:**
+
+- All 1,546 editor tests and the other packages pass. `red/system` had one timeout in the first run and none in the second.
+- `red/session` passes with `--release` and in the Linux container. Built as in the CI, 4 of 197 tests take longer than 30 seconds on that Mac, and the same 4 do so on `main`.
+- `check-editor` 48 of 48, `check-sessions` 15 of 15, `check-tty` complete. `crash-red`: `--big` 200 of 200, `--start` and `--start --big` 278 checks each.
+- `crash-red` with small files: 199 of 200. Seed 80 isn't lost work, the port has the same text without a crash. After `r`, `gv` selects one character less than in Rust red (`PLAN.md`), so `>gg` indents one line instead of two. `crash-red` stays as it is until the user has answered Port core's question.
+
+**Being looked for, with Port agents: a red that stands still in a `write` to the terminal.** Seen only on the second Mac so far, in the bundle, in `main` 0e4edb64 and in Rust red 881ac191. I'm testing whether it also happens without red. Port agents writes the result into `BUGS.md`.
 
 **Files I'm changing on `safe-saves`:** the new `red/session/damaged_workspace.blood` with a few lines in `workspace_session.blood`, `store.blood`, `red/startup.blood` and `red/editor/notifications/publish.blood` (a damaged saved workspace is kept), `red/text/buffer/disk.blood`, the new `red/text/buffer/disk_safety.blood` and `red/editor/save/before_quit.blood`, and a few lines in `red/editor/input/key_actions.blood`, `red/editor/input/macro_play.blood` and `red/editor/plugins/waiting.blood`. Saving syncs the text, notices a file that another program replaced, repairs only its own broken file, and a key that saves and quits stays if the save fails.
 
