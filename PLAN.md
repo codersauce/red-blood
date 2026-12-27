@@ -216,7 +216,7 @@ red has a test that keeps its lower layers from using higher ones. In Blood, eac
 ### Main loop and background work
 
 - **One owner.** As in red, only the main thread touches the editor. Workers send results, and the main loop applies them.
-- **One wait.** Rust red checks for input every 10 ms. The port sleeps until a key, a resize, a timer or a worker's result arrives. A result wakes it in about 14 µs, and it uses no measurable CPU when idle (checked).
+- **One wait.** Rust red checks for input every 10 ms. The port sleeps until a key, a resize, a timer or a worker's result arrives. A result wakes it in about 14 µs. The wait itself costs nothing, but red isn't quiet when idle: fixed intervals wake it about 35 times a second with a file open (`IDEAS.md`, "Wake up less often while nobody types").
 - **One paint per round.** Actions only note what changed. The screen gets painted once, before the loop waits again (improvement 7).
 - **Long-lived workers.** File watching, search, highlighting, snapshots, child programs and downloads each get a worker with its own queue.
 - **Workers only wait in Blood's own calls.** Then 285 of them can wait at once, even with a single thread in Blood's pool. A worker that waits inside C keeps its thread, and by default there are only as many as cores (checked).
@@ -790,6 +790,13 @@ Each phase adds what it finds.
 - `red --resume` brings back edits made after the last snapshot. Rust red loses those.
 - `red --resume` first offers sessions with unsaved work that's nowhere else. In Rust red, a text without a name that `:q` kept for the next start can hide a crashed file for good (`BUGS.md`). An older version of a kept text counts as kept, too, if undo in the newer one leads back to exactly that step. Each text needs a kept one of its own. This only changes which session comes first, and clean-ups don't look at it.
 - When a window from `red --resume` quits, the folder's saved workspace keeps its texts without a name, unless the window has the same text or went on with it. Rust red overwrites them (`BUGS.md`). If the workspace can't be read, red says so and doesn't write to it.
+- If the newest file of a folder's saved workspace is damaged, the port keeps it as `damaged.json` in the same folder, only the last one, and says so at the start. If it only gets damaged while red runs, the copy is made when red quits, without a message. If the version before it is damaged too, nothing is moved, and red can't save the workspace. Rust red deletes it without a word (`BUGS.md`).
+- **Saving over a file** does three things that Rust red doesn't:
+  - It waits until the system has written the text to the disk. On a Mac, a save of 4 KB then takes 0.4 ms instead of 0.06, and one of 5 MB takes 2.2 ms instead of 1.5. On a slow drive red stands still for that long, because it saves on the main loop: on a disk image, usually 6 to 16 ms, and 115 ms at worst. A slow USB stick or network drive can take longer (not tried). If that fails, the save has failed. Drives that can't do it count as before.
+  - If another program put a new file in the same place during the save, red says so, and the text stays unsaved. Rust red says "written" (`BUGS.md`).
+  - After a save that broke the file, the next one repairs it without asking, but only if the file is still as that save left it. If somebody else has changed it since, red asks as always.
+- **A key with a list of your own that saves and then quits,** such as `["Save", { Quit = true }]`, stops if the save fails, and waits for a formatter. That also holds if a macro or a plugin's program comes between the two, and for commands in such a list, such as `{ Command = "w" }`. Saving everything doesn't wait for a text without a name. Rust red quits and loses the text (`BUGS.md`). `:q!` and a key that only quits stay as they are.
+- In a folder where you may write but not list the files, `:w new.txt` works in Rust red. The port says "Permission denied", because it holds on to the folder while it saves.
 - Only one window per folder can write the saved workspace. A second one with a text without a name can't quit then, not even with `:q!`, as in Rust red. The port's message says how it can: `:w NAME` or `:bd!`. The same goes for a workspace that can't be read.
 - If only the panes in a session file are damaged, `red --resume` leaves them out and still brings back the text. Rust red takes the snapshot before that.
 - Downloads need `curl`.
