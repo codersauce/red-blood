@@ -406,3 +406,32 @@ The libraries for searching, colors, Lua, Markdown, signatures, JSON and wrappin
 1. M7 now, on a branch of its own.
 2. M5, M10 and M11 together on `blood-moments`, which starts from `pin-final`. They have their own recordings, so only the setting has to wait for the move. Until then, the tests of the configuration name `calm_blood` as the one difference.
 3. M6 and M9 with the terminals, M8 with Flare, M4 with the packaging.
+
+### What the move means for plugins, files and the file tree
+
+By Port plugins, on 2026-12-26, for red up to bbf225723 (#639). That's three commits more than the table above. By reading, except where it says "tried".
+
+**Plugins**
+- Nothing to port. The bundled plugins, the host's API version, the contract and the panels are the same as at the pin.
+- `src/plugin/process.rs` only changed for M2, which does nothing outside of Windows. Its answers and messages stay.
+- `red/fixtures/plugins/configs.json` and the two answers in `requests.jsonl` and `typed.jsonl` get `calm_blood`, as listed above.
+
+**Files**
+- Opening, saving and the crash journal work as before. A save also starts M5's heartbeat, which the port has.
+- The empty file `first-blood` next to `preferences.json` is new (M11). The port writes it already, in its own folder.
+
+**The file tree**
+- Nothing changes. Its Git status only differs on Windows (M2).
+
+**Already in the port:** M5, M7, M10 and M11, with PR 35. When the pin moves, `NEWER_SETTINGS` in `red/config/recordings_tests.blood` has to go, and so does the entry "Blood mode is newer than the pin" in `PLAN.md`.
+
+**The three newest commits**
+
+| | Commit | What it changes | Does the port need it? | Who |
+|---|---|---|---|---|
+| M12 | 23ff7163f (#638) | Joining selected lines ends Visual mode by itself. With a key of your own for `JoinLines`, red ended at the next key. | **No.** Tried in the real editor with `JoinLines` in all three Visual modes, and with `JoinLinesKeepSpaces` in line mode: the pin ends, the port goes back to Normal mode. | – |
+| M13 | 70695f2d3 (#640) | Red no longer hangs when Flare doesn't need its search any more. | **With Flare.** `BUGS.md` says that its branch handles the four cases already. Compare it with red's own fix. | Port catch-up |
+| M14 | bbf225723 (#639) | `.` after `J` on a selection joins as many lines again, and a count before it doesn't matter. Before, it ended red. | **No.** Tried with `VjJ.`, `VjJ3.` and Ctrl-v `jJ.`: the pin ends each time, the port joins the lines that the new red should. The port also gets `VjjJ.` and `VjjJ2.` right. | – |
+| M15 | 7d8321b76 (#642) | The text of a deleted file that's still open counts as unsaved. | **Done,** ahead of the pin: `detach_backing_file`. The recorder's copy of red has it too (`red-removed.patch`), which goes away with the next pin. | – |
+
+**Recordings:** the pin can't record M12 and M14, because it ends there. The next pin can, so a few sessions with `J`, `gJ`, `.` and a key for `JoinLines` belong into the new recordings.
