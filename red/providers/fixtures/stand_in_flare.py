@@ -60,6 +60,7 @@ class Turn:
 
     def __init__(self, question, number):
         self.question, self.number, self.stopped, self.deaf, self.over = question, number, threading.Event(), False, False
+        self.ending = threading.Lock()
         answers = read("answers.json", [])
         self.plan = answers[number] if number < len(answers) else {"says": ["Yes."]}
         threading.Thread(target=self.run, daemon=True).start()
@@ -94,8 +95,15 @@ class Turn:
         else:
             send({"type": "stream_event", "event": {"type": "content_block_delta", "delta": {"type": "text_delta", "text": text}}})
 
+    def ends_now(self):
+        """True for the first one who asks. A stop can come just as the answer ends, and a turn only ends once."""
+        with self.ending:
+            first, self.over = not self.over, True
+        return first
+
     def finish(self, status):
-        self.over = True
+        if status == "completed" and not self.ends_now():
+            return
         if CODEX:
             if status == "completed":
                 send({"method": "item/completed", "params": {"threadId": "thread", "item": {"type": "agentMessage", "id": "item"}}})
@@ -107,7 +115,7 @@ class Turn:
         if self.over:  # Red also stops a Codex that has already answered.
             return False
         note(stops=self.number)
-        if self.deaf:
+        if self.deaf or not self.ends_now():
             return False
         self.stopped.set()
         return True
