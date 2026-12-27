@@ -63,7 +63,7 @@ def run(crash_files, binary, home, rng, windows):
             shows_nothing_of(running, red)
         for other in reds:
             if other.running:  # A terminal that nobody reads stops the program in it.
-                other.user.alive(0)
+                other.user.alive(0.01)  # With 0 it would read nothing.
     while running := [red for red in reds if red.running]:
         rng.choice(running).finish()
     if not damaged and rng.random() < 0.4:
