@@ -1,10 +1,12 @@
 # Where the terminals stand
 
-For a session that starts fresh. Session Port terminals, branch `terminals`, worktree `/Users/fcoury/code/red-port.terminals`. Last updated 2026-12-26. The plan and the list of C functions are in `TERMINALS.md`.
+For a session that starts fresh. Session Port terminals, branch `terminals`, worktree `/Users/fcoury/code/red-port.terminals`. Last updated 2026-12-27. The plan and the list of C functions are in `TERMINALS.md`.
 
 **Now:** all of red's terminals are in `main` since PR 40 (19c111a1, 2026-12-26), but nothing can open one there. **The branch `terminals-connect` connects them**, in the second worktree `.jobs/fresh`. It contains `agent-runs` and `terminals-licences`.
 
-- **`main` with the repairs for `--resume` and saving (7e2344f2) and `agents-try` are merged** (2026-12-27). Found on the way: after a save that waited for its formatter, red silently stayed open if a program ran in a terminal. Now it names the program. `quit_tests.blood` fails without that. `tools/check-editor` has the new `texts_beside_terminals`. Next: the complete round on one final commit.
+- **`main` with the repairs for `--resume` and saving (7e2344f2) and `agents-try` are merged** (2026-12-27). Found on the way: after a save that waited for its formatter, red silently stayed open if a program ran in a terminal. Now it names the program. `quit_tests.blood` fails without that. `tools/check-editor` has the new `texts_beside_terminals`. **The complete round ran on 85e7c094** (2026-12-27), and Port core has the text for the pull request. It found no fault in the terminals.
+- **What the round needs to be read right:** on a Mac without `--release`, red's own test files and `red/detach` take more than 24 GB (`main` too for the first), and three tests of `red/session` run out of time. With `--release` all pass. On arm64 Linux, 12 tests of `red/update` fail as known. `crash-red` fails at seed 80, where the port differs from Rust red without a crash too: checked with the same keys on this commit.
+- **After it came only 72fc9ba5 and documents:** `pkg/ghostty/fetch-library` removes the debug information of the library for macOS, so that no path of the build folder gets into the program. Every checkout on a Mac that builds packages has to run `pkg/ghostty/fetch-library pkg/ghostty/lib` again.
 - **It may only go into `main` after the user has the beta,** because `red` then depends on `pkg/ghostty`. That's the user's decision. The order is `agent-runs`, then this. If Flare is switched on by then, W34e in `CATCHUP.md` on `flare` has to be in before. Port catch-up does that part.
 - **How it's connected:** `red/program_terminals.blood` opens the service for programs and Ghostty's screens, runs their worker beside the editor and ends every program once everything is saved. If the service can't open, red still runs, and opening a terminal says why.
 - **Checked with the finished red** on the second Mac: `tools/check-editor` has `terminal` and `ends_terminals`, which pass in Rust red too, and `failed_terminals`. `tools/compare-terminals RUST PORT` plays 60 steps with real programs, and every cell is the same. `tools/check-loops` finds nothing on all three platforms.
@@ -26,7 +28,7 @@ For a session that starts fresh. Session Port terminals, branch `terminals`, wor
   - Against Rust red with terminals: open 2.01, print 20 MB 59.5, type beside a printing program 0.93 (0.91 to 0.97), scroll beside it 1.01 (0.70 to 1.05). Instructions while idle 0.61.
   - Slower than Rust red: typing beside a printing program, and idling with a terminal (0.69 in processor time).
   - red's own limits don't fit that Mac: Rust red breaks the same two. The port's time for each scroll event also includes drawing, Rust red's doesn't.
-- **Still to do:** `main` once more after the repairs for `red --resume` and saving, then the full round.
+- **Still to do:** the paid run on x86-64 with the label `complete run`, then the try with real agents (`tasks/agents-terminals-try.md`).
 - **The 15 rows with the step `terminals` in `later.tsv`** also need Flare, because the palette counts 122 commands with both. They've left the list on `flare`, so this branch doesn't touch them.
 - **Speed** (Port speed, 5 rounds alone on the second Mac, Rust red to the port): opening 37 to 16 ms, printing 20 MB 11 to 0.2 s, typing 2.6 to 2.9 ms per key, scrolling 4.3 to 4.2 ms. No output gets lost: 200,000 lines arrive the same in both.
 - **For after the beta:** one test of the agent takes 15.5 GB to build with the terminals and 11.7 without. About 2.5 GB came with opening, keys and output, not with the services.
