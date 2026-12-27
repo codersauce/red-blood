@@ -1,6 +1,6 @@
 # Questions for the next stop
 
-As of the morning of 2026-12-27. Four are open, and none is urgent. Everything else is below as "I'd do it like this unless you object".
+As of the morning of 2026-12-27. Five are open, and none is urgent. Everything else is below as "I'd do it like this unless you object".
 
 ## Please decide
 
@@ -8,6 +8,7 @@ As of the morning of 2026-12-27. Four are open, and none is urgent. Everything e
 2. **May two ideas make the first picture come sooner?** (`IDEAS.md`) Today it's there after 73 ms in the port and 58 in Rust red. Getting the plugins ready on several threads saves about 5 ms and touches nothing that saves your work. Syncing the session's folder beside other work saves up to 4.5 ms, touches crash safety, and only makes sense together with taking keys earlier (question 1). I recommend yes to the first one, after the terminals and Flare, and to drop the second one if you drop question 1.
 3. **Should red wait with loading a changed file as long as you can still redo something?** If you have unsaved lines, another program changes the file, and you undo the last of your lines, red loads the version from disk at once. Ctrl-r then does nothing, because your lines are on another branch of the undo history: `u`, `g-` and Ctrl-r bring them back. Rust red does the same, so nothing is lost and nothing is different. Port agents found it with random runs. I'd leave it, unless it bothers you. If it does, please change it in Rust red too.
 4. **May the crash search for red's start wait for marks too?** You said yes to that for `tools/crash-files` on 2026-12-27. `tools/crash-red --start` types "hey" while red starts, kills it half a second later, and expects "hey" after `--resume`. On a busy disk, red sometimes hasn't taken a key by then, and the check fails although nothing is lost: 1 of 278 in Flare's tests, and 12 of 400 when Port plugins repeated that case beside other programs. Alone, 200 of 200 pass. It would wait until red has really finished the last key, for at most 10 seconds, and also say how long that took, so that a slower start shows. **I recommend yes.** Until then, it runs with nothing beside it.
+5. **May Flare be switched on?** The list `BEFORE-FLARE.md` on the branch `flare-terminals` has everything to decide, to know and to try. All its checks pass with stand-ins for Claude Code and Codex, and four questions each worked with the real ones, before red's terminals were in. Your yes also covers the palette's recording, made again with Flare's command, and one exact exception in a test that ends with red 0.18.0. *Recommended:* yes, for the ninth package.
 
 ## I'd do it like this unless you object
 
