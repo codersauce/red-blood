@@ -29,7 +29,7 @@
 - **Read only, not run:** about 230 arms such as `_ => ()`. I found nothing swallowed there, but reading is weaker than a test.
 - **My tests missed the first row** because they called the function behind the window. `tools/check-editor` now answers through the window: `asked_for_a_terminal` for the user's terminals, `agent_questions` for commands and for unsaved text.
 
-**The live try of the agents' terminals, 2026-12-27: Codex is done with 3 of the 6 messages. Claude Code has one message left, which waits for the user,** who has to answer red's question. Program: the package of 85e7c094, whose code is the one in `main` 239211e3. Before that, 4 checks of `tools/check-editor` passed with it: `agent`, `agent_terminals`, `ends_terminals`, `texts_beside_terminals`.
+**The live try of the agents' terminals, 2026-12-27: done with 6 of the 6 messages,** 3 for Codex and 3 for Claude Code. Program: the package of 85e7c094, whose code is the one in `main` 239211e3. Before that, 4 checks of `tools/check-editor` passed with it: `agent`, `agent_terminals`, `ends_terminals`, `texts_beside_terminals`.
 
 | # | Real Codex, medium effort | Result |
 |---|---|---|
@@ -45,15 +45,19 @@
 - **Two mistakes of my driver, none of red's:** a reply that `tmux` didn't expect showed up as text on the screen, and an Escape was typed as text. Both are repaired.
 - **Not tried with Codex:** handing over the shell, because red asks first.
 
-**Real Claude Code, 5 of 6 messages, 2026-12-27.** The user joined the shared window, and every answer was theirs.
+**Real Claude Code, messages 4 to 6, 2026-12-27.** The user joined the shared window, and every answer was theirs.
 
 | # | Message | Result |
 |---|---|---|
 | - | None yet, right after Alt-n | "Trust this folder?" The user answered it, and the session started |
 | 4 | Runs `count.sh`, then leaves `wait.sh` running | red asked once for each script, the user allowed both, and each ran in a window of its own. Claude Code says status 3. A new conversation ended `wait.sh`, and nothing was left of it |
 | 5 | `count.sh` in the new conversation, meant for "Decline" | Nobody answered. After ten minutes the call timed out. Claude Code checked that nothing had run, asked again, and gave up after the second timeout. `count.sh` never ran |
-| 6 | Not sent yet: waits for the user | It shows **"Decline"** for `count.sh`, because no stand-in proves how the real Claude Code takes a clear no. "Hand over" then stays untried |
+| 6 | "ready", typed by the user into the agent's window | Claude Code asked for `sh count.sh` again and the user picked "Decline". It said: "Red reported that the command was declined, so `sh count.sh` didn't run, and I won't retry it." The activity shows 1 action, 1 stopped, and the reply took 4 seconds. The saved conversation in red's folder says the same, and the count terminal had only the earlier run |
 
+- **A clear no works as with the stand-in:** the real Claude Code takes it at once and doesn't ask again. After a question that nobody answered, it asked a second time.
+- **`wait.sh` ended when its conversation did,** and its window still said "stopped, 9m 58s" at the end.
+- **Closed with `:qa!`:** status 0, no program of that red left (looked up by id), the three files of the project unchanged, no error in red's log. My script refused to type, because it took the word "approve" in an old reply for a question. None was open, so the closing keys went to the shared window directly.
+- **Not tried with a real agent:** "Hand over" and "Let it read" for one of the user's own terminals as answers to red's question. The program of the try still had the bug that `leftovers` repairs.
 - **The ten minutes are red's own,** in Rust red too (`USER_DECISION_TOOL_TIMEOUT`, read in its code).
 - **Other than the stand-in:** Claude Code looked at the scripts with its own tools first, without a question. It names a terminal after its job, as Codex does.
 - **A mistake of my script, not red's:** it waited for a still screen, which `wait.sh` with its line per second never gave it. That cost ten minutes, and the user had left the window by then.
