@@ -60,6 +60,10 @@ What has been tried so far:
 | The editor's session tests, after `.Skip` came in | 3d6132cc | 77 of 77 pass |
 | `blood check red`, `blood lint red` | 5278c31b | pass. Since then only `QUESTIONS.md` changed |
 | Eight test files in `red/session` and `red/system`, with everything that this branch changes there | 73fbbddf | 64 of 64 pass |
+| All tests in `red/session`, after the repair of rule 7 | f4832fa2 | 215 of 215 pass. Without the repair, four of the nine in `short_snapshot_tests.blood` fail (one of them was still broken then) |
+| Finished programs: a crash, then `--resume` with 288d2aac or the first step (e814df57), typing there, a crash of its own, and the new one again. 12 states, also with `:w` and a change by another program, each with 1.2 MB and with 600 bytes | f4832fa2 | 48 of 48 are right. The program from before the repair lost the new text in 3 of 22 cases |
+| The earlier trial with finished programs, also with Rust red | f4832fa2 | 62 of 63 are right. The 63rd is the same mistake in the check as before |
+| `red/session_writer_tests.blood`, and nine files with the editor's session tests | ceeba8bd | 8 of 8 and 70 of 70 pass |
 
 **Measured in red itself** (second Mac, M3 Pro, 2026-12-27; before = e814df57, whose code is `main` 443a92b2; after = 73fbbddf; Rust red 881ac1915; times are medians, with nothing beside them):
 
@@ -82,5 +86,7 @@ A first series had a check of another branch running beside it. It came out near
 **Still missing**, because the complete runs wait until it's this branch's turn:
 
 - the editor's session tests, `compare-sessions`, the recordings and `crash-red` on the final commit. Since the runs above, the limit counts what's left out (e7947ec5), older sessions are read without their texts (3d6132cc), files are read into whole megabytes (418c195d), and `main` was merged several times. `read_bounded_bytes` is used all over red, so all of the editor's tests should run, not only those of the sessions.
+
+**A gap that this branch can't close:** 443a92b2 reads version 2, but writes version 1 again. If it opens a session of this branch and crashes before its second snapshot, `latest.json` has version 1 and `previous.json` version 2. An even older port, such as 288d2aac, then opens it and can't protect new text. That takes two steps back, and it happened in one of six cases tried.
 
 A small test that shows a finding helps. Use only temporary folders for it, and run single test files, not all tests. Reply with the findings, the most serious first, each with the file and line, what a user would notice, and the repair. Say which ones you only read in the code. If there are none, say so. Leave out matters of taste, and don't change any files.
