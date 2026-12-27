@@ -132,6 +132,7 @@ These compile, but behave differently from the Rust they resemble.
 - **A `fork` takes along every service that its function `needs`,** also those that it never uses there. If one of them can't go to a worker, only `blood build red.main` says so, as `worker_violation`. Give the worker a function of its own that needs less.
 - **A binding with several actions** can also end what the user was typing. Before you treat a change as one of a kind, look at the mode in which it started, as `record_semantic_change_event` does.
 - **One build per folder.** A second `blood build` or `blood test` there, or an edit to a `.blood` file, cancels the first one ("superseded").
+- **A test run that needs far too much memory** may be building tests that you didn't choose: with 8 or more from one folder of a package, Blood often builds the whole folder. Add a small test file from another folder, or set `BLOOD_TEST_COHORT=0` (`BUGS.md`).
 - **A method for another file is `pub fn Type.name`.** With `priv` the type seems to have no such method, also in the same package. For the element of a `for x in mut list`, use a plain function instead: `advance(mut x)`.
 - **A `fork` only reads what it captures.** Pass state that both sides change in a `Mutex`, and hand over a linear value in a `Mutex<Option<T>>`.
 - **A method on a type is only visible in other files if both are `pub`.** `priv fn Type.name` and `priv layer Type.Name` stay in their file. Free functions, plain layer names and fields can be `priv` and are still visible in the whole package.
