@@ -472,6 +472,13 @@ On a drive that doesn't number its files, red asks before it repairs a file that
 - **Status:** confirmed in the port by three tests (4aba2341, on `mentions-taken`), before the port had its repair. For Rust red only read in the code, which is the same.
 - **Repaired in red** in b8c1e59f8 (#651), for 0.18.1: each message keeps its own mentions, and shares them once the agent has it. **The port** has that repair too.
 
+### red (0.18.0, also in `main` b8c1e59f8): Ctrl-w Enter does nothing in a terminal that no agent can use yet
+
+- **Where:** `add_control_keys` in `src/editor/terminal_windows.rs`. It only assigns the key if `active_terminal_control` finds something to take back.
+- **What happens:** the sentence that says how to share the terminal never shows. And what #651 added for this key, taking the terminal out of a message that waits, can't be reached: the message shares the terminal when it goes out. Discarding the message helps.
+- **Status:** confirmed in the installed 0.18.0, with a home of its own, and in the port with `tools/check-editor taken_from_a_waiting_message`. The session that repairs red confirmed it on `main`.
+- **Red's repair** is on its way: the key in every terminal of the user's own, except with `disable_ai`. **The port** does the same.
+
 ### red 0.18 (881ac191): after `--resume`, the pictures that the agent looked at are missing
 
 - **Where:** `shows_session` in the bundled agent plugin's `recovery.lua`
