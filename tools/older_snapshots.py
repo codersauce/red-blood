@@ -13,10 +13,16 @@ TEXTS = {"big": LINE * 80_000, "small": LINE * 40}  # From 1 MB on, a snapshot c
 SNAPSHOT, RESUME, OUTSIDE = "red takes a snapshot", "a crash and --resume", "another program changes the file"
 FROM_OUTSIDE = "from outside\n"
 SAVE, UNDO = ":w!\r", "u"
+WIDE = "é漢字"
 
 
 def typed(word):
     return f"gg0i{word} {ESCAPE}"
+
+
+def typed_behind_wide(word):
+    """Behind WIDE, a position is a different number in bytes, characters and columns, and the journal stores positions."""
+    return f"gg0{len(WIDE)}la{word} {ESCAPE}"
 
 
 # What happens before the crash, and what is in front of the text then.
@@ -28,7 +34,7 @@ STATES = {
     "another edit": ([SNAPSHOT, typed("A"), SNAPSHOT, typed("B")], "B A "),
     "two edits in snapshots": ([SNAPSHOT, typed("A"), SNAPSHOT, typed("B"), SNAPSHOT], "B A "),
     "an undo": ([SNAPSHOT, typed("A"), SNAPSHOT, UNDO, SNAPSHOT], ""),
-    "an undo and another edit": ([SNAPSHOT, typed("A"), UNDO, typed("B")], "B "),
+    "an undo and another edit": ([SNAPSHOT, typed(WIDE), typed_behind_wide("A"), UNDO, typed_behind_wide("B")], f"{WIDE} B "),
     "a save": ([SNAPSHOT, typed("A"), SNAPSHOT, SAVE, SNAPSHOT], "A "),
     "a save and an edit": ([SNAPSHOT, typed("A"), SAVE, typed("B"), SNAPSHOT], "B A "),
     "a crash before": ([SNAPSHOT, typed("A"), SNAPSHOT, RESUME, typed("B"), SNAPSHOT], "B A "),
@@ -174,7 +180,7 @@ def stops(home, window, older, may_refuse, files):
 
 def same_text(home, window, wanted, what):
     found = home.text(window)
-    assert found == wanted, f"{what}: {found[:40]!r} with {len(found)} bytes, not {wanted[:40]!r} with {len(wanted)}"
+    assert found == wanted, f"{what}: {found[:40]!r} with {len(found)} characters, not {wanted[:40]!r} with {len(wanted)}"
 
 
 def digests(home):
