@@ -498,7 +498,7 @@ Compared with the final code, because later commits could have changed it again:
 
 - **Blood mode (M5, M10, M11):** the six files of `src/editor/blood_mode` are the same in 519f91520, which the port follows, and in 0.18.0.
 - **#631, #632 (tmux), #640, #642:** the port has the final rules. In Flare, `searching` belongs to a step, a new offer empties the queue and ends the search, and a search that nobody needs ends.
-- **#638 and #639:** the port goes another way with the same result by its tests and by M12 and M14. **Not tried:** `3.` followed by `u` and `.`, which red's new test covers. The new recordings will show it.
+- **#638 and #639:** the port goes another way with the same result by its tests and by M12 and M14. **Now also tried:** the port plays red's new tests for both, 92 sessions with counts, `u` and dot, without a difference.
 - **#643:** `main` still has the older `without_mentions` for Flare's draft, which takes only one `@` off a name. `flare-terminals` replaces it. So this one is complete only after that merge.
 - **`gv` after `gJ`** works in 0.18.0 too now. The difference in `PLAN.md` and the row in `BUGS.md` can go once a recording confirms it.
 
@@ -546,7 +546,8 @@ I expect no old session to change because of `J`, `gJ` or `.`: those that join a
 **`editing`, recorded twice with 0.18.0 as a trial:**
 
 - **Old sessions:** 779 of 817 are the same except for the version and the configuration's name. The other 38 are the ones in `as-keys.tsv`, which `record-as-keys` records again afterwards.
-- **New ones:** 93, the same in both takes. The 75 keep their order now.
+- **New ones:** 92 of 93, the same in both takes. The 75 keep their order now. `a_key_that_only_joins_lines_ends_visual_mode_too-6` dropped out both times because of the branch, see below.
+- **The port plays these 92 without a difference** (d6f527ba, 1,505 steps with their screens, on the trial branch `joins-trial`).
 - **Record it on a quiet Mac.** The branch in the status line comes from the background. With six reds at once it was late in 3 to 5 sessions per take, others each time, and `record-red` then leaves them out. That's the known "replays differently", not a change in red.
 
 **The places with the pin:** `tools/recorder/setup`, `tools/recorder/record-terminals`, `PLAN.md`, and the jail. `NEWER_SETTINGS` in `red/config/recordings_tests.blood` and "Blood mode is newer than the pin" in `PLAN.md` go.
