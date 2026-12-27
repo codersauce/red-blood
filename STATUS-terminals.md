@@ -9,7 +9,8 @@ For a session that starts fresh. Session Port terminals, branch `terminals`, wor
 - **Measured** with `tools/time-flare`, up to four files of 60 MB: nothing to repair first. The numbers are in `BEFORE-FLARE.md`.
 - **The last round** (2026-12-27, second Mac): with the switch (dbc7e148), all 12 checks of `check-flare` with both kinds of model, and every action once (`every_action_tests.blood`). Without it (31075883), `check-editor` 59 of 59, `red/terminal_recordings` 12 of 12 with 10.4 GB, `handover_tests` and `compare-terminals`. The last one needs the tool from `compare-without-updates` (e4d543e3): since 0.18.0 is out, Rust red says so at the start.
 - **The rest of it, without the switch too:** `requests_tests`, `panel_requests_tests` (14) and `every_action_tests` pass, with 8.1 GB at most, each file on its own.
-- **Now:** Port core gets `BEFORE-FLARE.md` for the user. After a yes come the two commits that it describes under "What the switch changes".
+- **Now:** the user has `BEFORE-FLARE.md` with the question (2026-12-27). Nothing gets switched on until Port core sends their yes. `main` at 77acd65e is merged, which only brought documents.
+- **After the yes, in one go:** merge the bundle with `mentions-as-red` (Port agents, `red/editor/terminals/control.blood`), make the two commits under "What the switch changes", then run on the second Mac: a build, `check-flare` with both kinds of model, `check-editor`, `compare-terminals`, `red/terminal_recordings`, the tests for terminals, and `tools/time-flare` with 1, 10 and 60 MB and with four files. Correct the table in the list if the times have changed: they're from 083ec113.
 
 **`recording-player`** (2026-12-27) goes into `main` with Flare's pull request. An exported function in `red.editor` made nearly every test compile the whole editor, see "An `@export`" in `PORTING.md`. Now each of the two players has a package of its own.
 
