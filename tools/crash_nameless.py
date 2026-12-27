@@ -68,7 +68,7 @@ class Reds:
             if not asked and time.time() > began + 1.5:
                 self.user.ask_for_texts()
                 asked = True
-            assert time.time() < began + 30, f"after {line} red neither quits nor answers: {self.files.plain(self.user.window.seen)[-600:]}"
+            assert time.time() < began + 10, f"after {line} red neither quits nor answers: {self.files.plain(self.user.window.seen)[-600:]}"
         assert self.user.window.end(None) == 0, "red ends with an error"
         self.running = False
         return True
