@@ -7,6 +7,7 @@ It has everything from red 0.17, except for what's listed under "What's missing"
 ## New since red 0.17
 
 - **Send pictures to the agent.** Paste one with Ctrl-V, or paste its path. The conversation shows pictures too.
+- **Terminals inside of red.** `:terminal` opens one. Agents can run their commands in terminals that you can watch.
 - **Copy in the agent's window.** Drag over text to copy it. Alt-u goes to the start of the answer, Alt-d to its end.
 - **More of Vim.** Registers such as `"a` and `"+` work. So do Ctrl-W, Ctrl-U and Ctrl-R in Insert mode.
 - **Splits stay where you are.** A new split shows the same place in the file, not line 1.
@@ -16,8 +17,7 @@ It has everything from red 0.17, except for what's listed under "What's missing"
 
 ## What's missing
 
-- **Terminals inside of red** come after the beta.
-- **Flare** also comes after the beta.
+- **Flare** comes after the beta.
 - **Helix mode.** If your settings ask for it, red reports a problem in them and uses the Vim keys. `:config-diagnostics` says what it is.
 - **Plugins written in Husk.** red reports them in the same way. Lua plugins work, and all of red's own are written in Lua.
 - **Mermaid diagrams.** You see their text instead.
