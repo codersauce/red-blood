@@ -884,7 +884,7 @@ From phase 6:
 - The log names the server in each line about language servers, and says how each one ended. `:di` writes the problems as JSON, sorted by file, where Rust red prints its own data types in any order.
 - **Copilot:** its program starts a moment after the first request, because the loop starts all programs. When `config.toml` has a syntax error, the message about `:Copilot enable` can name other tokens than Rust red's. To offer Copilot, red looks for its program at most once a second. Rust red looks after every key, which takes most of a millisecond.
 - `ClearDiagnostics`, `BufferText`, `ShowProgress` and `DoPing` answer "not ported yet". Nothing in Rust red uses the first three. `DoPing` asks the servers for all symbols of the project, only to see whether they answer.
-- `ToggleMarkdownMermaid` and `:markdown-mermaid` answer the same until Mermaid diagrams are ported, and `Guide` as long as Flare is switched off. `red/editor/actions/every_action_tests.blood` has the whole list. It runs every action once and fails if another one says so.
+- `ToggleMarkdownMermaid` and `:markdown-mermaid` answer the same until Mermaid diagrams are ported. `red/editor/actions/every_action_tests.blood` has the whole list. It runs every action once and fails if another one says so.
 
 From phase 7:
 
