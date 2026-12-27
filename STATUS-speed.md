@@ -1,10 +1,10 @@
 # Where the speed work stands
 
-For a session that starts fresh. The worktree is `/Users/fcoury/code/red-port.audit/.jobs/speed/probe`. `SPEED.md` has the goal, the table and what was tried. Last updated 2026-12-27, 03:35.
+For a session that starts fresh. The worktree is `/Users/fcoury/code/red-port.audit/.jobs/speed/probe`. `SPEED.md` has the goal, the table and what was tried. Last updated 2026-12-27, 06:35.
 
-**The next pull request comes from `small-bundle`** (worktree `/Users/fcoury/code/red-port.audit/.jobs/speed/bundle`). It has `main` 7e2344f2, `read-short-snapshots`, `calmer-file-watch` and `two-reds` 90ccc4d9 of Port agents, which contains `windows-apart`. `blood check red` and `blood lint red` pass on c928aac8. The complete runs, on the second Mac and with `tools/check-linux`, wait until the terminals are in `main`, and Port core says when. They have to include three test files that need more than 20 GB and haven't run with the calmer file watch yet: `red/detach/owner_tests.blood`, `red/editor/workspace_search_shutdown_tests.blood` and `red/editor/state/children_tests.blood`.
+**The next pull request comes from `small-bundle`** (worktree `/Users/fcoury/code/red-port.audit/.jobs/speed/bundle`). It has `main` with the terminals (239211e3), `read-short-snapshots`, `calmer-file-watch`, `two-reds` 90ccc4d9 of Port agents with `windows-apart`, and `package-tests-limited` c54089ec of Port syntax. The complete round runs on its last commit, on the second Mac and with `tools/check-linux`. The results go into the pull request's text.
 
-**No speed measurements on the second Mac** until Port core says that its big lane is free.
+**Measurements** on the second Mac only while nothing else runs in either lane.
 
 **Open branches, in the order in which they go in:**
 
