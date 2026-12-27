@@ -906,7 +906,7 @@ From phase 7:
 From phase 10, the user's terminals and agents:
 
 - **Mentioning a terminal is newer than the pin** (red #643, 56f619ef7): a message that the agent's queue refuses shares no terminal. In the pinned red, the next message shares it (`BUGS.md`). The part of #643 for Flare comes with Flare.
-- **The question before a terminal is handed over is newer than the pin** (red #634, 57c9d644f): with Claude Code it says "Your Claude Code rules for Bash do not apply there.", and "Hand over" only works once that was in sight. The pinned red doesn't say it. For Codex, whose rules red checks, and for "Let it read" nothing changes.
+- **The question before a terminal is handed over is newer than the pin** (red #634, 57c9d644f): with Claude Code it says "Your Claude Code rules for Bash do not apply there.", and "Hand over" only works once that was in sight. The pinned red doesn't say it. "Let it read" waits for that too, if the agent asked to run commands. Nothing changes for Codex, whose rules red checks, or if the agent only asks to read. The manual (`AGENT_WORKFLOW.md`) gets its sentence about this with the pin.
 - **Each message to the agent shares only the terminals that it mentions itself,** and only when it goes out. In Rust red, all waiting messages have one list, so an earlier one shares the terminals of a later one, even if that gets discarded (`BUGS.md`). What follows from that:
   - After "Decline", the agent may ask again once your next message goes out. In Rust red, sending it to the queue is enough.
   - A message that's sent again in a new conversation, because the old one was lost, shares its terminal there too. So does "Retry". In Rust red, the agent has to ask.
