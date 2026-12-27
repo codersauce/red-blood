@@ -1,8 +1,19 @@
 # The fourth port session: phase 10, "Agents"
 
-On branch `agent-runs`, in the worktree `.jobs/g` of `~/code/red-port.agents`, with `main` 4f1e8cae (PR 38) and `terminals` 009cc521 merged in. The first session owns `STATUS.md`, `main` and all merges. Last updated 2026-12-26.
+On branch `agents-try`, in the worktree `.jobs/t` of `~/code/red-port.agents`, with `main` 4f1e8cae (PR 38) and `terminals` 009cc521 merged in. The first session owns `STATUS.md`, `main` and all merges. Last updated 2026-12-26.
 
-**Ready to merge:** `agent-runs` at 7a45f961, plus this file. `main` is merged in up to PR 41 (9114c835). The agents' terminals stay switched off until `terminals-connect`. See "Terminals (W26)". Checks on 12-26:
+**In `main`:** `agent-runs`, with the agents' side of the terminals (PR 42, 888d003b). All 1,521 tests passed in the CI, and `turns_tests` alone took 18.4 GB.
+
+**Ready to merge into `terminals-connect`:** branch `agents-try`. It adds the check `agent_terminals` to `tools/check-editor`: a stand-in for Codex runs commands in the finished red's terminals, and none of them outlives red, whether it quits, gets a `kill`, loses its window or gets killed with `kill -9`. Passed 4 of 4 times on the second Mac with the program of 7a399715. With an older program without terminals it fails, as it should. The plan for the try with the real programs is in `tasks/agents-terminals-try.md`. It waits for the user's yes. See "Terminals (W26)". What the runs say on 12-26. Everything in the last column has passed at least once since 991c37ff:
+
+**Looking for lost text (2026-12-26),** because the user works with the port every day:
+
+- **Agents:** `tools/crash-agents`, on this branch. A stand-in for Codex calls red's tools at random while a user types, and red ends by quitting, `kill` or `kill -9`. About 1,400 runs, and no text lost to an agent. The failures were mistakes of the tool, except the next one.
+- **A folder's listing locked the keyboard** after `d`, `c`, `y`, `>` or `<`, in Rust red too. Repaired on `listing-keys` 2125b2d6, with five tests and `tools/check-escape` (800 runs, none stuck). In `main` with PR 44 (288d2aac).
+- **After the first message the focus jumps to the agent's pane,** also if the user already types in the file. As in Rust red, in `BUGS.md`. Port core wants it repaired later.
+- **Files, splits, pickers and the tree:** `tools/crash-files`, on `daily-keys` ec553df3 (based on `listing-keys`, adds only this file). About 900 runs with up to three crashes each, no text lost, and 1,080 exact comparisons before and after `--resume` were right. One surprise, also in Rust red: if another program changed a file with unsaved lines, undoing the last of them loads the disk version, and only `u`, `g-`, Ctrl-r brings the lines back.
+
+**Checks of `agent-runs`** at 7a45f961 and before, with `main` up to PR 41 (9114c835), on 12-26:
 
 | Check | Result |
 |---|---|
@@ -160,7 +171,7 @@ The limit is 16 ms. In the last case red searches the whole text for each reques
 
 **On this Mac:** the recordings run into their own time limit when all sessions work at once (load 40 to 75), and pass when each group runs alone. `check-editor` needs `tools/limited --gb 26`. `blood test --dev` made no difference for a small file of `red/editor` (63 seconds, and 62 optimized). For `red/system` it takes 3 to 5 seconds.
 
-**Tests:** the complete runs happen in the CI. On this Mac I only run `check`, `lint` and the tests of the files I change, one heavy command at a time. Each push to an open PR starts a run that costs money, so I collect commits and plan with three runs a day. `gitleaks` checks the new commits before every push, and no push is forced.
+**Tests:** the complete runs happen in the CI. On this Mac I only run `check`, `lint` and the tests of the files I change, one heavy command at a time. Since 2026-12-26 paid runs only happen when strictly needed: everything has to pass on the second Mac and in the local Linux container first, and only Port core opens and pushes pull requests. `gitleaks` checks the new commits before every push, and no push is forced.
 
 ## Files I'm changing
 

@@ -379,7 +379,7 @@ The reviews also found these. `probes/redproblems/run.py` shows the first eight 
 - What a plugin stores gets into `preferences.json` at the end of the turn, all values at once, and not inside each call. A plugin that's a program of its own still gets its answer after the write.
 - A macro plays its next keys before Alt-t, Alt-j, Alt-k, a click or the wheel in the preview of an agent's command takes effect. Outside of macros, all of them take effect before the next frame.
 - When red quits, its terminals end after everything is saved. Rust red ends them first.
-- Until the terminals are connected, opening one says "Terminals are not available in this version of Red". Rust red built without them advises to rebuild it with a feature that the port doesn't have.
+- If what terminals need can't be set up when red starts, red still runs, and opening one says why. It doesn't try again until the next start. Rust red sets it up anew for each terminal.
 - If a save of `preferences.json` fails, its message comes a moment later. The next change tries again, and so does quitting.
 - After a crash, a session's copy of a plugin's value doesn't replace a newer one that another window has stored. In Rust red it does, if this window never saw the newer one.
 - Where the older Vim commands (number 9) differ from vimlet, the check shows it. You get that list and decide.
@@ -394,7 +394,7 @@ The reviews also found these. `probes/redproblems/run.py` shows the first eight 
 
 ## Libraries to create
 
-Each is a package in `pkg/`, with its own tests and README. `fields` is for improvement 10. Ported code keeps its original licence notice. It's all MIT or Apache 2.0, plus Unicode's licence for the tables.
+Each is a package in `pkg/`, with its own tests and README. `fields` is for improvement 10. Ported code keeps its original licence notice. It's all MIT or Apache 2.0, plus Unicode's licence for the tables. Ghostty's finished library also contains parts under BSD licences and LLVM's, listed in `pkg/ghostty/README.md`.
 
 | Library | Replaces | How | Compared with | Model |
 |---|---|---|---|---|
@@ -797,7 +797,7 @@ Each phase adds what it finds.
   - It waits until the system has written the text to the disk. On a Mac, a save of 4 KB then takes 0.4 ms instead of 0.06, and one of 5 MB takes 2.2 ms instead of 1.5. On a slow drive red stands still for that long, because it saves on the main loop: on a disk image, usually 6 to 16 ms, and 115 ms at worst. A slow USB stick or network drive can take longer (not tried). If that fails, the save has failed. Drives that can't do it count as before.
   - If another program put a new file in the same place during the save, red says so, and the text stays unsaved. Rust red says "written" (`BUGS.md`).
   - After a save that broke the file, the next one repairs it without asking, but only if the file is still as that save left it. If somebody else has changed it since, red asks as always.
-- **A key with a list of your own that saves and then quits,** such as `["Save", { Quit = true }]`, stops if the save fails, and waits for a formatter. That also holds if a macro or a plugin's program comes between the two, and for commands in such a list, such as `{ Command = "w" }`. Saving everything doesn't wait for a text without a name. Rust red quits and loses the text (`BUGS.md`). `:q!` and a key that only quits stay as they are.
+- **A key with a list of your own that saves and then quits,** such as `["Save", { Quit = true }]`, stops if the save fails, and waits for a formatter. That also holds if a macro or a plugin's program comes between the two, and for commands in such a list, such as `{ Command = "w" }`. Saving everything doesn't wait for a text without a name. Rust red quits and loses the text (`BUGS.md`). `:q!` and a key that only quits stay as they are. If a program still runs in a terminal once the formatter is done, the port stays open and names it, also after `:wq`, where Rust red says nothing.
 - In a folder where you may write but not list the files, `:w new.txt` works in Rust red. The port says "Permission denied", because it holds on to the folder while it saves.
 - Only one window per folder can write the saved workspace. A second one with a text without a name can't quit then, not even with `:q!`, as in Rust red. The port's message says how it can: `:w NAME` or `:bd!`. The same goes for a workspace that can't be read.
 - If only the panes in a session file are damaged, `red --resume` leaves them out and still brings back the text. Rust red takes the snapshot before that.
