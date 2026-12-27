@@ -60,7 +60,7 @@ Before each area I read the same list in the other status files.
 - **For W30, on `overwrite-lock`:** `red/editor/file_watch/`, `red/editor/save/write.blood`, `red/text/buffer/disk.blood`, `red/ui/confirmation/dialog.blood`, `red/editor/input/key_actions.blood`, `red/editor/actions/{files,dispatch}.blood` and `red/editor/state/documents.blood`
 - **For W32, on `insert-keys`:** `red/editor/file_vim.blood` and `file_vim/`, `edit/`, `multi_cursor/`, `input/`, `actions/{edits,lines,dispatch}.blood`, `events/runtime.blood`, `mouse/operators.blood`, `snippet/session.blood`, `state/input.blood` and `insert_keys/` (new), all in `red/editor/`. Also `red/ui/completion/`, `red/onboarding/practice.blood`, `red/editing/keyboard.blood`, `default_config.toml` and `red/assets/files.c`.
 
-**Playing recordings quickly:** `blood build red.editor.recordings.play --dev -o FILE` takes 15 seconds, and `FILE [--plugins] --file NAME --all` then plays a file in a few seconds. `blood run` compiles each time and needs up to 9 GB for that, so `tools/limited --gb 8` can stop it before a session starts.
+**Playing recordings quickly:** `blood build red.recording_player.play --dev -o FILE` takes 15 seconds, and `FILE [--plugins] --file NAME --all` then plays a file in a few seconds. `blood run` compiles each time and needs up to 9 GB for that, so `tools/limited --gb 8` can stop it before a session starts.
 
 ## Before the merge
 
