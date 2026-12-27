@@ -1,13 +1,13 @@
 # Where the speed work stands
 
-For a session that starts fresh. The worktree is `/Users/fcoury/code/red-port.audit/.jobs/speed/probe`. `SPEED.md` has the goal, the table and what was tried. Last updated 2026-12-26, 21:15.
+For a session that starts fresh. The worktree is `/Users/fcoury/code/red-port.audit/.jobs/speed/probe`. `SPEED.md` has the goal, the table and what was tried. Last updated 2026-12-26, 22:55.
 
 **Open branches, in the order in which they go in:**
 
 | Branch | What | State |
 |---|---|---|
-| `read-short-snapshots` | The first step of improvement 35: reads snapshots that have a big unchanged file's text only once, and still writes the old form. `--resume` prefers unsaved work that it can open to a session of a newer red, and names that one. | Reviewed, and the review's points are in (807ca72c). The page is `tasks/read-short-snapshots.md`. Still missing: the complete tests, and the tries with the finished programs, also with a session of the package that the user has. |
-| `calmer-file-watch` | The file watch looks every 250 ms instead of every 50 (`IDEAS.md`, "Wake up less often while nobody types"). | One commit on top of the bundle. Its tests and the count before and after are queued. |
+| `read-short-snapshots` | The first step of improvement 35: reads snapshots that have a big unchanged file's text only once, and still writes the old form. `--resume` prefers unsaved work that it can open to a session of a newer red, and names that one. | **Ready for the next pull request.** Reviewed, and tested completely, also as a finished program with the user's package 288d2aac. The results are in `tasks/read-short-snapshots.md`. |
+| `calmer-file-watch` | The file watch looks every 250 ms instead of every 50. The numbers are in `IDEAS.md`, "Wake up less often while nobody types". | **Ready for the next pull request.** The 16 tests of the file watch pass. The editor's other tests haven't run with it. |
 | `smaller-snapshots` | The second step of improvement 35: writes the short form. On top of the first step. | Waits until nobody wants to go back to a version that can't read it. Still missing: the editor's session tests, `compare-sessions`, the recordings, the measurement of the 175 ms and of the disk space, a page for the review. |
 | `speed-first-key` | Only a design, for taking keys while the first snapshot is written. | On hold until the user has decided. |
 
