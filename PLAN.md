@@ -62,9 +62,13 @@ These came up while planning. You accepted 1, 2 and 4 as they were, and 5 with a
 
 - I run Codex jobs in the jail on your account, repeat its setup when a pin moves, and commit to this repo as described here.
 - I push `main` to your private repo, `codersauce/red-blood`, after each merge and at the end of each step. Since 2026-12-24 every session may also push its branches there and open PRs. `tools/push [BRANCH]` first checks the new commits for credentials with `gitleaks`. Nobody forces a push, changes the repo's settings or makes anything public. It used to be `fcoury/red-port`, which redirects. A new repo with that name would end the redirect, so nobody creates one.
-- **The complete test runs happen in the CI, not on this Mac** (approved on 2026-12-24). Before a hand-over, a session pushes its branch with `tools/push BRANCH` and opens a PR to `main`, or pushes to the one that's open. The hand-over in its status file names the PR. The first session reviews and merges it. GitHub doesn't enforce that for private repos on your plan, so it's our own rule.
-  - **On this Mac** there's only `check`, `lint` and the tests of the files that changed, one heavy command at a time. What only runs on macOS stays here too: `tools/check-editor`, `tools/check-sessions`, `tools/crash-red` and the build.
-  - **Every push to an open PR starts a run, and each costs about half a dollar.** All sessions together have about 15 a day, so each plans with three. Collect commits, and push when a hand-over is ready. If one job failed for a reason outside the code, repeat only that one. A draft PR and changes that only touch documents don't start a run. Push the last commit before `gh pr ready` and wait a few seconds in between, because otherwise the push cancels the run.
+- **A paid CI run only starts once everything has passed locally** (your rule of 2026-12-26, evening). WarpBuild had become much too expensive, so this replaces "about 15 complete runs a day".
+  - **First the second Mac and the Linux container on this Mac.** Both are free. All tests, with the editor's, have to pass on the second Mac and with `tools/check-linux`, on the state that's meant for `main`. `tools/check-editor`, `tools/check-sessions`, `tools/crash-red` and the build stay local too, within the limits for each Mac.
+  - **The PR's text says which complete tests ran locally, on which commit, and with what result.** Without that, nobody merges it.
+  - **An ordinary PR pays only for the small job,** "Check, lint and all packages but the editor" (your yes of 2026-12-26). It runs once per PR. The first session bundles finished repairs, opens the PR, reviews and merges it. Unfinished work stays on its branch or in a draft. No run to measure or try something, no repeated run in the hope that it passes, and no Linux packages without your yes.
+  - **The complete run has the editor's tests too.** It's the only check of the editor on x86-64, because the container is arm64. It has to be green before each beta or release, for exactly the commit that gets packaged: `gh workflow run checks.yml -R codersauce/red-blood --ref BRANCH`. Compare the run's `headSha` with that commit afterwards, because `--ref` takes the newest one. A PR's own run doesn't count for a release: it tests GitHub's merge commit. A PR that could behave differently on x86-64, such as one with a new version of Blood, gets the label `complete run` while it's still a draft, and then `gh pr ready`.
+  - **What starts a run:** a push to an open PR that's no draft, marking a draft as ready, a push to `main` without `[skip ci]`, and any push to `terminals-linux` or `terminals-library`. Pushing other branches and changing only documents costs nothing.
+  - **After a merge,** the commit says `[skip ci]` if `main` then has exactly what the green run tested, apart from documents.
   - **A failure that `main` has too doesn't block a hand-over.** Name it.
 - I don't create another repo, push anywhere else or publish anything without asking you first. I don't change your red and vimlet repos.
 - After every phase I show you the results. Three times I also wait for your OK before going on, and show you the best ideas from `IDEAS.md` with a recommendation:
@@ -214,7 +218,7 @@ red has a test that keeps its lower layers from using higher ones. In Blood, eac
 ### Main loop and background work
 
 - **One owner.** As in red, only the main thread touches the editor. Workers send results, and the main loop applies them.
-- **One wait.** Rust red checks for input every 10 ms. The port sleeps until a key, a resize, a timer or a worker's result arrives. A result wakes it in about 14 µs, and it uses no measurable CPU when idle (checked).
+- **One wait.** Rust red checks for input every 10 ms. The port sleeps until a key, a resize, a timer or a worker's result arrives. A result wakes it in about 14 µs. The wait itself costs nothing, but red isn't quiet when idle: fixed intervals wake it about 35 times a second with a file open (`IDEAS.md`, "Wake up less often while nobody types").
 - **One paint per round.** Actions only note what changed. The screen gets painted once, before the loop waits again (improvement 7).
 - **Long-lived workers.** File watching, search, highlighting, snapshots, child programs and downloads each get a worker with its own queue.
 - **Workers only wait in Blood's own calls.** Then 285 of them can wait at once, even with a single thread in Blood's pool. A worker that waits inside C keeps its thread, and by default there are only as many as cores (checked).
@@ -375,7 +379,7 @@ The reviews also found these. `probes/redproblems/run.py` shows the first eight 
 - What a plugin stores gets into `preferences.json` at the end of the turn, all values at once, and not inside each call. A plugin that's a program of its own still gets its answer after the write.
 - A macro plays its next keys before Alt-t, Alt-j, Alt-k, a click or the wheel in the preview of an agent's command takes effect. Outside of macros, all of them take effect before the next frame.
 - When red quits, its terminals end after everything is saved. Rust red ends them first.
-- Until the terminals are connected, opening one says "Terminals are not available in this version of Red". Rust red built without them advises to rebuild it with a feature that the port doesn't have.
+- If what terminals need can't be set up when red starts, red still runs, and opening one says why. It doesn't try again until the next start. Rust red sets it up anew for each terminal.
 - If a save of `preferences.json` fails, its message comes a moment later. The next change tries again, and so does quitting.
 - After a crash, a session's copy of a plugin's value doesn't replace a newer one that another window has stored. In Rust red it does, if this window never saw the newer one.
 - Where the older Vim commands (number 9) differ from vimlet, the check shows it. You get that list and decide.
@@ -390,7 +394,7 @@ The reviews also found these. `probes/redproblems/run.py` shows the first eight 
 
 ## Libraries to create
 
-Each is a package in `pkg/`, with its own tests and README. `fields` is for improvement 10. Ported code keeps its original licence notice. It's all MIT or Apache 2.0, plus Unicode's licence for the tables.
+Each is a package in `pkg/`, with its own tests and README. `fields` is for improvement 10. Ported code keeps its original licence notice. It's all MIT or Apache 2.0, plus Unicode's licence for the tables. Ghostty's finished library also contains parts under BSD licences and LLVM's, listed in `pkg/ghostty/README.md`.
 
 | Library | Replaces | How | Compared with | Model |
 |---|---|---|---|---|
@@ -786,6 +790,16 @@ Each phase adds what it finds.
 - Old session folders get deleted (proposal 5).
 - If red's private folder can't be read by its owner, because its permissions were changed by hand, the port reports an error. Rust red resets the permissions.
 - `red --resume` brings back edits made after the last snapshot. Rust red loses those.
+- `red --resume` first offers sessions with unsaved work that's nowhere else. In Rust red, a text without a name that `:q` kept for the next start can hide a crashed file for good (`BUGS.md`). An older version of a kept text counts as kept, too, if undo in the newer one leads back to exactly that step. Each text needs a kept one of its own. This only changes which session comes first, and clean-ups don't look at it.
+- When a window from `red --resume` quits, the folder's saved workspace keeps its texts without a name, unless the window has the same text or went on with it. Rust red overwrites them (`BUGS.md`). If the workspace can't be read, red says so and doesn't write to it.
+- If the newest file of a folder's saved workspace is damaged, the port keeps it as `damaged.json` in the same folder, only the last one, and says so at the start. If it only gets damaged while red runs, the copy is made when red quits, without a message. If the version before it is damaged too, nothing is moved, and red can't save the workspace. Rust red deletes it without a word (`BUGS.md`).
+- **Saving over a file** does three things that Rust red doesn't:
+  - It waits until the system has written the text to the disk. On a Mac, a save of 4 KB then takes 0.4 ms instead of 0.06, and one of 5 MB takes 2.2 ms instead of 1.5. On a slow drive red stands still for that long, because it saves on the main loop: on a disk image, usually 6 to 16 ms, and 115 ms at worst. A slow USB stick or network drive can take longer (not tried). If that fails, the save has failed. Drives that can't do it count as before.
+  - If another program put a new file in the same place during the save, red says so, and the text stays unsaved. Rust red says "written" (`BUGS.md`).
+  - After a save that broke the file, the next one repairs it without asking, but only if the file is still as that save left it. If somebody else has changed it since, red asks as always.
+- **A key with a list of your own that saves and then quits,** such as `["Save", { Quit = true }]`, stops if the save fails, and waits for a formatter. That also holds if a macro or a plugin's program comes between the two, and for commands in such a list, such as `{ Command = "w" }`. Saving everything doesn't wait for a text without a name. Rust red quits and loses the text (`BUGS.md`). `:q!` and a key that only quits stay as they are. If a program still runs in a terminal once the formatter is done, the port stays open and names it, also after `:wq`, where Rust red says nothing.
+- In a folder where you may write but not list the files, `:w new.txt` works in Rust red. The port says "Permission denied", because it holds on to the folder while it saves.
+- Only one window per folder can write the saved workspace. A second one with a text without a name can't quit then, not even with `:q!`, as in Rust red. The port's message says how it can: `:w NAME` or `:bd!`. The same goes for a workspace that can't be read.
 - If only the panes in a session file are damaged, `red --resume` leaves them out and still brings back the text. Rust red takes the snapshot before that.
 - Downloads need `curl`.
 - At most 64 shell commands run at the same time. The next one shows "shell command queue is full" (B3 in the audit).
@@ -878,6 +892,7 @@ From phase 7:
 - When a plugin asks about a file without a language server, the answer can come a moment later, because red looks for servers in the background.
 - **Ending from outside:** after `kill`, a hangup or a closed window, red puts the terminal back, saves what's unsaved for `--resume` and stops its programs. It has five seconds, then the signal ends it. The exit status stays the signal's. Rust red does the same (#593), with two differences: in the port, a second hangup doesn't shorten the wait, and red always gets a second to save (`BUGS.md`). The port's owner of a detached session still ends at once.
 - **Limits for plugins that are programs of their own:** 100 documents without a name, 8 MB of stored values, 64 messages per plugin (also for Lua), and 16 MB of progress reports for one call of a companion. Rust red has none.
+- **A plugin's program that only turns out not to start when red tries it:** the port first says that the plugin "is starting", then stops it, and the rest of the key that asked for it is dropped. Rust red opens its notice at once and runs the rest. That's so for a program built for another processor, and for a `#!` line with a relative path, a path over 255 bytes, a folder, or a file that isn't executable. Tried in both editors on macOS. A program that's missing, that isn't executable, or whose `#!` line names a missing one behaves as in Rust red, and so does one that starts and ends at once.
 - **`red plugin remove --purge`** also removes what the plugin has stored in `preferences.json`, as in Rust red (#574). If the file has a value of the wrong kind, the port only names the place ("expected value at line 1 column 20"). Rust red also says what it found and expected. Messages of the system come without their number, as elsewhere.
 - **A killed red and its plugins:** the worker of `red plugin check`, `test` and `try` ends after 20 seconds by itself, as in Rust red (#614). A companion ends when its input does, in both. One that never reads again goes on in both, and so does a program that a plugin started. If red was the terminal's first program, without a shell, Rust red's go down with the terminal, but the port's have process groups of their own and stay.
 - **Wrong text patterns** in `string.find`, `match`, `gmatch` and `gsub` of a plugin get Lua's own message, with the line in front. Rust red leaves the line out.

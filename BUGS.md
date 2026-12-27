@@ -6,6 +6,16 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 
 ## Can lose work, hang or crash the installed red
 
+### red 0.17.0 and newer (881ac1915): `d`, `c`, `y`, `>` or `<` in the listing of a folder locks the keyboard
+
+- **Where:** `drive_file_vim` in `src/editor/file_vim.rs:404` (245 in 0.17.0). In a listing it refuses every key before Vimlet sees it. But the operator already waits for its motion by then, and so every key after it goes there too: Escape, Ctrl-C and `:`.
+- **What happens:** open a folder with `:e folder` or `red folder` and press `d`. From then on red only says "Directory buffers are read-only". No command runs any more, so you can't save unsaved text in other files, and you can't quit. Clicking, Ctrl-w and the pickers' keys don't help either. A count before `f` (`2f`) and a register before `gc` do the same, and in Rust red `gu` does too.
+- **Way out:** close the window or run `kill PID` from another terminal, start `red --resume`, and open the file with `:b FILE`. Port core tried that with the port. Rust red 0.17.0 loses what you typed since the last snapshot that way (see "closing the window or `kill`" below).
+- **Shortest test:** `:e folder`, `d`, Escape, `:q`.
+- **Status:** confirmed in the real programs, with the recorder's copy of 881ac1915 and with the port 888d003b, by `tools/check-escape`. Not tried with the installed red 0.17.0, where the code is the same.
+- **Fix:** let Escape through to Vimlet in a listing, because it changes no text, and end the waiting operator with every other refused key.
+- **The port** does that since `listing-keys`.
+
 - **Five of the 12 problems in red 0.17.0** listed in [PLAN.md](PLAN.md#problems-in-rust-red-that-the-port-fixes): a stuck language server freezes the editor, a reload during a save loses that save and makes `:q` hang, a plugin that can't save ends the editor, a crash while saving can empty the settings file, and a stuck plugin helper holds up quitting. The first three are confirmed with `probes/redproblems/run.py`, the last two suspected.
 
 ### red with Flare (881ac1915, 519f91520 and 23ff7163f): the editor hangs when a finished search isn't needed any more
@@ -31,6 +41,72 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **Fix:** end Visual mode in `join_line_range`, or let `update_selection_end` start at the cursor if there's no start.
 - **In red,** #638 (23ff7163f) is meant to fix it. Not tried with Flare.
 - **The port** ends Visual mode after such a command (improvement 9).
+
+### red: after a crash, `red --resume` may never show the crashed file
+
+- **Where:** `has_unsaved_work` in `src/session.rs:682`. A text without a name always counts as unsaved, also after `:q` has kept it for the next start. So its session wins over every older one.
+- **By hand,** in an empty folder with a file `a.txt`:
+    1. `red`, type a few words, `:q`. It doesn't ask, because the next `red` shows them again.
+    2. `red a.txt`, type something, and close the terminal's window.
+    3. `red`, then `:q`.
+    4. `red --resume` shows only the words from the first step, however often you try. What you typed into `a.txt` is still in `~/.config/red/sessions/`, but no command shows it.
+- **Status:** confirmed with the recorder's copy of 881ac1915 and an empty home, with `kill -HUP` in place of closing the window.
+- **Fix:** offer sessions first whose unsaved work isn't also in the workspace's file.
+- **The port** does that. Found while looking for ways to lose text.
+- **Still open in the port:** a text without a name that you delete on purpose stays in the old sessions of all windows that had it. Each of them then offers it again, one `--resume` after another, before an older crashed file. Every time it gets one step further, so nothing is lost.
+
+### red: quitting after `red --resume` deletes a text without a name
+
+- **Where:** `src/startup.rs:82`. `--resume` claims the workspace without reading it. Quitting then writes the resumed window's view over it (`persist_workspace_on_quit` in `src/editor/workspace_session.rs`).
+- **By hand,** in an empty folder with a file `a.txt`:
+    1. `red`, type a few words, `:q`.
+    2. `red a.txt`, type something, and close the terminal's window.
+    3. `red --resume`, then `:wq` or `:qa!`.
+    4. `red` shows only `a.txt`. The words from the first step are gone.
+- **Status:** confirmed like the one above.
+- **Fix:** when `--resume` claims the workspace, remember its texts without a name that the resumed session doesn't have, and write them again when it quits.
+- **The port** does that. If it can't read the workspace, it doesn't write to it.
+
+### red: a damaged saved workspace is deleted without a word
+
+- **Where:** `load_optional` and `write_with_fault_and_directory_hook` in `src/session.rs`, from line 594. If `latest.json` can't be read, red takes `previous.json` and says nothing. The next save then removes the damaged file.
+- **By hand,** in an empty folder: `red`, type `apple`, `:q`. Again `red`, type `banana`, `:q`. Cut the last ten bytes off `latest.json` in the newest folder of `~/.config/red/workspace-sessions/`. `red` now shows only `apple`, and after `:q` no file has `banana` any more, although the damaged one still had it.
+- **Status:** confirmed with the recorder's copy of 881ac1915 and with the port, each in an empty home. Found by Ada in the review `kept-texts-review`.
+- **How likely:** red writes the file completely before it gets its name, so it takes a damaged disk or another program.
+- **Fix:** before the save, move the damaged file aside, and say so.
+- **The port** moves the damaged file to `damaged.json` next to it, before anything replaces it, and says so in red. It keeps only the last one per folder.
+
+### Port: three narrow gaps when another program writes at the same moment
+
+All three were found by Ada in the review `safe-saves-review`, by reading. None has been tried.
+
+- **A damaged workspace file that another program replaces:** red checks `latest.json` and then renames it to `damaged.json` (`move_damaged_aside` in `red/session/damaged_workspace.blood`). If something puts a good file there in between, although red holds the lock, that one gets the name `damaged.json`, and red goes on with the version before it. Nothing is deleted. Other windows of red respect the lock.
+- **A forced save that fails on a new file:** red then removes the empty file that it made (`remove_empty_file` in `red/text/buffer/disk.blood`). If another program puts a file with text there between the check and the removal, that file is deleted. Rust red doesn't have this: it leaves the empty file, and the next `:w` then takes it for somebody else's.
+- **A "save as" that's refused while an older save waits for its formatter,** in a key's own list that quits afterwards: red takes the older save for this one, and quits after it. The text is in its own file then, only the copy is missing.
+
+On a drive that doesn't number its files, red asks before it repairs a file that its own save broke, as for any file that somebody else has changed. That's the safe side, and `:w!` still works. The second review tried this one.
+
+### Port and red: another program that writes into the same file during a save can spoil it, and red says "written"
+
+- **Where:** `write_buffer_contents` and `ensure_still_there` in `red/text/buffer`, and `write_buffer_contents` in Rust red's `src/buffer.rs`.
+- **What happens:** before a save, red compares the file with what it last saw there, and asks if it's different. After it, the port only checks that it's still the same file, not what's in it. If another program writes into that file in between, the file can end up with a mix of both texts, or with the other one, and the text counts as saved.
+- **How likely:** it takes a program that writes in place, without respecting red's lock, in the very milliseconds of the save. Most programs put a new file in the place of the old one, and the port notices that.
+- **What's left of the text:** red compares open files with the disk about every quarter of a second. So it soon loads what's in the file into the window, without a question, because the text counts as saved. `u` brings the text back. After `:wq` nothing shows it: red has ended, and the file has the mix.
+- **Status:** read in the code, not tried. The tests in `disk_meddling_tests.blood` replace or remove the file, they don't write into it.
+- **Fix:** see "Read a saved file back before saying written" in `IDEAS.md`.
+
+### red (881ac1915): `:bd` closes a removed file without asking, and its text is gone
+
+- **Where:** `detach_backing_file` in `src/buffer.rs:838`, called at `src/editor.rs:26084`. It doesn't mark the buffer as unsaved, though the message says "Removed file kept open as an unsaved scratch buffer".
+- **By hand:**
+    1. In an empty folder: `echo "precious words" > a.txt; echo other > b.txt; red a.txt b.txt`
+    2. Ctrl-e opens the file tree. Type `/a.txt`, then Ctrl-Enter.
+    3. `d`, then `y`. The file is gone from the disk, and the tab says `[No Name]`.
+    4. Ctrl-w l, then `:bd`. red closes the text without a word. Neither `red` nor `red --resume` has it.
+- **Not lost:** with `:q` or `:qa`. They don't ask either, but the workspace keeps a text without a name, and `red` in the same folder shows it again. If something was changed before the removal, `:bd` asks. After `T` instead of `d`, the file should still be in the trash (not tried).
+- **Status:** confirmed with the recorder's copy of 881ac1915 and an empty home. The code for the removal is the same in v0.17.0, 519f91520 and bbf225723. Those weren't tried.
+- **Fixed in red** with #642 (7d8321b76), after 0.17.0: the text counts as unsaved until it's saved, also after undo and `--resume`. An empty file still closes without a question.
+- **The port** does the same.
 
 ### red 0.17.0: closing the window or `kill` loses the last words and leaves the terminal broken
 
@@ -241,6 +317,7 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **Shortest test:** a file with three lines, then `vjJ.`.
 - **Status:** confirmed with the release build. The open pull request for vimlet doesn't fix it.
 - **Fix:** let dot join as many lines from the cursor as the selection had, as Neovim does.
+- **Fixed in red** with bbf225723 (#639), after 519f91520, as proposed here. Read, not tried.
 - **The port** does that. Found by `tools/crash-red`.
 
 ### red 0.17.0: `--resume` can drop the notes you left in a folder's workspace
@@ -250,7 +327,7 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **Shortest test:** `red`, `iscratch words`, Escape, `:q`. Then `red a`, change it, wait six seconds, kill red. Then `red --resume`, `:wq`, and `red`.
 - **Status:** confirmed with the release build.
 - **Fix:** if the workspace holds unsaved text that the resumed session doesn't have, leave the workspace alone when quitting.
-- **The port** does the same so far. Found by Ada in the review `review-session-hookup`.
+- **The port** keeps them, see "quitting after `red --resume` deletes a text without a name" above. Found by Ada in the review `review-session-hookup`.
 
 ### red 0.17.0: an agent's edit can put lines in the wrong order, and red saves them
 
@@ -350,9 +427,23 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **Fix:** end the snippet when an edit from outside reaches over the edge of one of its places.
 - **The port** does that. Found by Ada in the review `syntax-completion-review`.
 
+### red and the port: after a crash during "save as", the text can have the old name
+
+- **Where:** in the port `request_format_on_save` in `red/editor/save/format.blood`. While the formatter works, the buffer already has the new name, but the journal doesn't hear of it, because the save can still fail.
+- **What happens:** `:w new.txt` with a formatter, and a crash before it answers. `--resume` shows the text under the old name. No text gets lost.
+- **Status:** suspected, only read in the port's code. In red the last snapshot decides which name comes back.
+
 ## red and vimlet
 
 - **The other seven of the 12 problems** are in the same table.
+
+### red after 0.18 (881ac1915): after your first message to the agent, the focus jumps back to the pane while you type in the file
+
+- **Where:** `commit_sent_prompt` in the bundled agent plugin's `pane.lua:67`. After the first message in a new pane, it focuses the message field once the message has reached the agent, even if you have left the pane by then.
+- **What happens:** open the pane, send a message, and go back to the file to type while the agent still starts. As soon as it has started, the rest of your words lands in the message field, and Enter would send them to the agent. The file stays in Insert mode, so the next command you type there becomes text, such as "O". Nothing is deleted, but the word in the file is cut off.
+- **Shortest test:** a stand-in for Codex, a new pane, "go on", yes to the question about trust, and typing in the file right away. "user-0-end" becomes "user-0" in the file and "-end" in the message field.
+- **Status:** confirmed in the real programs with `tools/crash-agents` before it waited for the agent (3d8f753e): in 16 of 80 runs with the port, and in Rust red with the same seeds.
+- **The port** does the same, because it's the same plugin.
 
 ### red 0.18 (881ac191): after `--resume`, the pictures that the agent looked at are missing
 
@@ -695,6 +786,7 @@ None of them loses work, and the port does the same unless noted.
 | `src/config.rs:2723` | Saving the layout of the status line deletes the comments above `[statusline]`, also those at the top of the file if it's the first table. The port only loses the ones directly above it. |
 | `src/config.rs` | Wrong kinds of value, such as `plugin_config = 3`, are ignored without a message. |
 | `src/editor/rendering.rs:3874` | The message of a problem covers the label of a Markdown alert, as in "ℹ Not■ problem 7". |
+| `src/session/workspace.rs`, `save` | Two copies of a text without a name. A plain window shows it, and a second one from `--resume` has it, too. If the plain one quits first, the other adds its copy to the saved workspace. Nothing gets lost. Read in the code by Ada, and the port does the same. |
 | `src/editor.rs`, `--resume` | After a crash, a file that you hadn't changed comes back with its old text if another program changed it meanwhile. After a second `--resume` nothing says that it's old. `:w` refuses, so nothing gets overwritten. |
 | `src/ui/completion.rs:861` | After `co; co`, with the list of suggestions open in between, the list doesn't come back until Enter or Escape. The newer Rust red (9521de7c8) fixes that for typed characters. After Tab or a paste, the emptied list still stays (read in the code, not tried). |
 | Not searched | The first typed character removes the background of the current line. It's back after Enter or Escape. |
@@ -780,7 +872,8 @@ None of them loses work, and the port does the same unless noted.
 | `src/editor/rendering.rs:1670` | If the last line is taller than the window and there's a `scrolloff`, `G` shows it from its start, and the next full paint moves the view up by the margin. In red 119a2d73e, a window of 4 rows then draws from one line earlier than it says it does, so the cursor sits on the wrong line until the view moves (a trial recording: `G`, Ctrl-w `s`, `gg`, Ctrl-w `j`). The port draws the cursor on its line. |
 | `src/editor.rs`, motions | A movement that goes nowhere, such as `3k` on the first line, takes away the cursor that red draws and shows the terminal's instead, until the next key. |
 | `src/main.rs:319` | If red ends with a panic, the terminal keeps sending mouse and color reports, because the panic hook forgets those two. |
-| `src/editor/save.rs:969` | A binding such as `["Save", { Quit = true }]` quits even if the save failed, and the changes are lost. It takes a binding of your own. `:wq` waits for the save. |
+| `src/editor/save.rs:969` | A binding such as `["Save", { Quit = true }]` quits even if the save failed, and the changes are lost. It takes a binding of your own. `:wq` waits for the save. The port runs nothing after the failed save. |
+| `src/editor.rs:27872` | `:wq` in a file that's formatted by its language server: if a program is still running in a terminal, red saves and then stays open without a word. After a plain `:q` it says what's running. Nothing is lost, and `:q!` quits. The port says it in both cases. |
 | `src/editor.rs:17342` | Two backticks don't jump back to the last position, although two apostrophes do. red asks for a letter instead. |
 | `src/editor.rs:19548` | A jump to a mark in a closed file that can't be opened any more puts the mark into the file on the screen. |
 | `src/editor.rs:15469` | A digit of another script, such as `٣`, starts a count and then adds nothing to it. |
@@ -793,9 +886,10 @@ None of them loses work, and the port does the same unless noted.
 | `src/ui/statusline_layout.rs:190` | In the status line's layout, `x` on a field that isn't used jumps to the last field in that list and changes nothing. |
 | `src/ui/confirmation.rs:633` | If a plugin's question has a choice with the key `k`, that key moves the selection up instead. |
 | `src/utils.rs:22` | Without `HOME`, even an absolute path in the settings is refused. |
-| `src/buffer.rs:884` | If another program replaces the file while red saves it, red writes to the old, now unreachable file and still says "written". The moment is very short. The port does the same: a test that replaced the file right after red had opened it confirmed it. |
+| `src/buffer.rs:884` | If another program replaces the file while red saves it, red writes to the old, now unreachable file and still says "written". The moment is very short. A test that replaced the file right after the port had opened it confirmed it there. The port now looks at the path again after writing, and keeps the text unsaved. |
+| `src/buffer.rs`, saving over a file | red doesn't ask the system to write the text to the disk (`fsync`). If the whole computer crashes seconds after "written", the text can be gone, and `--resume` doesn't have it either, because it counted as saved. Only read, not tried. The port syncs, which takes half a millisecond on a Mac. |
 | `src/editor.rs:27206` | `:q` closes a file that was deleted on disk without asking, if it has no changes. The text on the screen was the last copy. |
-| `src/editor/save.rs:969` | The binding `["ForceSave", { Quit = true }]` on a new buffer without a name quits, although the save failed. Same cause as the binding with `Save` above. |
+| `src/editor/save.rs:969` | The binding `["ForceSave", { Quit = true }]` on a new buffer without a name quits, although the save failed. Same cause as the binding with `Save` above, and also fixed in the port. |
 | `src/editor.rs:23803` | Pasting a block of one row into an empty buffer adds a line. |
 | `src/editor.rs:9345` | If a plugin's or language server's notification fails while red reverts a change in another file, that file stays on the screen. |
 | `src/editor.rs:27922` | A crash session with fields that red doesn't know, for example from an older plugin, may lose them the next time it's saved. |
@@ -1034,6 +1128,14 @@ None of them loses work, and the port does the same unless noted.
 - **Status:** confirmed by Ada with a small test of red's parser. Not tried in a running red.
 - **The port** does the same.
 
+### Terminals in red 881ac1915: kept and frozen output loses the gaps that tabs leave
+
+- **Where:** `TerminalSession::transcript` in `src/embedded_terminal/session.rs:1352`, with `sgr::parse`, which drops every escape sequence except colors.
+- **What happens:** where a program moved the cursor over empty cells, with a tab or `ESC[5C`, the live window shows the gap, and the kept output doesn't. On macOS, `ls` uses tabs, so `:terminal ls /usr` shows `sbinshare`. The same goes for output frozen with `Ctrl-w [`, and for text copied from it.
+- **Shortest test:** `:terminal printf 'sbin\tshare\n'` shows `sbinshare`.
+- **Status:** confirmed by running Rust red and the port next to each other. The cause is only read: Ghostty probably writes such a gap as a movement of the cursor. No issue filed.
+- **The port** does the same.
+
 ### Terminals in red 881ac1915: small slips in windows and in Follow
 
 Read in `src/editor/terminal_windows.rs` and `src/editor/agent_watch.rs` by the workers who translated them. None can lose work.
@@ -1041,6 +1143,7 @@ Read in `src/editor/terminal_windows.rs` and `src/editor/agent_watch.rs` by the 
 - **AltGr with a key bound directly to the toggle:** the character is taken as the shortcut instead of going to the program.
 - **Two mouse buttons at once in a terminal:** when the second press comes before the first release, the selection and its owner stay behind.
 - **Closing the last window of a terminal** doesn't forget which window to return to.
+- **Moving the pointer never reaches a program,** even one that asks for it (`?1003h`): `src/editor.rs:12107` drops every movement unless a dialog is open. So one only arrives under a popup that leaves the terminal the keyboard. The code behind it that would pass it on (14683) shows that this wasn't the plan. Red's recorded session `drags_for_the_program` confirms it.
 - **The agent's commands:** when the full output replaces the streamed one, the received bytes count twice.
 - **More than eight commands:** Follow keeps eight. If red runs all of them for the agent, there can be more. Dropping the oldest can also hit a command that still runs with its window open, or leave Follow pointing at a command that's gone.
 - **Status:** suspected, not tried in Rust red.

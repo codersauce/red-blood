@@ -1,0 +1,158 @@
+#!/usr/bin/env python3
+"""Plays the same keys in Rust red and in the port, with real programs in red's own terminals, and compares the screens.
+
+    tools/compare-terminals RUST PORT [SCENE ...]
+
+Rust red needs a build with terminals: `cargo build --release --features terminal`, at the pin. After each step, all
+characters with their colors and the cursor have to be the same. The recordings in red/fixtures/terminal_windows.jsonl
+cover far more keys, but their programs are stand-ins.
+"""
+import fcntl
+import importlib.machinery
+import importlib.util
+import os
+import re
+import struct
+import sys
+import termios
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.dont_write_bytecode = True
+loader = importlib.machinery.SourceFileLoader("crash_red", str(ROOT / "tools/crash-red"))
+crash_red = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+loader.exec_module(crash_red)
+
+HOME = ROOT / ".blood/compare-terminals"
+PART = re.compile(r"\x1b\[([0-9;:?<>=]*)[ -/]*([@-~])|\x1b[\]P_][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[^\[]|([^\x1b])", re.S)
+WHEEL_UP, WHEEL_DOWN = "\x1b[<64;40;16M", "\x1b[<65;40;16M"
+PAGE = (48, (2, 16, 16, 20))  # The background of red's own theme.
+UNPORTED = "Not ported yet: Flare"  # The port says this at the start.
+SHELL = ":terminal\r"
+SCENES = {
+    "shell": [SHELL, "echo hello\r", "printf '\\033[31mred \\033[1;44mblue\\033[0m plain\\n'\r", "ls\r", "stty size\r", "\x17:q\r", "\x17t", "exit 3\r"],
+    "long output": [SHELL, "seq 1 200\r", WHEEL_UP, WHEEL_UP, WHEEL_DOWN, "echo typed\r", "\x17[", "gg", "10j", "Vjj", "y", "/77\r", "i", "clear\r"],
+    "windows": [SHELL, "seq 1 9\r", "\x17v", "\x17k", "\x17j", "\x17", "z", "\x17z", "\x17+", "\x17:vsplit text\r", "\x17c"],
+    "command": [":terminal printf 'one\\ntwo\\n'\r", "\x17k", "j", "\x17j", "q"],
+    "failure": [":terminal sh -c 'echo no; exit 4'\r", "\x17k", ":terminal /nonexistent\r"],
+    "full screen": [SHELL, "less text\r", "j", "G", "q", "echo back\r"],
+    "resize": [SHELL, "seq 1 40\r", (30, 100), "echo narrow\r", (24, 160), "echo wide\r"],
+    "wide letters": [SHELL, "printf '\\346\\227\\245\\346\\234\\254 \\360\\237\\230\\200 e\\314\\201\\n'\r", "\x17["],
+    "quit": [SHELL, "sleep 71\r", "\x17:qa\r", "\x03"],
+}
+
+
+class Screen:
+    """What a terminal shows: each cell's character and look, and the cursor."""
+
+    def __init__(self):
+        self.cells, self.row, self.column, self.look, self.visible = {}, 1, 1, {}, True
+
+    def draw(self, data):
+        for part in PART.finditer(data.decode(errors="replace")):
+            numbers, kind, character = part.groups()
+            if character and character >= " ":
+                self.cells[self.row, self.column] = (character, tuple(sorted(self.look.items())))
+                self.column += 1
+            elif kind == "H":
+                self.row, self.column = [int(number or 1) for number in (numbers.split(";") + ["1"])[:2]]
+            elif kind == "m":
+                self.paint([int(number or 0) for number in re.split("[;:]", numbers)])
+            elif kind == "J" and numbers == "2":
+                self.cells = {}
+            elif kind == "K":  # To the end of the line, in the background of the moment.
+                back = tuple(part for part in self.look.items() if part[0] == 48)
+                self.cells |= {(self.row, column): (" ", back) for column in range(self.column, 161)}
+            elif kind in ("h", "l") and numbers == "?25":
+                self.visible = kind == "h"
+
+    def paint(self, numbers):
+        while numbers:
+            number = numbers.pop(0)
+            if number == 0:
+                self.look = {}
+            elif number in (38, 48, 58):
+                size = 4 if numbers[0] == 2 else 2
+                self.look[number], numbers = tuple(numbers[:size]), numbers[size:]
+            elif number in (39, 49, 59):
+                self.look.pop(number - 1, None)
+            elif number == 22:
+                self.look.pop(1, None), self.look.pop(2, None)
+            elif 23 <= number <= 29:
+                self.look.pop(number - 20, None)
+            elif number // 10 in (3, 4, 9, 10):
+                self.look[38 if number // 10 in (3, 9) else 48] = number
+            else:
+                self.look[number] = True
+
+    def shown(self):
+        """A blank cell only has its background, and red's own looks the same whether red has drawn it or not."""
+        cells = {}
+        for place, (character, look) in self.cells.items():
+            if character == " ":
+                look = tuple(part for part in look if part[0] not in (1, 2, 3, 38) and part != PAGE)
+            if (character, look) != (" ", ()):
+                cells[place] = character, look
+        return cells, (self.row, self.column) if self.visible else None
+
+
+def play(binary, scene):
+    _, file = crash_red.empty_home(HOME)
+    settings = HOME / ".config/red/config.toml"
+    settings.write_text(settings.read_text() + '\n[terminal]\nshell = "/bin/sh"\n')
+    folder = HOME / "folder"
+    folder.mkdir(exist_ok=True)
+    for name in ("text", "other"):
+        (folder / name).write_text("".join(f"line {number} of {name}\n" for number in range(60)))
+    window, screen, shots = crash_red.Window(str(binary), HOME, "text"), Screen(), []
+    assert window.wait_for(rb"NORMAL"), f"{binary} never drew its first screen"
+    for step in ["", *SCENES[scene]]:
+        if isinstance(step, tuple):
+            fcntl.ioctl(window.terminal, termios.TIOCSWINSZ, struct.pack("HHHH", *step, 0, 0))
+        else:
+            window.type(step)
+        window.read(1.2)
+        screen.draw(window.seen)
+        window.seen, window.answered = b"", 0
+        shots.append(screen.shown())
+    window.end()
+    return shots
+
+
+def differences(rust, port):
+    (rust, rust_cursor), (port, port_cursor) = rust, port
+    rows = {}
+    for row, column in sorted(rust.keys() | port.keys()):
+        if rust.get((row, column)) != port.get((row, column)):
+            rows.setdefault(row, []).append(column)
+    for row, columns in rows.items():
+        texts = ["".join(cells.get((row, column), " ")[0] for column in range(1, 161)).rstrip() for cells in (rust, port)]
+        if texts == ["", UNPORTED]:
+            continue
+        if texts[0] != texts[1]:
+            yield f"row {row}\n      Rust red: {texts[0]}\n      the port: {texts[1]}"
+        else:
+            place = row, columns[0]
+            yield f"row {row}, {len(columns)} colors from column {columns[0]}: {rust.get(place)} and {port.get(place)}"
+    if rust_cursor != port_cursor:
+        yield f"the cursor is at {rust_cursor} in Rust red and at {port_cursor} in the port"
+
+
+def main():
+    if len(sys.argv) < 3 or not set(sys.argv[3:]) <= SCENES.keys():
+        sys.exit(__doc__)
+    rust, port = (Path(name).resolve(strict=True) for name in sys.argv[1:3])
+    failed = 0
+    for scene in sys.argv[3:] or SCENES:
+        both = zip(["the start", *SCENES[scene]], play(rust, scene), play(port, scene), strict=True)
+        found = [(step, list(differences(first, second))) for step, first, second in both]
+        found = [(step, told) for step, told in found if told]
+        failed += bool(found)
+        print(f"{'differs' if found else 'same   '} {scene}, {len(SCENES[scene])} steps", flush=True)
+        for step, told in found[:3]:
+            print(f"  after {step!r}", *told[:6], sep="\n    ", flush=True)
+    return failed > 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

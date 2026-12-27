@@ -20,6 +20,7 @@ import signal
 import struct
 import subprocess
 import sys
+import tempfile
 import termios
 import time
 from pathlib import Path
@@ -39,7 +40,8 @@ crash_red = load("crash-red")
 
 
 class Editor(crash_red.Window):
-    def __init__(self, binary, name, text="b\nc\na\n", settings=""):
+    def __init__(self, binary, name, text="b\nc\na\n", settings="", words=None):
+        """`words` replace the file that red starts with."""
         self.home, self.binary = WORK / name, binary
         config, self.file = crash_red.empty_home(self.home)
         self.config = config / "config.toml"
@@ -48,7 +50,7 @@ class Editor(crash_red.Window):
         if settings in PLUGIN_FILES:
             add_plugins(config, PLUGIN_FILES[settings])
         self.folder = self.home / "folder"
-        super().__init__(binary, self.home, str(self.file))
+        super().__init__(binary, self.home, *([str(self.file)] if words is None else words))
         assert self.wait_for(rb"NORMAL"), "never drew its first screen"
         self.read(0.3)
 
@@ -110,6 +112,73 @@ def cancel_command(editor):
     editor.read(0.3)
     editor.type("\x03")
     editor.until(lambda: not processes(word), "Ctrl-C ends the command", 4)
+
+
+def terminal(editor):
+    """A shell of the user's in a window: keys, its size, Ctrl-C, hiding it and coming back, and red doesn't quit while it's
+    busy. `Ctrl-w :` opens the command line, because every other key goes to the shell."""
+    word = f"sleep 63.{os.getpid()}"
+    editor.type(":terminal\r")
+    editor.type("stty size > size; echo $((6 * 7)) > answer\r")
+    answer = editor.folder / "answer"
+    editor.until(lambda: answer.exists() and answer.read_text() == "42\n", "the shell gets what's typed")
+    rows, columns = map(int, (editor.folder / "size").read_text().split())
+    assert 4 < rows < 23 and columns == 159, f"the shell has {rows} rows and {columns} columns"
+    editor.type(f"{word}\r")
+    editor.until(lambda: processes(word), "the shell runs a command")
+    editor.type("\x03")
+    editor.until(lambda: not processes(word), "Ctrl-C ends it", 4)
+
+    editor.type(f"{word}\r")
+    editor.until(lambda: processes(word), "the shell runs it again")
+    editor.type("\x17:q\r")
+    editor.read(0.7)
+    assert processes(word), "hiding the window ends its program"
+    editor.command("qa")
+    editor.read(0.7)
+    assert running(editor.pid), "red quits although a program is running in its terminal"
+    editor.type("\x17t")
+    editor.read(0.3)
+    editor.type("\x03")
+    editor.until(lambda: not processes(word), "Ctrl-w t comes back to the same shell", 4)
+    editor.type("echo back > back\r")
+    editor.until(lambda: (editor.folder / "back").exists(), "the shell goes on")
+    shells = children(editor.pid)
+    assert shells, "the shell isn't a program of red's"
+    editor.type("\x17:qa!\r")
+    assert editor.end(None) == 0, "doesn't quit"
+    gone(lambda: any(map(running, shells)), "the shell")
+
+
+def gone(there, what, seconds=3):
+    end = time.time() + seconds
+    while there():
+        assert time.time() < end, f"{what} is still running"
+        time.sleep(0.05)
+
+
+def ends_terminals():
+    """What red does with the programs in its terminals when it quits, is asked to end, or gets killed. One that ignores
+    the hangup is ended too if red can still do that."""
+    ways = {"quit": None, "kill": signal.SIGTERM, "closed window": signal.SIGHUP, "crash": signal.SIGKILL}
+    for number, (way, asked) in enumerate(ways.items()):
+        plain, stubborn = f"sleep 64{number}.{os.getpid()}", f"sleep 65{number}.{os.getpid()}"
+        editor = Editor(str(BINARY[0]), f"ends_terminals_{number}", settings=TERMINAL)
+        editor.type(f":terminal {plain}\r")
+        editor.until(lambda: processes(plain), f"{way}: the first program starts")
+        if asked != signal.SIGKILL:
+            script = editor.folder / "stubborn"
+            script.write_text(f"trap '' HUP TERM\n{stubborn}\n{stubborn}\n")
+            editor.type("\x17:terminal sh stubborn\r")
+            editor.until(lambda: processes(stubborn), f"{way}: the second program starts")
+        if asked:
+            os.kill(editor.pid, asked)
+        else:
+            editor.type("\x17:qa!\r")
+        status = editor.end(None)
+        assert status is not None, f"{way}: red doesn't end"
+        gone(lambda: processes(plain), f"{way}: the first program")
+        gone(lambda: processes(stubborn), f"{way}: the one that ignores the hangup")
 
 
 def quit_with_command(editor):
@@ -847,6 +916,104 @@ def deleted_values():
     assert stored(), "the value that couldn't be saved is lost"
 
 
+def kept_notes():
+    """`:q` keeps a text without a name for the next start. It must neither hide a crashed file from --resume nor get lost
+    when a resumed window quits. In Rust red both happen (BUGS.md)."""
+    escape = crash_red.SENT["Escape"]
+    for command in (":wq\r", ":qa!\r", ":q\r"):
+        home = WORK / f"kept_notes_{len(command)}"
+        config, _ = crash_red.empty_home(home)
+        file, copy = home / "folder/a.txt", home / "copy"
+        file.write_text("the file\n")
+
+        def start(*words):
+            window = crash_red.Window(str(BINARY[0]), home, *words)
+            assert window.wait_for(rb"NORMAL"), f"doesn't start: {window.seen[-300:]!r}"
+            window.read(0.5)
+            return window
+
+        def quits(window, keys):
+            window.type(keys)
+            assert window.end(None) == 0, f"{keys!r} doesn't quit"
+
+        def notes():
+            saved = [json.loads(path.read_text()) for path in config.glob("workspace-sessions/*/latest.json")]
+            assert len(saved) == 1, f"{len(saved)} workspaces"
+            return [buffer["contents"].rstrip("\n") for buffer in saved[0]["buffers"] if not buffer.get("path")]
+
+        def closes(window, keys):
+            window.type(keys)
+            window.read(1)
+            window.end(signal.SIGHUP)
+
+        quits(start(), f"iapricot{escape}:q\r")
+        assert notes() == ["apricot"], f"the workspace has {notes()} after the first :q"
+        if command == ":q\r":  # A resumed window that went on with the text replaces it.
+            closes(start(), f"ocherry{escape}")
+            quits(start("--resume"), command)
+            assert notes() == ["apricot\ncherry"], f"after going on with the text the workspace has {notes()}"
+            continue
+        closes(start("a.txt"), f"ibanana {escape}")
+        quits(start(), ":q\r")
+        quits(start(), f"ofig{escape}:q\r")  # Each session keeps its own version of the text.
+        back = start("--resume")
+        back.type(f":w! {copy}\r")
+        back.read(1)
+        assert copy.exists() and copy.read_text() == "banana the file\n", "--resume doesn't show the crashed file"
+        quits(back, command)
+        assert notes() == ["apricot\nfig"], f"after --resume and {command!r} the workspace has {notes()}"
+
+
+def damaged_workspace():
+    """If the newest file of a saved workspace is damaged, red shows the version before it, says so, and keeps the damaged
+    one. Rust red deletes it without a word (BUGS.md)."""
+    home, escape = WORK / "damaged_workspace", crash_red.SENT["Escape"]
+    config, _ = crash_red.empty_home(home)
+
+    def start():
+        window = crash_red.Window(str(BINARY[0]), home)
+        assert window.wait_for(rb"NORMAL"), f"doesn't start: {window.seen[-300:]!r}"
+        window.read(1)
+        return window
+
+    for note in ("apricot ", "banana "):
+        window = start()
+        window.type(f"i{note}{escape}:q\r")
+        assert window.end(None) == 0, "`:q` doesn't quit"
+    newest, = config.glob("workspace-sessions/*/latest.json")
+    rest = newest.read_bytes()[:-10]
+    newest.write_bytes(rest)
+    window = start()
+    assert b"damaged" in window.seen, "red doesn't say that the saved workspace was damaged"
+    window.type(":q\r")
+    assert window.end(None) == 0, "`:q` doesn't quit after the message"
+    assert "apricot" in newest.read_text() and "banana" not in newest.read_text(), "not the version before it"
+    kept = newest.with_name("damaged.json")
+    assert kept.exists() and kept.read_bytes() == rest, "the damaged file is gone"
+
+
+def second_window():
+    """Only one window per folder can write the saved workspace. A second one with a text without a name can't quit then,
+    not even with `:q!`, as in Rust red. The port says how it can."""
+    home, escape = WORK / "second_window", crash_red.SENT["Escape"]
+    crash_red.empty_home(home)
+    windows = []
+    for _ in range(2):
+        windows.append(crash_red.Window(str(BINARY[0]), home))
+        assert windows[-1].wait_for(rb"NORMAL"), "doesn't start"
+        windows[-1].read(1)
+    first, second = windows
+    try:
+        second.type(f"iapricot{escape}:q!\r")
+        second.read(1)
+        assert b":bd!" in second.seen, f"red doesn't say how to quit: {second.seen[-600:]!r}"
+        second.type(":bd!\r:q\r")
+        assert second.end(None) == 0, "`:q` doesn't quit after `:bd!`"
+    finally:
+        first.type(":q\r")
+        assert first.end(None) == 0, "the first window doesn't quit"
+
+
 def drawn(screen, data):
     """The screen after these bytes, as {(row, column): character}. Red only sends the cells that change."""
     screen, row, column = dict(screen), 1, 1
@@ -976,6 +1143,121 @@ def agent(editor):
     editor.quits()
     assert heard()[-1] == "end", f"the agent heard {heard()[-3:]} at the end"
     assert server not in processes("stand_in_codex"), "the agent is still running"
+
+
+def agent_terminals():
+    """An agent runs commands in a terminal of red's, sees how they end, and none of them outlives red."""
+    ways = {"quit": None, "kill": signal.SIGTERM, "closed window": signal.SIGHUP, "crash": signal.SIGKILL}
+    for number, (way, asked) in enumerate(ways.items()):
+        # red looks for Codex's rules in all folders above. Up from this one there are none of the user's.
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as folder:
+            editor = Editor(str(BINARY[0]), Path(folder).resolve() / "home", settings=TERMINAL)
+            try:
+                agent_runs_commands(editor, f"sleep 66{number}.{os.getpid()}", way, asked)
+            except AssertionError:
+                (WORK / f"agent_terminals_{number}.log").write_bytes(editor.seen)
+                raise
+
+
+def agent_runs_commands(editor, lasting, way, asked):
+    log = editor.home / "agent.log"
+    heard = lambda: log.read_text() if log.exists() else ""
+    (editor.folder / "job").write_text("stty size\necho answer-$((6 * 7))\nexit 3\n")
+    editor.type("\x1ba")
+    editor.read(0.5)
+    editor.type("run: sh job\r")
+    editor.until(lambda: b"Trust workspace" in editor.seen, f"{way}: the question about the folder shows")
+    editor.read(0.5)
+    editor.type("\t\r")
+    editor.until(lambda: "written" in heard(), f"{way}: the agent hears of the end")
+    for words in ["exit_code", "3", "answer-42"]:
+        assert words in heard().split("written", 1)[1], f"{way}: the agent only hears {heard()!r}"
+
+    (editor.folder / "job").write_text(f"echo shown-$((6 * 7))\n{lasting}\n")
+    editor.read(0.5)
+    editor.type("run: sh job\r")
+    editor.until(lambda: processes(lasting), f"{way}: the lasting command starts")
+    editor.until(lambda: heard().count("written") == 2, f"{way}: the agent hears that it goes on")
+    assert "running" in heard().rsplit("written", 1)[1], f"{way}: the agent only hears {heard()!r}"
+    agent = int(heard().split("\n")[0])
+    editor.type("\x1bt")
+    editor.until(lambda: b"shown-42" in editor.seen, f"{way}: Alt-t shows the terminal")
+    if asked:
+        os.kill(editor.pid, asked)
+    else:
+        editor.type("\x17:qa!\r")
+    status = editor.end(None)
+    assert status is not None and (asked or status == 0), f"{way}: red ends with {status}"
+    gone(lambda: processes(lasting), f"{way}: the agent's command")
+    gone(lambda: running(agent), f"{way}: the agent")
+
+
+def texts_beside_terminals():
+    """Texts outlive red while a program or an agent's command still runs in a terminal: one without a name in the
+    workspace, and a crashed file with --resume, also if a later red has left a text without a name."""
+    escape, copied = crash_red.SENT["Escape"], []
+
+    def notes(editor):
+        saved = [json.loads(path.read_text()) for path in editor.config.parent.glob("workspace-sessions/*/latest.json")]
+        assert len(saved) == 1, f"{len(saved)} workspaces"
+        assert not any("sleep 67" in str(buffer) for buffer in saved[0]["buffers"]), "the workspace has the terminal"
+        return [buffer["contents"].rstrip("\n") for buffer in saved[0]["buffers"] if not buffer.get("path")]
+
+    def again(editor, *words):
+        window = crash_red.Window(str(BINARY[0]), editor.home, *words)
+        assert window.wait_for(rb"NORMAL"), f"doesn't start: {window.seen[-300:]!r}"
+        window.read(0.5)
+        return window
+
+    def shown(editor, window):
+        copied.append(editor.home / f"copy{len(copied)}")
+        return crash_red.written(window, copied[-1], escape)
+
+    def quits(window, keys):
+        window.type(keys)
+        assert window.end(None) == 0, f"{keys!r} doesn't quit"
+
+    lasting = f"sleep 670.{os.getpid()}"
+    editor = Editor(str(BINARY[0]), "texts_beside_terminals_quit", settings=TERMINAL, words=())
+    editor.type(f"iapricot{escape}:terminal {lasting}\r")
+    editor.until(lambda: processes(lasting), "the program starts")
+    editor.type("\x17:qa\r")
+    # red only sends the cells that changed, so letters can be missing.
+    editor.until(lambda: re.search(rb"Still.{1,30}ning in", editor.seen, re.S), "red says why it doesn't quit")
+    assert running(editor.pid) and processes(lasting), "red quits although a program is running in its terminal"
+    quits(editor, "\x17:qa!\r")
+    gone(lambda: processes(lasting), "the program")
+    assert notes(editor) == ["apricot"], f"after :qa! the workspace has {notes(editor)}"
+    quits(again(editor), ":q\r")
+    assert notes(editor) == ["apricot"], f"after the next start the workspace has {notes(editor)}"
+
+    lasting = f"sleep 671.{os.getpid()}"
+    editor = Editor(str(BINARY[0]), "texts_beside_terminals_crash", text="the file\n", settings=TERMINAL)
+    editor.type(f"ibanana {escape}:terminal {lasting}\r")
+    editor.until(lambda: processes(lasting), "the program starts")
+    editor.read(1)
+    editor.end()
+    gone(lambda: processes(lasting), "the program of the crashed red")
+    quits(again(editor), f"ifig{escape}:q\r")
+    window = again(editor, "--resume")
+    text = shown(editor, window)
+    assert text == "banana the file\n", f"--resume shows {text!r}"
+    assert not processes(lasting), "--resume starts the program again"
+    quits(window, ":qa!\r")
+    assert notes(editor) == ["fig"], f"after --resume the workspace has {notes(editor)}"
+
+    for number, (way, asked) in enumerate({"quit": None, "crash": signal.SIGKILL}.items()):
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as folder:  # As in agent_terminals.
+            editor = Editor(str(BINARY[0]), Path(folder).resolve() / "home", settings=TERMINAL, words=())
+            editor.type(f"icherry{escape}")
+            editor.read(1)
+            agent_runs_commands(editor, f"sleep 67{number + 2}.{os.getpid()}", way, asked)
+            if way == "quit":
+                assert notes(editor) == ["cherry"], f"after quitting with an agent the workspace has {notes(editor)}"
+            window = again(editor, *([] if way == "quit" else ["--resume"]))
+            text = shown(editor, window)
+            window.end()
+            assert text == "cherry\n", f"{way} with an agent: the next red shows {text!r}"
 
 
 def languages_reload(editor):
@@ -1424,6 +1706,21 @@ def left_screen(editor):
     return editor.seen.rfind(b"\x1b[?1049l") > editor.seen.rfind(b"\x1b[?1049h")
 
 
+def failed_terminals():
+    """Without the service for programs in terminals, red still starts, edits and saves. A copy of the editor never gets it."""
+    copy = WORK / "red-without-terminals"
+    crash_red.build_changed(copy, "red/terminal/programs/service.blood",
+                            "    if !std.sys.allows_native_spawn() { fail", "    if true { fail")
+    editor = Editor(str(copy), "failed_terminals", settings=TERMINAL)
+    editor.type(":terminal\r")
+    editor.until(lambda: b"unavailable" in editor.seen, "red says why no terminal opens")
+    editor.type("ihello" + crash_red.SENT["Escape"])
+    editor.command("w")
+    editor.until(lambda: editor.file.read_text() == "hellob\nc\na\n", "red goes on and saves")
+    assert not children(editor.pid), "a program runs anyway"
+    editor.quits()
+
+
 def failed_start():
     """An error right after the first threads started. A copy of the editor always fails there."""
     copy = WORK / "red-failing"
@@ -1454,7 +1751,7 @@ def start_again(home, file, shows):
 def without_flare():
     """Flare is switched off (red/config/later.blood). Its key does nothing, the palette doesn't know it, and the start says so."""
     editor = Editor(str(BINARY[0]), "without_flare")
-    assert editor.wait_for(rb"terminals inside of red, Flare", 5), "the start doesn't name Flare as missing"
+    assert editor.wait_for(rb"Not ported yet: Flare", 5), "the start doesn't name Flare as missing"
     editor.type(crash_red.SENT["Escape"])
     editor.read(0.5)
     before = len(editor.seen)
@@ -1579,7 +1876,7 @@ def update(editor):
     assert editor.wait_for(rb"no releases to update from"), ":update shows no answer"
     done = subprocess.run([editor.binary, "--self-check"], env={"HOME": str(editor.home), "PATH": "/usr/bin:/bin"},
                           capture_output=True, text=True, timeout=60)
-    assert done.stdout.endswith("\nred self-check ok\n"), f"--self-check says: {done.stdout}{done.stderr}"
+    assert done.stdout.endswith("\nterminal: active\nred self-check ok\n"), f"--self-check says: {done.stdout}{done.stderr}"
 
 
 def new_notes():
@@ -1801,17 +2098,22 @@ def agent_check():
 
 
 BINARY = []
+TERMINAL = '\n[terminal]\nshell = "/bin/sh"\n'
 SETTINGS = {
     choose_theme: THEME_KEY, language_server: SERVER, document_symbols: SERVER, watched_files: SERVER, last_session: SERVER,
-    plugins: PLUGINS, progress: PROGRESS, copilot: COPILOT
+    plugins: PLUGINS, progress: PROGRESS, copilot: COPILOT, terminal: TERMINAL
 }
 CHECKS = [
     shell_command, filter_lines, cancel_command, quit_with_command, named_pipes, file_picker, choose_theme, language_server,
     document_symbols, copilot, watched_files, last_session, plugins, progress, agent, languages_reload, rests, update,
     few_file_handles, first_start, without_flare, new_notes, own_folder, no_room_for_recovery, ended_from_outside, ignored_hangup,
     interrupted_resume, stuck_save, stuck_plugin, one_last_snapshot, quits_by_key, quits_after_a_suspend, failed_start, plugin_programs,
-    killed_red, typed_at_start, no_terminal, damaged_package, deleted_values, agent_check, text_from_the_shell, other_stdin, git_message,
-    claude_setup, blood_mode, blood_moments
+    killed_red, typed_at_start, no_terminal, damaged_package, deleted_values, kept_notes, damaged_workspace,
+    second_window, agent_check,
+    text_from_the_shell, other_stdin,
+    git_message, claude_setup, blood_mode, blood_moments,
+    terminal, ends_terminals, failed_terminals, agent_terminals,
+    texts_beside_terminals
 ]
 
 
@@ -1833,13 +2135,16 @@ def main():
             if check in (few_file_handles, first_start, without_flare, new_notes, own_folder, no_room_for_recovery,
                          ended_from_outside, ignored_hangup, interrupted_resume, stuck_save, stuck_plugin,
                          one_last_snapshot, quits_by_key, quits_after_a_suspend, failed_start, plugin_programs,
-                         killed_red, typed_at_start, no_terminal, damaged_package, deleted_values, agent_check, text_from_the_shell, other_stdin, git_message,
-                         claude_setup):
+                         killed_red, typed_at_start, no_terminal, damaged_package, deleted_values, kept_notes, damaged_workspace,
+                         second_window, agent_check,
+                         text_from_the_shell,
+                         other_stdin, git_message, claude_setup, ends_terminals, failed_terminals, agent_terminals,
+                         texts_beside_terminals):
                 check()
             else:
                 editor = Editor(str(binary), check.__name__, settings=SETTINGS.get(check, ""))
                 check(editor)
-                if check not in (quit_with_command, language_server, copilot, last_session, plugins, progress, agent):
+                if check not in (quit_with_command, language_server, copilot, last_session, plugins, progress, agent, terminal):
                     editor.quits()
             print(f"ok      {name}", flush=True)
         except AssertionError as error:

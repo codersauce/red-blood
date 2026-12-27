@@ -1,6 +1,6 @@
 # Ideas from the port
 
-Simpler designs that came up while porting, for the port, red or vimlet. **None of them is approved.** Nothing here gets built until the user says so. An approved idea moves to `IMPROVEMENTS.md` and `PLAN.md`, with a number and a check of its own.
+Simpler designs that came up while porting, for the port, red or vimlet. **None of them is approved, unless its entry says so.** Nothing here gets built until the user says so. An approved idea moves to `IMPROVEMENTS.md` and `PLAN.md`, with a number and a check of its own.
 
 Bugs go in `BUGS.md`. Line numbers are those of the commits pinned in `PLAN.md`.
 
@@ -148,7 +148,7 @@ You want this one, later, as a change of its own in red.
 - **Saves:** most of the wait for the first key, so about 28 ms with a small file and 175 ms with 60 MB. That's how long the port saves before it takes the key. What would be left is an estimate: about 79 and 100 ms.
 - **Could break:** a crash in that short time loses what was typed in it. Now nothing can be typed then, and Rust red can lose up to five seconds. If the snapshot fails, the records in memory have to be handled like a journal that couldn't be opened.
 - **Effort:** medium to large, because it touches crash safety: a review by Ada and Port core, and `crash-red`.
-- **Decided on 2026-12-26: yes, after the beta.** The user knows that a crash in that moment can lose what was just typed. Conditions: a review by somebody other than the author, crash tests that hit exactly this moment, nothing that was on disk before gets lost or damaged, a later crash recovers as today, and the release notes say what changes.
+- **Decided on 2026-12-26: yes, after the beta.** The user knows that a crash in that moment can lose what was just typed. Conditions: a review by somebody other than the author, crash tests that hit exactly this moment, nothing that was on disk before gets lost or damaged, a later crash recovers as today, and the release notes say what changes. **On hold since that afternoon:** the user wants a simpler explanation first, see `QUESTIONS.md`.
 
 ## Read the plugins' source code on other threads
 
@@ -181,3 +181,69 @@ You want this one, later, as a change of its own in red.
 - **Could break:** nothing can be lost as long as the wait comes before the first key, because nobody has typed anything until then. But a sync that fails is noticed later, when the terminal is already taken over, and has to end the start with the same message as today. If the power goes in these milliseconds, the folder can be missing, and there's nothing in it yet.
 - **Effort:** small to medium, but it touches crash safety: a review by Ada and Port core, and `crash-red`.
 - **My advice:** only together with "Take keys while the first snapshot is written", because both change the same order of steps. By itself, 4.5 ms aren't worth it.
+
+## Write an unchanged file's text only once in a snapshot
+
+- **Where:** the port. Rust red's snapshots also have the text twice.
+- **Today:** a snapshot has each buffer's text as `contents` and once more as `saved_contents`, even if both are the same. With a text of 61 MB, the snapshot has 124 MB. (The third copy, `disk_contents`, is only there for files up to 8 MB.)
+- **Better:** leave `saved_contents` out if it's the same text. All syncs, the reading back and every check stay.
+- **Saves at the start:** with 60 MB, about 45 of the 175 ms that pass before the first key, and next to nothing with small files. This is an estimate: a script that writes, syncs, reads and hashes the same bytes outside of red takes 131 ms for the whole snapshot and 86 for half of it (M3 Max, alone, medians of 15 rounds, 2026-12-26). The spread is wide, 46 to 59 ms for writing the whole one.
+- **Saves later:** every later snapshot of a big unchanged file gets smaller too. This comes from the size above and from reading the code, not from a measurement:
+  - **Space:** a session keeps two snapshots, so about 124 instead of 248 MB.
+  - **Wear:** each later snapshot writes both files in full, the new one and the copy of the last one. That's also about 124 instead of 248 MB each time. Moving the cursor is enough for a new one, at most every five seconds, so up to 1.5 instead of 3 GB a minute.
+  - **Nothing** while the file has unsaved changes. Then both texts are needed.
+- **The safest form:** the writer leaves the field out only if it has compared both texts itself and the buffer also counts as unchanged. The `dirty` flag alone is never enough. It has to be off as well, because that's how a reader tells "the same text" from "saved text unknown". The port already compares them (`Buffer.is_as_saved` and `encode_buffer`), so this costs nothing new.
+- **Could break:**
+  - Repeating the journal takes a missing `saved_contents` literally (`replay_document_image` in `red/editor/session/replay_journal.blood`). For the snapshot's own buffers it would have to mean "the same text", and for the journal's records it has to stay literal. If this goes wrong, a restored file can count as saved when it isn't, or a good journal can be refused.
+  - A port from before this change would read the new snapshots literally too, so going back to an older version after a crash needs a test or a new version number.
+- **Before anybody builds it:** Rust red has to restore such a snapshot, tried and not only read. By its code it can (`from_session_snapshot` in `src/buffer.rs`).
+- **Effort:** small, but it touches crash safety: a review by Ada and Port core, `crash-red`, and a measurement in red itself.
+- **Looked at and not safe:** only pointing at the file instead of writing its text. Another program can change that file, red's own `:w` overwrites it in place, and a hash would notice this but not bring the text back. A copy-on-write clone of the file only works on the same APFS volume, and still needs a comparison with the text in memory, a sync and a file format of its own.
+- **Approved on 2026-12-26,** for after the beta. It's improvement 35 in `IMPROVEMENTS.md` now, with the user's conditions. It doesn't depend on "Take keys while the first snapshot is written".
+
+## Wake up less often while nobody types
+
+- **Where:** the port. Rust red looks for input every 10 ms, so it wakes up even more often.
+- **Today:** macOS counts about 80 wake-ups a second for an idle red with a file, and about 36 without one. It's the same with and without plugins, in a text or a Rust file, and in a folder with or without Git. An open terminal adds none. Measured with the beta (4f1e8cae) on an M5 Max on 2026-12-26, language servers off. The count is higher than the number of times that red really starts working, because one round of the main loop counts three times:
+
+  | What wakes red | Times a second | Counted wake-ups a second |
+  |---|---|---|
+  | The main loop checks the window's size every 100 ms (`TERMINAL_SIZE_RECONCILE_INTERVAL` in `red/editor/run_loop.blood`) | 10 | 30 |
+  | With a file: the worker for changes on disk empties its queue every 50 ms (`WATCH_PUMP_INTERVAL` in `red/editor/file_watch/worker.blood`) | 20 | 40 |
+  | With a file: the main loop compares the open files' times every 250 ms, as Rust red does (`OPEN_FILE_POLL_INTERVAL`) | 4 | about 4 |
+  | Something short in the main thread once a second, cause not found | 1 | 6 to 8 |
+
+- **How that was found:** the wake-ups come in exactly these rhythms, and only the main thread and one other use processor time. Small programs with nothing but one of these waits count one wake-up each, and the size check adds a second one. Where the round's third comes from isn't known.
+- **Ruled out:** plugins and their timers, highlighting, Git, terminals, the wait for signals, and waits that end too early.
+- **Better, in two separate steps:**
+  1. **Look at the file watch's queue every 250 ms.** The main loop compares the files that often anyway. A change by another program then shows after at most a quarter of a second, instead of about 50 ms.
+  2. **Check the size once a second.** The system reports a new size by itself (SIGWINCH), and that already wakes red at once. The regular check is only there in case that gets lost.
+- **Why not sleep until a file changes:** the watch package can do that (`Watch.next_batch` with a wait). But while it waits, nothing outside can wake it, neither a newly opened file nor quitting, so quitting would take up to as long as the wait. It would need a change in the package, which isn't ours.
+- **With a language server,** the worker that watches its projects looks every 100 ms (`PROJECT_PUMP_NS` in `red/editor/language_servers/projects.blood`). That adds about 20 wake-ups a second. The table above is without one.
+- **Saves:** about 60 of the 80 counted wake-ups with a file, and about 27 of 36 without one. This is an estimate from the table. The processor time is small already: 2 to 3 ms a second here, and about 10 on the second Mac. How much battery that is hasn't been measured.
+- **Could break:** the size check also notices a closed terminal and a request to end, and it's the safety net if a worker's wake-up gets lost. So the second step needs tests that a closed window and a signal still end red as fast as today, also with text from a pipe. The first step delays messages about changed files, and tests that wait for them can depend on the 50 ms.
+- **Effort:** two numbers, plus tests. The second step touches the main loop, so it needs a review. Before that, it also has to be written down how long a closed terminal can go unnoticed, and what happens to unsaved text in that time.
+- **The first step is done** (`calmer-file-watch`, f0cfeb00). Measured on the second Mac on 2026-12-26, the bundle 38f9a085 before and after, in turns:
+
+  | | Before | After |
+  |---|---|---|
+  | Counted wake-ups a second with a file | 82 | 50 |
+  | With a file and a language server | 101 | 69 |
+  | Without a file | 38 | 37 |
+  | Processor time with a file, in ms a second | 6.0 | 5.2 |
+  | A change by another program shows after, typically | 89 ms | 93 ms |
+  | 9 of 10 such changes show within | 116 ms | 174 ms |
+  | The slowest of 60 | 120 ms | 241 ms |
+
+  The watch package doesn't hold changes back for another 50 ms anymore, because they already come together between two looks.
+- **Decided by Port core on 2026-12-26:** the first step on a branch of its own after `read-short-snapshots`, with the wake-ups measured before and after. The second one separately and later.
+
+## Read a saved file back before saying "written"
+
+- **Where:** the port. Rust red doesn't do this either.
+- **Today:** after a save, red checks that the file is still the same one, but not what's in it. If another program writes into it during the save, red says "written" although the file has something else (`BUGS.md`).
+- **Better:** after the sync, read the file back and compare it with the saved text. If it's different, the text stays unsaved, with a message, as when another program replaces the file.
+- **Costs:** about 0.4 ms for 5 MB and next to nothing for 4 KB, where a save takes 2.2 and 0.4 ms today. Measured with a small Python script outside of red on this Mac, which was in use, so it's only a rough number. The file came from the system's memory. A network drive may have to send it once more, which can take much longer.
+- **Doesn't help:** if the other program writes after the comparison. The watch for changed files has to notice that, as for any later change.
+- **Could break:** a drive that changes texts while it stores them, such as line endings, would never count as saved.
+- **Effort:** small, but it touches crash safety: a review by Ada, and a test in which another program writes into the file at each step of a save.

@@ -141,7 +141,7 @@ Port syntax starts with W2, W1, W3 and W4, in this order. What changes a shared 
 | W34b | 4c391cf55 (#599), found 2026-12-26 | A macro or `.` presses the key that agrees to Flare's steps, and one of the steps is a command of a plugin's program. Rust red plays the next key only when the program has answered: the steps run inside the key's action (`editor.rs:19929`), and after each key the macro looks for a command that began since then (`editor.rs:13002` to 13013, `.` at 12855 to 12860, `editor/rpc_commands.rs:127` to 142). In the port the next key didn't wait for the program. **Recorded with the pin** in `red/fixtures/plugins/guided.jsonl`: eight sessions with 646 steps, all pass. In a player whose macros don't wait for Flare, the seven with a macro fail. For a plugin's command no letter is enough as an answer, so in these sessions someone chooses it and the macro presses Enter. They also showed that a macro which agrees to quitting has to fail with Rust red's error, and not only show it. In the main loop the port still shows it and goes on. Not recorded: `.` with such a step, which only has tests of the port. | `red/editor/guide/replayed.blood`, `red/editor/plugins/waiting.blood` | repaired on `flare` |
 | W34c | 4c391cf55 (#599), found 2026-12-26 by Ada | Two more of that kind. **Quitting:** inside a macro, a mapping plays another macro that agrees to Flare's steps, and then quits. Rust red refuses ("macro attempted to quit the editor", `editor.rs:13008`), the port quit. **`3.`:** if one round agrees to steps, the port looked up the last change again for the rounds that are left, and Rust red keeps the one it began with (`editor/file_vim/apply.rs:36` to 47). **Both repaired.** The first goes through the repair of `macro-quit`, where what's left of a mapping knows whether a macro still plays it. For the second, Flare's steps now count as a part of `.`, so they can't become the last change. **By keys alone nobody gets to either:** Flare's dialog has the keyboard, so no mapping and no `.` can start while it asks. It takes a mapping that waits for a slow program while the question comes up. **So Rust red was never seen there with Flare:** what it does is read from its code. `quits.jsonl` has the first one with a plugin's command in place of Flare. | `red/editor/plugins/waiting.blood`, `red/editor/file_vim/apply.blood` | repaired on `flare` |
 | W34d | 4c391cf55 (#599), found 2026-12-26 by Port plugins | **One undo step more:** if a step that a macro agreed to goes to another file and changes text there, the port makes two undo steps where Rust red makes one. Read, not tried. | `red/editor/guide/replayed.blood` | open, a small difference |
-| W34e | 4c391cf55 (#599) with 9ca8e4c1d (#587) | **Flare and terminals together:** both are in the port, and neither can be reached in a normal build yet. Where they meet, only the order is there: Flare gets a key before the terminal, and a turn serves the terminals before Flare, as in Rust red. The recordings come from red without the option `terminal`, so they show none of the rest. | `red/editor/guide/`, `red/editor/terminals/` | open, see "Flare and terminals together" below. It has to be done before both are switched on |
+| W34e | 4c391cf55 (#599) with 9ca8e4c1d (#587) | **Flare and terminals together:** both are in the port, and Flare can't be reached in a normal build yet. Where they meet, only the order is there: Flare gets a key before the terminal, and a turn serves the terminals before Flare, as in Rust red. The recordings come from red without the option `terminal`, so they show none of the rest. | `red/editor/guide/`, `red/editor/terminals/` | open, see "Flare and terminals together" below. It has to be done before Flare is switched on |
 | W35 | b711d802e (#604) | In tmux, pictures are drawn through text cells, so they stay in their place. Without exact colors, tmux gets block characters. | `red/editor/markdown/images/` | the pin and W24. Then Port syntax |
 | W36 | 79fee143b (#603) | A command of the agent in a shared terminal can't write to the clipboard. | with W26 | agents |
 | W37 | f8220eea5 (#598) | `red self-check` also says whether terminals work. The licenses of the terminal library come along. | `red/utilities.blood`, with W26 | agents |
@@ -443,3 +443,32 @@ Still to do: a review, and checks with a real shell.
 1. M7 now, on a branch of its own.
 2. M5, M10 and M11 together on `blood-moments`, which starts from `pin-final`. They have their own recordings, so only the setting has to wait for the move. Until then, the tests of the configuration name `calm_blood` as the one difference.
 3. M6 and M9 with the terminals, M8 with Flare, M4 with the packaging.
+
+### What the move means for plugins, files and the file tree
+
+By Port plugins, on 2026-12-26, for red up to bbf225723 (#639). That's three commits more than the table above. By reading, except where it says "tried".
+
+**Plugins**
+- Nothing to port. The bundled plugins, the host's API version, the contract and the panels are the same as at the pin.
+- `src/plugin/process.rs` only changed for M2, which does nothing outside of Windows. Its answers and messages stay.
+- `red/fixtures/plugins/configs.json` and the two answers in `requests.jsonl` and `typed.jsonl` get `calm_blood`, as listed above.
+
+**Files**
+- Opening, saving and the crash journal work as before. A save also starts M5's heartbeat, which the port has.
+- The empty file `first-blood` next to `preferences.json` is new (M11). The port writes it already, in its own folder.
+
+**The file tree**
+- Nothing changes. Its Git status only differs on Windows (M2).
+
+**Already in the port:** M5, M7, M10 and M11, with PR 35. When the pin moves, `NEWER_SETTINGS` in `red/config/recordings_tests.blood` has to go, and so does the entry "Blood mode is newer than the pin" in `PLAN.md`.
+
+**The three newest commits**
+
+| | Commit | What it changes | Does the port need it? | Who |
+|---|---|---|---|---|
+| M12 | 23ff7163f (#638) | Joining selected lines ends Visual mode by itself. With a key of your own for `JoinLines`, red ended at the next key. | **No.** Tried in the real editor with `JoinLines` in all three Visual modes, and with `JoinLinesKeepSpaces` in line mode: the pin ends, the port goes back to Normal mode. | – |
+| M13 | 70695f2d3 (#640) | Red no longer hangs when Flare doesn't need its search any more. | **Done** in 69acc688, after red's own fix. The four known cases were right already. A fifth wasn't: an offer chosen while another one was still searching ran twice. `guide_search_tests.blood` has all five. | – |
+| M14 | bbf225723 (#639) | `.` after `J` on a selection joins as many lines again, and a count before it doesn't matter. Before, it ended red. | **No.** Tried with `VjJ.`, `VjJ3.` and Ctrl-v `jJ.`: the pin ends each time, the port joins the lines that the new red should. The port also gets `VjjJ.` and `VjjJ2.` right. | – |
+| M15 | 7d8321b76 (#642) | The text of a deleted file that's still open counts as unsaved. | **Done,** ahead of the pin: `detach_backing_file`. The recorder's copy of red has it too (`red-removed.patch`), which goes away with the next pin. | – |
+
+**Recordings:** the pin can't record M12 and M14, because it ends there. The next pin can, so a few sessions with `J`, `gJ`, `.` and a key for `JoinLines` belong into the new recordings.

@@ -1,6 +1,6 @@
 # Where the work stands
 
-For a session that starts fresh. Last updated 2026-12-26, in the night. Update it at every stop and before the context runs out. `PLAN.md` holds the plan, this file only what's in progress.
+For a session that starts fresh. Last updated 2026-12-26, in the afternoon. Update it at every stop and before the context runs out. `PLAN.md` holds the plan, this file only what's in progress.
 
 ## The finish line, and who does what
 
@@ -35,14 +35,41 @@ The user decided on 2026-12-25 how the port gets finished: first a beta without 
 | What | Who | Waits for |
 |---|---|---|
 | Trying it by hand: a picture to the real Claude Code and Codex, Ctrl-V with a copied picture, the real clipboard, and pictures in Ghostty, Kitty or iTerm | the user | – |
-| Packages for Linux x86-64 and Linux arm64. The one for macOS arm64 is built and tried: `tools/package` took under 3 minutes on the second Mac, and `install/install.sh` puts it into an empty home, where it starts, says what's missing, saves a file and quits | Port syntax | the user's yes to packages, then `.github/workflows/packages.yml` |
+| Trying the two Linux packages by hand. `packages.yml` built them on 2026-12-26 from 888d003b (run 51990183699, the one run that the user had allowed): x86-64 with 16.8 MB and arm64 with 16.4. Both need glibc 2.34, and installed and passed their self-check on Rocky Linux 9. GitHub keeps them until 2027-01-02 | Port syntax, then the user | – |
 | Does the port need AVX2 on Linux x86-64, as Rust red doesn't? For the beta yes, and the installer says so. `BLOOD_CPU=generic` builds without it, but Blood's guide only mentions that for arm64. Before the release, measure what it costs | Port syntax, then the user | the beta |
-| One complete run on Linux arm64 | Port core | the packages |
+| One complete run on Linux arm64. The 45 checks of `tools/check-editor` passed there with a trial package, all but the window's title | Port core | – |
 | Where the releases come from, who signs them, and the second push to the public repository | the user | only once somebody else gets the beta |
 
 **Before every package:** check that Blood 0.0.22 compiled no loop wrongly (its PR #4872, fixed in 0.0.23). Done for 4f1e8cae on all three platforms, with none found. The script is `tools/check-loops` (PR 38).
 
-**The version to try is 4f1e8cae,** with PR 38: keys that quit red from a macro, and faster typing in text. Its macOS package is in `~/code/red-port.syntax/.jobs/packages/.jobs/release-4f1e8cae`. `tools/check-loops` found nothing on all three platforms, and `tools/check-editor`, `tools/check-sessions` and the 18 recorded situations with splits pass with that package. The package of de4e223b stays beside it. `main` has moved on since, with PR 39: faster selecting, and nothing else that one notices. PR 40 brought the terminals' code (2026-12-26, 13:55), not connected yet: `:terminal` says that this version doesn't have them.
+**The version to try is 4f1e8cae,** with PR 38: keys that quit red from a macro, and faster typing in text. Its macOS package is in `~/code/red-port.syntax/.jobs/packages/.jobs/release-4f1e8cae`. `tools/check-loops` found nothing on all three platforms, and `tools/check-editor`, `tools/check-sessions` and the 18 recorded situations with splits pass with that package. The package of de4e223b stays beside it. `main` has moved on since, with PR 39: faster selecting, and nothing else that one notices. PR 40 brought the terminals' code (2026-12-26, 13:55), not connected yet: `:terminal` says that this version doesn't have them. Since then, also on 2026-12-26:
+
+- **PR 46:** red's terminals can be opened, also by agents, in detached sessions and beside unsaved texts. The complete run 52086597778 tested b3abcd10, and the complete local tests ran on 85e7c094. Only Flare is still missing. Next: the small bundle (reading smaller recovery copies, fewer wake-ups, lighter tests), then Flare.
+- **PR 45:** `red --resume` finds crashed files behind kept texts, quitting after it keeps the notes, "written" only appears once the text has been handed to the disk, and ordinary PRs only pay for the small CI job. The complete run 52037073528 tested fe160805. In 226 runs with a marked copy of red, none of 1,057 finished lines was lost.
+- **PR 41:** packages for Linux that start on glibc 2.34, and two groups of the editor's tests side by side in the CI, each with a store of its own. It saves about a minute per run. `tools/crash-red --start` kills red at every step of its start.
+- **PR 42:** the agents' terminals, still switched off, and text through a pipe on Linux (`git diff | red-blood /dev/stdin` ended at once there).
+
+- **PR 43:** open files that get renamed keep their new name after a crash, and heavy tests get spread over the CI's groups.
+
+**The user works with the port as their everyday `red` on this Mac since the afternoon of 2026-12-26,** with real files. `~/.local/bin/red` is the port and `red-rust` is Rust red. Their other session installs the updates.
+
+- **Off limits for every session:** `~/.local/bin`, `~/.config/red` and `~/.config/red-blood`. Every run needs a home of its own. The user's windows are processes called `red`, so stop only programs you started, by id.
+- **What loses text, damages a file or ends red comes first,** before the terminals and Flare.
+- **Packages:** Port syntax builds a Mac package after each merge that changes the program, and tries the update with unsaved text from the versions before, there and back. The last one is 0e4edb64.
+- **A change to the format of sessions or settings:** the user hears of it before the merge. The one that's known is improvement 35, smaller snapshots.
+
+**The next ones, in this order:**
+
+1. **The locked keyboard:** `d`, `y`, `c` or `>` in a folder listing, and no `:` command works any more, also in Rust red (Port agents). The way out: close the window, then `red --resume`. `steady-tests` goes along, a repaired test in `red/providers`.
+2. **`red --resume` and texts without a name** (Port plugins): a crashed file can stay hidden, and a text without a name can get deleted. Rust red has both.
+3. **Four rarer ones around saving** (Port plugins): `fsync` after overwriting, a file that gets replaced during the save, a key that saves and quits although the save failed, and `:w other` after a broken `:w! other`.
+4. **The terminals,** `terminals-connect` (Port terminals). Then the user gets a package with them.
+5. **Flare,** `flare-pr`, still switched off. Its tests need about 3 GB more per run, so their split has to be measured on top of the terminals.
+6. **`flare-terminals`:** Flare and the terminals know each other, and the last commit switches Flare on. Before that, the user gets a list of what to know and to try.
+
+Smaller snapshots (improvement 35, Port speed) go in between when they're ready and reviewed.
+
+**Flare works with the real Claude Code and Codex** (2026-12-26): four questions each about a small file, all answered right, and it asked before saving. Long texts, limits and lost connections weren't part of it.
 
 **Trying the beta on a Blood project, such as this one:** `blood lsp` needs the project's Blood packages, or every lookup says "No definition found". Without them it can't load the project ("discover failed: package.lock: …"). It's the same in Rust red, and red 0.18.1 gets a clearer message. Two ways, both in the project's folder:
 
@@ -93,15 +120,15 @@ Current at every start of an area. The other sessions read this first, and I rea
 - **Install it next to 0.0.20:** `blood toolchain install 0.0.22`, on this Mac that's done. Blood picks the version from `workspace.blood` by itself. **Leave the default at 0.0.20,** because the user's editors have a language server running that a switch would break.
 - **What changes in code:** `Mutex.with_try` is now `with`, and `priv` fields can't be read from another package. `PORTING.md` says what to do instead. `blood check` finds every place, but only the first one of an expression at a time.
 
-**For everybody: the CI is on `main`, and complete test runs happen there from now on, not on this Mac.** Push your branch with `tools/push BRANCH`, then open a PR to `main`. `PLAN.md` has the rules under "The complete test runs happen in the CI", such as three runs a day for each session.
+**For everybody: a paid CI run only starts once everything has passed on the second Mac and in the Linux container** (the user's rule of 2026-12-26). Push your branch with `tools/push BRANCH`, which costs nothing. The first session opens the PRs, with one run each. `PLAN.md` has the rules under "A paid CI run only starts once everything has passed locally".
 
 - **No test should fail on `main` any more.** The three of `phase-10` that failed on Linux are fixed since `phase-11` came in. If your PR shows one, merge `main` first.
 - **`tools/recorder/setup` works again,** also since `phase-11`. Before that it stopped at a change that two patches made.
-- **Playing recordings goes much faster with a built player:** `blood build red.editor.recordings.play --dev -o FILE` once, then `tools/limited --gb 8 --seconds 200 -- FILE [--plugins] --file NAME --all`. That takes seconds, while `blood run` compiles every time and can reach the memory limit with that alone.
+- **Playing recordings goes much faster with a built player:** `blood build red.recording_player.play --dev -o FILE` once, then `tools/limited --gb 8 --seconds 200 -- FILE [--plugins] --file NAME --all`. That takes seconds, while `blood run` compiles every time and can reach the memory limit with that alone.
 - **`blood test --dev` isn't faster everywhere.** Port catch-up measured 34 seconds instead of 4.5 minutes for 16 tests. For 109 tests of `red/editor/{session,agent,input}` it made no difference: 344 and 312 seconds of processor time with it, 314 without. Try both for the files you work on. The last run before a hand-over is always without it.
 - **The Mac crashed on 2026-12-25 at 02:19** because of an error in the firmware for the external display, not because of our work. Nothing in this repository was lost, and the usual rules for builds and tests hold.
 - **`tools/check-editor` needs 26 GB,** so start it with `tools/limited --gb 26 --seconds 580`. Without `failed_start`, 16 GB are enough. Its last check, `failed_start`, compiles a copy of the editor. On a full Mac that alone takes longer than the limit, so run it by itself: `tools/check-editor FILE failed_start`.
-- **The CI doesn't build `red` itself,** so run `blood build red.main --release --lto thin -o FILE` here before a hand-over.
+- **The CI builds `red` for x86-64 Linux only** (since PR 35), so run `blood build red.main --release --lto thin -o FILE` on a Mac before a hand-over.
 - **The first run,** without any cache (whether loading one is faster than compiling again hasn't been measured):
 
   | Job | Time | Most memory | `.blood` | `~/.cache/blood` | `/opt/blood` |
@@ -225,6 +252,9 @@ On 2026-12-24 the user let me decide some things alone until morning. Each one i
 - **The hint of a resize key says "Resize window down",** because red makes it from the name of the action. Commit 4dc4a179.
 - **The last row of an agent's preview is cleared before it's drawn.** The new pin leaves room for text there, and letters of the file underneath stayed. Commit a9794a18.
 
+- **OpenAI refused Ada's review of the fix for renamed files** as a possible security risk (2026-12-26). A Claude of another model that didn't know the author's reasons read it instead and found no mistake in it. I read it too.
+- **A removed file that's still open counts as unsaved in the port** (41f2220e). Following Rust red would lose the text at `:bd`, although its message says that the file is kept as unsaved.
+
 ## New bugs in your installed red
 
 All of them are at the top of `BUGS.md`. The third session lists more in `STATUS-plugins.md`.
@@ -241,6 +271,7 @@ All of them are at the top of `BUGS.md`. The third session lists more in `STATUS
 - **A damaged PNG in a Markdown file crashes red 0.17.0,** also when the picture comes from a web address. So somebody else's file can end your editor. It takes a PNG made for that. `markdown_images = "off"` avoids it.
 - **red 0.17.0 crashes on a Markdown table with a split flag,** such as ``🇦`🇧🇨`|`` followed by `-|`. It's rare, but red ends as soon as it opens such a file. `--resume` works afterwards.
 - **Saving with a formatter can write another buffer's text,** in an unusual order of steps.
+- **`:bd` closes a file that you've just removed in the file tree without asking,** if nothing in it was changed before, and then its text is gone. `:q` keeps it for the folder. Tried with 881ac1915, and the code is the same in 0.17.0 and 0.18.
 
 ## Questions for you
 
