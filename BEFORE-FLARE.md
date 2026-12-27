@@ -12,13 +12,13 @@ Nobody has tried Flare together with a real shell yet.
 
 ## To decide
 
-1. **May Flare be switched on?** It then works as in Rust red, except for what's listed under "Different from Rust red".
-2. **Does the port take red's repair #643 before that?** It's from 2026-12-26 (56f619ef7), so newer than the red that the port follows. It repairs two ways in which the agent may read a terminal that you didn't name. The port still has both:
+**May Flare be switched on,** as this list describes it? It then works as in Rust red, except for what's under "Different from Rust red".
 
-   - **In Flare:** `Tab` hands your request to the agent as a draft. What Flare said, or what you asked before, is quoted there without its `@`, so that it doesn't share a terminal. But only one `@` goes away: `@@shell` becomes `@shell`, and once you send the draft, the agent can read that terminal. You see the draft before you send it.
-   - **In the agent's window, without Flare too:** you name `@shell` in a message, and red refuses it because the queue is full. The next message that goes out still shares that terminal. This is in `main` since the terminals are. (read)
+*Recommended:* yes, once red's own repair #643 is in it, and after a try with a real shell. The repair is from 2026-12-26 (56f619ef7), so newer than the red that the port follows, like #640, which Flare already has.
 
-   *Recommended:* yes, both. It's a few lines, and Flare already has red's repair #640 in the same way.
+**What it repairs:** `Tab` hands your request to the agent as a draft. What Flare said, or what you asked before, is quoted there without its `@`, so that it doesn't share a terminal. But only one `@` goes away: `@@shell` becomes `@shell`, and once you send the draft, the agent can read that terminal, although you didn't name it. You see the draft before you send it.
+
+The other half of #643 is about the agent's window and doesn't wait for Flare: after a message that red refused because the queue was full, the next one still shared its terminal. It's being repaired in `main` by itself.
 
 ## To know
 
