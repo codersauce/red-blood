@@ -462,7 +462,7 @@ By Port plugins, on 2026-12-26, for red up to bbf225723 (#639). That's three com
 
 **Already in the port:** M5, M7, M10 and M11, with PR 35. When the pin moves, `NEWER_SETTINGS` in `red/config/recordings_tests.blood` has to go, and so does the entry "Blood mode is newer than the pin" in `PLAN.md`.
 
-**The three newest commits**
+**The newest commits**
 
 | | Commit | What it changes | Does the port need it? | Who |
 |---|---|---|---|---|
@@ -470,5 +470,6 @@ By Port plugins, on 2026-12-26, for red up to bbf225723 (#639). That's three com
 | M13 | 70695f2d3 (#640) | Red no longer hangs when Flare doesn't need its search any more. | **Done** in 69acc688, after red's own fix. The four known cases were right already. A fifth wasn't: an offer chosen while another one was still searching ran twice. `guide_search_tests.blood` has all five. | – |
 | M14 | bbf225723 (#639) | `.` after `J` on a selection joins as many lines again, and a count before it doesn't matter. Before, it ended red. | **No.** Tried with `VjJ.`, `VjJ3.` and Ctrl-v `jJ.`: the pin ends each time, the port joins the lines that the new red should. The port also gets `VjjJ.` and `VjjJ2.` right. | – |
 | M15 | 7d8321b76 (#642) | The text of a deleted file that's still open counts as unsaved. | **Done,** ahead of the pin: `detach_backing_file`. The recorder's copy of red has it too (`red-removed.patch`), which goes away with the next pin. | – |
+| M16 | 56f619ef7 (#643) | The agent may only read the terminals that the user names. What Flare's draft quotes keeps no `@name`, however many `@` are in front, and a message that the full queue refuses shares nothing. | **Yes, ahead of the pin.** Flare's half is on `flare-terminals`, with red's test (`handover_tests.blood`). The queue's half goes into `main` by itself. | Port terminals, Port agents |
 
 **Recordings:** the pin can't record M12 and M14, because it ends there. The next pin can, so a few sessions with `J`, `gJ`, `.` and a key for `JoinLines` belong into the new recordings.
