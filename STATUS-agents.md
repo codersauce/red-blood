@@ -1,6 +1,6 @@
 # The fourth port session: phase 10, "Agents"
 
-**The live try of the agents' terminals, 2026-12-27: Codex is done with 3 of the 6 messages. Claude Code waits for the user,** who has to answer red's questions. Program: the package of 85e7c094, whose code is the one in `main` 239211e3. Before that, 4 checks of `tools/check-editor` passed with it: `agent`, `agent_terminals`, `ends_terminals`, `texts_beside_terminals`.
+**The live try of the agents' terminals, 2026-12-27: Codex is done with 3 of the 6 messages. Claude Code has one message left, which waits for the user,** who has to answer red's question. Program: the package of 85e7c094, whose code is the one in `main` 239211e3. Before that, 4 checks of `tools/check-editor` passed with it: `agent`, `agent_terminals`, `ends_terminals`, `texts_beside_terminals`.
 
 | # | Real Codex, medium effort | Result |
 |---|---|---|
@@ -15,6 +15,19 @@
 - **Claude Code, without a message:** in the first folder it didn't ask about trust, because that lies in a checkout it trusts. So this part uses a new Git repository outside of any checkout, and fresh settings for red. There "Trust this folder?" comes up right after Alt-n. Nobody answered it: that red was ended from outside.
 - **Two mistakes of my driver, none of red's:** a reply that `tmux` didn't expect showed up as text on the screen, and an Escape was typed as text. Both are repaired.
 - **Not tried with Codex:** handing over the shell, because red asks first.
+
+**Real Claude Code, 5 of 6 messages, 2026-12-27.** The user joined the shared window, and every answer was theirs.
+
+| # | Message | Result |
+|---|---|---|
+| - | None yet, right after Alt-n | "Trust this folder?" The user answered it, and the session started |
+| 4 | Runs `count.sh`, then leaves `wait.sh` running | red asked once for each script, the user allowed both, and each ran in a window of its own. Claude Code says status 3. A new conversation ended `wait.sh`, and nothing was left of it |
+| 5 | `count.sh` in the new conversation, meant for "Decline" | Nobody answered. After ten minutes the call timed out. Claude Code checked that nothing had run, asked again, and gave up after the second timeout. `count.sh` never ran |
+| 6 | Not sent yet: waits for the user | It shows **"Decline"** for `count.sh`, because no stand-in proves how the real Claude Code takes a clear no. "Hand over" then stays untried |
+
+- **The ten minutes are red's own,** in Rust red too (`USER_DECISION_TOOL_TIMEOUT`, read in its code).
+- **Other than the stand-in:** Claude Code looked at the scripts with its own tools first, without a question. It names a terminal after its job, as Codex does.
+- **A mistake of my script, not red's:** it waited for a still screen, which `wait.sh` with its line per second never gave it. That cost ten minutes, and the user had left the window by then.
 
 **Searches for lost text, 2026-12-26:** Seed 9150 is closed: no finished line is missing in 226 runs of 38f9a085. `--together` with it, with the other terminals really read: 100 runs (seeds 4000 to 4099), 0 failed, 371 reds started beside another one, 16 damaged workspaces.
 `two-reds` 90ccc4d9 is with Port speed for the small bundle. Its counter-check without the repairs: 12 of 40 failed.
