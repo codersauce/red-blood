@@ -11,7 +11,7 @@ For the user of the port: what to decide, to know and to try. Flare is only swit
 
 **What the try found:** two mistakes that no recording had shown. `Tab` opened the agent's window without the draft, and red didn't save right away that Flare has greeted you. Both are repaired. The first one is also in the port that you use today: `A` on an inline answer opens an empty window there. Its repair comes separately, whatever you decide here.
 
-**What the finished program passes,** on the second Mac: all 12 checks of `tools/check-flare`, with both kinds of model. With Flare still switched off, it passes all 54 checks of `tools/check-editor`, and with real programs in its terminals it shows the same as Rust red after each of 60 steps.
+**What the finished program passes,** on the second Mac: all 12 checks of `tools/check-flare`, 11 of them with both kinds of model. The one with `@@shell` always uses the stand-in for Codex. With Flare still switched off, it passes all 54 checks of `tools/check-editor`, and with real programs in its terminals it shows the same as Rust red after each of 60 steps.
 
 ## To decide
 
@@ -53,7 +53,18 @@ Use a copy of a file for the first round.
 - **"Code actions" without a language server:** Flare's window stays at the bottom. In Rust red it jumps to the top. (played)
 - **A terminal whose program doesn't start within two seconds** is closed again. Rust red would wait for it. Until then, red waits too. (tested with stand-ins)
 - **One more `u` in a rare case:** a macro agrees to a step that changes another file (W34d). (read)
-- **Very large files:** before each step, Flare copies the text of each window's file, where Rust red shares it. With a 60 MB file open, a step that only splits the window holds up your next key for 44 ms, in Rust red for 12 ms. Joining two lines takes 200 ms, in Rust red 184 ms. The port needs less memory for it, at most 731 MB against 815 MB. With 10 MB, the split takes 16 ms, and joining takes 50 ms in both. (measured on the second Mac, the middle of three runs)
+- **Very large files:** before each step, Flare copies the text of all open files, and before the first step of a request that of each window's file once more. Rust red shares it instead. It only shows with files far above 10 MB. How long your next key waits, as the middle of three runs on the second Mac: (measured)
+
+  | Open files | Step | Port | Rust red |
+  |---|---|---|---|
+  | one of 10 MB | split the window | 6 ms | 17 ms |
+  | one of 10 MB | join two lines | 50 ms | 68 ms |
+  | one of 60 MB | split the window | 25 ms | 6 ms |
+  | one of 60 MB | join two lines | 215 ms | 206 ms |
+  | four of 60 MB | split the window | 39 ms | 10 ms |
+  | four of 60 MB | join two lines | 272 ms | 193 ms |
+
+  Without Flare, the same join with `J` takes 10 to 12 ms in the port with 60 MB files. The port needs less memory, with the four files at most 1.7 GB against 2.4 GB.
 - **After a crash,** `--resume` also has what you typed right before it. The pinned Rust red only makes a copy now and then, and lost it in the same check. That's no matter of Flare's, the port does it everywhere. (tried)
 
 ## Weak spots that Rust red has too
