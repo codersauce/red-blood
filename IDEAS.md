@@ -219,8 +219,21 @@ You want this one, later, as a change of its own in red.
   1. **Look at the file watch's queue every 250 ms.** The main loop compares the files that often anyway. A change by another program then shows after at most a quarter of a second, instead of about 50 ms.
   2. **Check the size once a second.** The system reports a new size by itself (SIGWINCH), and that already wakes red at once. The regular check is only there in case that gets lost.
 - **Why not sleep until a file changes:** the watch package can do that (`Watch.next_batch` with a wait). But while it waits, nothing outside can wake it, neither a newly opened file nor quitting, so quitting would take up to as long as the wait. It would need a change in the package, which isn't ours.
-- **Not measured:** the worker that watches the projects of language servers has an interval of its own, 100 ms (`PROJECT_PUMP_NS` in `red/editor/language_servers/projects.blood`). The language servers were off here, so with one running there are more wake-ups than in the table.
+- **With a language server,** the worker that watches its projects looks every 100 ms (`PROJECT_PUMP_NS` in `red/editor/language_servers/projects.blood`). That adds about 20 wake-ups a second. The table above is without one.
 - **Saves:** about 60 of the 80 counted wake-ups with a file, and about 27 of 36 without one. This is an estimate from the table. The processor time is small already: 2 to 3 ms a second here, and about 10 on the second Mac. How much battery that is hasn't been measured.
 - **Could break:** the size check also notices a closed terminal and a request to end, and it's the safety net if a worker's wake-up gets lost. So the second step needs tests that a closed window and a signal still end red as fast as today, also with text from a pipe. The first step delays messages about changed files, and tests that wait for them can depend on the 50 ms.
 - **Effort:** two numbers, plus tests. The second step touches the main loop, so it needs a review. Before that, it also has to be written down how long a closed terminal can go unnoticed, and what happens to unsaved text in that time.
+- **The first step is done** (`calmer-file-watch`, f0cfeb00). Measured on the second Mac on 2026-12-26, the bundle 38f9a085 before and after, in turns:
+
+  | | Before | After |
+  |---|---|---|
+  | Counted wake-ups a second with a file | 82 | 50 |
+  | With a file and a language server | 101 | 69 |
+  | Without a file | 38 | 37 |
+  | Processor time with a file, in ms a second | 6.0 | 5.2 |
+  | A change by another program shows after, typically | 89 ms | 93 ms |
+  | 9 of 10 such changes show within | 116 ms | 174 ms |
+  | The slowest of 60 | 120 ms | 241 ms |
+
+  The watch package doesn't hold changes back for another 50 ms anymore, because they already come together between two looks.
 - **Decided by Port core on 2026-12-26:** the first step on a branch of its own after `read-short-snapshots`, with the wake-ups measured before and after. The second one separately and later.
