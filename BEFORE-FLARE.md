@@ -14,6 +14,8 @@ Nobody has tried Flare together with a real shell yet.
 
 **May Flare be switched on,** as this list describes it? It then works as in Rust red, except for what's under "Different from Rust red".
 
+**Your yes also covers one changed recording,** the one of the palette. It was made without Flare's own command, so it has 121 of red's 122. With Flare on, it's recorded again from Rust red, and the totals in its test change with it. No other recording changes for the switch.
+
 *Recommended:* yes, but only with red's own repair #643 in it, and after a try with a real shell. The repair is from 2026-12-26 (56f619ef7), so newer than the red that the port follows, like #640, which Flare already has. It's done on this branch.
 
 **What it repairs:** `Tab` hands your request to the agent as a draft. What Flare said, or what you asked before, is quoted there without its `@`, so that it doesn't share a terminal. But only one `@` went away: `@@shell` became `@shell`, and once you sent the draft, the agent could read that terminal, although you hadn't named it.
@@ -68,14 +70,15 @@ Use a copy of a file for the first round.
 
 ## What the switch changes in the project
 
-One commit, the last one:
+Two commits, the last ones. The first switches Flare on:
 
 - **`red/config/later.blood`:** the entry `Flare` goes. It's the last one, so the whole file can go, and with it the message at the start (`report_later_features` in `red/startup.blood`), its test in `red/startup_tests.blood`, `UNPORTED` in `tools/compare-terminals` and the rule in `PORTING.md`.
 - **`Guide.available`:** goes, with the questions about it in `dispatch.blood`, `pickers.blood` and `guide/keys.blood`. Rust red has no such switch.
 - **`red/assets/bundled/default_config.toml`:** `"Alt-g" = "Guide"` and the comment about `flare_model`, as in Rust red, and with them the checksum in `red/assets/files.c`
 - **`red/editor/guide/switch_tests.blood`:** goes, and so does the check for a switched-off Flare in `red/config/recordings_tests.blood`.
 - **`without_flare` in `tools/check-editor`:** turns into a check that `Alt-g` opens Flare, without a real model.
-- **The palette's recording:** `LATER` in `tools/recorder/red_parts/palette.rs` goes, with the line there that takes `Alt-g` out of the keys, and `without_flare` in `red/commands/palette_tests.blood`. Then the palette is recorded again with all 122 commands, and the totals in that test change with it.
 - **`install/README.md` and `install/NOTES.md`:** "except for Flare" and the entry under "What's missing" go.
+
+The second one changes the palette's recording, because a changed recording needs a commit of its own: `LATER` in `tools/recorder/red_parts/palette.rs` goes, with the line there that takes `Alt-g` out of the keys, and `without_flare` in `red/commands/palette_tests.blood`. Then the palette is recorded again with all 122 commands.
 
 **What stays missing is written down elsewhere:** Helix mode, Husk plugins, Mermaid diagrams and updates are in `install/NOTES.md`. The message at the start never named them.
