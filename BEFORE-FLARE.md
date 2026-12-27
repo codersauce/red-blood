@@ -93,6 +93,7 @@ Two commits, the last ones. The first switches Flare on:
 - **`red/config/later.blood`:** the entry `Flare` goes. It's the last one, so the whole file can go, and with it the message at the start (`report_later_features` in `red/startup.blood`), its test in `red/startup_tests.blood`, `UNPORTED` in `tools/compare-terminals` and the rule in `PORTING.md`.
 - **`Guide.available`:** goes, with the questions about it in `dispatch.blood`, `pickers.blood` and `guide/keys.blood`. Rust red has no such switch.
 - **`red/assets/bundled/default_config.toml`:** `"Alt-g" = "Guide"` and the comment about `flare_model`, as in Rust red, and with them the checksum in `red/assets/files.c`
+- **`red/editor/actions/every_action_tests.blood`:** `Guide` comes off the list of actions that may say "not ported yet", and out of the sentence in `PLAN.md` that names it.
 - **`red/editor/guide/switch_tests.blood`:** goes, and so does the check for a switched-off Flare in `red/config/recordings_tests.blood`.
 - **`without_flare` in `tools/check-editor`:** goes. `tools/check-flare` takes its place and runs with every package.
 - **`install/README.md` and `install/NOTES.md`:** "except for Flare" and the entry under "What's missing" go.

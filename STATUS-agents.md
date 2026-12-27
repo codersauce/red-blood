@@ -1,5 +1,71 @@
 # The fourth port session: phase 10, "Agents"
 
+**Ready to merge: `leftovers` 0bb9d27e,** which contains `agent-handoff` dc9bcf99. The agent hears what the user answers about their own terminal, `:dt` works, and a test runs every action once. The new tests pass, and without the two repairs the test names exactly `AgentTerminalAccess` and `DumpTimers`. `asked_for_a_terminal` and `agent_questions` passed 3 of 3 times in a finished program with the same editor code. Lint: only the two known advices in other files. The complete tests didn't run.
+**Ready to merge: `refused-mentions` bb6032c3.** A message that the agent's queue refuses shares no terminal, as in red #643. The new test fails with the old code and passes with the repair, all 12 tests of the file passed on the second Mac with three trial tests among them, and check and lint ran on the commit itself.
+**Ready to merge: `message-mentions` 5d6b6b64,** on top of it. Each message shares only the terminals it mentions, when it goes out. `calls_tests` 15 of 15, and 4 of them fail with the code before the repair. `tools/check-editor waiting_mention` passes in the finished program and fails with the package from before. The agent pane, conversations and shared terminals match their recordings. The three trial tests are on `mentions-taken`, 4aba2341.
+**Waits for the user, through Port core:** whether Rust red gets that repair too. Nothing is changed there.
+
+| Decided on the way | Why | Commit |
+|---|---|---|
+| "Retry" doesn't share a terminal again that the user has taken back since | Ctrl-w Enter is the user's last word about that terminal | 0f482abe |
+| A prompt that a plugin sends by itself shares nothing | The user hasn't named a terminal in it | 0f482abe |
+| Ctrl-w Enter counts for waiting messages too (Port core's wish) | It came later than the message | 5359fbd7 |
+
+**Leftovers that say "not ported yet" in `main`, 2026-12-27.** Repairs are on `leftovers`, on top of `agent-handoff` dc9bcf99.
+
+| What | Who gets there | What they see | Rust red | Now |
+|---|---|---|---|---|
+| `AgentTerminalAccess`: "Decline", "Let it read" and "Hand over" for one of the user's own terminals | Everybody with an agent, also in the installed red | The message, and the question comes back after every answer. The agent hears nothing | The agent gets the answer | Repaired |
+| Actions of agent and completion that a plugin queues | red's own agent plugin | "Plugin call … is not ported yet" | They run | Repaired by Port terminals, dc9bcf99 |
+| `DumpTimers`: `:dt` and "Dump timers" in the palette | Everybody | The message | Two lines in the log, always "0" timers, because nothing there counts them | Repaired, same lines |
+| `ToggleMarkdownMermaid`, `:markdown-mermaid` | Everybody, also through the palette | The message | Mermaid diagrams on and off | Really not ported. In `PLAN.md` |
+| `Guide`, `GuideAnswer` | Only with a key binding of one's own, or one copied from Rust red's settings (Alt-g). The port's settings leave it out | The message | Flare | Waits for Flare. In `PLAN.md` |
+| `ClearDiagnostics`, `BufferText`, `ShowProgress`, `DoPing` | Only with a key binding of one's own | The message | The first three are used by nothing, `DoPing` is an empty search | Stays loud. In `PLAN.md` |
+| "Menu selection is not ported yet" (`events/runtime.blood`) | Nobody: only a test opens that menu | - | Has no such menu | Left alone |
+| `:!` in `unported_command` | Nobody: shell commands are taken out before | - | - | Left alone |
+
+- **Plugin calls:** each one has a handler. `plugin_call_area` counts only `CompanionCall` as later, and the main loop takes that one before the editor sees it.
+- **`PLAN.md` was out of date:** it still listed what an inline request remembers about an agent's rename. That is ported, under other names (`check_outcome_capacity`, `record_outcome_edit`, `sync_change_summaries`).
+- **Read only, not run:** about 230 arms such as `_ => ()`. I found nothing swallowed there, but reading is weaker than a test.
+- **My tests missed the first row** because they called the function behind the window. `tools/check-editor` now answers through the window: `asked_for_a_terminal` for the user's terminals, `agent_questions` for commands and for unsaved text.
+
+**The live try of the agents' terminals, 2026-12-27: done with 6 of the 6 messages,** 3 for Codex and 3 for Claude Code. Program: the package of 85e7c094, whose code is the one in `main` 239211e3. Before that, 4 checks of `tools/check-editor` passed with it: `agent`, `agent_terminals`, `ends_terminals`, `texts_beside_terminals`.
+
+| # | Real Codex, medium effort | Result |
+|---|---|---|
+| 1 | Runs `count.sh` in red's terminal | Lines one by one, each in its own color. The title shows the end, and Codex says status 3 |
+| 2 | Leaves `wait.sh` running | Runs on after the reply. Taking control, typing and giving it back work. `:qa!` with it still running: status 0, no program left |
+| 3 | Reads the user's own `@shell` | Right answer, and nothing ran there. The title says that the agent can read it |
+
+- **No question came up.** Native Codex was allowed in this one folder on 2026-12-26 with the user's yes, and red's test settings still had that. No other folder was tried.
+- **Other than the stand-in:** Codex names a terminal after each job, so the second command opened a second window. The stand-in uses one name, and it can't take typed keys, so that was new too.
+- **Unexplained:** Codex wrote "collab spawn failed: no thread with id" to its error output, about 3 seconds after its reply to message 2. No effect seen. See `BUGS.md`.
+- **Unchanged:** both projects, and size and time of Codex's settings file.
+- **Claude Code, without a message:** in the first folder it didn't ask about trust, because that lies in a checkout it trusts. So this part uses a new Git repository outside of any checkout, and fresh settings for red. There "Trust this folder?" comes up right after Alt-n. Nobody answered it: that red was ended from outside.
+- **Two mistakes of my driver, none of red's:** a reply that `tmux` didn't expect showed up as text on the screen, and an Escape was typed as text. Both are repaired.
+- **Not tried with Codex:** handing over the shell, because red asks first.
+
+**Real Claude Code, messages 4 to 6, 2026-12-27.** The user joined the shared window, and every answer was theirs.
+
+| # | Message | Result |
+|---|---|---|
+| - | None yet, right after Alt-n | "Trust this folder?" The user answered it, and the session started |
+| 4 | Runs `count.sh`, then leaves `wait.sh` running | red asked once for each script, the user allowed both, and each ran in a window of its own. Claude Code says status 3. A new conversation ended `wait.sh`, and nothing was left of it |
+| 5 | `count.sh` in the new conversation, meant for "Decline" | Nobody answered. After ten minutes the call timed out. Claude Code checked that nothing had run, asked again, and gave up after the second timeout. `count.sh` never ran |
+| 6 | "ready", typed by the user into the agent's window | Claude Code asked for `sh count.sh` again and the user picked "Decline". It said: "Red reported that the command was declined, so `sh count.sh` didn't run, and I won't retry it." The activity shows 1 action, 1 stopped, and the reply took 4 seconds. The saved conversation in red's folder says the same, and the count terminal had only the earlier run |
+
+- **A clear no works as with the stand-in:** the real Claude Code takes it at once and doesn't ask again. After a question that nobody answered, it asked a second time.
+- **`wait.sh` ended when its conversation did,** and its window still said "stopped, 9m 58s" at the end.
+- **Closed with `:qa!`:** status 0, no program of that red left (looked up by id), the three files of the project unchanged, no error in red's log. My script refused to type, because it took the word "approve" in an old reply for a question. None was open, so the closing keys went to the shared window directly.
+- **Not tried with a real agent:** "Hand over" and "Let it read" for one of the user's own terminals as answers to red's question. The program of the try still had the bug that `leftovers` repairs.
+- **The ten minutes are red's own,** in Rust red too (`USER_DECISION_TOOL_TIMEOUT`, read in its code).
+- **Other than the stand-in:** Claude Code looked at the scripts with its own tools first, without a question. It names a terminal after its job, as Codex does.
+- **A mistake of my script, not red's:** it waited for a still screen, which `wait.sh` with its line per second never gave it. That cost ten minutes, and the user had left the window by then.
+
+**Searches for lost text, 2026-12-26:** Seed 9150 is closed: no finished line is missing in 226 runs of 38f9a085. `--together` with it, with the other terminals really read: 100 runs (seeds 4000 to 4099), 0 failed, 371 reds started beside another one, 16 damaged workspaces.
+`two-reds` 90ccc4d9 is with Port speed for the small bundle. Its counter-check without the repairs: 12 of 40 failed.
+**Waits for Port core and the user's yes:** `crash-files --marked` on `finished-keys` ed383ed4. Port core has read it. Building its copy takes 26 GB. Tried as 0ca242dd: 0 of 140 failed with 130 unfinished lines. A red that writes its journal too rarely failed in 16 of 54 runs, the one from before the repairs in 9 of 40. The live try is prepared in `.blood/live-agents`, its driver answers no question, and it waits for `terminals-connect` in `main`.
+
 On branch `agents-try`, in the worktree `.jobs/t` of `~/code/red-port.agents`, with `main` 4f1e8cae (PR 38) and `terminals` 009cc521 merged in. The first session owns `STATUS.md`, `main` and all merges. Last updated 2026-12-26.
 
 **In `main`:** `agent-runs`, with the agents' side of the terminals (PR 42, 888d003b). All 1,521 tests passed in the CI, and `turns_tests` alone took 18.4 GB.
