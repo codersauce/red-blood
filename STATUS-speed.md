@@ -1,6 +1,10 @@
 # Where the speed work stands
 
-For a session that starts fresh. The worktree is `/Users/fcoury/code/red-port.audit/.jobs/speed/probe`. `SPEED.md` has the goal, the table and what was tried. Last updated 2026-12-26, 22:55.
+For a session that starts fresh. The worktree is `/Users/fcoury/code/red-port.audit/.jobs/speed/probe`. `SPEED.md` has the goal, the table and what was tried. Last updated 2026-12-27, 03:50.
+
+**The next pull request comes from `small-bundle`** (worktree `/Users/fcoury/code/red-port.audit/.jobs/speed/bundle`). It has `main` 7e2344f2, `read-short-snapshots`, `calmer-file-watch` and `two-reds` 90ccc4d9 of Port agents, which contains `windows-apart`. The complete runs, on the second Mac and with `tools/check-linux`, wait until the terminals are in `main`, and Port core says when. They have to include three test files that need more than 20 GB and haven't run with the calmer file watch yet: `red/detach/owner_tests.blood`, `red/editor/workspace_search_shutdown_tests.blood` and `red/editor/state/children_tests.blood`.
+
+**No speed measurements on the second Mac** until Port core says that its big lane is free.
 
 **Open branches, in the order in which they go in:**
 
