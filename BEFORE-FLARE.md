@@ -75,6 +75,7 @@ One commit, the last one:
 - **`red/assets/bundled/default_config.toml`:** `"Alt-g" = "Guide"` and the comment about `flare_model`, as in Rust red, and with them the checksum in `red/assets/files.c`
 - **`red/editor/guide/switch_tests.blood`:** goes, and so does the check for a switched-off Flare in `red/config/recordings_tests.blood`.
 - **`without_flare` in `tools/check-editor`:** turns into a check that `Alt-g` opens Flare, without a real model.
+- **The palette's recording:** `LATER` in `tools/recorder/red_parts/palette.rs` goes, with the line there that takes `Alt-g` out of the keys, and `without_flare` in `red/commands/palette_tests.blood`. Then the palette is recorded again with all 122 commands, and the totals in that test change with it.
 - **`install/README.md` and `install/NOTES.md`:** "except for Flare" and the entry under "What's missing" go.
 
 **What stays missing is written down elsewhere:** Helix mode, Husk plugins, Mermaid diagrams and updates are in `install/NOTES.md`. The message at the start never named them.
