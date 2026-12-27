@@ -87,6 +87,15 @@ A first series had a check of another branch running beside it. It came out near
 
 - the editor's session tests, `compare-sessions`, the recordings and `crash-red` on the final commit. Since the runs above, the limit counts what's left out (e7947ec5), older sessions are read without their texts (3d6132cc), files are read into whole megabytes (418c195d), and `main` was merged several times. `read_bounded_bytes` is used all over red, so all of the editor's tests should run, not only those of the sessions.
 
-**A gap that this branch can't close:** 443a92b2 reads version 2, but writes version 1 again. If it opens a session of this branch and crashes before its second snapshot, `latest.json` has version 1 and `previous.json` version 2. An even older port, such as 288d2aac, then opens it and can't protect new text. That takes two steps back, and it happened in one of six cases tried.
+**A known limit,** accepted by Port core on 2026-12-27: 443a92b2 reads version 2, but writes version 1 again. So this can happen, in exactly this order:
+
+1. The new port, with the second step of improvement 35, has a file of at least 1 MB without unsaved changes. Its `latest.json` is short and has version 2.
+2. It crashes, and `red --resume` runs with 443a92b2. That version reads the short snapshot and shows the right text.
+3. Its first snapshot is whole and has version 1. The short one becomes `previous.json`, with version 2.
+4. 443a92b2 crashes too, before its second snapshot. The second one would make `previous.json` version 1 as well, and the gap would be closed.
+5. `red --resume` runs with a port from before 443a92b2, such as 288d2aac. It can read `latest.json`, so it shows the text and lets you type. But it refuses to write a snapshot because of `previous.json`, and says "Crash recovery is not being saved".
+6. If that port crashes as well, what was typed in step 5 is gone. Everything from before is still there.
+
+It happened in one of six cases tried, and it's in `BUGS.md`. Whoever uses this step shouldn't go back further than 443a92b2.
 
 A small test that shows a finding helps. Use only temporary folders for it, and run single test files, not all tests. Reply with the findings, the most serious first, each with the file and line, what a user would notice, and the repair. Say which ones you only read in the code. If there are none, say so. Leave out matters of taste, and don't change any files.
