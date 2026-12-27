@@ -6,6 +6,10 @@ Port core owns `STATUS.md`, `main` and all merges. Last updated 2026-12-26. What
 
 **`macro-quit` is in `main`** (PR 38). A macro and `.` could end the port after a plugin's command or a suspend.
 
+## Paused since 2026-12-26, at the user's request
+
+Nothing of mine is running, and nothing starts until Port core writes that the pause is over. Then: failures from `next-repairs` first, if there are any. Otherwise I wait until the terminals and Flare are in `main`, and finish `flare-terminals` (42de0d26) on top of them.
+
 ## With Port core: 7149e8d8 on `changed-rules`
 
 Port core has read it and merged it into `next-repairs`, together with the repair for `red --resume`. All editor tests run there on the second Mac. The branch stays as it is.
