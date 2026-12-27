@@ -1,10 +1,10 @@
 # Where the speed work stands
 
-For a session that starts fresh. The worktree is `/Users/fcoury/code/red-port.audit/.jobs/speed/probe`. `SPEED.md` has the goal, the table and what was tried. Last updated 2026-12-27, 03:50.
+For a session that starts fresh. The worktree is `/Users/fcoury/code/red-port.audit/.jobs/speed/probe`. `SPEED.md` has the goal, the table and what was tried. Last updated 2026-12-27, 06:35.
 
-**The next pull request comes from `small-bundle`** (worktree `/Users/fcoury/code/red-port.audit/.jobs/speed/bundle`). It has `main` 7e2344f2, `read-short-snapshots`, `calmer-file-watch` and `two-reds` 90ccc4d9 of Port agents, which contains `windows-apart`. The complete runs, on the second Mac and with `tools/check-linux`, wait until the terminals are in `main`, and Port core says when. They have to include three test files that need more than 20 GB and haven't run with the calmer file watch yet: `red/detach/owner_tests.blood`, `red/editor/workspace_search_shutdown_tests.blood` and `red/editor/state/children_tests.blood`.
+**The next pull request comes from `small-bundle`** (worktree `/Users/fcoury/code/red-port.audit/.jobs/speed/bundle`). It has `main` with the terminals (239211e3), `read-short-snapshots`, `calmer-file-watch`, `two-reds` 90ccc4d9 of Port agents with `windows-apart`, and `package-tests-limited` c54089ec of Port syntax. The complete round runs on its last commit, on the second Mac and with `tools/check-linux`. The results go into the pull request's text.
 
-**No speed measurements on the second Mac** until Port core says that its big lane is free.
+**Measurements** on the second Mac only while nothing else runs in either lane.
 
 **Open branches, in the order in which they go in:**
 
@@ -12,7 +12,7 @@ For a session that starts fresh. The worktree is `/Users/fcoury/code/red-port.au
 |---|---|---|
 | `read-short-snapshots` | The first step of improvement 35: reads snapshots that have a big unchanged file's text only once, and still writes the old form. `--resume` prefers unsaved work that it can open to a session of a newer red, and names that one. | **Ready for the next pull request.** Reviewed, and tested completely, also as a finished program with the user's package 288d2aac. The results are in `tasks/read-short-snapshots.md`. |
 | `calmer-file-watch` | The file watch looks every 250 ms instead of every 50. The numbers are in `IDEAS.md`, "Wake up less often while nobody types". | **Ready for the next pull request.** The 16 tests of the file watch pass. The editor's other tests haven't run with it. |
-| `smaller-snapshots` | The second step of improvement 35: writes the short form. On top of the first step. | Waits until nobody wants to go back to a version that can't read it. Still missing: the editor's session tests, `compare-sessions`, the recordings, the measurement of the 175 ms and of the disk space, a page for the review. |
+| `smaller-snapshots` | The second step of improvement 35: writes the short form. On top of the first step. | Waits until nobody wants to go back to a version that can't read it. What has been tried and what's missing is in its `tasks/smaller-snapshots.md`. |
 | `speed-first-key` | Only a design, for taking keys while the first snapshot is written. | On hold until the user has decided. |
 
 **Tests and measurements:** big runs on the second Mac, one paid run on GitHub per pull request, and only Port core opens those.

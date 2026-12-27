@@ -3,7 +3,6 @@
 namespace red.detach
 
 priv const TOKEN: str = "token"
-priv const SECOND: u64 = 1_000_000_000
 
 /// Workers that never answer, and no plugin may start a program.
 priv layer IdleWorkers: red.editor.Workers, red.editor.PreferencesWriter, red.plugin.PluginPrograms, OwnerWait {
@@ -44,9 +43,11 @@ priv layer NoServers: red.lsp.ServerPrograms {
     fn release(_program: red.lsp.Program) {}
 }
 
+// All tests use the clock that only moves when they say so. A second set of stand-ins, with another clock for some of them,
+// would make Blood compile the whole editor twice.
 priv bundle OwnerTest = {
     std.sys.SystemFs, std.sys.Env.Test, red.assets.Data, red.filetype.Callback.Disabled, red.syntax.Trees.None, red.lsp.grammar.ApprovalStorage,
-    red.editor.Clipboard.Memory, std.sys.Clock.Live, std.sys.Random.Live, std.os.Libc, red.editor.RenameHost,
+    red.editor.Clipboard.Memory, std.sys.Clock.Test, std.sys.Random.Live, std.os.Libc, red.editor.RenameHost,
     std.tasks.PoolTasks, langpack.Runtime, lua.Vm, red.plugin.ModuleFiles.Live, red.plugin.PluginClock.Live, IdleWorkers,
     clipboard.PasteboardSys, std.sys.SystemProcess, red.system.executable.Native, std.sys.Net.Live, std.sys.Unix.Live,
     std.sys.Poll.Live, std.sys.FsSys, NoServers,
@@ -100,12 +101,15 @@ pub fn Visitor.say(
     red.session.ipc.write_frame(visitor.stream, red.session.ipc.encode_client(message)?)?
 }
 
+/// The next message. It's there already or never comes, because the owner runs on this thread too.
 pub fn Visitor.hears(
     mut visitor: Visitor
 ) -> red.session.ipc.ServerMessage needs { red.session.ipc.Transport } fails { red.session.ipc.Error } {
-    let line = red.session.ipc.read_frame_with_timeout(mut visitor.reader, visitor.stream, SECOND, "no answer")?
-    let .Some(bytes) = line else { fail red.session.ipc.Error { message: "closed" } }
-    red.session.ipc.decode_server(bytes)?
+    match move red.session.ipc.read_ready(mut visitor.reader, visitor.stream)? {
+        .Line(bytes) => red.session.ipc.decode_server(bytes)?,
+        .Eof => fail red.session.ipc.Error { message: "closed" },
+        .Pending => fail red.session.ipc.Error { message: "no answer" },
+    }
 }
 
 /// Let one more client in, as `accept_clients` does.
@@ -241,77 +245,73 @@ priv fn arrive(
 // a_new_client_waits_only_for_a_client_that_has_gone, and what the owner does in the meantime
 test "a new client waits only for a client that has gone" {
     provide { OwnerTest } {
-        provide { std.sys.Clock.Test } {
-            let home = owner_home()?
-            defer std.r#test.TempDir.close_quiet(move home)
-            let services = owner_services()
-            let core = owner_core("base", mut services)?
-            defer red.editor.DetachedEditorCore.shutdown(move core, services)
-            let peers: Vec<ClientLink> = Vec.new_linear()
-            defer Vec.drain_with(move peers) { move peer => close_peer(mut core, move peer) }
-            let first = arrive(mut peers)?
-            claim_attachment(mut peers, std.sys.Clock.now())
-            {
-                defer Visitor.leave(move first)
-                let _ = attach_visitor(mut first, mut peers, mut core, mut services)?
+        let home = owner_home()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let services = owner_services()
+        let core = owner_core("base", mut services)?
+        defer red.editor.DetachedEditorCore.shutdown(move core, services)
+        let peers: Vec<ClientLink> = Vec.new_linear()
+        defer Vec.drain_with(move peers) { move peer => close_peer(mut core, move peer) }
+        let first = arrive(mut peers)?
+        claim_attachment(mut peers, std.sys.Clock.now())
+        {
+            defer Visitor.leave(move first)
+            let _ = attach_visitor(mut first, mut peers, mut core, mut services)?
 
-                // The first one is still there, so the second is turned away after a moment.
-                let early = arrive(mut peers)?
-                defer Visitor.leave(move early)
-                early.say(hello(TOKEN, .None))?
-                std.sys.Clock.Test.advance(std.time.nanos(ATTACHED_CLIENT_GRACE - 1))
-                claim_attachment(mut peers, std.sys.Clock.now())
-                settle(mut peers, mut core, mut services)
-                assert peers[1].phase == .Waiting
-                std.sys.Clock.Test.advance(std.time.nanos(1))
-                claim_attachment(mut peers, std.sys.Clock.now())
-                settle(mut peers, mut core, mut services)
-                assert early.hears()? == .Error { message: BUSY }
-                assert peers.len_linear() == 1
+            // The first one is still there, so the second is turned away after a moment.
+            let early = arrive(mut peers)?
+            defer Visitor.leave(move early)
+            early.say(hello(TOKEN, .None))?
+            std.sys.Clock.Test.advance(std.time.nanos(ATTACHED_CLIENT_GRACE - 1))
+            claim_attachment(mut peers, std.sys.Clock.now())
+            settle(mut peers, mut core, mut services)
+            assert peers[1].phase == .Waiting
+            std.sys.Clock.Test.advance(std.time.nanos(1))
+            claim_attachment(mut peers, std.sys.Clock.now())
+            settle(mut peers, mut core, mut services)
+            assert early.hears()? == .Error { message: BUSY }
+            assert peers.len_linear() == 1
 
-                let _ = answer_to(mut first, typed(1, 'i'), mut peers, mut core, mut services)?
-                first.say(pasted(2, "last words ", true))?
-            }
-            // It has left, but the owner still has its input to read. Exactly one of the next two gets the editor.
-            let second = arrive(mut peers)?
-            defer Visitor.leave(move second)
-            let third = arrive(mut peers)?
-            defer Visitor.leave(move third)
-            std.sys.Clock.Test.advance(std.time.nanos(LEAVING_CLIENT_LIMIT - 1))
-            claim_attachment(mut peers, std.sys.Clock.now())
-            assert peers[1].phase == .Waiting && peers[2].phase == .Waiting
-            settle(mut peers, mut core, mut services)
-            assert peers.len_linear() == 2
-            claim_attachment(mut peers, std.sys.Clock.now())
-            assert peers[0].phase == .Handshake && peers[1].phase == .Busy
-            assert frame_has(attach_visitor(mut second, mut peers, mut core, mut services)?, "last words base")
-            third.say(hello(TOKEN, .None))?
-            settle(mut peers, mut core, mut services)
-            assert third.hears()? == .Error { message: BUSY }
+            let _ = answer_to(mut first, typed(1, 'i'), mut peers, mut core, mut services)?
+            first.say(pasted(2, "last words ", true))?
         }
+        // It has left, but the owner still has its input to read. Exactly one of the next two gets the editor.
+        let second = arrive(mut peers)?
+        defer Visitor.leave(move second)
+        let third = arrive(mut peers)?
+        defer Visitor.leave(move third)
+        std.sys.Clock.Test.advance(std.time.nanos(LEAVING_CLIENT_LIMIT - 1))
+        claim_attachment(mut peers, std.sys.Clock.now())
+        assert peers[1].phase == .Waiting && peers[2].phase == .Waiting
+        settle(mut peers, mut core, mut services)
+        assert peers.len_linear() == 2
+        claim_attachment(mut peers, std.sys.Clock.now())
+        assert peers[0].phase == .Handshake && peers[1].phase == .Busy
+        assert frame_has(attach_visitor(mut second, mut peers, mut core, mut services)?, "last words base")
+        third.say(hello(TOKEN, .None))?
+        settle(mut peers, mut core, mut services)
+        assert third.hears()? == .Error { message: BUSY }
     }
 }
 
 test "a waiting client that gives up doesn't cost the next one its turn" {
     provide { OwnerTest } {
-        provide { std.sys.Clock.Test } {
-            let home = owner_home()?
-            defer std.r#test.TempDir.close_quiet(move home)
-            let services = owner_services()
-            let core = owner_core("base", mut services)?
-            defer red.editor.DetachedEditorCore.shutdown(move core, services)
-            let peers: Vec<ClientLink> = Vec.new_linear()
-            defer Vec.drain_with(move peers) { move peer => close_peer(mut core, move peer) }
-            Visitor.leave(move arrive(mut peers)?)
-            let patient = arrive(mut peers)?
-            defer Visitor.leave(move patient)
-            std.sys.Clock.Test.advance(std.time.nanos(ATTACHED_CLIENT_GRACE))
-            claim_attachment(mut peers, std.sys.Clock.now())
-            assert peers[0].phase == .Handshake && peers[1].phase == .Waiting
-            settle(mut peers, mut core, mut services)
-            claim_attachment(mut peers, std.sys.Clock.now())
-            assert frame_has(attach_visitor(mut patient, mut peers, mut core, mut services)?, "base")
-        }
+        let home = owner_home()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let services = owner_services()
+        let core = owner_core("base", mut services)?
+        defer red.editor.DetachedEditorCore.shutdown(move core, services)
+        let peers: Vec<ClientLink> = Vec.new_linear()
+        defer Vec.drain_with(move peers) { move peer => close_peer(mut core, move peer) }
+        Visitor.leave(move arrive(mut peers)?)
+        let patient = arrive(mut peers)?
+        defer Visitor.leave(move patient)
+        std.sys.Clock.Test.advance(std.time.nanos(ATTACHED_CLIENT_GRACE))
+        claim_attachment(mut peers, std.sys.Clock.now())
+        assert peers[0].phase == .Handshake && peers[1].phase == .Waiting
+        settle(mut peers, mut core, mut services)
+        claim_attachment(mut peers, std.sys.Clock.now())
+        assert frame_has(attach_visitor(mut patient, mut peers, mut core, mut services)?, "base")
     }
 }
 
@@ -446,44 +446,42 @@ test "a wrong token or version, or another first message, gets an error and no f
 
 test "a client that stops talking or reading loses its place, and the text stays" {
     provide { OwnerTest } {
-        provide { std.sys.Clock.Test } {
-            let home = owner_home()?
-            defer std.r#test.TempDir.close_quiet(move home)
-            let services = owner_services()
-            let core = owner_core("base", mut services)?
-            defer red.editor.DetachedEditorCore.shutdown(move core, services)
-            let peers: Vec<ClientLink> = Vec.new_linear()
-            defer Vec.drain_with(move peers) { move peer => close_peer(mut core, move peer) }
-            let silent = visit(mut peers, false)?
-            defer Visitor.leave(move silent)
-            let _ = attach_visitor(mut silent, mut peers, mut core, mut services)?
-            let _ = answer_to(mut silent, typed(1, 'i'), mut peers, mut core, mut services)?
-            let _ = answer_to(mut silent, pasted(2, "kept ", true), mut peers, mut core, mut services)?
-            std.sys.Clock.Test.advance(std.time.nanos(red.session.ipc.CLIENT_HEARTBEAT_LEASE - 1))
-            settle(mut peers, mut core, mut services)
-            assert peers.len_linear() == 1
-            std.sys.Clock.Test.advance(std.time.nanos(1))
-            settle(mut peers, mut core, mut services)
-            assert peers.len_linear() == 0
+        let home = owner_home()?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let services = owner_services()
+        let core = owner_core("base", mut services)?
+        defer red.editor.DetachedEditorCore.shutdown(move core, services)
+        let peers: Vec<ClientLink> = Vec.new_linear()
+        defer Vec.drain_with(move peers) { move peer => close_peer(mut core, move peer) }
+        let silent = visit(mut peers, false)?
+        defer Visitor.leave(move silent)
+        let _ = attach_visitor(mut silent, mut peers, mut core, mut services)?
+        let _ = answer_to(mut silent, typed(1, 'i'), mut peers, mut core, mut services)?
+        let _ = answer_to(mut silent, pasted(2, "kept ", true), mut peers, mut core, mut services)?
+        std.sys.Clock.Test.advance(std.time.nanos(red.session.ipc.CLIENT_HEARTBEAT_LEASE - 1))
+        settle(mut peers, mut core, mut services)
+        assert peers.len_linear() == 1
+        std.sys.Clock.Test.advance(std.time.nanos(1))
+        settle(mut peers, mut core, mut services)
+        assert peers.len_linear() == 0
 
-            // Answers pile up until the socket is full.
-            let deaf = visit(mut peers, false)?
-            defer Visitor.leave(move deaf)
-            assert frame_has(attach_visitor(mut deaf, mut peers, mut core, mut services)?, "kept base")
-            for i in 0..2000 {
-                if peers[0].phase == .Writing { break }
-                deaf.say(.Resize { columns: 40 + (i % 2).to_u16(), rows: 10 })?
-                settle(mut peers, mut core, mut services)
-            }
-            assert peers[0].phase == .Writing
-            std.sys.Clock.Test.advance(std.time.nanos(red.session.ipc.CLIENT_WRITE_TIMEOUT))
+        // Answers pile up until the socket is full.
+        let deaf = visit(mut peers, false)?
+        defer Visitor.leave(move deaf)
+        assert frame_has(attach_visitor(mut deaf, mut peers, mut core, mut services)?, "kept base")
+        for i in 0..2000 {
+            if peers[0].phase == .Writing { break }
+            deaf.say(.Resize { columns: 40 + (i % 2).to_u16(), rows: 10 })?
             settle(mut peers, mut core, mut services)
-            assert peers.len_linear() == 0
-
-            let next = visit(mut peers, false)?
-            defer Visitor.leave(move next)
-            assert frame_has(attach_visitor(mut next, mut peers, mut core, mut services)?, "kept base")
         }
+        assert peers[0].phase == .Writing
+        std.sys.Clock.Test.advance(std.time.nanos(red.session.ipc.CLIENT_WRITE_TIMEOUT))
+        settle(mut peers, mut core, mut services)
+        assert peers.len_linear() == 0
+
+        let next = visit(mut peers, false)?
+        defer Visitor.leave(move next)
+        assert frame_has(attach_visitor(mut next, mut peers, mut core, mut services)?, "kept base")
     }
 }
 

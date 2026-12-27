@@ -44,6 +44,8 @@ The user decided on 2026-12-25 how the port gets finished: first a beta without 
 
 **The version to try is 4f1e8cae,** with PR 38: keys that quit red from a macro, and faster typing in text. Its macOS package is in `~/code/red-port.syntax/.jobs/packages/.jobs/release-4f1e8cae`. `tools/check-loops` found nothing on all three platforms, and `tools/check-editor`, `tools/check-sessions` and the 18 recorded situations with splits pass with that package. The package of de4e223b stays beside it. `main` has moved on since, with PR 39: faster selecting, and nothing else that one notices. PR 40 brought the terminals' code (2026-12-26, 13:55), not connected yet: `:terminal` says that this version doesn't have them. Since then, also on 2026-12-26:
 
+- **PR 46:** red's terminals can be opened, also by agents, in detached sessions and beside unsaved texts. The complete run 52086597778 tested b3abcd10, and the complete local tests ran on 85e7c094. Only Flare is still missing. Next: the small bundle (reading smaller recovery copies, fewer wake-ups, lighter tests), then Flare.
+- **PR 45:** `red --resume` finds crashed files behind kept texts, quitting after it keeps the notes, "written" only appears once the text has been handed to the disk, and ordinary PRs only pay for the small CI job. The complete run 52037073528 tested fe160805. In 226 runs with a marked copy of red, none of 1,057 finished lines was lost.
 - **PR 41:** packages for Linux that start on glibc 2.34, and two groups of the editor's tests side by side in the CI, each with a store of its own. It saves about a minute per run. `tools/crash-red --start` kills red at every step of its start.
 - **PR 42:** the agents' terminals, still switched off, and text through a pipe on Linux (`git diff | red-blood /dev/stdin` ended at once there).
 
@@ -126,7 +128,7 @@ Current at every start of an area. The other sessions read this first, and I rea
 - **`blood test --dev` isn't faster everywhere.** Port catch-up measured 34 seconds instead of 4.5 minutes for 16 tests. For 109 tests of `red/editor/{session,agent,input}` it made no difference: 344 and 312 seconds of processor time with it, 314 without. Try both for the files you work on. The last run before a hand-over is always without it.
 - **The Mac crashed on 2026-12-25 at 02:19** because of an error in the firmware for the external display, not because of our work. Nothing in this repository was lost, and the usual rules for builds and tests hold.
 - **`tools/check-editor` needs 26 GB,** so start it with `tools/limited --gb 26 --seconds 580`. Without `failed_start`, 16 GB are enough. Its last check, `failed_start`, compiles a copy of the editor. On a full Mac that alone takes longer than the limit, so run it by itself: `tools/check-editor FILE failed_start`.
-- **The CI doesn't build `red` itself,** so run `blood build red.main --release --lto thin -o FILE` here before a hand-over.
+- **The CI builds `red` for x86-64 Linux only** (since PR 35), so run `blood build red.main --release --lto thin -o FILE` on a Mac before a hand-over.
 - **The first run,** without any cache (whether loading one is faster than compiling again hasn't been measured):
 
   | Job | Time | Most memory | `.blood` | `~/.cache/blood` | `/opt/blood` |
