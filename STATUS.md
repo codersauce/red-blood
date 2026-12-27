@@ -1,6 +1,6 @@
 # Where the work stands
 
-For a session that starts fresh. Last updated 2026-12-26, in the afternoon. Update it at every stop and before the context runs out. `PLAN.md` holds the plan, this file only what's in progress.
+For a session that starts fresh. Last updated 2026-12-27, in the morning. Update it at every stop and before the context runs out. `PLAN.md` holds the plan, this file only what's in progress.
 
 ## The finish line, and who does what
 
@@ -44,6 +44,7 @@ The user decided on 2026-12-25 how the port gets finished: first a beta without 
 
 **The version to try is 4f1e8cae,** with PR 38: keys that quit red from a macro, and faster typing in text. Its macOS package is in `~/code/red-port.syntax/.jobs/packages/.jobs/release-4f1e8cae`. `tools/check-loops` found nothing on all three platforms, and `tools/check-editor`, `tools/check-sessions` and the 18 recorded situations with splits pass with that package. The package of de4e223b stays beside it. `main` has moved on since, with PR 39: faster selecting, and nothing else that one notices. PR 40 brought the terminals' code (2026-12-26, 13:55), not connected yet: `:terminal` says that this version doesn't have them. Since then, also on 2026-12-26:
 
+- **PR 47:** reads the smaller recovery copies (it still writes the old form), wakes up less often while nobody types, and searches for lost text with several reds in one folder. The small job 52108711815 tested 913f5af6, and the complete local tests ran on e814df57. Next: Flare, switched off, together with `recording-player` and `recordings-together`, which make the editor's tests much smaller.
 - **PR 46:** red's terminals can be opened, also by agents, in detached sessions and beside unsaved texts. The complete run 52086597778 tested b3abcd10, and the complete local tests ran on 85e7c094. Only Flare is still missing. Next: the small bundle (reading smaller recovery copies, fewer wake-ups, lighter tests), then Flare.
 - **PR 45:** `red --resume` finds crashed files behind kept texts, quitting after it keeps the notes, "written" only appears once the text has been handed to the disk, and ordinary PRs only pay for the small CI job. The complete run 52037073528 tested fe160805. In 226 runs with a marked copy of red, none of 1,057 finished lines was lost.
 - **PR 41:** packages for Linux that start on glibc 2.34, and two groups of the editor's tests side by side in the CI, each with a store of its own. It saves about a minute per run. `tools/crash-red --start` kills red at every step of its start.
