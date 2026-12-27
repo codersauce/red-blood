@@ -66,6 +66,9 @@ What has been tried so far:
 | Finished programs: a crash, then `--resume` with 288d2aac or the first step (e814df57), typing there, a crash of its own, and the new one again. 12 states, also with `:w` and a change by another program, each with 1.2 MB and with 600 bytes | f4832fa2 | 48 of 48 are right. The program from before the repair lost the new text in 3 of 22 cases |
 | The earlier trial with finished programs, also with Rust red | f4832fa2 | 62 of 63 are right. The 63rd is the same mistake in the check as before |
 | `red/session_writer_tests.blood`, and nine files with the editor's session tests | ceeba8bd | 8 of 8 and 70 of 70 pass |
+| `red/session_writer_tests.blood` with a mistake put into the code: each snapshot has its own number again, a text never stays out, or the disk's text is taken for the current one | ca369f7b | The new test fails each time, and passes without the mistake |
+
+From now on, `tools/check-older` runs the trials with finished programs for every package that somebody may go back from.
 
 **Measured in red itself** (second Mac, M3 Pro, 2026-12-27; before = e814df57, whose code is `main` 443a92b2; after = 73fbbddf; Rust red 881ac1915; times are medians, with nothing beside them):
 
