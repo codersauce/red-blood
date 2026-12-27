@@ -46,6 +46,7 @@ What has been tried so far:
 | `blood check red` | 8605465b | passes |
 | Finished programs, killed with `kill -9` and opened with `--resume`, between this branch, the first step, the beta (4f1e8cae) and Rust red | 8605465b | 62 of 63 are right, in every combination. The 63rd was a mistake in the check (see `tasks/read-short-snapshots.md`). An older port refuses with "the session's journal has an unknown format" |
 | The user's package 288d2aac with five crashed sessions of this branch: `--resume`, a start without a file, and one with the same file | 8605465b | It refuses, or starts normally. None of the files changed in any of the 15 tries |
+| `blood check red`, and `short_snapshot_tests.blood`, `read_short_tests.blood` and `newer_sessions_tests.blood` in `red/session` | 4c08bd89 | passes, 13 of 13 |
 
 **Still missing**, because the complete runs wait until it's this branch's turn:
 
