@@ -37,7 +37,7 @@ For a session that starts fresh. Session Port terminals, branch `terminals`, wor
 
 - **What the recordings can't show:** they call each round of the terminals themselves. So they didn't notice that red would have slept with output left to show. `Session.next_pump` and `terminals_deadline` wake it now, tested in `service_tests.blood` and `session_tests.blood`.
 - **How the windows get checked:** Rust red plays whole sessions with stand-in programs, and the port has to do the same step by step: `red/fixtures/terminal_windows.jsonl`, 145 recordings with 6,543 steps. `tools/recorder/record-terminal-windows` makes them, in about 3 minutes with less than 8 GB.
-- **Playing them quickly:** `blood build red.terminal_recordings.play --dev -o .jobs/play-terminals` (up to 20 GB, 1 to 3 minutes), then `.jobs/play-terminals [PART OF A NAME]` (14 seconds). `blood test red/terminal_recordings` needs more than 20 GB, so it runs on the second Mac.
+- **Playing them quickly:** `blood build red.terminal_player.play --dev -o .jobs/play-terminals` (up to 20 GB, 1 to 3 minutes), then `.jobs/play-terminals [PART OF A NAME]` (14 seconds). `blood test red/terminal_recordings` needs more than 20 GB, so it runs on the second Mac.
 - **The one that fails:** `a_dialog_over_a_terminal` counts 122 commands in the palette, and the port has 121 until Flare's `editor.guide` is in.
 - **The recorder was wrong once:** it left out that the last terminal is gone. 28 recordings failed only because of that. Recorded again on 2026-12-26, with nothing else changed.
 - **W37, the self-check:** done by Port plugins on `self-check-terminals` (7b4567b6). It makes `red` depend on `pkg/ghostty`, so it comes in with the connection of the windows, not before the beta.
