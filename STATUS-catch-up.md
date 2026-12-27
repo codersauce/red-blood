@@ -6,18 +6,14 @@ Port core owns `STATUS.md`, `main` and all merges. Last updated 2026-12-27. What
 
 **`macro-quit` is in `main`** (PR 38). A macro and `.` could end the port after a plugin's command or a suspend.
 
-## Now (2026-12-27): waiting for the terminals, then for Flare
+## Now (2026-12-27): Port terminals finishes `flare-terminals`
 
-Nothing of mine is running. **`changed-rules` (7149e8d8) is in `main`** with PR 45, so nothing is open there. As soon as `terminals-connect` and `flare-pr` are in `main`, I finish `flare-terminals` (42de0d26) on top of them.
+Port core gave the branch to Port terminals. Nothing of mine is running, and I read what they send me. The terminals are in `main` (PR 46), and Flare follows from `flare-off`, still switched off.
 
-**Dry-run merges with `main` 7e2344f2 and `terminals-connect` 900bccf1** (`git merge-tree`, only text, nothing compiled):
-
-| Merge | Conflicts |
-|---|---|
-| `main` + `flare-one-player` | none |
-| `main` + `flare-terminals` | `CATCHUP.md` |
-| `terminals-connect` + `flare-one-player` | `red/config/later.blood`: whoever merges Flare after the terminals meets this one |
-| `terminals-connect` + `flare-terminals` | `CATCHUP.md`, `red/config/later.blood`, `red/editor/terminals/service.blood` |
+- **Read on 2026-12-27:** `flare-terminals-trial` 9f571c94, my 42de0d26 with `flare-off`. Five of the six places are as I meant them.
+- **The sixth is a fault of my a372b2ca:** `DetachedClipboard` in `plugin_recordings/player.blood` also stands in for the terminals' two services. So Flare's recordings with terminals can't open one. Port terminals has the repair. Only found by reading.
+- **`BEFORE-FLARE.md`:** Port terminals' version with my additions is feec2f95 on `flare-list`.
+- **Red's #643 (56f619ef7)** repairs `@@shell`, and a refused message that still shares its terminal. The port has both, the second one in `main`. It's newer than the pin, so the user decides. I recommend taking it.
 
 ## Flare (W34)
 
