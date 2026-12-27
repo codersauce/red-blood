@@ -1,20 +1,23 @@
 # The fifth port session: catching up with red
 
-Port core owns `STATUS.md`, `main` and all merges. Last updated 2026-12-26. What each change of red means for the port is in `CATCHUP.md`. Older notes are in this file's history.
+Port core owns `STATUS.md`, `main` and all merges. Last updated 2026-12-27. What each change of red means for the port is in `CATCHUP.md`. Older notes are in this file's history.
 
 **The pin is in `main`** (62c2b3f3, PR 34): red 881ac1915 and vimlet 0.2.2, with all recordings. 
 
 **`macro-quit` is in `main`** (PR 38). A macro and `.` could end the port after a plugin's command or a suspend.
 
-## Paused since 2026-12-26, at the user's request
+## Now (2026-12-27): waiting for the terminals, then for Flare
 
-Nothing of mine is running, and nothing starts until Port core writes that the pause is over. Then: failures from `next-repairs` first, if there are any. Otherwise I wait until the terminals and Flare are in `main`, and finish `flare-terminals` (42de0d26) on top of them.
+Nothing of mine is running. **`changed-rules` (7149e8d8) is in `main`** with PR 45, so nothing is open there. As soon as `terminals-connect` and `flare-pr` are in `main`, I finish `flare-terminals` (42de0d26) on top of them.
 
-## With Port core: 7149e8d8 on `changed-rules`
+**Dry-run merges with `main` 7e2344f2 and `terminals-connect` 900bccf1** (`git merge-tree`, only text, nothing compiled):
 
-Port core has read it and merged it into `next-repairs`, together with the repair for `red --resume`. All editor tests run there on the second Mac. The branch stays as it is.
-
-A small repair for `main`. If new rules for wrapping or tabs apply, plugins hear `viewport:changed` also if a frame comes first. Its test fails without the repair. All recordings come out as before.
+| Merge | Conflicts |
+|---|---|
+| `main` + `flare-one-player` | none |
+| `main` + `flare-terminals` | `CATCHUP.md` |
+| `terminals-connect` + `flare-one-player` | `red/config/later.blood`: whoever merges Flare after the terminals meets this one |
+| `terminals-connect` + `flare-terminals` | `CATCHUP.md`, `red/config/later.blood`, `red/editor/terminals/service.blood` |
 
 ## Flare (W34)
 
