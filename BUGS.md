@@ -76,13 +76,17 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **Fix:** before the save, move the damaged file aside, and say so.
 - **The port** moves the damaged file to `damaged.json` next to it, before anything replaces it, and says so in red. It keeps only the last one per folder.
 
-### Port: three narrow gaps when another program writes at the same moment
+### Port: narrow gaps when another program writes at the same moment
 
-All three were found by Ada in the review `safe-saves-review`, by reading. None has been tried.
+The first three were found by Ada in the review `safe-saves-review`, by reading. None of them has been tried.
 
 - **A damaged workspace file that another program replaces:** red checks `latest.json` and then renames it to `damaged.json` (`move_damaged_aside` in `red/session/damaged_workspace.blood`). If something puts a good file there in between, although red holds the lock, that one gets the name `damaged.json`, and red goes on with the version before it. Nothing is deleted. Other windows of red respect the lock.
 - **A forced save that fails on a new file:** red then removes the empty file that it made (`remove_empty_file` in `red/text/buffer/disk.blood`). If another program puts a file with text there between the check and the removal, that file is deleted. Rust red doesn't have this: it leaves the empty file, and the next `:w` then takes it for somebody else's.
 - **A "save as" that's refused while an older save waits for its formatter,** in a key's own list that quits afterwards: red takes the older save for this one, and quits after it. The text is in its own file then, only the copy is missing.
+
+- **A known limit: another program writes into the crash journal, and only the file's times could show it.** While red checks the journal before it saves a snapshot (`scan_growing_journal` in `red/session/journal/read.blood`, the same since 2d009533 of 2026-12-23), it notices a write that keeps the length only by the file's times. Some Linux systems move those on in steps: 4 ms on kernel 5.15, where 19,992 of 20,000 quick pairs of writes got the same times. A write in the same step as red's own last one stays unseen, and the snapshot is saved.
+  - **No text gets lost by it.** The snapshot itself has all texts. It's the same as a write right after the check, which no check can see. Reading the journal later finds the damage by its checksums: the test "every cut and byte flip yields only intact actions or an error" in `red/session/journal/read_tests.blood` flips a bit in each byte (`check_flips`).
+  - **Rust red** has no journal. Reading ours twice for each snapshot would take time and only make the gap smaller, so it stays.
 
 On a drive that doesn't number its files, red asks before it repairs a file that its own save broke, as for any file that somebody else has changed. That's the safe side, and `:w!` still works. The second review tried this one.
 
@@ -94,6 +98,13 @@ On a drive that doesn't number its files, red asks before it repairs a file that
 - **What's left of the text:** red compares open files with the disk about every quarter of a second. So it soon loads what's in the file into the window, without a question, because the text counts as saved. `u` brings the text back. After `:wq` nothing shows it: red has ended, and the file has the mix.
 - **Status:** read in the code, not tried. The tests in `disk_meddling_tests.blood` replace or remove the file, they don't write into it.
 - **Fix:** see "Read a saved file back before saying written" in `IDEAS.md`.
+
+### Port, repaired: a discussion about a few lines never got into the agent's window
+
+- **What happened:** with `A` on an inline answer, or "ask Agent" for its comment, the agent's window opened without the draft, and red said "Plugin call StageInlineAssistHandoff is not ported yet". The discussion stayed in the inline history. With Flare switched on, `Tab` in Flare did the same.
+- **Cause:** `apply_plugin_request` in `red/editor/plugins/background.blood` refused nearly all actions of the agent and of completion that came through the plugins' queue. That was right until these areas were ported, and the inline requests came a day later (88377bdf, 2026-12-25). So it never worked in the port. A plugin of the user's that ran such an action got the same message.
+- **Why no test noticed:** the recordings of inline requests start the action, but none follows the draft through the queue into the window. The try of Flare in a finished program did (2026-12-27).
+- **Now:** the queue takes every action, as Rust red's does. A test beside the other ones for panels fails without that, and `tools/check-editor` hands over an answer and a comment as the user does (`inline_discussions`). It passes in Rust red too.
 
 ### red (881ac1915): `:bd` closes a removed file without asking, and its text is gone
 
@@ -444,6 +455,23 @@ On a drive that doesn't number its files, red asks before it repairs a file that
 - **Shortest test:** a stand-in for Codex, a new pane, "go on", yes to the question about trust, and typing in the file right away. "user-0-end" becomes "user-0" in the file and "-end" in the message field.
 - **Status:** confirmed in the real programs with `tools/crash-agents` before it waited for the agent (3d8f753e): in 16 of 80 runs with the port, and in Rust red with the same seeds.
 - **The port** does the same, because it's the same plugin.
+
+### red after 0.18 (881ac1915): a message that the agent refused can still share a terminal
+
+- **Where:** `handle_agent_pane_request` in `src/editor/agent_pane_host.rs`. It notes the terminals that a message mentions before it asks whether the queue has room. If the queue is full, red says "Agent follow-up queue is full", but the mention stays.
+- **What happens:** the next message that goes to the agent shares the terminal, although it doesn't name it. The agent gets the end of its text and may read the rest.
+- **Shortest test:** fill the queue with 16 messages while the agent works, send "look at @shell", which gets refused, and let the next one from the queue go out.
+- **Status:** confirmed in the port by a test. Red's own test for its repair does the same.
+- **Repaired in red** in 56f619ef7 (#643). **The port** has that repair too, without the part for Flare.
+
+### red (881ac1915, also in `main` a9907bfcd): a message shares the terminals of the messages behind it
+
+- **Where:** `share_mentioned_terminals` in `src/editor/shared_terminals.rs`. All waiting messages share one list of mentions, and the first one that goes out takes the whole list.
+- **What happens:** while the agent works, you send "go on" and then "what went wrong in @shell?". As soon as "go on" goes out, the agent gets the end of the terminal's text and may read the rest. The message that names the terminal goes out without that text. If you discard the queue in between, the agent can still read the terminal, although no message named it. It stays readable for the whole conversation, until you press Ctrl-w Enter in the terminal, or its shell ends.
+- **What you see of it:** the message "Codex can read @shell", which comes too early, and the terminal's title.
+- **Status:** confirmed in the port by three tests (4aba2341, on `mentions-taken`), before the port had its repair. For Rust red only read in the code, which is the same.
+- **Fix:** keep the mentions with their message in the queue, and share them when that message goes out.
+- **The port** does that since `message-mentions`. In Rust red, nothing is changed or reported before the user decides.
 
 ### red 0.18 (881ac191): after `--resume`, the pictures that the agent looked at are missing
 
@@ -1104,6 +1132,14 @@ None of them loses work, and the port does the same unless noted.
 - **Ignored files outside a repository:** the walk behind `list_files` and `search_files` only counts `.gitignore` below a `.git`, as Git does. `read_file` counts it everywhere (`agent_context_path_is_ignored`, `src/workspace_access.rs`). So an agent finds a file in the list and then hears that it's "ignored by the workspace".
 - **Folders with a secret name:** for an inline request, everything in a folder such as `secrets/` is off limits. The agent pane only looks at the file's own name, so `list_files` and `search_files` show `secrets/value.c` with its text, without `allow_sensitive_paths`.
 - **Status:** confirmed by `red/agent/fixtures/projects.jsonl`. The port does the same.
+
+### red 881ac1915: `A` in a comment's window does nothing
+
+- **Where:** `handle_event` in `src/ui/hover_info.rs:420`. It only takes a comment's keys without a modifier, but a capital letter arrives with Shift.
+- **What happens:** ask for something with Space `i`, close the answer with Escape, open its comment with Space `v`, and press `A` for "ask Agent". Nothing happens. The other keys are small letters, and they work.
+- **By another way:** `F1` lists what the comment can do, and Enter on "ask Agent" works.
+- **Status:** confirmed in both finished programs with a stand-in for Codex. The port does the same for now.
+- **Fix:** also accept Shift for a capital letter.
 
 ### red: a focused popup jumps away from the text when the terminal changes size
 

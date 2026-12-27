@@ -33,7 +33,7 @@ def damage(first, rng):
 
 def shows_nothing_of(running, new):
     """What was typed in a red that's still running belongs to that one."""
-    unsaved = [word for word in new.missing() for red in running if word in red.fresh]
+    unsaved = [word for word in new.missing() for red in running if word in red.user.fresh]
     if unsaved:
         taken = [word for word in unsaved if any(word in text.words for text in new.all_texts())]
         assert not taken, f"a new red shows {taken}, which another one that's still running has:\n" + "\n".join(new.story)
@@ -78,4 +78,4 @@ def run(crash_files, binary, home, rng, windows):
         assert path.exists() and path.read_bytes() == rest, "red doesn't keep the damaged file:\n" + "\n".join(first.story)
     return {"windows": count, "beside another one": together, "lines kept": len(first.user.typed), "damaged": bool(damaged),
             "times --resume to look": looks, "times --resume to save": tries,
-            "saves slower than 0.3 s": first.slowest > 0.3}
+            "saves slower than 0.3 s": first.slowest > 0.3, "not finished": first.user.unfinished}
