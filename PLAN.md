@@ -884,6 +884,7 @@ From phase 6:
 - The log names the server in each line about language servers, and says how each one ended. `:di` writes the problems as JSON, sorted by file, where Rust red prints its own data types in any order.
 - **Copilot:** its program starts a moment after the first request, because the loop starts all programs. When `config.toml` has a syntax error, the message about `:Copilot enable` can name other tokens than Rust red's. To offer Copilot, red looks for its program at most once a second. Rust red looks after every key, which takes most of a millisecond.
 - `ClearDiagnostics`, `BufferText`, `ShowProgress` and `DoPing` answer "not ported yet". Nothing in Rust red uses the first three. `DoPing` asks the servers for all symbols of the project, only to see whether they answer.
+- `ToggleMarkdownMermaid` and `:markdown-mermaid` answer the same until Mermaid diagrams are ported, and `Guide` and `GuideAnswer` until Flare is. `red/editor/actions/every_action_tests.blood` has the whole list. It runs every action once and fails if another one says so.
 
 From phase 7:
 
@@ -920,7 +921,6 @@ From phase 10, language servers for agents:
 - **Two names for one file:** if a file is open under one name and the agent uses the other one of a hard link, the server hears the name of the open file. Rust red asks it about a file that it doesn't know, and then refuses the rename.
 - If red can't tell a server about several files that a rename has changed, the agent hears of the first one only. Rust red lists all.
 - When an agent's question gets cancelled before red has written it to the server, the server never hears of it.
-- **Still to port, together with the history of inline requests:** `check_inline_agent_receipts_capacity`, `record_inline_agent_edit` and `sync_inline_change_summaries` in `apply_rename`.
 
 From the pictures of 0.18:
 

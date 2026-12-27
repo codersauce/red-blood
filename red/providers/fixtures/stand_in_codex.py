@@ -2,8 +2,12 @@
 """A small Codex app-server for `tools/check-editor`, which lets red run it as a real program.
 
 It answers what red needs for a conversation. In each turn it reads the file "text", writes it back in capitals, and says
-what it did. After a message with a line "run: COMMAND" it runs that in red's terminal instead. It never talks to anyone
-but red.
+what it did. A line of the user's message can ask for something else:
+- "run: COMMAND" runs that in red's terminal.
+- "call: TOOL ARGUMENTS" calls that tool of red's, with its arguments as JSON. A % stands for @, because a name of a
+  terminal with @ would share that terminal.
+- "allow: COMMAND" asks the user for permission to run it, and runs nothing.
+It never talks to anyone but red.
 
 $HOME/agent.log gets one line per message: the method, or "answer", and what red's tools say at the end of a turn. "shares a
 terminal" follows a message that brings the text of one of the user's terminals. The first line is the process id, and "end" comes last, when red closes the input. It ends by itself after a minute at the latest.
@@ -82,10 +86,10 @@ def execute(message):
     threading.Thread(target=follow, daemon=True).start()
 
 
-def command_in(message):
-    """What the user wants to have run, or None."""
+def wish_in(message, word):
+    """What follows the word at the start of a line of the user's message, or None."""
     lines = [line for item in message["params"]["input"] for line in item.get("text", "").splitlines()]
-    return next((line.removeprefix("run: ") for line in lines if line.startswith("run: ")), None)
+    return next((line.removeprefix(word) for line in lines if line.startswith(word)), None)
 
 
 def answer(message):
@@ -111,8 +115,15 @@ def answer(message):
             send(id=message["id"], result=ANSWERS[method])
         else:
             send(id=message["id"], error={"code": -32601, "message": "the stand-in doesn't know this"})
-        if method == "turn/start" and (command := command_in(message)):
+        if method == "turn/start" and (command := wish_in(message, "run: ")):
             tool(2, "run_in_terminal", command=command, terminal="job", wait_seconds=2)
+        elif method == "turn/start" and (call := wish_in(message, "call: ")):
+            name, arguments = call.replace("%", "@").split(" ", 1)
+            tool(2, name, **json.loads(arguments))
+        elif method == "turn/start" and (command := wish_in(message, "allow: ")):
+            send(id=2, method="item/commandExecution/requestApproval", params={
+                "threadId": "thread", "turnId": "turn", "itemId": "item", "command": command, "cwd": os.getcwd()
+            })
         elif method == "turn/start":
             tool(1, "read_file", path="text")
 
