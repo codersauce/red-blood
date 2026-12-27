@@ -1,5 +1,8 @@
 # The fourth port session: phase 10, "Agents"
 
+**Searches for lost text, 2026-12-26:** Seed 9150 is closed: no finished line is missing in 226 runs of 38f9a085. `--together` with it, with the other terminals really read: 100 runs (seeds 4000 to 4099), 0 failed, 371 reds started beside another one, 16 damaged workspaces.
+**Now:** the first trial of `crash-files --marked` (branch `finished-keys`, d937625a). It waits for the user's yes. The live try is prepared in `.blood/live-agents`, its driver answers no question, and it waits for `terminals-connect` in `main`.
+
 On branch `agents-try`, in the worktree `.jobs/t` of `~/code/red-port.agents`, with `main` 4f1e8cae (PR 38) and `terminals` 009cc521 merged in. The first session owns `STATUS.md`, `main` and all merges. Last updated 2026-12-26.
 
 **In `main`:** `agent-runs`, with the agents' side of the terminals (PR 42, 888d003b). All 1,521 tests passed in the CI, and `turns_tests` alone took 18.4 GB.
