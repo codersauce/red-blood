@@ -47,7 +47,13 @@ What has been tried so far:
 | `blood check red` | the code of 3516e409 | passes |
 | Review by a separate Claude of another model: every byte of the block changed (77,520 changes), 1,811 damaged variants, 50 mixtures of the two files, 120 orders of sessions | 3516e409 | all six rules hold. The message said too much, and three tests checked less than their names say. Both changed since |
 | `newer_sessions_tests.blood` and `read_short_tests.blood` after that, now also with the clean-up and with changes to every byte of the block | the commit after 071cf2c4 | 8 of 8 pass |
-| All tests again, the editor's session tests and `compare-sessions` | - | not yet, they wait for the bundle's last commit |
-| Finished programs: a session with an unknown number beside others, sessions of the real beta, Rust red | - | not yet, after the tests |
+| `blood check red`, all session tests of the editor, one file at a time or a few together | ccc7443e, 899f5c92 | passes, 78 of 78. Two files had to run alone, because together they needed more than 20 GB |
+| `red/startup_tests.blood`, `red/session_writer_tests.blood` and `red/editor/onboarding/learning_tests.blood` | ccc7443e | 44 of 44 pass |
+| `compare-sessions` | - | not yet, it needs more than 20 GB |
+| Finished programs, killed with `kill -9` and opened with `--resume`: this branch (899f5c92), the second step (8605465b), the beta (4f1e8cae) and Rust red. With a file of 1.2 MB and a small one, each in five situations: no edit, an edit, with `u`, and with a snapshot in between | 899f5c92 | 62 of 63 are right. The 63rd was a mistake in my check: beside a session of a newer red, the bottom line has no room for its folder. All of it is in `:messages`, checked separately |
+| The same with the package that the user has since 2026-12-26, 19:12 (288d2aac), built again from its commit | 899f5c92 | 32 of 32 are right. Its unsaved work opens here with every edit, and `u` still takes it back |
+| That package itself, with five crashed sessions of the second step: `--resume`, a start without a file, and one with the same file | 8605465b | It refuses with "the session's journal has an unknown format", or starts normally. None of the files changed in any of the 15 tries |
+
+**Seen on the way, and not new:** if a session of a newer red lies there, each start also says "Session cleanup failed: ... the session's journal has an unknown format". The package 288d2aac does that too. Nothing is wrong then: the clean-up leaves such a session alone, as it should.
 
 A small test that shows a finding helps. Use only temporary folders for it, and run single test files, not all tests. Reply with the findings, the most serious first, each with the file and line, what a user would notice, and the repair. Say which ones you only read in the code. If there are none, say so. Leave out matters of taste, and don't change any files.
