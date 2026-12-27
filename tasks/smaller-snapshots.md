@@ -1,0 +1,55 @@
+model: ada
+effort: high
+kind: review
+
+# Review: writing an unchanged file's text only once in a snapshot
+
+red is a text editor. This project translates it from Rust to Blood. This is an ordinary code review for correctness. The code brings back people's unsaved text after a crash, so a mistake could lose some of it.
+
+**Sources.** Work only from this folder, the Rust code of red and vimlet if you can reach it, Blood's own documentation, and public docs. Don't open anything else in `~/code`, above all not `red-k1`, `blood-is-red`, the `red.*` worktrees or red's branch `red-k1-pilot-reference`.
+
+**What it's about.** This is the second step of improvement 35 (`IMPROVEMENTS.md`). The first one, `tasks/read-short-snapshots.md`, explains the files and how such a snapshot is read. Now red also writes it: a big unchanged file's snapshot has `contents` and leaves out `saved_contents`. The journal's block gets version 2 then, so that an older port stops instead of taking the missing text for unknown.
+
+**Where to look:** `git diff read-short-snapshots...smaller-snapshots`. The core is `encode_buffer` in `red/session/json_text.blood`, and `Arranger` and `assemble_snapshot` in `red/session/snapshot_json.blood`.
+
+The rules it's meant to keep:
+
+1. The saved text stays out only if all of this is true: it's the same as the current one, the buffer has no unsaved changes, and the text has at least 1 MB (`SHORT_FROM_BYTES`). "The same" was compared, either here or already in the editor (`Buffer.is_as_saved`).
+2. The block has version 2 exactly if at least one buffer leaves its text out. All other snapshots have the same bytes as before.
+3. The journal's own records always have both texts.
+4. A snapshot is only written if its whole form, too, stays below the limit of 256 MB (`MAX_SESSION_SNAPSHOT_BYTES`), because `--resume` writes that form again.
+5. Every sync, the reading back before a snapshot replaces the last one, and all checksums stay.
+6. Rust red opens such a snapshot with the same text and the same saved text.
+7. An older port that can't read version 2 stops with a message and changes no file.
+
+Questions:
+
+- Does each rule hold? Above all: can a text stay out that isn't the same as the saved one, for example after a failed or half-finished `:w`, after a change on the disk, or if the editor's answer belongs to an older text?
+- `left_out` is an estimate from the encoded text. Can the whole form still get larger than the limit?
+- One snapshot can have several buffers, some short and some whole. Is the version right in every mixture, also if a buffer's part comes from the cache of an earlier snapshot?
+- `latest.json` and `previous.json` can have different versions, and the journal can go on from either. Does replaying it stay right in both directions?
+- Do `red/session/short_snapshot_tests.blood` and `red/editor/session/short_snapshot_tests.blood` prove what their names say?
+
+What has been tried so far:
+
+| What | Commit | Result |
+|---|---|---|
+| Two groups of session tests | 03a2a05a | 4 of 162 failed. The tests had assumed one text or one number too much, or had no journal. Changed in 781def12 and the commits around it |
+| The same tests | 781def12 | 162 of 162 pass |
+| `crash-red --runs 100` | b6c97b13 | 99 pass. Seed 80 also fails on `main` (ccfbb260): it's the known `gv` difference from Rust red, where the port does what Neovim does (`BUGS.md`). No text is lost |
+| `crash-red --start` | b6c97b13 | 278 of 278 pass |
+| `crash-red --start --big`, with a file of 1.2 MB | b6c97b13 | 7 of 278 failed. The check expected the older session's journal too early, and red without this change failed in the same way, 9 of 278. It waits for it since 139092b8 |
+| `crash-red --big --runs 60` | 1ded47d0 | 60 of 60 pass |
+| `red/session_writer_tests.blood` | 1ded47d0 | 7 of 7 pass |
+| `crash-red --start --big`, after that change, three times, up to 16 at once | 139092b8 | 278 of 278 pass each time |
+| Recordings | 770c9a9b | 518 recordings with 7,813 steps pass |
+| `blood check red` | 8605465b | passes |
+| Finished programs, killed with `kill -9` and opened with `--resume`, between this branch, the first step, the beta (4f1e8cae) and Rust red | 8605465b | 62 of 63 are right, in every combination. The 63rd was a mistake in the check (see `tasks/read-short-snapshots.md`). An older port refuses with "the session's journal has an unknown format" |
+| The user's package 288d2aac with five crashed sessions of this branch: `--resume`, a start without a file, and one with the same file | 8605465b | It refuses, or starts normally. None of the files changed in any of the 15 tries |
+
+**Still missing**, because the complete runs wait until it's this branch's turn:
+
+- the editor's session tests, `compare-sessions`, the recordings and `crash-red` on the final commit. Since the runs above, the limit counts what's left out (e7947ec5), and `main` was merged several times.
+- the measurement in red itself: the 175 ms before the first key with 60 MB, the space on the disk, what later snapshots write, and the memory. The numbers in `IDEAS.md` are an estimate from a script outside of red.
+
+A small test that shows a finding helps. Use only temporary folders for it, and run single test files, not all tests. Reply with the findings, the most serious first, each with the file and line, what a user would notice, and the repair. Say which ones you only read in the code. If there are none, say so. Leave out matters of taste, and don't change any files.
