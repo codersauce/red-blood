@@ -107,10 +107,9 @@ def back(new, older, may_refuse, size, state):
             end(window, signal.SIGKILL)
         else:
             stops(home, window, older, may_refuse, files)
-            # It clears old sessions away when it starts. This one has to stay.
-            other = home.path / "other"
-            other.write_text(LINE)
-            window = home.start(older.path, str(other))
+            # It clears old sessions away when it starts. This one has to stay. It's the same file, because without unsaved
+            # text --resume opens whatever was used last.
+            window = home.start(older.path, str(home.file))
             window.type(typed("Y"))
             window.read(7)
             window.type(UNDO)
