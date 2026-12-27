@@ -1,0 +1,114 @@
+#!/usr/bin/env python3
+"""Measures what one step of Flare costs with a large file open: how long red draws nothing, and how much memory it takes.
+
+    tools/limited --gb 24 --seconds 1800 -- tools/time-flare RED [RED ...] [--mb 1,10,60] [--runs 3]
+
+Only for macOS. The model is the stand-in of `tools/check-flare`. While it answers, a key gets typed every 10 ms, and red
+draws each one at once unless it's busy. So the longest pause between two things it draws is how long a key can wait. The
+same without a step comes first, for comparison. The first request splits the window, the second one joins two lines, with
+the file in two windows then.
+"""
+import argparse
+import ctypes
+import importlib.machinery
+import importlib.util
+import json
+import os
+import select
+import statistics
+import sys
+import threading
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.dont_write_bytecode = True
+loader = importlib.machinery.SourceFileLoader("check_flare", str(ROOT / "tools/check-flare"))
+check_flare = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+loader.exec_module(check_flare)
+LINE = "    let value_{:07} = compute(first, second, third);  // a line of a long file\n"
+STEPS = [("split", ">do window.split_vertical"), ("join", ">do edit.join 2")]
+LIBC = ctypes.CDLL(None)
+
+
+def footprint(pid):
+    """What Activity Monitor shows as memory, in MB."""
+    usage = (ctypes.c_uint64 * 64)()  # rusage_info_v2: a UUID of 16 bytes, then numbers.
+    assert LIBC.proc_pid_rusage(pid, 2, usage) == 0, "red is gone"
+    return usage[2 + 7] / 1e6
+
+
+class Memory(threading.Thread):
+    """The most memory from its start until `most`."""
+
+    def __init__(self, pid):
+        super().__init__(daemon=True)
+        self.pid, self.top, self.over = pid, footprint(pid), False
+        self.start()
+
+    def run(self):
+        while not self.over:
+            self.top = max(self.top, footprint(self.pid))
+            time.sleep(0.001)
+
+    def most(self):
+        self.over = True
+        self.join()
+        return self.top
+
+
+def longest_pause(editor, seconds, go=None):
+    """Types a letter every 10 ms and gives the longest time in ms in which red drew nothing."""
+    start = drawn = time.perf_counter()
+    longest, typed = 0, 0
+    while (now := time.perf_counter()) - start < seconds:
+        if now - start > typed * 0.01:
+            # A long line in Flare would make its layer grow, so each other key takes the letter away again.
+            editor.type("x" if typed % 2 == 0 else "\x7f")
+            typed += 1
+            if typed == 20 and go:
+                go.touch()
+        if select.select([editor.terminal], [], [], 0.001)[0]:
+            editor.read(0.0001)
+            drawn, longest = time.perf_counter(), max(longest, time.perf_counter() - drawn)
+    return max(longest, time.perf_counter() - drawn) * 1000
+
+
+def measured(binary, size):
+    check_flare.BINARY[:] = [str(Path(binary).resolve())]
+    lines = size * 1_000_000 // len(LINE.format(0))
+    text = "".join(map(LINE.format, range(lines)))
+    plans = [{"says": [f"{step}\nDone with {name}."], "after": f"go-{name}"} for name, step in STEPS]
+    editor = check_flare.Editor("time_flare", plans, text)
+    editor.read(4)
+    results = {}
+    editor.opens()
+    results["nothing"] = longest_pause(editor, 1.5), footprint(editor.pid), footprint(editor.pid)
+    for name, _ in STEPS:
+        editor.asks(name, opens=False)
+        editor.read(0.5)
+        before, memory = footprint(editor.pid), Memory(editor.pid)
+        pause = longest_pause(editor, 3, editor.home / f"go-{name}")
+        results[name] = pause, before, memory.most()
+        editor.until_shown(f"Done with {name}.", 30)
+        assert not editor.shows("Not done"), f"{name} didn't work"
+    editor.end()
+    return results
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("red", nargs="+")
+    parser.add_argument("--mb", default="1,10,60")
+    parser.add_argument("--runs", type=int, default=3)
+    args = parser.parse_args()
+    for size in map(int, args.mb.split(",")):
+        for binary in args.red:
+            runs = [measured(binary, size) for _ in range(args.runs)]
+            for name in runs[0]:
+                pauses, before, most = zip(*(run[name] for run in runs))
+                print(f"{size:3} MB  {Path(binary).name:16} {name:8} pause {statistics.median(pauses):7.1f} ms, at most {max(pauses):7.1f}"
+                      f"   memory {statistics.median(before):7.0f} -> {max(most):7.0f} MB", flush=True)
+
+
+main()
