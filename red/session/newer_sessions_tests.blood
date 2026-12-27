@@ -1,0 +1,174 @@
+// --resume beside a session of a newer red, whose journal block has a number that this one doesn't know.
+namespace red.session
+
+/// Writes a session as `past_session` does, and then gives its journal block the number of a red to come.
+priv fn newer_session(
+    sessions: std.path.OsPath,
+    config: std.path.OsPath
+) -> SessionStore needs { red.system.file_io.TestFiles, std.r#test.Asserts } fails { Error, std.sys.IoError, std.Malformed } {
+    let snapshot = crashed_session(config)
+    snapshot.buffers[0].contents = "from a newer red\n"
+    snapshot.saved_at_ms = 9
+    let store = past_session(sessions, "editor-newer", move snapshot, false)?
+    raise_number(store, LATEST)?
+    store
+}
+
+/// Gives the journal block of a snapshot the number of a red to come.
+priv fn raise_number(store: SessionStore, name: str) needs { std.sys.Fs, std.r#test.Asserts } fails { std.sys.IoError, std.Malformed } {
+    let block = "\"$JOURNAL_FIELD\":{\"version\":"
+    replace_in(store, name, "${block}1", "$block${SHORT_SNAPSHOT_VERSION + 1}")?
+}
+
+priv fn replace_in(
+    store: SessionStore, name: str, old: str, new: str
+) needs { std.sys.Fs, std.r#test.Asserts } fails { std.sys.IoError, std.Malformed } {
+    let path = store.directory.join_str(name)
+    let text = std.sys.Fs.read_text_os(path)?
+    let changed = text.replace(old, new)
+    assert changed != text
+    std.sys.Fs.write_os(path, std.bytes.of_str(changed))?
+}
+
+/// Every file in the folder with its bytes.
+priv fn contents_of(
+    store: SessionStore
+) -> std.BTreeMap<str, Vec<u8>> needs { std.sys.Fs, std.os.Libc } fails { Error, std.sys.IoError } {
+    let directory = open_read_directory(store)?
+    defer close_directory(move directory)
+    let files = std.BTreeMap.new<str, Vec<u8>>()
+    for name in session_entries(directory)? {
+        files.insert(name.to_str_lossy(), std.sys.Fs.read_os(store.directory.join_path(name))?)
+    }
+    move files
+}
+
+/// What the readable session beside it is.
+@derive(Copy, Eq, Show)
+priv enum Beside {
+    Nothing
+    OlderCrash
+    AllSaved
+    KeptNote
+    /// Unsaved work, and the newer red still has its own session open.
+    CrashWhileOpen
+}
+
+test "a session of a newer red only gives way to unsaved work that's nowhere else" {
+    provide { red.system.file_io.TestFiles, std.sys.Clock.Fixed } {
+        for beside in [Beside.Nothing, .OlderCrash, .AllSaved, .KeptNote, .CrashWhileOpen] {
+            let dir = session_temp()?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let config = std.path.OsPath.from_str(std.sys.Fs.resolve(dir.path())?)
+            let sessions = config.join_str("sessions")
+            std.sys.Fs.create_dir_os(sessions)?
+            let newer = newer_session(sessions, config)?
+            let before = contents_of(newer)?
+            let readable: Option<SessionStore> = .None
+            if beside != .Nothing {
+                let snapshot = if beside == .KeptNote { note_session(config, NOTE, 1) } else { crashed_session(config) }
+                snapshot.buffers[0].dirty = beside != .AllSaved
+                if beside == .KeptNote { keep_in_workspace(config, snapshot.clone())? }
+                readable = .Some(past_session(sessions, "editor-readable", move snapshot, false)?)
+            }
+            check_resume(sessions, newer, beside)?
+            assert contents_of(newer)? == before
+
+            // What a plain start does with the folders. The start itself is in red/startup_tests.blood.
+            let stores: Vec<SessionStore> = [newer.clone()]
+            if move readable is .Some(store) { stores.push(move store) }
+            let all = [contents_of(store)? for store in stores]
+            let own = SessionStore.for_owner(sessions, "editor-own")?.for_editor()?
+            EditorClaim.release(move own)?
+            for i in 0..stores.len() { assert contents_of(stores[i])? == all[i] }
+        }
+    }
+}
+
+priv fn check_resume(
+    sessions: std.path.OsPath, newer: SessionStore, beside: Beside
+) needs { red.system.file_io.TestFiles, std.sys.Clock, std.r#test.Asserts } fails { Error, std.sys.IoError } {
+    let folder = newer.directory.to_str_lossy()
+    if beside == .CrashWhileOpen {
+        // Another window has the newer one open. That isn't a session to tell the user about.
+        let held = test_claim(newer)?
+        defer EditorClaim.release(move held)?
+        let (claim, work, passed_over) = SessionStore.resume_for_editor(sessions)?
+        EditorClaim.release(move claim)?
+        assert work.buffers[0].contents == "unsaved text of a file\n" && passed_over.is_empty()
+        return
+    }
+    match move (try SessionStore.resume_for_editor(sessions)) {
+        .Ok(resumed) => {
+            let (claim, work, passed_over) = move resumed
+            EditorClaim.release(move claim)?
+            assert (beside, work.buffers[0].contents.clone()) == (Beside.OlderCrash, "unsaved text of a file\n")
+            assert passed_over == [newer.directory.clone()]
+        },
+        .Err(.Unsupported(reason)) => assert beside != .OlderCrash && reason.contains(folder),
+        .Err(error) => fail error,
+    }
+}
+
+/// A session without unsaved work that is older than those of `populate_sessions`, with both snapshots.
+priv fn clean_session(
+    sessions: std.path.OsPath, config: std.path.OsPath, name: str
+) -> SessionStore needs { red.system.file_io.TestFiles } fails { Error } {
+    let claim = SessionStore.for_owner(sessions, name)?.for_editor()?
+    defer EditorClaim.release(move claim)?
+    let snapshot = crashed_session(config)
+    snapshot.buffers[0].dirty = false
+    save_journal_snapshot(claim, mut snapshot)?
+    save_journal_snapshot(claim, mut snapshot)?
+    claim.store.clone()
+}
+
+test "the clean-up never deletes or changes a session of a newer red" {
+    provide { red.system.file_io.TestFiles, std.sys.Clock.Fixed } {
+        let dir = session_temp()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let config = std.path.OsPath.from_str(std.sys.Fs.resolve(dir.path())?)
+        let sessions = populate_sessions(config)?
+        // The clean-up takes such a session if it knows the number.
+        let known = clean_session(sessions, config, "editor-known")?
+        let unsaved = newer_session(sessions, config)?
+        let latest = clean_session(sessions, config, "editor-latest")?
+        raise_number(latest, LATEST)?
+        let previous = clean_session(sessions, config, "editor-previous")?
+        raise_number(previous, PREVIOUS)?
+        let newer = [move unsaved, move latest, move previous]
+        let before = [contents_of(store)? for store in newer]
+
+        let report = cleanup_old_sessions(config, sessions, { _ => () })?
+        assert report.removed == 1 && report.failures.is_empty()
+        let kept = folders_of(report.unclear)
+        assert kept.len() == newer.len()
+        for store in newer { assert kept.contains(store.directory) }
+        assert !std.sys.Fs.exists_os(known.directory)?
+        for i in 0..newer.len() { assert contents_of(newer[i])? == before[i] }
+        assert_recent_sessions(sessions)?
+    }
+}
+
+priv fn folders_of(kept: [CleanupFailure]) -> Vec<std.path.OsPath> {
+    let folders = [failure.path.clone() for failure in kept]
+    folders.sort_by { a, b => a.to_str_lossy().cmp(b.to_str_lossy()) }
+    folders
+}
+
+test "the clean-up still reports a session that's damaged, or that it can't read for another reason" {
+    provide { red.system.file_io.TestFiles, std.sys.Clock.Fixed } {
+        let dir = session_temp()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let config = std.path.OsPath.from_str(std.sys.Fs.resolve(dir.path())?)
+        let sessions = populate_sessions(config)?
+        let damaged = clean_session(sessions, config, "editor-damaged")?
+        replace_in(damaged, LATEST, "\"crc\":", "\"crc\":1")?
+        let schema = clean_session(sessions, config, "editor-schema")?
+        replace_in(schema, LATEST, "{\"version\":$SESSION_SCHEMA_VERSION", "{\"version\":${SESSION_SCHEMA_VERSION + 1}")?
+
+        let report = cleanup_old_sessions(config, sessions, { _ => () })?
+        assert report.removed == 0 && report.unclear.is_empty()
+        assert folders_of(report.failures) == [damaged.directory.clone(), schema.directory.clone()]
+    }
+}
