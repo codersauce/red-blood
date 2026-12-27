@@ -2,7 +2,9 @@
 
 In `~/code/red-port.plugins`. The first session owns `STATUS.md`, `main` and all merges. Last updated 2026-12-27.
 
-**Files I'm changing:** only `tools/crash-red`, on the branch `crash-red-differences`.
+**Files I'm changing:** `tools/crash-red` on the branch `crash-red-differences`, and Flare's pull request on the branch `flare-off`.
+
+**Flare, still switched off: `flare-off` (3572cb6e),** for Port core's next PR after the small bundle. It's `main` at 71482a3d with `flare-pr` (46b58015) and `flare-one-player` (8a9d2635). Three conflicts, all clear. `without_flare` in `tools/check-editor` now waits for "Not ported yet: Flare", which is what red says since the terminals are in. `blood check red`, the linter and 81 smaller tests pass. **Not run yet:** the tests that compile the whole editor, and `check-editor`. All seven groups of Flare's reached 14 GB on the second Mac while compiling.
 
 **Waiting for the user's yes: `crash-red-differences` (52e0eaae),** question 3 in `QUESTIONS.md`. Nobody merges it before that. If a resumed text isn't one of Rust red's, the test types the same keys into the port again, without a crash. It says "lost work" unless the port itself had that text at one of the keys that count. Any other difference shows both texts and still ends the run with status 1, unless its seed is given with `--looked-at`. Tried on the second Mac:
 
@@ -21,7 +23,7 @@ In `~/code/red-port.plugins`. The first session owns `STATUS.md`, `main` and all
 
 **Explained: two suspicions about crashes.** The reds that stood still in a `write` to the terminal were the measuring script's fault: `Window.read(0)` in `tools/crash-red` reads nothing, so a red that drew more than 1,024 bytes before its save waited forever, Rust red too. And seed 9150 of `crash-files --nameless` lost no finished line: Port agents marked the keys that red had handled, and with PR 45 none of 1,057 finished lines was lost.
 
-**Next:** after the user's answer, `crash-red-differences`. Then Flare, when Port core asks, and a look at `terminals`, if Port terminals asks. The idea "Read a saved file back before saying written" in `IDEAS.md` waits for the user too. After the beta, `self-check-terminals`.
+**Next:** Flare's editor tests, as soon as there's a lane for them. After the user's answer, `crash-red-differences`, and a look at `terminals`, if Port terminals asks. The idea "Read a saved file back before saying written" in `IDEAS.md` waits for the user too. After the beta, `self-check-terminals`.
 
 **In `main`: `helper-names`.** The test of a plugin's helper program names the helper that didn't answer in time and goes on with the others. Only that test changes, and its limit of five seconds stays. It passes on this Mac, and with a limit of 40 ms it names seven helpers. The branch also has the rare programs that only fail when started (`PLAN.md`), and what the next pin means for plugins, files and the file tree (end of `CATCHUP.md`).
 
