@@ -6,13 +6,9 @@ Port core owns `STATUS.md`, `main` and all merges. Last updated 2026-12-27. What
 
 **`macro-quit` is in `main`** (PR 38). A macro and `.` could end the port after a plugin's command or a suspend.
 
-## Ready to merge: `handed-over-rules` 4d0a9cad (2026-12-27), into `next-bundle`
-
-Red's #634 (M9): with Claude Code, the question before a terminal is handed over says that its rules for Bash don't apply there, and has to be read. Read by Port agents. Second Mac: 19 of 19 tests, 59 of 59 checks of `check-editor`, and without the change both new ones fail.
-
 ## The next pin: red 0.18.0 (2026-12-27)
 
-`next-pin-018` d8e7d813 (`CATCHUP.md`, and `edit-red` sorts the keys of one test). The recorder compiles with 0.18.0 in `.jobs/pin-018`. `joins-trial` lets the port play the 93 new sessions with `J`, `gJ` and `.`. It's a trial and never gets merged. M8 went to Port terminals.
+`next-pin-018` (`CATCHUP.md`, and `edit-red` sorts the keys of one test). The recorder compiles with 0.18.0 in `.jobs/pin-018`. The port plays 92 of the 93 new sessions with `J`, `gJ` and `.` without a difference (`joins-trial`, never to be merged). The last one is still missing a recording. M8 is on `flare-terminals`, and M9 (`handed-over-rules`) is in `next-bundle`.
 
 ## Now (2026-12-27): Port terminals finishes `flare-terminals`
 
