@@ -9,7 +9,6 @@ that has a name.
   - Then they save every text that `red` and `red --resume` show. Each line has to be in a file.
 """
 import re
-import signal
 import time
 
 FILES = ["one.txt", "two.txt"]
@@ -24,12 +23,12 @@ class Reds:
         self.user = crash_files.User(home, rng, False)
         self.folder = home / "folder"
         self.story, self.kept, self.name, self.running = [], 0, "", False
-        self.fresh = []  # Typed since this red started.
         self.first, self.slowest = first or self, 0  # The longest wait for a save.
         self.together = first.together if first else []
         self.together.append(self)
         if first:
             self.story, self.user.typed, self.name = first.story, first.user.typed, str(len(self.together))
+            self.user.unfinished = first.user.unfinished
             self.user.lines = 1000 * (len(self.together) - 1)
             return
         for name in FILES:
@@ -45,11 +44,11 @@ class Reds:
         """Whether red starts. `--resume` says so if there's nothing to resume, or only what another red still has open."""
         nothing = b"session snapshots found|already open in another Red window" if self.somebody_runs() else b"session snapshots found"
         self.tell(f"red {' '.join(arguments)}")
-        self.user.window = window = self.files.crash_red.Window(self.binary, self.home, *arguments)
+        window = self.user.start(self.binary, len(self.windows), *arguments)
         self.windows.append(window)
         if window.wait_for(b"NORMAL|" + nothing) and b"NORMAL" in window.seen:
             window.read(0.4)
-            self.running, self.fresh = True, []
+            self.running = True
             return True
         assert re.search(nothing, window.seen), f"no text shows: {self.files.plain(window.seen)[-600:]}"
         window.end(None)
@@ -59,14 +58,20 @@ class Reds:
     def somebody_runs(self):
         return any(red.running for red in self.together)
 
-    def quits(self, line, seconds):
+    def quits(self, line):
+        """Whether red quits. A slow one that will quit doesn't answer any more, so only an answer means that it stays."""
         self.user.window.type(f"{self.files.TO_THE_TEXT}{line}\r")
-        for _ in range(int(seconds / 0.05)):
-            if not self.user.window.read(0.05):
-                assert self.user.window.end(None) == 0, "red ends with an error"
-                self.running = False
-                return True
-        return False
+        began, asked = time.time(), False
+        while self.user.window.read(0.05):
+            if asked and self.user.has_told():
+                return False
+            if not asked and time.time() > began + 1.5:
+                self.user.ask_for_texts()
+                asked = True
+            assert time.time() < began + 10, f"after {line} red neither quits nor answers: {self.files.plain(self.user.window.seen)[-600:]}"
+        assert self.user.window.end(None) == 0, "red ends with an error"
+        self.running = False
+        return True
 
     def open_texts(self):
         return self.user.open_texts("now")
@@ -81,7 +86,6 @@ class Reds:
         chosen = self.rng.random()
         if chosen < 0.6:
             self.user.type_line()
-            self.fresh.append(self.user.typed[-1])
             self.tell(f"  types {self.user.typed[-1]}")
             return
         if chosen < 0.72:
@@ -102,23 +106,26 @@ class Reds:
     def finish(self):
         """Ends this red. If it doesn't want to quit because of unsaved files, the user gives those up."""
         end = self.rng.choice(ENDS)
-        self.user.settle()
         self.tell(f"  {end}")
         if end.startswith("SIG"):
-            assert self.user.window.end(getattr(signal, end)) is not None, f"{end} doesn't end red"
+            before = len(self.user.fresh)
+            unfinished = self.user.end(end)
+            if self.user.marked:
+                self.tell(f"  typed on {self.user.fresh[before:]}, not finished {unfinished}")
             self.running = False
             return
+        self.user.settle()
         if end != ":qa!":
-            if self.quits(end, 1.5):
+            if self.quits(end):
                 return
             self.tell("  red stays, so :qa!")
         self.give_up([text.words for text in self.open_texts() if text.path and text.dirty])
         beside = any(red.running for red in self.together if red is not self)
-        if not self.quits(":qa!", 3 if beside else 10):
+        if not self.quits(":qa!"):
             # Another red can own the folder's workspace. Then this one can't leave texts without a name there.
             assert beside, f"`:qa!` doesn't quit: {self.files.plain(self.user.window.seen)[-600:]}"
             self.tell(f"  red still stays, so it saves {self.save_open_texts()} texts and tries again")
-            assert self.quits(":qa!", 10), f"`:qa!` doesn't quit: {self.files.plain(self.user.window.seen)[-600:]}"
+            assert self.quits(":qa!"), f"`:qa!` doesn't quit: {self.files.plain(self.user.window.seen)[-600:]}"
 
     def all_texts(self):
         """Goes through all texts, because only the one in the window tells its words if it has no name."""
@@ -137,7 +144,7 @@ class Reds:
                 self.user.settle()
                 self.kept += 1
         self.tell(f"  shows {[word for word in self.user.typed if any(word in text for text in seen)]} so far, :q")
-        assert self.quits(":q", 10), f"`:q` doesn't quit: {self.files.plain(self.user.window.seen)[-600:]}"
+        assert self.quits(":q"), f"`:q` doesn't quit: {self.files.plain(self.user.window.seen)[-600:]}"
 
     def save_open_texts(self):
         """Saves each unsaved text under a name of its own. Returns how many there were."""
@@ -160,7 +167,7 @@ class Reds:
 
     def save_all(self):
         self.tell(f"  saves {self.save_open_texts()} texts")
-        assert self.quits(":qa!", 10), "`:qa!` doesn't quit"
+        assert self.quits(":qa!"), "`:qa!` doesn't quit"
 
     def missing(self, seen=()):
         # A damaged workspace stays as a file that people can look into.
@@ -182,7 +189,7 @@ def run(crash_files, binary, home, rng, windows):
 
     looks, tries = check_all(reds, count, rng.random() < 0.5)
     return {"windows": count, "lines kept": len(reds.user.typed), "times --resume to look": looks, "times --resume to save": tries,
-            "saves slower than 0.3 s": reds.slowest > 0.3}
+            "saves slower than 0.3 s": reds.slowest > 0.3, "not finished": reds.user.unfinished}
 
 
 def check_all(reds, count, looks_first):

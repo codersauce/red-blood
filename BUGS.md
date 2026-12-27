@@ -99,6 +99,13 @@ On a drive that doesn't number its files, red asks before it repairs a file that
 - **Status:** read in the code, not tried. The tests in `disk_meddling_tests.blood` replace or remove the file, they don't write into it.
 - **Fix:** see "Read a saved file back before saying written" in `IDEAS.md`.
 
+### Port, repaired: a discussion about a few lines never got into the agent's window
+
+- **What happened:** with `A` on an inline answer, or "ask Agent" for its comment, the agent's window opened without the draft, and red said "Plugin call StageInlineAssistHandoff is not ported yet". The discussion stayed in the inline history. With Flare switched on, `Tab` in Flare did the same.
+- **Cause:** `apply_plugin_request` in `red/editor/plugins/background.blood` refused nearly all actions of the agent and of completion that came through the plugins' queue. That was right until these areas were ported, and the inline requests came a day later (88377bdf, 2026-12-25). So it never worked in the port. A plugin of the user's that ran such an action got the same message.
+- **Why no test noticed:** the recordings of inline requests start the action, but none follows the draft through the queue into the window. The try of Flare in a finished program did (2026-12-27).
+- **Now:** the queue takes every action, as Rust red's does. A test beside the other ones for panels fails without that, and `tools/check-editor` hands over an answer and a comment as the user does (`inline_discussions`). It passes in Rust red too.
+
 ### red (881ac1915): `:bd` closes a removed file without asking, and its text is gone
 
 - **Where:** `detach_backing_file` in `src/buffer.rs:838`, called at `src/editor.rs:26084`. It doesn't mark the buffer as unsaved, though the message says "Removed file kept open as an unsaved scratch buffer".
@@ -448,6 +455,23 @@ On a drive that doesn't number its files, red asks before it repairs a file that
 - **Shortest test:** a stand-in for Codex, a new pane, "go on", yes to the question about trust, and typing in the file right away. "user-0-end" becomes "user-0" in the file and "-end" in the message field.
 - **Status:** confirmed in the real programs with `tools/crash-agents` before it waited for the agent (3d8f753e): in 16 of 80 runs with the port, and in Rust red with the same seeds.
 - **The port** does the same, because it's the same plugin.
+
+### red after 0.18 (881ac1915): a message that the agent refused can still share a terminal
+
+- **Where:** `handle_agent_pane_request` in `src/editor/agent_pane_host.rs`. It notes the terminals that a message mentions before it asks whether the queue has room. If the queue is full, red says "Agent follow-up queue is full", but the mention stays.
+- **What happens:** the next message that goes to the agent shares the terminal, although it doesn't name it. The agent gets the end of its text and may read the rest.
+- **Shortest test:** fill the queue with 16 messages while the agent works, send "look at @shell", which gets refused, and let the next one from the queue go out.
+- **Status:** confirmed in the port by a test. Red's own test for its repair does the same.
+- **Repaired in red** in 56f619ef7 (#643). **The port** has that repair too, without the part for Flare.
+
+### red (881ac1915, also in `main` a9907bfcd): a message shares the terminals of the messages behind it
+
+- **Where:** `share_mentioned_terminals` in `src/editor/shared_terminals.rs`. All waiting messages share one list of mentions, and the first one that goes out takes the whole list.
+- **What happens:** while the agent works, you send "go on" and then "what went wrong in @shell?". As soon as "go on" goes out, the agent gets the end of the terminal's text and may read the rest. The message that names the terminal goes out without that text. If you discard the queue in between, the agent can still read the terminal, although no message named it. It stays readable for the whole conversation, until you press Ctrl-w Enter in the terminal, or its shell ends.
+- **What you see of it:** the message "Codex can read @shell", which comes too early, and the terminal's title.
+- **Status:** confirmed in the port by three tests (4aba2341, on `mentions-taken`), before the port had its repair. For Rust red only read in the code, which is the same.
+- **Fix:** keep the mentions with their message in the queue, and share them when that message goes out.
+- **The port** does that since `message-mentions`. In Rust red, nothing is changed or reported before the user decides.
 
 ### red 0.18 (881ac191): after `--resume`, the pictures that the agent looked at are missing
 
@@ -1104,6 +1128,14 @@ None of them loses work, and the port does the same unless noted.
 - **Folders with a secret name:** for an inline request, everything in a folder such as `secrets/` is off limits. The agent pane only looks at the file's own name, so `list_files` and `search_files` show `secrets/value.c` with its text, without `allow_sensitive_paths`.
 - **Status:** confirmed by `red/agent/fixtures/projects.jsonl`. The port does the same.
 
+### red 881ac1915: `A` in a comment's window does nothing
+
+- **Where:** `handle_event` in `src/ui/hover_info.rs:420`. It only takes a comment's keys without a modifier, but a capital letter arrives with Shift.
+- **What happens:** ask for something with Space `i`, close the answer with Escape, open its comment with Space `v`, and press `A` for "ask Agent". Nothing happens. The other keys are small letters, and they work.
+- **By another way:** `F1` lists what the comment can do, and Enter on "ask Agent" works.
+- **Status:** confirmed in both finished programs with a stand-in for Codex. The port does the same for now.
+- **Fix:** also accept Shift for a capital letter.
+
 ### red: a focused popup jumps away from the text when the terminal changes size
 
 - **Where:** `anchored_view` in `src/editor/surfaces.rs:36`. It asks `render_cursor_position` for the text's cursor, which answers nothing while a dialog has the focus. Then it takes the place inside the window for a place on the screen.
@@ -1147,6 +1179,15 @@ Read in `src/editor/terminal_windows.rs` and `src/editor/agent_watch.rs` by the 
 - **More than eight commands:** Follow keeps eight. If red runs all of them for the agent, there can be more. Dropping the oldest can also hit a command that still runs with its window open, or leave Follow pointing at a command that's gone.
 - **Status:** suspected, not tried in Rust red.
 - **The port** does the same.
+
+## Codex
+
+### "collab spawn failed" in Codex's error output, seen once and not explained
+
+- **What:** `ERROR codex_core::tools::router: error=collab spawn failed: no thread with id: …`, in the error output of `codex app-server`. red copied it into its log when it quit. Seen once, in the live try of 2026-12-27 with the port and the real Codex (native, medium effort).
+- **Right before:** Codex had started `sh wait.sh` in red's terminal, and its reply had ended about three seconds earlier. At about the same second, a shell was opened by hand in the terminal of the finished `sh count.sh`, with Ctrl-w Enter. Whether the two belong together is open.
+- **Effect:** none seen. The command ran on, the shell worked, and so did the next message in a new red.
+- **Not looked at:** Codex's own files, because the try didn't allow that. Not tried with Rust red.
 
 ## Rust libraries
 

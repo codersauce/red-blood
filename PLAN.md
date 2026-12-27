@@ -884,6 +884,7 @@ From phase 6:
 - The log names the server in each line about language servers, and says how each one ended. `:di` writes the problems as JSON, sorted by file, where Rust red prints its own data types in any order.
 - **Copilot:** its program starts a moment after the first request, because the loop starts all programs. When `config.toml` has a syntax error, the message about `:Copilot enable` can name other tokens than Rust red's. To offer Copilot, red looks for its program at most once a second. Rust red looks after every key, which takes most of a millisecond.
 - `ClearDiagnostics`, `BufferText`, `ShowProgress` and `DoPing` answer "not ported yet". Nothing in Rust red uses the first three. `DoPing` asks the servers for all symbols of the project, only to see whether they answer.
+- `ToggleMarkdownMermaid` and `:markdown-mermaid` answer the same until Mermaid diagrams are ported, and `Guide` as long as Flare is switched off. `red/editor/actions/every_action_tests.blood` has the whole list. It runs every action once and fails if another one says so.
 
 From phase 7:
 
@@ -902,6 +903,19 @@ From phase 7:
 - **Commands in messages** start with `red-blood` until the release, for example `red-blood --resume` after a crash. `red` starts Rust red, which looks in its own folder and doesn't find the unsaved work.
 - **Blood mode is newer than the pin** (red #630, #635 and #636, up to 519f91520): deleted text, new errors and saved files bleed while it's on, `calm_blood = true` makes all of it calmer, and the first `.blood` file bleeds once by itself. The pinned red only has the spill and the way back, and no setting `calm_blood`.
 
+From phase 10, the user's terminals and agents:
+
+- **Mentioning a terminal is newer than the pin** (red #643, 56f619ef7): a message that the agent's queue refuses shares no terminal. In the pinned red, the next message shares it (`BUGS.md`). The part of #643 for Flare comes with Flare.
+- **The question before a terminal is handed over is newer than the pin** (red #634, 57c9d644f): with Claude Code it says "Your Claude Code rules for Bash do not apply there.", and "Hand over" only works once that was in sight. The pinned red doesn't say it. "Let it read" waits for that too, if the agent asked to run commands. Nothing changes for Codex, whose rules red checks, or if the agent only asks to read. The manual (`AGENT_WORKFLOW.md`) gets its sentence about this with the pin.
+- **Each message to the agent shares only the terminals that it mentions itself,** and only when it goes out. In Rust red, all waiting messages have one list, so an earlier one shares the terminals of a later one, even if that gets discarded (`BUGS.md`). What follows from that:
+  - After "Decline", the agent may ask again once your next message goes out. In Rust red, sending it to the queue is enough.
+  - A message that's sent again in a new conversation, because the old one was lost, shares its terminal there too. So does "Retry". In Rust red, the agent has to ask.
+  - Taking a terminal back with Ctrl-w Enter counts for every message from before it, whether that waits or gets sent again. The message goes out unchanged, but doesn't share the terminal. In Rust red, a waiting message shares it again.
+    **Two gaps are left,** and red's own repair closes both (b8c1e59f8, #651, after 0.18.0). If the agent can't see the terminal yet, Ctrl-w Enter changes nothing in a message that waits: only discarding the message keeps the terminal private. And a message to Claude Code that hasn't been confirmed yet shares the terminal again if it has to be sent a second time.
+  - The terminals are shared just before the message is sent, so also if sending it then fails. Red's own repair shares them only once the agent has taken the message.
+  - A prompt that a plugin sends by itself shares nothing. In Rust red, it takes the mentions of the messages that wait.
+  - Waiting messages aren't saved in a session, so `red --resume` brings back neither them nor their mentions, as in Rust red.
+
 From phase 10, language servers for agents:
 
 - **Finding a server:** a worker looks for the servers of a file, so the first question about a file waits for that, at most 20 seconds. Rust red looks while the editor stands still. If red has several files open, their servers can hear of them in another order.
@@ -910,7 +924,6 @@ From phase 10, language servers for agents:
 - **Two names for one file:** if a file is open under one name and the agent uses the other one of a hard link, the server hears the name of the open file. Rust red asks it about a file that it doesn't know, and then refuses the rename.
 - If red can't tell a server about several files that a rename has changed, the agent hears of the first one only. Rust red lists all.
 - When an agent's question gets cancelled before red has written it to the server, the server never hears of it.
-- **Still to port, together with the history of inline requests:** `check_inline_agent_receipts_capacity`, `record_inline_agent_edit` and `sync_inline_change_summaries` in `apply_rename`.
 
 From the pictures of 0.18:
 

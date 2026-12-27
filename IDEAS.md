@@ -247,3 +247,12 @@ You want this one, later, as a change of its own in red.
 - **Doesn't help:** if the other program writes after the comparison. The watch for changed files has to notice that, as for any later change.
 - **Could break:** a drive that changes texts while it stores them, such as line endings, would never count as saved.
 - **Effort:** small, but it touches crash safety: a review by Ada, and a test in which another program writes into the file at each step of a save.
+
+## Let the start's crash checks wait for marks instead of half a second
+
+- **Where:** only `tools/crash-red --start`, not red.
+- **Today:** some checks hold red up at a step, type "hey", let red go on, and kill it 0.5 seconds later. Then `--resume` has to show "hey". Red takes no key before its journal is open. If the disk is busy, the kill can come before that, and the check fails although red has lost nothing. In Flare's round on 2026-12-27 that was 1 of 278 checks.
+- **Measured:** the same case 600 times on the second Mac. Alone, 200 of 200 pass. Beside two `tools/crash-files`, 388 of 400 do. In the other 12, red hadn't finished a single key.
+- **Better:** as in `finished-keys` for `tools/crash-files`: wait until the marks say that red has finished the last key, and only then kill it. Then all the text has to be there. A limit of about 10 seconds has to stay, so that a red that never goes on still fails.
+- **Could hide:** a start that got slower. So the output should say how long the slowest one took until its first key. In the 588 runs that passed, that was at most 0.3 seconds. In the 12 others, it was more than the 0.5 that they had.
+- **Effort:** small, one function and a run with a broken red, to see that the check still finds lost text.
