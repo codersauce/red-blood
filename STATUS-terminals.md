@@ -5,8 +5,7 @@ For a session that starts fresh. Session Port terminals, branch `terminals`, wor
 **`flare-terminals`** (2026-12-27) is Flare together with the terminals, the last step before Flare gets switched on. It isn't switched on there, and nothing of it goes into `main` before the user has said yes to `BEFORE-FLARE.md`.
 
 - **In it:** `flare-off` at 2f49adc8, and Flare's half of red's #643, which keeps quotes in Flare's draft from naming a terminal. Port catch-up has read the merge, this repair and the list.
-- **Checked:** `blood check` at 4ed5de4f, and the few tests that changed. **Not yet:** any recording, `check-editor` or a finished program.
-- **Next,** in the second Mac's big lane after Flare's round: `red/terminal_recordings`, all 12 tests, with 24 GB at most. Then a finished program with `check-editor` and `compare-terminals`. If a recording fails, Port catch-up gets it, and no expected value changes. Afterwards the marks in `BEFORE-FLARE.md` need an update.
+- **Checked** at 995ce8e1 on the second Mac: `red/terminal_recordings` 12 of 12, so all 258 sessions, with 10.4 GB at most. A finished program (`--release --lto thin`, 18.7 GB) passes all 54 checks of `check-editor`, and `compare-terminals` shows the same in all 60 steps. Flare is switched off in it. It's in `~/port/big/.blood/speed/flare-terminals`.
 - **Then:** a try with a real shell, before the switch. The other half of #643 comes from `main` (Port agents). Look by hand at how mentions are noted when merging it, also without a conflict.
 
 **`recording-player`** (2026-12-27) goes into `main` with Flare's pull request. An exported function in `red.editor` made nearly every test compile the whole editor, see "An `@export`" in `PORTING.md`. Now each of the two players has a package of its own.

@@ -5,10 +5,10 @@ For the user of the port: what to decide, to know and to try. Flare is only swit
 **How far it has been tried.** The marks below say which of these holds:
 
 - **(real)** with the real Claude Code and the real Codex, on 2026-12-26. Four questions each about a small file, in a build from before red's terminals were connected.
-- **(played)** only with stand-ins: recorded sessions of Rust red, in which a script speaks for the model and for the programs in terminals. The port has to show the same screen after each step.
+- **(played)** only with stand-ins: recorded sessions of Rust red, in which a script speaks for the model and for the programs in terminals. The port has to show the same screen after each step. On 2026-12-27, all 258 sessions with terminals passed on this state, 113 of them with Flare.
 - **(read)** only read in the code.
 
-Nobody has tried Flare together with a real shell yet.
+Nobody has tried Flare together with a real shell yet. A finished program of this state, with Flare still switched off, passes all 54 checks of `tools/check-editor`. With real programs in its terminals, it shows the same as Rust red after each of 60 steps.
 
 ## To decide
 
@@ -66,7 +66,7 @@ Use a copy of a file for the first round.
 - Long texts, a limit that's been reached, a lost connection
 - Several questions at once with the real programs
 - What Claude Code and Codex write into their own folders during a question
-- Flare in the finished program with everything else that `tools/check-editor` checks. Its check today only makes sure that Flare is off.
+- Flare switched on in a finished program of this state. The check in `tools/check-editor` only makes sure that it's off.
 
 ## What the switch changes in the project
 
