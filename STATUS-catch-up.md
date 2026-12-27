@@ -14,7 +14,8 @@ Port core gave the branch to Port terminals. Nothing of mine is running, and I r
 - **The sixth is a fault of my a372b2ca:** `DetachedClipboard` in `plugin_recordings/player.blood` also stands in for the terminals' two services. So Flare's recordings with terminals can't open one. Port terminals has the repair. Only found by reading.
 - **`BEFORE-FLARE.md`:** 1824f0db on `flare-list`, on top of Port terminals' version. It asks the user one question: may Flare be switched on, with red's repair #643 in it and after a try with a real shell.
 - **Red's #643 (56f619ef7), newer than the pin:** Flare's half is 1fc48dd5 on `flare-terminals`, by Port terminals. I read it on 2026-12-27, and it's right. So is 94100daf, the repair for the player. Port agents repairs the agent's half (`.AgentSubmit`) for `main`.
-- **Asked for before the switch:** a test for `with_terminal_names` (`@fish` becomes `@shell`), which nothing covers. And the list has to name that the palette gets recorded again, because that needs the user's yes.
+- **4ed5de4f is read too:** the test that `@fish` becomes `@shell`, and `BEFORE-FLARE.md`, which now names the palette's changed recording. I have nothing left to change there.
+- **Still open before the switch:** the 258 recordings with terminals, a try with a real shell, and the user's yes to the list.
 - **Next for me:** failures in Flare itself, from the complete round or from the 258 recordings with terminals.
 
 ## Flare (W34)
