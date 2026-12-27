@@ -4,18 +4,18 @@ In `~/code/red-port.plugins`. The first session owns `STATUS.md`, `main` and all
 
 **Files I'm changing:** none right now.
 
-**The next bundle, `next-bundle` (0446e582): the round on the second Mac.** Every result, with its commit, is in the text of its pull request, which Port core opens. Nothing had to be repaired in the port itself. Two things around it were:
+**In `main` with PR 49: the bundle 0446e582, after a complete round on the second Mac.** Every result, with its commit, is in the text of the pull request. Nothing had to be repaired in the port itself. Two things around it were:
 
 - The list in `every_action_tests` still had Flare's `GuideAnswer`, which red handles now (234e3333, in the bundle).
 - The formatter's recording `a_program_returns_other_bytes` depended on which program was faster. The user has said yes (2026-12-27) to a stand-in that reads its input first (b84bec4b, in the bundle). On Linux under load the old one failed 22 of 2,000 times, the new one never.
 
 - **Explained:** `agent_terminals/calls_tests` and `windows_tests` together were stopped at 24 GB, because Blood builds the whole folder from 19 chosen tests on (`BUGS.md` on `compare-without-updates`). It's the same on c401efe6. `tools/test-parts` avoids it when it runs the whole editor.
 
-**For the bundle after it: `compare-without-updates` (23f91d37).** It also has `tools/check-preferences`, which the rehearsals of packages ran from an ignored folder until now, and the rule about Blood's memory. Since red 0.18 is out, the pinned Rust red finds it online and says so in the last row, so `compare-terminals` failed in all nine scenes. The home that the checks share now switches that off for both reds, and `time-plugins` has a line of its own. Tried with it: `compare-terminals`, `check-sessions`, 20 runs of `crash-files`, and five checks of `check-editor`. Not tried: the speed tools and `check-older`. **With the next pin:** switch it off in `tools/recorder/record-sessions` too, which starts a finished Rust red normally.
+**For the bundle after it: `compare-without-updates` (df6b9685).** It also has `tools/check-preferences`, which the rehearsals of packages ran from an ignored folder until now, and the rule about Blood's memory. Since red 0.18 is out, the pinned Rust red finds it online and says so in the last row, so `compare-terminals` failed in all nine scenes. The home that the checks share now switches that off for both reds, and `time-plugins` has a line of its own. Tried with it: `compare-terminals`, `check-sessions`, 20 runs of `crash-files`, and five checks of `check-editor`. Not tried: the speed tools and `check-older`. **With the next pin:** switch it off in `tools/recorder/record-sessions` too, which starts a finished Rust red normally.
 
 **In `main` with PR 48: Flare, switched off in a normal build** (`flare-off`, 422a448d). The setup of Rust red in `~/port/big` on the second Mac ("setup and patches 50408947710f") is `main`'s too since then.
 
-**In the next bundle: `crash-red-differences` (22d6d061).** The user has said yes (2026-12-27). A known difference from Rust red no longer hides lost work, and `--looked-at 80` names the one that's understood. In the bundle: 200 normal runs, 60 with `--big`, and 278 checks each with `--start` and `--start --big`, none failed.
+**In `main` with PR 49: `crash-red-differences` (22d6d061).** The user has said yes (2026-12-27). A known difference from Rust red no longer hides lost work, and `--looked-at 80` names the one that's understood. In the bundle: 200 normal runs, 60 with `--big`, and 278 checks each with `--start` and `--start --big`, none failed.
 
 **Waiting for the user, both in `IDEAS.md`:** reading a saved file back before saying "written", and marks in `crash-red --start`.
 
@@ -30,7 +30,7 @@ In `~/code/red-port.plugins`. The first session owns `STATUS.md`, `main` and all
 
 **Explained: two suspicions about crashes.** The reds that stood still in a `write` to the terminal were the measuring script's fault: `Window.read(0)` in `tools/crash-red` reads nothing, so a red that drew more than 1,024 bytes before its save waited forever, Rust red too. And seed 9150 of `crash-files --nameless` lost no finished line: Port agents marked the keys that red had handled, and with PR 45 none of 1,057 finished lines was lost.
 
-**Next:** a look at `terminals` or `flare-terminals`, if Port terminals asks. The complete round on Linux arm64 before the beta is still open. After the beta, `self-check-terminals`.
+**Next:** the complete round for the ninth package, when Port core sends the commit. Also a look at `terminals` or `flare-terminals`, if Port terminals asks. The complete round on Linux arm64 before the beta is still open. After the beta, `self-check-terminals`.
 
 **In `main`: `helper-names`.** The test of a plugin's helper program names the helper that didn't answer in time and goes on with the others. Only that test changes, and its limit of five seconds stays. It passes on this Mac, and with a limit of 40 ms it names seven helpers. The branch also has the rare programs that only fail when started (`PLAN.md`), and what the next pin means for plugins, files and the file tree (end of `CATCHUP.md`).
 
