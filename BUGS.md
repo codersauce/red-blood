@@ -838,6 +838,7 @@ None of them loses work, and the port does the same unless noted.
 | `src/editor.rs`, motions | A movement that goes nowhere, such as `3k` on the first line, takes away the cursor that red draws and shows the terminal's instead, until the next key. |
 | `src/main.rs:319` | If red ends with a panic, the terminal keeps sending mouse and color reports, because the panic hook forgets those two. |
 | `src/editor/save.rs:969` | A binding such as `["Save", { Quit = true }]` quits even if the save failed, and the changes are lost. It takes a binding of your own. `:wq` waits for the save. The port runs nothing after the failed save. |
+| `src/editor.rs:27872` | `:wq` in a file that's formatted by its language server: if a program is still running in a terminal, red saves and then stays open without a word. After a plain `:q` it says what's running. Nothing is lost, and `:q!` quits. The port says it in both cases. |
 | `src/editor.rs:17342` | Two backticks don't jump back to the last position, although two apostrophes do. red asks for a letter instead. |
 | `src/editor.rs:19548` | A jump to a mark in a closed file that can't be opened any more puts the mark into the file on the screen. |
 | `src/editor.rs:15469` | A digit of another script, such as `٣`, starts a count and then adds nothing to it. |
