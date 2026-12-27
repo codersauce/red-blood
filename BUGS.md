@@ -94,6 +94,13 @@ On a drive that doesn't number its files, red asks before it repairs a file that
 - **Status:** read in the code, not tried. The tests in `disk_meddling_tests.blood` replace or remove the file, they don't write into it.
 - **Fix:** see "Read a saved file back before saying written" in `IDEAS.md`.
 
+### Port, repaired: a discussion about a few lines never got into the agent's window
+
+- **What happened:** with `A` on an inline answer, or "ask Agent" for its comment, the agent's window opened without the draft, and red said "Plugin call StageInlineAssistHandoff is not ported yet". The discussion stayed in the inline history. With Flare switched on, `Tab` in Flare did the same.
+- **Cause:** `apply_plugin_request` in `red/editor/plugins/background.blood` refused nearly all actions of the agent and of completion that came through the plugins' queue. That was right until these areas were ported, and the inline requests came a day later (88377bdf, 2026-12-25). So it never worked in the port. A plugin of the user's that ran such an action got the same message.
+- **Why no test noticed:** the recordings of inline requests start the action, but none follows the draft through the queue into the window. The try of Flare in a finished program did (2026-12-27).
+- **Now:** the queue takes every action, as Rust red's does. A test beside the other ones for panels fails without that, and `tools/check-editor` hands over an answer and a comment as the user does (`inline_discussions`). It passes in Rust red too.
+
 ### red (881ac1915): `:bd` closes a removed file without asking, and its text is gone
 
 - **Where:** `detach_backing_file` in `src/buffer.rs:838`, called at `src/editor.rs:26084`. It doesn't mark the buffer as unsaved, though the message says "Removed file kept open as an unsaved scratch buffer".
@@ -1064,6 +1071,14 @@ None of them loses work, and the port does the same unless noted.
 - **Ignored files outside a repository:** the walk behind `list_files` and `search_files` only counts `.gitignore` below a `.git`, as Git does. `read_file` counts it everywhere (`agent_context_path_is_ignored`, `src/workspace_access.rs`). So an agent finds a file in the list and then hears that it's "ignored by the workspace".
 - **Folders with a secret name:** for an inline request, everything in a folder such as `secrets/` is off limits. The agent pane only looks at the file's own name, so `list_files` and `search_files` show `secrets/value.c` with its text, without `allow_sensitive_paths`.
 - **Status:** confirmed by `red/agent/fixtures/projects.jsonl`. The port does the same.
+
+### red 881ac1915: `A` in a comment's window does nothing
+
+- **Where:** `handle_event` in `src/ui/hover_info.rs:420`. It only takes a comment's keys without a modifier, but a capital letter arrives with Shift.
+- **What happens:** ask for something with Space `i`, close the answer with Escape, open its comment with Space `v`, and press `A` for "ask Agent". Nothing happens. The other keys are small letters, and they work.
+- **By another way:** `F1` lists what the comment can do, and Enter on "ask Agent" works.
+- **Status:** confirmed in both finished programs with a stand-in for Codex. The port does the same for now.
+- **Fix:** also accept Shift for a capital letter.
 
 ### red: a focused popup jumps away from the text when the terminal changes size
 
