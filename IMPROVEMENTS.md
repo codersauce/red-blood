@@ -244,6 +244,7 @@ You approved these two from `IDEAS.md`. Their line numbers start at red's root f
   - Rust red can really open it, tried and not only read in the code.
   - Going back to an older version of the port after a crash has a test.
   - Another model or session reviews it. The time (175 ms with 60 MB) and the disk space get measured again.
+- **The limit:** a snapshot can have 256 MB. Restoring writes a short one in its whole form again, so the text may only stay out if that form also stays below the limit. What's left out counts toward it, and a snapshot that would be too large gets refused as before.
 - **More:** the numbers, the risks and the ways that aren't safe are in `IDEAS.md`, under "Write an unchanged file's text only once in a snapshot".
 
 ## Small ones
