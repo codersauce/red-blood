@@ -17,12 +17,12 @@ Two smaller changes keep the memory down. The clean-up and `--resume` look throu
 The rules it's meant to keep:
 
 1. The saved text stays out only if all of this is true: it's the same as the current one, the buffer has no unsaved changes, and the text has at least 1 MB (`SHORT_FROM_BYTES`). "The same" was compared, either here or already in the editor (`Buffer.is_as_saved`).
-2. The block has version 2 exactly if at least one buffer leaves its text out. All other snapshots have the same bytes as before.
+2. The block has version 2 exactly if at least one buffer leaves its text out, or if the snapshot that is `previous.json` afterwards has version 2 on the disk. So a session keeps version 2 once it has it, also after `--resume`. All other snapshots have the same bytes as before.
 3. The journal's own records always have both texts.
 4. A snapshot is only written if its whole form, too, stays below the limit of 256 MB (`MAX_SESSION_SNAPSHOT_BYTES`), because `--resume` writes that form again.
 5. Every sync, the reading back before a snapshot replaces the last one, and all checksums stay.
 6. Rust red opens such a snapshot with the same text and the same saved text.
-7. An older port that can't read version 2 stops with a message and changes no file.
+7. An older port that can't read version 2 stops with a message and changes no file. It never opens such a session and then fails to write.
 
 Questions:
 
@@ -33,6 +33,12 @@ Questions:
 - Does reading with `.Skip` refuse exactly the snapshots that reading with the texts refuses? Does anything that decides about keeping or deleting a session need a text that's no longer there?
 - Does `read_bounded_bytes` still keep to its limit, and notice a file that grows while it's read?
 - Do `red/session/short_snapshot_tests.blood` and `red/editor/session/short_snapshot_tests.blood` prove what their names say?
+
+**The first review found that rule 7 was broken** (f27cec59). Each snapshot had a number of its own. After an edit, `latest.json` had version 1 and `previous.json` version 2. An older port read the first one and showed the text, but refused to write because of the second one. Nothing typed from then on was safe. f4832fa2 repairs it with the second half of rule 2 (`leaves_short_snapshot` in `red/session/write_directory.blood`).
+
+The trial with finished programs had this state and called it right, because it only looked at the text that the older port showed. Now it also types something there, stops the older port with `kill -9`, and looks for it.
+
+f21529b1 makes `assemble_snapshot` refuse to leave out a text without a journal block. Its commit message says that nothing made sure of the block before. That's only true for `SnapshotWriter`: `assemble_session` in `red/session_writer.blood` always checked it, so red itself never wrote such a snapshot.
 
 What has been tried so far:
 
