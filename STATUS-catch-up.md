@@ -15,6 +15,7 @@ Port core gave the branch to Port terminals. Nothing of mine is running, and I r
 - **`BEFORE-FLARE.md`:** 1824f0db on `flare-list`, on top of Port terminals' version. It asks the user one question: may Flare be switched on, with red's repair #643 in it and after a try with a real shell.
 - **Red's #643 (56f619ef7), newer than the pin:** Flare's half is 1fc48dd5 on `flare-terminals`, by Port terminals. I read it on 2026-12-27, and it's right. So is 94100daf, the repair for the player. Port agents repairs the agent's half (`.AgentSubmit`) for `main`.
 - **4ed5de4f is read too:** the test that `@fish` becomes `@shell`, and `BEFORE-FLARE.md`, which now names the palette's changed recording. I have nothing left to change there.
+- **794b97b8 is read:** the repairs of the handoff and the greeting are right. `check-flare` has eight expectations that are too weak, `time-flare` can report too little, and `BEFORE-FLARE.md` has one wrong sentence (Flare copies all open files before a step, not only those in windows) and three marks "(tried)" that no check covers. Port terminals has the list. No fault in Flare itself.
 - **Still open before the switch:** the 258 recordings with terminals, a try with a real shell, and the user's yes to the list.
 - **Next for me:** failures in Flare itself, from the complete round or from the 258 recordings with terminals.
 
