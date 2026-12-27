@@ -9,7 +9,7 @@ For the user of the port: what to decide, to know and to try. Flare is only swit
 - **(played)** only with stand-ins: recorded sessions of Rust red, in which a script speaks for the model and for the programs in terminals. The port has to show the same screen after each step. On 2026-12-27, all 258 sessions with terminals passed on 31075883, 113 of them with Flare.
 - **(read)** only read in the code.
 
-**What the try found:** two mistakes that no recording had shown. `Tab` opened the agent's window without the draft, and red didn't save right away that Flare has greeted you. Both are repaired. The first one is also in the port that you use today: `A` on an inline answer opens an empty window there. Its repair comes separately, whatever you decide here.
+**What the try found:** two mistakes that no recording had shown. `Tab` opened the agent's window without the draft, and red didn't save right away that Flare has greeted you. Both are repaired. The first one is also in the port's first seven packages: `A` on an inline answer opens an empty window there. Its repair is meant for the eighth one, whatever you decide here.
 
 **What the finished program passes,** on the second Mac: all 12 checks of `tools/check-flare`, 11 of them with both kinds of model. The one with `@@shell` always uses the stand-in for Codex. That was on dbc7e148, which is 31075883 with the switch. With Flare still switched off, 31075883 passes all 59 checks of `tools/check-editor`, and with real programs in its terminals it shows the same as Rust red after each of 60 steps. Rust red's notice that 0.18.0 is out was switched off for that.
 
