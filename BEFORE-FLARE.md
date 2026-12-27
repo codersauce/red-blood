@@ -17,7 +17,10 @@ For the user of the port: what to decide, to know and to try. Flare is only swit
 
 **May Flare be switched on,** as this list describes it? It then works as in Rust red, except for what's under "Different from Rust red".
 
-**Your yes also covers one changed recording,** the one of the palette. It was made without Flare's own command, so it has 121 of red's 122. With Flare on, it's recorded again from Rust red, and the totals in its test change with it. No other recording changes for the switch.
+**Your yes also covers two things in the checks:**
+
+- **One changed recording,** the one of the palette. It was made without Flare's own command, so it has 121 of red's 122. With Flare on, it's recorded again from Rust red, and the totals in its test change with it. No other recording changes for the switch.
+- **One exception in a test.** Without Codex, Flare says "Codex was not found. Install it, or start Red with `red-blood -c agent.backend=claude` to use Claude Code." The recording of the red that the port follows only has the first sentence, because the rest came later (#632, in red 0.18.0). The test expects exactly the new text in this one place, and the recording stays as it is. The exception ends when the port follows red 0.18.0. If you say no to it, Flare only says the first sentence.
 
 *Recommended:* yes, with red's own repair #643 in it. The repair is from 2026-12-26 (56f619ef7), so newer than the red that the port follows, like #640, which Flare already has. It's done on this branch.
 
