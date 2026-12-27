@@ -23,7 +23,7 @@ pub fn run(folder: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-const DIRECTIONS: [Direction; 4] = [Direction::Up, Direction::Down, Direction::Left, Direction::Right];
+pub(super) const DIRECTIONS: [Direction; 4] = [Direction::Up, Direction::Down, Direction::Left, Direction::Right];
 
 /// Random splits, moves, resizes and closes, with the whole layout after every step. Window ids are left out:
 /// they come from a counter for the whole process, so `places` gives each window's first index instead.

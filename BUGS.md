@@ -29,7 +29,8 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **Fix, tried by that session:** in `run_guide_command` (`commands.rs:161`), right before `let waits = …`, drop the search if `search.found.is_some()`. All of red's Flare tests pass with it, and four new ones for this.
 - **Not this way:** our first proposal dropped the search in `requests.rs` and `consent.rs`. That ends the hang, but `waits` still counts the finished search as running, so a failed jump doesn't stop the steps after it. With `>do edit.join 2` as the next step, the join changes another file.
 - **Also:** `skip_approved` in `consent.rs` can leave a search behind. That's only untidy.
-- **The port** has no Flare yet. The branch where it is made drops the search in the same place and tests the four cases.
+- **Fixed in red's `main`** with #640 (70695f2d3), in another way: a step says itself that it waits for a search, a search that no step wants is dropped, and an offer replaces one that is still searching.
+- **The port** does the same. `red/editor/detached/guide_search_tests.blood` has the four cases and a fifth: before it took over red's fix, the port ran an offer twice if the user chose it while another one was still searching.
 
 ### red 0.17.0 and newer: joining lines from Visual mode by a command ends the editor, and Flare can do it
 
@@ -75,13 +76,17 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **Fix:** before the save, move the damaged file aside, and say so.
 - **The port** moves the damaged file to `damaged.json` next to it, before anything replaces it, and says so in red. It keeps only the last one per folder.
 
-### Port: three narrow gaps when another program writes at the same moment
+### Port: narrow gaps when another program writes at the same moment
 
-All three were found by Ada in the review `safe-saves-review`, by reading. None has been tried.
+The first three were found by Ada in the review `safe-saves-review`, by reading. None of them has been tried.
 
 - **A damaged workspace file that another program replaces:** red checks `latest.json` and then renames it to `damaged.json` (`move_damaged_aside` in `red/session/damaged_workspace.blood`). If something puts a good file there in between, although red holds the lock, that one gets the name `damaged.json`, and red goes on with the version before it. Nothing is deleted. Other windows of red respect the lock.
 - **A forced save that fails on a new file:** red then removes the empty file that it made (`remove_empty_file` in `red/text/buffer/disk.blood`). If another program puts a file with text there between the check and the removal, that file is deleted. Rust red doesn't have this: it leaves the empty file, and the next `:w` then takes it for somebody else's.
 - **A "save as" that's refused while an older save waits for its formatter,** in a key's own list that quits afterwards: red takes the older save for this one, and quits after it. The text is in its own file then, only the copy is missing.
+
+- **A known limit: another program writes into the crash journal, and only the file's times could show it.** While red checks the journal before it saves a snapshot (`scan_growing_journal` in `red/session/journal/read.blood`, the same since 2d009533 of 2026-12-23), it notices a write that keeps the length only by the file's times. Some Linux systems move those on in steps: 4 ms on kernel 5.15, where 19,992 of 20,000 quick pairs of writes got the same times. A write in the same step as red's own last one stays unseen, and the snapshot is saved.
+  - **No text gets lost by it.** The snapshot itself has all texts. It's the same as a write right after the check, which no check can see. Reading the journal later finds the damage by its checksums: the test "every cut and byte flip yields only intact actions or an error" in `red/session/journal/read_tests.blood` flips a bit in each byte (`check_flips`).
+  - **Rust red** has no journal. Reading ours twice for each snapshot would take time and only make the gap smaller, so it stays.
 
 On a drive that doesn't number its files, red asks before it repairs a file that its own save broke, as for any file that somebody else has changed. That's the safe side, and `:w!` still works. The second review tried this one.
 
@@ -511,6 +516,40 @@ On a drive that doesn't number its files, red asks before it repairs a file that
 - **Where:** `plugin_check` in `src/editor/agent_plugins.rs` checks a copy of the plugin in a temporary folder, and then replaces the copy's path in the answer with the plugin's own.
 - **What happens:** Lua shortens the name of a file to 60 characters in its messages. A Mac's temporary folder already has 48, so the message has `...` and the end of the copy's path. The replacement doesn't find the path, and the agent reads about a file that it can't open.
 - **Status:** seen in the recordings of Rust red (`red/editor/fixtures/agent_plugin_calls.jsonl`). With a short temporary folder the paths are right.
+- **The port** does the same.
+
+### red 881ac1915: Flare's snow keeps painting while nobody can see it
+
+- **Where:** `moves` and `draw` in `src/ui/guide_light.rs`. While the user is elsewhere or has a serious question to answer, `draw` leaves out the snow and the sparks, but `moves` still says that the next frame looks different.
+- **What happens:** on a day with a surprise, red paints equal frames for up to six seconds. Nothing is wrong on the screen.
+- **Status:** confirmed with the port's copy of these functions, which gives the same frames as red's in every recording.
+- **The port** does the same.
+
+### red 881ac1915: Flare's private folder can be read by others, and can stay behind
+
+- **Where:** `src/guide/voice.rs`, which makes the folder `red-flare-…` for the program behind Flare.
+- **What happens:** the comment calls the folder private, but it gets the usual mode 0755. Claude Code's briefing is in it. And if the editor ends while Codex is still being set up, the folder stays in the temporary folder.
+- **Status:** the mode is read from the code and the folder that stays was seen while the port was written. The briefing has no text of the user's, so it's harmless.
+- **The port** uses mode 0700 and always takes the folder away.
+
+### red 881ac1915: Ctrl-R in Flare's line puts a whole line above the typed text
+
+- **Where:** the line in which you type to Flare, with a register that holds a whole line, such as after `yy`.
+- **What happens:** the line from the register comes before the words that are already there, not at the cursor.
+- **Status:** seen with the recorder's copy. Not compared with Neovim.
+- **The port** does the same.
+
+### red 881ac1915: Flare's `u` can take away a split that the user made
+
+- **Where:** `Undo::note_step` in `src/editor/guide/undo.rs`. A step that changed nothing puts the earlier checkpoint back, but `left` is noted again with the user's windows in it.
+- **What happens:** let Flare split a window, press Esc and split once more yourself. Then ask Flare for a window that already has the focus, and press `u`. Both splits are gone. Without the last question, `u` isn't offered, which is right. No text gets lost.
+- **Status:** confirmed with the recorder's copy.
+- **The port** does the same.
+
+### red 881ac1915: a definition that Flare asked for can still move the cursor after you stopped it
+
+- **Where:** `stop_guide` in `src/editor/guide/requests.rs` leaves the request to the language server alone.
+- **Status:** suspected, from reading the code.
 - **The port** does the same.
 
 ### red 0.17.0: the guided tour stops at "press u to undo"

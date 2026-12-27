@@ -1,0 +1,358 @@
+// Steps that need the user's word first: what waits, and what the user answered. From src/editor/guide/consent.rs. The
+// words of the question are in question.blood.
+namespace red.editor
+
+/// What the user is asked about, and what they agreed to.
+priv struct GuideConsent {
+    /// Commands that wait for the user's key, in order.
+    priv held: Vec<HeldCommand> = []
+    /// The dialog that asks for that key is open. Each question has a number, so that an answer can only count for the
+    /// commands that it was given for.
+    priv asking: Option<u64> = .None
+    priv questions: u64 = 0
+    /// What the last question said, and the unsaved work that existed then.
+    priv said: str = ""
+    priv known: Vec<UnsavedWork> = []
+    /// The user agreed to something that was not true any more, so red asks again.
+    priv outdated: bool = false
+    /// Commands that the user agreed to.
+    priv approved: std.VecDeque<HeldCommand> = std.VecDeque.new()
+    /// They begin at the end of the same input. See finish_guide_answer.
+    priv begins: bool = false
+    /// A macro or `.` gave the answer.
+    priv replayed: Option<ReplayedAnswer> = .None
+}
+
+/// A command that waits for the user, with the buffer that its window showed.
+priv struct HeldCommand {
+    priv command: red.guide.Command
+    priv buffer: Option<red.text.buffer.BufferId>
+}
+
+/// A buffer with changes that are not on disk.
+@derive(Eq)
+priv struct UnsavedWork {
+    priv buffer: red.text.buffer.BufferId
+    priv revision: u64
+    priv name: str
+}
+
+/// Whether a step waits for the user's word.
+priv fn consent_is_wanted(consent: GuideConsent) -> bool { !consent.held.is_empty() }
+
+/// Whether a step waits for the user's word, or for its turn after that.
+priv fn consent_has_steps(consent: GuideConsent) -> bool {
+    consent_is_wanted(consent) || !consent.approved.is_empty()
+}
+
+/// Keeps a step until the user agrees, and with it what comes after such a step.
+priv fn hold_for_consent(mut editor: Editor, move command: red.guide.Command) {
+    let held = move command
+    if held.window.is_none() && window_after_held(editor, held) is .Some(id) { held.window = .Some(id.value) }
+    let buffer = guide_buffer_in(editor, held.window)
+    editor.guide.consent.held.push(HeldCommand { command: move held, buffer })
+    editor.guide.canvas.layer.exchange.asks_first = true
+}
+
+/// Forgets what the user has not agreed to yet.
+priv fn drop_held_steps(mut guide: Guide) {
+    guide.consent.held.clear()
+    guide.canvas.layer.exchange.asks_first = false
+}
+
+/// Forgets everything that needed the user's word, also an open question.
+priv fn drop_guide_question(mut editor: Editor) {
+    drop_held_steps(mut editor.guide)
+    editor.guide.consent.outdated = false
+    editor.guide.consent.approved.clear()
+    // Its commands are gone, so there is nothing left to agree to.
+    if editor.guide.consent.asking.take().is_some() { editor.dialogs.current_dialog = .None }
+}
+
+/// The window that a step acts on when the held ones have run. The focus can move before the user answers. After some
+/// steps, only running them shows where this one acts.
+priv fn window_after_held(editor: Editor, command: red.guide.Command) -> Option<red.editing.window.WindowId> {
+    let on_text = acts_on_text(command.id, editor.guide.catalog.effect(command.id))
+    let leads = editor.guide.consent.held.any { held =>
+        red.guide.leads_elsewhere(held.command.id, editor.guide.catalog.effect(held.command.id))
+    }
+    if leads {
+        let id = focus_after_held(editor)?
+        return if !on_text || guide_shows_file(editor, id) { .Some(id) } else { .None }
+    }
+    if on_text { return first_file_window(editor) }
+    editor.screen.window_manager.active_stable_window_id()
+}
+
+priv fn first_file_window(editor: Editor) -> Option<red.editing.window.WindowId> {
+    let files = guide_file_windows(editor, .None)
+    if files.is_empty() { .None } else { .Some(files[0].0) }
+}
+
+/// The window that the held steps go to, if that is certain before they run. Then the question can name it, and what
+/// runs in it.
+priv fn focus_after_held(editor: Editor) -> Option<red.editing.window.WindowId> {
+    let active = editor.screen.window_manager.active_stable_window_id()
+    let at = active?
+    for held in editor.guide.consent.held {
+        let id: view str = held.command.id
+        if id == red.guide.FOCUS {
+            at = red.editing.window.WindowId { value: held.command.window? }
+            continue
+        }
+        let .Some(side) = focus_direction(id) else {
+            let entry = editor.guide.catalog.command(id)
+            let lays_out = entry is .Some(known) && known.category == "Window"
+            if lays_out || red.guide.leads_elsewhere(id, editor.guide.catalog.effect(id)) { return .None }
+            continue
+        }
+        // From another window this shows only later, and the same key can also go to a side pane.
+        let from = if held.command.window is .Some(named) { red.editing.window.WindowId { value: named } } else { at }
+        if active != .Some(from) || editor.screen.panels.any_visible() { return .None }
+        let index = editor.screen.window_manager.find_window_in_direction(side)?
+        at = editor.screen.window_manager.window_at_index(index)?.id
+    }
+    .Some(at)
+}
+
+priv fn focus_direction(id: str) -> Option<red.editing.window.Direction> {
+    match id {
+        "window.left" => .Some(.Left),
+        "window.right" => .Some(.Right),
+        "window.up" => .Some(.Up),
+        "window.down" => .Some(.Down),
+        _ => .None,
+    }
+}
+
+/// Buffers with changes that are not on disk.
+priv fn unsaved_work(editor: Editor, only: Option<red.editing.window.WindowId>) -> Vec<UnsavedWork> {
+    let shown: Option<red.text.buffer.BufferId> = if only is .Some(id) { guide_buffer_in(editor, .Some(id.value)) } else { .None }
+    let found: Vec<UnsavedWork> = []
+    for buffer in editor.documents.buffers {
+        if !buffer.is_dirty() || (shown is .Some(id) && id != buffer.id()) { continue }
+        found.push(UnsavedWork { buffer: buffer.id(), revision: buffer.revision(), name: after_last_slash(buffer.name()) })
+    }
+    move found
+}
+
+/// The unsaved work that a command throws away.
+priv fn work_lost_by(editor: Editor, command: red.guide.Command) -> Vec<UnsavedWork> {
+    let .Some(entry) = editor.guide.catalog.command(command.id) else { return [] }
+    if entry.effect != .Some(.Discards) { return [] }
+    let window: Option<red.editing.window.WindowId> = if names_its_window(entry) && command.window is .Some(id) {
+        .Some(red.editing.window.WindowId { value: id })
+    } else { .None }
+    unsaved_work(editor, window)
+}
+
+/// Whether a command throws away something that did not exist when the user was asked.
+priv fn loses_something_new(editor: Editor, command: red.guide.Command) -> bool {
+    work_lost_by(editor, command).any { one => !editor.guide.consent.known.contains(one) }
+}
+
+/// A language server or an agent can change a file while the question is open.
+priv fn question_is_outdated(mut editor: Editor) -> bool needs { ActionServices } {
+    let asked = questions_about_held(mut editor)
+    question_text(asked) != editor.guide.consent.said
+        || editor.guide.consent.held.any({ held => loses_something_new(editor, held.command) })
+}
+
+priv fn decline_for_guide(mut editor: Editor) {
+    editor.guide.consent.asking = .None
+    let held = std.mem.take(mut editor.guide.consent.held)
+    note_skipped_steps(mut editor, held)
+    note_guide_effects(mut editor)
+    editor.guide.dirty = true
+}
+
+/// Says which commands did not run.
+priv fn note_skipped_steps(mut editor: Editor, held: [HeldCommand]) {
+    let titles: Vec<str> = []
+    for one in held {
+        if editor.guide.catalog.command(one.command.id) is .Some(entry) { titles.push(entry.title.clone()) }
+    }
+    if !titles.is_empty() { note_guide_fact(mut editor, guide_refused("Not done: ${std.text.join(titles, ", ")}")) }
+}
+
+/// The user's answer in the dialog. Actions have no plugins here, so finish_guide_answer runs the steps right after this.
+priv fn answer_for_guide(
+    mut editor: Editor,
+    question: u64,
+    accepted: bool
+) needs { ActionServices } {
+    if editor.guide.consent.asking != .Some(question) { return }
+    editor.plugins.background_before_next_input = true
+    if !accepted {
+        decline_for_guide(mut editor)
+        return
+    }
+    editor.guide.dirty = true
+    let outdated = question_is_outdated(mut editor)
+    editor.guide.consent.asking = .None
+    // The dialog is closed, and the layer has the keyboard again.
+    editor.guide.keys.away = .None
+    if outdated {
+        editor.guide.consent.outdated = true
+        return
+    }
+    editor.guide.quit = false
+    // What the assistant wrote was written before any of this happened.
+    editor.guide.canvas.layer.exchange.answer.clear()
+    editor.guide.canvas.layer.exchange.asks_first = false
+    editor.guide.consent.approved.clear()
+    for held in move std.mem.take(mut editor.guide.consent.held) { editor.guide.consent.approved.push_back(move held) }
+    editor.guide.consent.begins = true
+    if replays_input(editor.input) { hold_replay_for_guide(mut editor) }
+}
+
+/// Runs what the user has just agreed to. Look at guide_quits after it. Fails only where a macro or `.` would quit.
+priv fn finish_guide_answer(
+    mut editor: Editor,
+    mut runtime: red.plugin.Runtime,
+    services: Services
+) needs { PluginTurn } fails { Error } {
+    if !std.mem.replace(mut editor.guide.consent.begins, false) { return }
+    let refused: Option<Error> = .None
+    let ran = try {
+        if editor.guide.consent.replayed.take() is .Some(answer) {
+            refused = finish_replayed_answer(mut editor, mut runtime, move answer, services)?
+        } else { continue_guide(mut editor, mut runtime, services)? }
+    }
+    if move ran is .Err(error) { fail_guide(mut editor, error.message) }
+    editor.guide.dirty = true
+    if move refused is .Some(error) { fail move error }
+}
+
+/// Runs the next command that the user agreed to. One that did not work, such as a failed save, keeps the others from
+/// running.
+priv fn do_approved(
+    mut editor: Editor,
+    mut runtime: red.plugin.Runtime,
+    move held: HeldCommand,
+    services: Services
+) needs { PluginTurn } fails { Error } {
+    if !editor.guide.request.broken {
+        if why_not_now(mut editor, held.command) is .Some(why) {
+            editor.guide.request.broken = true
+            let fact = step_not_done(editor, held.command, why)
+            note_guide_fact(mut editor, move fact)
+            skip_approved(mut editor, .None)
+            return
+        }
+        if guide_buffer_in(editor, held.command.window) != held.buffer {
+            editor.guide.request.broken = true
+            note_guide_fact(mut editor, guide_refused("That window shows something else now"))
+        }
+    }
+    if editor.guide.request.broken {
+        skip_approved(mut editor, .Some(move held))
+        return
+    }
+    // Only now it shows which window that is, and that something runs there.
+    let surprise = held.command.window.is_none() && closes_windows(held.command.id)
+        && !busy_terminals_closed_by(editor, held.command).is_empty()
+    // A file can also get its changes while the steps before are running.
+    if surprise || loses_something_new(editor, held.command) {
+        ask_guide_question_again(mut editor, move held, surprise)
+        return
+    }
+    run_approved(mut editor, mut runtime, move held, services)?
+}
+
+priv fn closes_windows(id: str) -> bool { id == CLOSE_WINDOW || id == CLOSE_OTHERS }
+
+/// Something went wrong, so the rest of what the user agreed to does not run.
+priv fn skip_approved(mut editor: Editor, move first: Option<HeldCommand>) {
+    let skipped: Vec<HeldCommand> = []
+    if move first is .Some(held) { skipped.push(move held) }
+    while editor.guide.consent.approved.pop_front() is .Some(held) { skipped.push(move held) }
+    // One of them may have started it.
+    editor.guide.search = .None
+    note_skipped_steps(mut editor, skipped)
+    note_guide_effects(mut editor)
+}
+
+/// The question did not say everything about this step, so it comes again, with all steps that are left.
+priv fn ask_guide_question_again(mut editor: Editor, move held: HeldCommand, names_window: bool) {
+    let first = move held
+    if names_window {
+        first.command.window = if editor.screen.window_manager.active_stable_window_id() is .Some(id) { .Some(id.value) } else { .None }
+        first.buffer = guide_buffer_in(editor, first.command.window)
+    }
+    let again: Vec<HeldCommand> = [move first]
+    while editor.guide.consent.approved.pop_front() is .Some(next) { again.push(move next) }
+    editor.guide.consent.held = move again
+    editor.guide.consent.outdated = true
+    editor.guide.canvas.layer.exchange.asks_first = true
+}
+
+priv fn run_approved(
+    mut editor: Editor,
+    mut runtime: red.plugin.Runtime,
+    move held: HeldCommand,
+    services: Services
+) needs { PluginTurn } fails { Error } {
+    let effect = editor.guide.catalog.effect(held.command.id)
+    if red.guide.asks_first(effect) || held.command.id == CLOSE_OTHERS { editor.guide.undo.lasting = true }
+    let before = unsaved_work(editor, .None)
+    let fact = run_guide_command(mut editor, mut runtime, held.command, services)?
+    know_own_changes(mut editor, before)
+    if fact.searching {
+        editor.guide.consent.approved.push_front(move held)
+        return
+    }
+    note_guide_fact(mut editor, move fact)
+    if editor.guide.quit { editor.guide.consent.approved.clear() }
+    note_guide_effects(mut editor)
+}
+
+/// The user agreed to a step, so they know what it changed. But not what someone else had changed in the same file before
+/// it.
+priv fn know_own_changes(mut editor: Editor, before: [UnsavedWork]) {
+    let own: Vec<UnsavedWork> = []
+    for now in unsaved_work(editor, .None) {
+        let old = before.find_index { one => one.buffer == now.buffer }
+        if old is .Some(at) && (before[at] == now || !editor.guide.consent.known.contains(before[at])) { continue }
+        own.push(now.clone())
+    }
+    for one in move own { editor.guide.consent.known.push(move one) }
+}
+
+/// Whether a step needs the user's word.
+priv fn has_to_ask(mut editor: Editor, command: red.guide.Command) -> bool needs { ActionServices } {
+    if command.id == red.guide.FOCUS || command.id == red.guide.GO_TO { return false }
+    red.guide.asks_first(editor.guide.catalog.effect(command.id)) || needs_consent(mut editor, command)
+}
+
+/// Whether Enter in the open menu of commands runs one that Flare asks about.
+priv fn enter_would_need_consent(mut editor: Editor, now: u64) -> bool needs { ActionServices } {
+    let enter = tty.Event.Key(tty.KeyEvent.new(.Enter, tty.KeyModifiers.NONE))
+    // This only says what the key stands for.
+    let pressed = provide { std.tasks.Tasks.Deterministic } { picker_input(mut editor.dialogs, enter, now) }
+    let .Some(.Multiple(actions)) = pressed else { return false }
+    for action in actions {
+        if action is .App(.CloseDialog) | .Pickers(.RecordPickerHistory { .. }) { continue }
+        let found = editor.guide.catalog.commands.find_index { entry => entry.action == action }
+        let .Some(at) = found else { return true }
+        if red.guide.asks_first(editor.guide.catalog.commands[at].effect) { return true }
+        let id = editor.guide.catalog.commands[at].id.clone()
+        let command = red.guide.parse_command(id) catch { red.guide.Unreadable { .. } => continue }
+        if needs_consent(mut editor, command) { return true }
+    }
+    false
+}
+
+/// Running programs in the windows that a command would close.
+priv fn busy_terminals_closed_by(editor: Editor, command: red.guide.Command) -> Vec<str> {
+    // W26: the names of the panes that are not shown anywhere else then, and in which something runs.
+    let _ = (editor.guide.open, command.window)
+    []
+}
+
+/// What depends on the moment: a window that closes with something the user could miss, or a link to somewhere else.
+priv fn needs_consent(mut editor: Editor, command: red.guide.Command) -> bool needs { ActionServices } {
+    if follows_link(command.id) && !(link_leads(mut editor, command) is .Inside) { return true }
+    !busy_terminals_closed_by(editor, command).is_empty()
+        || (command.id == CLOSE_OTHERS && editor.screen.panels.any_visible())
+}

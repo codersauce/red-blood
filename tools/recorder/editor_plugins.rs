@@ -47,6 +47,11 @@ pub fn wants_servers(recording: &Recording) -> bool {
     recording.steps.iter().any(|step| matches!(step.input, Input::Server { .. } | Input::ServerFails { .. }))
 }
 
+/// Red talks to a stand-in for Flare's model then, but to no language servers.
+pub fn wants_flare(recording: &Recording) -> bool {
+    recording.steps.iter().any(|step| matches!(step.input, Input::Flare(_)))
+}
+
 pub async fn play(mut editor: Editor, recording: &Recording, folder: &Path) -> anyhow::Result<()> {
     if editor.config.log_file.is_none() {
         // Red opens its log on the first message, as red.log in the current folder. Here a recording lists that folder.
@@ -139,6 +144,11 @@ impl DetachedEditorCore {
                 }
                 editor.take_deferred_quit()
             }
+            Input::Flare(does) => {
+                flare::does(does);
+                editor.service_background(screen, runtime).await?;
+                editor.take_deferred_quit()
+            }
             Input::Wait(milliseconds) => {
                 if let Some(manager) = editor.scripted_manager() {
                     crate::lsp::manager::recorder::postpone(manager, Duration::from_millis(milliseconds), false);
@@ -163,7 +173,7 @@ impl DetachedEditorCore {
                 editor.service_background(screen, runtime).await?;
                 editor.take_deferred_quit()
             }
-            Input::Plugins | Input::Lookup(_) | Input::Set(_) | Input::Write(_) | Input::Explored => anyhow::bail!("this input doesn't work with plugins"),
+            Input::Plugins | Input::Lookup(_) | Input::Set(_) | Input::Write(_) | Input::Explored | Input::Searched => anyhow::bail!("this input doesn't work with plugins"),
         };
         Ok(quit.then(|| "quit".to_string()))
     }
