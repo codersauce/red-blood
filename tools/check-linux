@@ -1,10 +1,80 @@
 #!/bin/sh
-# Runs tools/linux/check on Linux arm64, in a container on this Mac, on the last commit.
-# The container gets a copy of the project, no network, and limits for memory, processors and time.
+# Runs the checks of tools/linux/check on Linux arm64, in a container on this Mac, with the CI's limits. This has to pass
+# before a pull request, because every run of the CI costs money. Only the CI has x86-64.
+#
+#     tools/check-linux [--commit COMMIT]                    everything, on the last commit if none is named
+#     tools/check-linux [--commit COMMIT] packages           all but the tests of red/editor
+#     tools/check-linux [--commit COMMIT] editor [2/3]       only those, or one share of them
+#     tools/check-linux [--commit COMMIT] red/editor/session red/text/buffer_tests.blood      the tests in there
+#
+# The container gets a copy of the project, no network, and limits for memory, processors and time. One goes at a time on
+# this Mac, because Docker's machine only has memory for one, and the others wait. The logs go to .blood/check-linux.
+#
+# Known on arm64: 12 of the 19 tests in red/update fail, so `packages` always ends with exit 1. No updates are published for
+# Linux on arm64, release_target() refuses it as Rust red does, and these tests need a platform that has updates. They pass
+# on x86-64. The last line says so if exactly these 12 failed and nothing else did.
 set -eu
 cd "$(dirname "$0")/.."
+commit=HEAD
+[ "${1:-}" != --commit ] || { commit=$2; shift 2; }
+commit=$(git rev-parse --verify "$commit^{commit}")
 name=red-port-linux
+exec 9> "/tmp/$name.lock"
+lockf -t 0 9 2> /dev/null || { echo "waiting for another tools/check-linux"; lockf 9; }
+trap 'docker rm -f "$name-$$" > /dev/null 2>&1' EXIT
+trap 'exit 130' INT TERM
 docker build -q -t "$name" tools/linux > /dev/null
-trap 'docker rm -f "$name-$$" > /dev/null 2>&1' EXIT INT TERM
-git archive "${1:-HEAD}" | timeout 3600 docker run --rm -i --name "$name-$$" --network none --memory 14g --memory-swap 14g \
-    --cpus 6 --pids-limit 2000 "$name" sh -c 'mkdir red-port && cd red-port && tar -x && git init -q && exec tools/linux/check'
+library=$PWD/.blood/ghostty-linux-aarch64
+sum=$(git show "$commit:pkg/ghostty/library.txt" | awk '$1 == "aarch64/libghostty-vt.a" {print $2}')
+echo "$sum  $library/libghostty-vt.a" | shasum -a 256 -c > /dev/null 2>&1 || tools/linux/kept-library aarch64 "$library"
+logs=$PWD/.blood/check-linux
+mkdir -p "$logs"
+echo "$(git log -1 --format='%h %s' "$commit" | cut -c1-100), logs in $logs"
+
+# in_container NAME COMMAND ...: one run at a time, or they'd need more memory than Docker's machine has. What doesn't fit
+# gets swapped out, and tools/limited counts it all the same. --init collects ended programs, as the tests of red/terminal
+# expect.
+in_container() {
+    part=$1; shift
+    rm -rf "$logs/$part"; mkdir "$logs/$part"
+    git archive "$commit" | timeout 3600 docker run --rm -i --init --name "$name-$$" --network none \
+        --memory 15g --memory-swap 31g --cpus 6 --pids-limit 4000 -v "$library:/library:ro" -v "$logs/$part:/logs" \
+        -e BUNDLES=21 -e PARTS_AT_ONCE=1 -e GB_PER_RUN=24 -e SHARE="${share:-1/1}" "$name" sh -c '
+            umask 022
+            mkdir red-port && cd red-port && tar -x && git init -q && mkdir -p pkg/ghostty/lib && cp -R /library/. pkg/ghostty/lib/
+            export BLOOD_PKG_CACHE=$PWD/third_party/blood-packages
+            { "$@" || echo $? > /tmp/status; } | tee /logs/output
+            status=$(cat /tmp/status 2> /dev/null || echo 0)
+            cp -R /tmp/red-port-check/. /logs/ 2> /dev/null
+            exit $status' check "$@" || failed="$failed $part$(known "$part")"
+}
+
+# KNOWN_FAILURES counts the tests that say why, so that another failure in red/update doesn't pass for one of them.
+KNOWN_FAILURES=12
+known() {
+    log=$logs/$1/logs/red_update.log
+    [ "$(grep '^failed:' "$logs/$1/output")" = "failed: red/update" ] || return 0
+    grep -q " failed=$KNOWN_FAILURES " "$log" || return 0
+    [ "$(grep -c 'returned error red.update.Error' "$log")" = $KNOWN_FAILURES ] || return 0
+    echo " (only red/update, known on arm64, see the top of tools/check-linux)"
+}
+
+# The editor's tests in three shares, so that each stays below the time limits of tools/linux/check.
+editor() {
+    for share in ${1:-1/3 2/3 3/3}; do in_container "editor-$(echo "$share" | tr / -)" tools/linux/check editor; done
+}
+
+failed=
+case ${1:-everything} in
+    everything) in_container packages tools/linux/check packages; editor ;;
+    packages) in_container packages tools/linux/check packages ;;
+    editor) editor "${2:-}" ;;
+    *) in_container parts sh -c '
+        mkdir /tmp/red-port-check
+        { blood check && tools/limited --gb 24 --seconds 600 --report -- blood test "$@" --timeout 120
+        } > /tmp/red-port-check/log 2>&1 || failed=1
+        tail -40 /tmp/red-port-check/log | cut -c1-300
+        [ -z "${failed:-}" ]' parts "$@" ;;
+esac
+echo "failed on Linux:${failed:- none}"
+[ -z "$failed" ]
