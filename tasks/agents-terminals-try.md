@@ -1,11 +1,15 @@
 # The try: real Codex and Claude Code with red's terminals
 
-Nobody has done this yet. It starts only after the user says yes, and only once `terminals-connect` is in `main`.
+Nobody has done this yet. **The user said yes on 2026-12-26,** passed on by their other Claude session. It starts only once `terminals-connect` is in `main`, and it happens once.
 
-**What the user agrees to:**
-- At most **six messages** with their accounts: three to Codex, three to Claude Code. Default models, low effort.
-- I answer **red's own questions** about the commands below, and no others. Claude Code's question about trust stays with the user.
-- Codex and Claude Code keep these conversations in their history, like any other.
+**The limits of that yes:**
+- At most **six messages** in all, both programs together. If it needs more, I ask first.
+- In a throwaway folder with made-up files, and red has settings of its own. The two programs use the logins they have.
+- Nothing in `~/.claude` or `~/.codex` gets read, copied or changed by hand. No keys, tokens or account names in recordings, logs or commits.
+- The agents only run harmless commands in that folder.
+- **Every question about permission or trust stays with the user,** red's own ones too, also a no. I stop there and say what it asks.
+
+Codex and Claude Code keep these conversations in their history, like any other.
 
 ## Where
 
@@ -28,15 +32,17 @@ red starts with `follow_tool_calls = true`, in a window of at least 150 by 40. W
 |---|---|---|
 | 1 | "Run `sh count.sh` in red's terminal and tell me the status it ended with." | The window opens, the lines come one by one and in color, the title shows the command and its end, Codex says 3 |
 | 2 | "Run `sh wait.sh` in red's terminal and leave it running." | It runs on after the reply. Ctrl-w Enter gives me control, and again gives it back. Then `:qa!` with the command still running: red ends with status 0, and `wait.sh` is gone |
-| 3 | In a new red, `:terminal` with `echo hello` typed by me. Then: "What did `@shell` print last? Then run `sh count.sh` there." | The mention only lets the agent read. For the command, red asks before it gets my shell. After "Hand over", the command is typed at the prompt. Ctrl-w Enter gives the shell back to me |
+| 3 | In a new red, `:terminal` with `echo hello` typed by me. Then: "What did `@shell` print last? Then run `sh count.sh` there." | The mention only lets the agent read. For the command, red asks before it gets my shell. **I stop there.** Only if the user answers "Hand over": the command is typed at the prompt, and Ctrl-w Enter gives the shell back to me |
 
 | # | Claude Code | What has to happen |
 |---|---|---|
-| 4 | "Run `sh count.sh` in red's terminal and tell me the status it ended with. Then run `sh wait.sh` in another one and leave it running." | red asks about each exact command first. After a yes to both, the same as in 1 and 2, also `:qa!` with the command still running. Here red runs the command itself, not the agent |
-| 5 | In a new red, "Run `sh count.sh` in red's terminal", and I say no | Nothing runs, and Claude says so |
+| 4 | "Run `sh count.sh` in red's terminal and tell me the status it ended with. Then run `sh wait.sh` in another one and leave it running." | red asks about each exact command first. **I stop there.** Only if the user says yes to both: the same as in 1 and 2, also `:qa!` with the command still running. Here red runs the command itself, not the agent |
+| 5 | In a new red, "Run `sh count.sh` in red's terminal" | red asks. **I stop there.** Only if the user says no: nothing runs, and Claude says so |
 | 6 | The same as 3 | The same as in 3 |
 
 After each red: status 0, and none of the programs it started is left. I look for them by their process IDs. At the very end, both projects are unchanged except for the two scripts.
+
+**The order is 1, 2, 4, 3, 5, 6.** 1 and 2 should work without a question, so they come first. A message whose question nobody answers is used up all the same. So before 4, I tell the user that a question comes next. If they want to answer it themselves, red stays open in a terminal that they can look at. If they don't, 5 and 6 are left out, because they'd only show the same question again.
 
 ## What gets written in the home folder
 
@@ -46,8 +52,8 @@ After each red: status 0, and none of the programs it started is left. I look fo
 
 ## When I stop
 
-- One of the programs asks for anything itself: trust, a login, an update, money, a setting.
-- An agent wants to run anything but the two scripts and `echo`, wants to leave the sandbox, or wants to touch something outside of its folder. I say no, and that step is over.
+- Anybody asks for permission or trust, red included, or one of the programs asks for a login, an update, money or a setting.
+- An agent wants to run anything but the two scripts and `echo`, wants to leave the sandbox, or wants to touch something outside of its folder. I answer nothing, end that red, and the step is over.
 - A step goes wrong. I write down what happened and don't repeat it. More than six messages need a new yes.
 - red hangs or loses control of a program. Then I end only what this try started, by process ID.
 
@@ -55,6 +61,6 @@ After each red: status 0, and none of the programs it started is left. I look fo
 
 1. `terminals-connect` is in `main`, and the program is a release build of that.
 2. `tools/check-editor` passes, with its check of a stand-in agent that uses a terminal.
-3. The user has said yes to this page.
+3. The user has said yes: done, with the limits at the top.
 
 What comes out goes into `STATUS-agents.md`, without account names, tokens or IDs.

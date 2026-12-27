@@ -1,0 +1,246 @@
+#!/usr/bin/env python3
+"""Lets an agent call red's tools at random while the user types, ends red in different ways, and looks for lost text.
+
+    tools/crash-agents BINARY [--runs 100] [--from SEED] [--at-once 4] [--keep]
+
+The agent is red/providers/fixtures/restless_codex.py. It changes every line but the user's, writes behind red's back, makes
+impossible calls, and sometimes dies. The user types lines "user-N-end" into two files, saves, goes back and forth between
+them, makes inline requests, and answers red's questions. Then red quits, gets SIGTERM, or gets SIGKILL and `--resume`. After that each line has to be
+in one of the open texts or on the disk. In one run of three the agent may move the cursor and the view as well. What the
+user types can then land anywhere, so only the first rule counts there: red never ends by itself.
+
+Each run has a home of its own in the system's temporary folder. Those that fail stay in .rust/crash-agents.
+"""
+import argparse
+import contextlib
+import importlib.machinery
+import importlib.util
+import multiprocessing
+import os
+import random
+import re
+import shutil
+import signal
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.dont_write_bytecode = True
+loader = importlib.machinery.SourceFileLoader("crash_red", str(ROOT / "tools/crash-red"))
+crash_red = importlib.util.module_from_spec(importlib.util.spec_from_loader("crash_red", loader))
+loader.exec_module(crash_red)
+WORK = ROOT / ".rust/crash-agents"
+AGENT = ROOT / "red/providers/fixtures/restless_codex.py"
+FILES = ["one.txt", "two.txt"]
+ESCAPE = crash_red.SENT["Escape"]
+TO_THE_TEXT = f"{ESCAPE * 3}\x17l"  # The agent's pane is on the left.
+QUESTIONS = [b"Unsaved changes in", b"Agent approval"]
+
+
+class User:
+    def __init__(self, window, home, rng):
+        self.window, self.home, self.rng = window, home, rng
+        self.typed, self.asked = [], 0
+
+    def alive(self, seconds):
+        assert self.window.read(seconds), f"red ended by itself: {plain(self.window.seen)[-600:]}"
+
+    def until(self, condition, what):
+        end = time.time() + 20
+        while not condition():
+            assert time.time() < end, f"{what}, not after 20 seconds"
+            self.alive(0.02)
+
+    def questions(self):
+        return sum(self.window.seen.count(question) for question in QUESTIONS)
+
+    def answer_questions(self):
+        """They ignore keys for a moment after they open."""
+        while self.questions() > self.asked:
+            self.asked = self.questions()
+            self.alive(0.5)
+            self.window.type(self.rng.choice(["\r", "\t\r", "\t\t\r", "n"]))
+            self.alive(0.1)
+
+    def type_line(self):
+        """Only counts if no question came up meanwhile, which would have swallowed some of the keys."""
+        self.answer_questions()
+        word = f"user-{len(self.typed)}-end"
+        before = self.asked
+        self.window.type(f"{TO_THE_TEXT}{self.rng.choice(['o', 'O', 'Go', 'ggO'])}")
+        for part in (word[:6], word[6:]):
+            self.window.type(part)
+            self.alive(self.rng.choice([0, 0, 0.02, 0.2]))
+        self.window.type(ESCAPE)
+        self.alive(0.15)
+        if self.questions() == before:
+            self.typed.append(word)
+        self.answer_questions()
+
+    def ask_agent(self):
+        self.window.type(f"{ESCAPE * 2}\x1ba")
+        self.alive(0.4)
+        self.window.type("go on\r")
+        self.alive(0.4)
+        self.answer_questions()
+
+    def ask_inline(self):
+        """The answer changes the text right away while its popup is open, and otherwise waits."""
+        self.answer_questions()
+        self.window.type(f"{TO_THE_TEXT} i")
+        self.alive(0.3)
+        self.window.type("change it\r")
+        self.alive(self.rng.choice([0.05, 0.3, 1]))
+        # A request that can't start keeps its prompt open, and then Escape asks what to do with the draft.
+        drafts = self.window.seen.count(b"Save draft")
+        self.window.type(ESCAPE)
+        self.alive(0.15)
+        if self.window.seen.count(b"Save draft") > drafts:
+            self.window.type(self.rng.choice(["d", "s"]))
+            self.alive(0.1)
+
+    def command(self, line):
+        self.window.type(f"{TO_THE_TEXT}:{line}\r")
+        self.alive(0.1)
+
+
+def plain(seen):
+    return re.sub(rb"\x1b(\[[0-9;:?<>=]*[ -/]*[@-~]|\][^\x1b\x07]*(\x1b\\|\x07))", b" ", seen).decode(errors="replace")
+
+
+def run(seed, binary, home, windows):
+    rng = random.Random(seed)
+    moves = seed % 3 == 0
+    config, _ = crash_red.empty_home(home)
+    settings = config / "config.toml"
+    settings.write_text(settings.read_text().replace(str(ROOT / "red/providers/fixtures/stand_in_codex.py"), str(AGENT))
+                        + '\n[terminal]\nshell = "/bin/sh"\n')
+    folder = home / "folder"
+    for name in FILES:
+        (folder / name).write_bytes(rng.choice([b"alpha\nbeta gamma\n\nlast\n", b"alpha\r\nbeta\r\n", b"alpha\nno line break"]))
+    os.environ["AGENT_SEED"] = str(seed)  # Every process of this tool has one run at a time.
+    os.environ.pop("AGENT_MOVES", None)
+    if moves:
+        os.environ["AGENT_MOVES"] = "1"
+    window = crash_red.Window(binary, home, *FILES)
+    windows.append(window)
+    assert window.wait_for(rb"NORMAL"), "red never drew its first screen"
+    window.read(0.3)
+    user = User(window, home, rng)
+    window.type("\x1ba")
+    window.read(0.5)
+    window.type("go on\r")
+    assert window.wait_for(rb"Trust workspace"), "red never asks about the folder"
+    window.read(0.5)
+    window.type("\t\r")
+    user.asked = user.questions()
+    # The pane takes the focus when the conversation starts, also in Rust red. Words typed right then land in the message.
+    log = home / "agent.log"
+    user.until(lambda: log.exists() and "turn/start" in log.read_text(), "the conversation starts")
+    user.alive(0.5)
+    for _ in range(rng.randint(5, 30)):
+        step = rng.random()
+        if step < 0.55:
+            user.type_line()
+        elif step < 0.65:
+            user.command("w")
+        elif step < 0.75:
+            user.command(f"b {rng.choice(FILES)}")
+        elif step < 0.85:
+            user.ask_agent()
+        elif step < 0.93:
+            user.ask_inline()
+        else:
+            user.alive(rng.choice([0.05, 0.3, 1]))
+    user.alive(0.3)
+    end = rng.choice(["quit", "SIGTERM", "SIGKILL", "SIGKILL"])
+    texts = []
+    if end == "quit":
+        texts = shown_texts(user, home)
+        window.type(f"{TO_THE_TEXT}:qa!\r")
+        status = window.end(None)
+        assert status == 0, f"quitting ended with {status}"
+    else:
+        status = window.end(getattr(signal, end))
+        assert status is not None, f"{end} doesn't end red"
+        window = crash_red.Window(binary, home, "--resume")
+        windows.append(window)
+        assert window.wait_for(rb"NORMAL"), f"--resume shows no text: {plain(window.seen)[-600:]}"
+        window.read(0.5)
+        user.window, user.asked = window, 0
+        texts = shown_texts(user, home)
+        window.type(f"{TO_THE_TEXT}:qa!\r")
+        status = window.end(None)
+        assert status == 0, f"quitting after --resume ended with {status}"
+    if not moves:
+        texts += [path.read_text() for path in folder.rglob("*.txt") if path.is_file()]
+        missing = [word for word in user.typed if not any(word in text for text in texts)]
+        assert not missing, f"lost after {end}: {missing} of {len(user.typed)} lines"
+    told = [line for line in (home / "agent.log").read_text().splitlines() if line.startswith("told")]
+    return end, len(user.typed), len(told), sum('"applied": true' in line for line in told)
+
+
+def shown_texts(user, home):
+    """The text of both files as red has it, written somewhere else."""
+    texts = []
+    for name in FILES:
+        user.answer_questions()
+        shown = home / f"shown-{name}"
+        user.command(f"b {name}")
+        user.window.type(f":w! {shown}\r")  # Without going to the right again: `:b` may have chosen another window.
+        limit = time.time() + 10
+        while not shown.exists() and time.time() < limit:
+            user.answer_questions()
+            user.alive(0.1)
+        assert shown.exists(), f"red never writes {name}: {plain(user.window.seen)[-600:]}"
+        user.alive(0.1)
+        texts.append(shown.read_text())
+    return texts
+
+
+def attempt(arguments):
+    seed, binary, keep = arguments
+    folder = Path(tempfile.mkdtemp(prefix="crash-agents-")).resolve()
+    failure, windows = None, []
+    try:
+        result = run(seed, binary, folder / "home", windows)
+    except Exception as error:  # Every kind of failure belongs in the report.
+        result, failure = None, f"{type(error).__name__}: {error}"
+        for number, window in enumerate(windows):
+            (folder / f"home/screen-{number}").write_bytes(window.seen)
+        with contextlib.suppress(OSError):  # Its process may be gone, and then its terminal is closed already.
+            windows[-1].end()
+    if failure or keep:
+        shutil.rmtree(WORK / f"run-{seed}", ignore_errors=True)
+        shutil.copytree(folder / "home", WORK / f"run-{seed}", symlinks=True, ignore_dangling_symlinks=True)
+    shutil.rmtree(folder, ignore_errors=True)
+    return seed, result, failure
+
+
+def main():
+    options = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    options.add_argument("binary", type=Path)
+    options.add_argument("--runs", type=int, default=100)
+    options.add_argument("--from", type=int, default=1, dest="first")
+    options.add_argument("--at-once", type=int, default=4)
+    options.add_argument("--keep", action="store_true")
+    options = options.parse_args()
+    WORK.mkdir(parents=True, exist_ok=True)
+    failed, ends, counts = 0, {}, [0, 0, 0]
+    seeds = [(seed, str(options.binary.resolve()), options.keep) for seed in range(options.first, options.first + options.runs)]
+    with multiprocessing.Pool(options.at_once) as pool:
+        for seed, result, failure in pool.imap_unordered(attempt, seeds):
+            if failure:
+                failed += 1
+                print(f"seed {seed}: {failure[:1500]}", flush=True)
+            else:
+                ends[result[0]] = ends.get(result[0], 0) + 1
+                counts = [sum(pair) for pair in zip(counts, result[1:])]
+    print(f"{options.runs} runs, {failed} failed. The others kept {counts[0]} lines beside {counts[1]} calls, {counts[2]} of them edits: {ends}")
+    sys.exit(failed > 0)
+
+
+if __name__ == "__main__":
+    main()
