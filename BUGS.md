@@ -1336,6 +1336,15 @@ Found in 0.0.19. Issues #917, #717 and #1610 are still open in 0.0.22, and #917 
 - **Status:** confirmed. The issue is closed, and the version after 0.0.22 brings the fix.
 - **The port** works around it: the check also compares how many tests ran (`PLAN.md`, "Risks").
 
+### `blood test` also builds tests that nobody chose, and can need three times the memory
+
+- **Where:** the test runner of 0.0.22, on purpose (`K2_COHORT_WIDEN_MIN` and `k2_cohort_choose_mode` in `compiler/drive/test_run/graph.blood`)
+- **What happens:** if 8 or more chosen tests lie in one folder right below the package, it builds all tests of that folder, as long as that adds at most 128. The same goes for a whole package. If they lie in one file, it stays at that file unless the folder is small enough. Only the chosen ones run, and nothing says that others were built.
+- **Example:** `red/editor/agent` has 147 tests, so 19 chosen ones are enough. `agent_terminals/calls_tests` and `windows_tests` have 5 and 18. Alone they take 8.2 and 7.6 GB. Together they were stopped at 24.9 GB. With a file from another folder they take 8.4 GB. It's the same on c401efe6. `BLOOD_TEST_COHORT=0` switches the groups off, but doesn't help reliably: 9.3 GB on 0446e582, and stopped at 13.1 GB on c401efe6.
+- **Shortest test:** a package with two files of 4 small tests in a folder, and a third one there with 60 long functions and a test for each. With 7 tests chosen from the first two, Blood compiles 2 pieces. With all 8, it compiles 33.
+- **Status:** confirmed. It's meant to save time in the next run, so there's no error to report, at most a wish.
+- **The port** works around it: `tools/test-parts` puts a part from another folder into such a run. It can't do that if it gets only one folder. Then call `blood test` with a file from another folder too.
+
 ### A loop over pairs can calculate with wrong values (Blood's PR #4872)
 
 - **Where:** the compiler of 0.0.21 and 0.0.22, in debug and release builds
