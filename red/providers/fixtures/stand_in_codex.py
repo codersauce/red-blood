@@ -5,8 +5,8 @@ It answers what red needs for a conversation. In each turn it reads the file "te
 what it did. After a message with a line "run: COMMAND" it runs that in red's terminal instead. It never talks to anyone
 but red.
 
-$HOME/agent.log gets one line per message: the method, or "answer", and what red's tools say at the end of a turn. The first
-line is the process id, and "end" comes last, when red closes the input. It ends by itself after a minute at the latest.
+$HOME/agent.log gets one line per message: the method, or "answer", and what red's tools say at the end of a turn. "shares a
+terminal" follows a message that brings the text of one of the user's terminals. The first line is the process id, and "end" comes last, when red closes the input. It ends by itself after a minute at the latest.
 """
 import base64
 import fcntl
@@ -103,6 +103,8 @@ def answer(message):
                 "threadId": "thread", "turn": {"id": "turn", "status": "completed"}
             })
     elif "id" in message:
+        if method == "turn/start" and "The user mentioned @" in json.dumps(message["params"]):
+            log("shares a terminal")
         if method == "command/exec":
             return execute(message)
         if method in ANSWERS:

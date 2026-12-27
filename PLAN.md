@@ -902,6 +902,16 @@ From phase 7:
 - **Commands in messages** start with `red-blood` until the release, for example `red-blood --resume` after a crash. `red` starts Rust red, which looks in its own folder and doesn't find the unsaved work.
 - **Blood mode is newer than the pin** (red #630, #635 and #636, up to 519f91520): deleted text, new errors and saved files bleed while it's on, `calm_blood = true` makes all of it calmer, and the first `.blood` file bleeds once by itself. The pinned red only has the spill and the way back, and no setting `calm_blood`.
 
+From phase 10, the user's terminals and agents:
+
+- **Mentioning a terminal is newer than the pin** (red #643, 56f619ef7): a message that the agent's queue refuses shares no terminal. In the pinned red, the next message shares it (`BUGS.md`). The part of #643 for Flare comes with Flare.
+- **Each message to the agent shares only the terminals that it mentions itself,** and only when it goes out. In Rust red, all waiting messages have one list, so an earlier one shares the terminals of a later one, even if that gets discarded (`BUGS.md`). What follows from that:
+  - After "Decline", the agent may ask again once your next message goes out. In Rust red, sending it to the queue is enough.
+  - A message that's sent again in a new conversation, because the old one was lost, shares its terminal there too. So does "Retry". In Rust red, the agent has to ask.
+  - Taking a terminal back with Ctrl-w Enter counts for every message from before it, whether that waits or gets sent again. The message goes out unchanged, but doesn't share the terminal. In Rust red, a waiting message shares it again.
+  - A prompt that a plugin sends by itself shares nothing. In Rust red, it takes the mentions of the messages that wait.
+  - Waiting messages aren't saved in a session, so `red --resume` brings back neither them nor their mentions, as in Rust red.
+
 From phase 10, language servers for agents:
 
 - **Finding a server:** a worker looks for the servers of a file, so the first question about a file waits for that, at most 20 seconds. Rust red looks while the editor stands still. If red has several files open, their servers can hear of them in another order.
