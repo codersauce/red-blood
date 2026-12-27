@@ -98,6 +98,16 @@ On a drive that doesn't number its files, red asks before it repairs a file that
 - **How to avoid it:** don't go back further than 443a92b2, the sixth package. Going back one version is safe: 443a92b2 reads the session and protects it, and an older version stops with a message.
 - **Status:** confirmed with finished programs on 2026-12-27, in one of six cases. It stays as it is, because an installed 443a92b2 can't be changed any more.
 
+### Port: Rust red in the port's own folder can leave a session that an old port can't protect (known limit)
+
+- **What happens,** in exactly this order:
+    1. The port leaves a session with a short snapshot, and Rust red goes on with it.
+    2. Rust red writes one snapshot and stops. Its `latest.json` has no journal block, and the short one with version 2 is `previous.json`.
+    3. A port from before 443a92b2 opens the session. It moves the journal to `failed-journals`, and can't write its first snapshot.
+- **It ends** with the next snapshot that Rust red writes, because then `previous.json` is one of its own.
+- **When it can happen:** only if somebody points Rust red at the port's folder. The port has one of its own.
+- **Status:** found by the second review of improvement 35, 2026-12-27. Accepted by Port core.
+
 ### Port and red: another program that writes into the same file during a save can spoil it, and red says "written"
 
 - **Where:** `write_buffer_contents` and `ensure_still_there` in `red/text/buffer`, and `write_buffer_contents` in Rust red's `src/buffer.rs`.

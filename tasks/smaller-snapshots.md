@@ -40,6 +40,8 @@ The trial with finished programs had this state and called it right, because it 
 
 f21529b1 makes `assemble_snapshot` refuse to leave out a text without a journal block. Its commit message says that nothing made sure of the block before. That's only true for `SnapshotWriter`: `assemble_session` in `red/session_writer.blood` always checked it, so red itself never wrote such a snapshot.
 
+**The second review found nothing more against the repair** (8888aa0c). It tried 28 combinations through the real writer, and the session layer of 288d2aac on sessions of this branch. It named one more known limit, with Rust red in the port's own folder. That one is in `BUGS.md` too.
+
 What has been tried so far:
 
 | What | Commit | Result |
