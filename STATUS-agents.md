@@ -2,7 +2,7 @@
 
 **Searches for lost text, 2026-12-26:** Seed 9150 is closed: no finished line is missing in 226 runs of 38f9a085. `--together` with it, with the other terminals really read: 100 runs (seeds 4000 to 4099), 0 failed, 371 reds started beside another one, 16 damaged workspaces.
 `two-reds` 90ccc4d9 is with Port speed for the small bundle. Its counter-check without the repairs: 12 of 40 failed.
-**Waits for Port core and the user's yes:** `crash-files --marked` on `finished-keys` 0ca242dd. 0 of 140 failed with 130 unfinished lines. A red that writes its journal too rarely failed in 16 of 54 runs, the one from before the repairs in 9 of 40. The live try is prepared in `.blood/live-agents`, its driver answers no question, and it waits for `terminals-connect` in `main`.
+**Waits for Port core and the user's yes:** `crash-files --marked` on `finished-keys` ed383ed4. Port core has read it. Building its copy takes 26 GB. Tried as 0ca242dd: 0 of 140 failed with 130 unfinished lines. A red that writes its journal too rarely failed in 16 of 54 runs, the one from before the repairs in 9 of 40. The live try is prepared in `.blood/live-agents`, its driver answers no question, and it waits for `terminals-connect` in `main`.
 
 On branch `agents-try`, in the worktree `.jobs/t` of `~/code/red-port.agents`, with `main` 4f1e8cae (PR 38) and `terminals` 009cc521 merged in. The first session owns `STATUS.md`, `main` and all merges. Last updated 2026-12-26.
 
