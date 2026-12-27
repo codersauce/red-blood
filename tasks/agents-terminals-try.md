@@ -1,6 +1,6 @@
 # The try: real Codex and Claude Code with red's terminals
 
-Nobody has done this yet. **The user said yes on 2026-12-26,** passed on by their other Claude session. It starts only once `terminals-connect` is in `main`, and it happens once.
+**Done on 2026-12-27: Codex, with 3 messages** (results in `STATUS-agents.md`). For message 3 it only read the shell. **Left: 3 messages to Claude Code, once the user is there to answer.** The user said yes on 2026-12-26, passed on by their other Claude session. It starts only once `terminals-connect` is in `main`, and it happens once.
 
 **The limits of that yes:**
 - At most **six messages** in all, both programs together. If it needs more, I ask first.
@@ -42,7 +42,9 @@ red starts with `follow_tool_calls = true`, in a window of at least 150 by 40. W
 
 After each red: status 0, and none of the programs it started is left. I look for them by their process IDs. At the very end, both projects are unchanged except for the two scripts.
 
-**The order is 1, 2, 4, 3, 5, 6.** 1 and 2 should work without a question, so they come first. A message whose question nobody answers is used up all the same. So before 4, I tell the user that a question comes next. If they want to answer it themselves, red stays open in a terminal that they can look at. If they don't, 5 and 6 are left out, because they'd only show the same question again.
+**What is left, in this order: 4, 6, 5,** one message each. The driver (`LIVE_SHARE=1 LIMIT=6 sh live-start.sh real FOLDER -c 'agent.backend="claude"'`) runs red in a tmux session of its own, and the user sees the same red with `sh .blood/live-agents/watch.sh`. The driver types the messages, the user answers the questions. That was tried with the stand-in.
+
+**The order before that was 1, 2, 4, 3, 5, 6.** 1 and 2 should work without a question, so they come first. A message whose question nobody answers is used up all the same. So before 4, I tell the user that a question comes next. If they want to answer it themselves, red stays open in a terminal that they can look at. If they don't, 5 and 6 are left out, because they'd only show the same question again.
 
 ## What gets written in the home folder
 
