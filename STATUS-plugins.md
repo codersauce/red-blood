@@ -1,16 +1,40 @@
 # The third port session: phase 7, "Plugins"
 
-On the branches `find-text` and, on top of it, `safe-saves` in `~/code/red-port.plugins`. The first session owns `STATUS.md`, `main` and all merges. Last updated 2026-12-26.
+In `~/code/red-port.plugins`. The first session owns `STATUS.md`, `main` and all merges. Last updated 2026-12-27.
 
-**Ready to merge: the head of `safe-saves`,** with `find-text` d46f60eb in it. The code is that of 6724f32f. Reviewed twice, and repaired both times. On this Mac 462 editor and start-up tests pass, in parts with `--gb 24`: `workspace_session_tests` and `resume_twice_tests` took 21.0 and 21.2 GB, over the usual limit of 20. Still open: `tools/check-editor` with an optimized build and the complete editor tests, once, with the final commit of `next-repairs`.
+**Files I'm changing:** `tools/crash-red` on the branch `crash-red-differences`, and Flare's pull request on the branch `flare-off`.
 
-**Files I'm changing on `safe-saves`:** the new `red/session/damaged_workspace.blood` with a few lines in `workspace_session.blood`, `store.blood`, `red/startup.blood` and `red/editor/notifications/publish.blood` (a damaged saved workspace is kept), `red/text/buffer/disk.blood`, the new `red/text/buffer/disk_safety.blood` and `red/editor/save/before_quit.blood`, and a few lines in `red/editor/input/key_actions.blood`, `red/editor/input/macro_play.blood` and `red/editor/plugins/waiting.blood`. Saving syncs the text, notices a file that another program replaced, repairs only its own broken file, and a key that saves and quits stays if the save fails.
+**Flare, still switched off: `flare-off` (422a448d),** for Port core's next PR. **The complete round on the second Mac is through** (da24747c, and the packages on 2dc2c316) and found one thing to repair, a test: the palette's test counted Flare's own command, which its recording leaves out on purpose (3e38e086). All 1,570 editor tests pass, with at most 22.4 GB. `check-editor` has 54 checks now, and `compare-keys` shows no new difference. One of 278 checks of `crash-red --start` failed beside `crash-files` on the same disk. The cause was measured, and the full repeat passes. The numbers are in the pull request's text. **Linux x86-64 is through too,** on 2dc2c316: two tests failed there, neither because of Flare. The one in `red/session` is repaired (422a448d). The recording `a_program_returns_other_bytes` can fail by chance, and its repair waits on `formatter-reads-first` (b84bec4b) for the user's yes to question 1 in `QUESTIONS.md`. **Still open:** the checks of the finished Linux program, and a complete round on Linux arm64 before the beta.
 
-**Files I'm changing on `find-text`:** `red/session/kept_texts.blood`, a few lines in `red/session/old_sessions.blood`, `red/session/workspace_session.blood`, `red/text/undo/history.blood` and `red/startup.blood`, and the check `kept_notes` in `tools/check-editor`. Two ways in which `--resume` could lose sight of a text or delete one, both in Rust red too (`BUGS.md`). Ada's review `kept-texts-review` found four mistakes in it: a text could count for two, a folder listing for a note, a longer undo step for a shorter one, and a session with a damaged newest snapshot could come later. All repaired, each with a test.
+**The setup of Rust red in `~/port/big` on the second Mac is `flare-off`'s since about 12:10 on 2026-12-27** ("setup and patches 50408947710f"), in `.rust/red` and in `.rust/on-main/.rust/red`. For a branch without Flare, plain `tools/crash-red` and `tools/compare-keys` refuse to run there until `tools/recorder/setup` has run again from that branch, and then `cargo build --example replay` in that `.rust/red`. In `on-main`, run the setup through `tools/recorder/on-main`.
 
-**Ready to merge: `helper-names`,** for one of the next PRs. The test of a plugin's helper program names the helper that didn't answer in time and goes on with the others. Only that test changes, and its limit of five seconds stays. It passes on this Mac, and with a limit of 40 ms it names seven helpers. The branch also has the rare programs that only fail when started (`PLAN.md`), and what the next pin means for plugins, files and the file tree (end of `CATCHUP.md`).
+How `flare-off` came about, before the round: it started from `main` at 71482a3d with `flare-pr` (46b58015) and `flare-one-player` (8a9d2635). Three conflicts, all clear. `without_flare` in `tools/check-editor` now waits for "Not ported yet: Flare", which is what red says since the terminals are in. `blood check red`, the linter and 81 smaller tests pass. All 113 tests in Flare's seven editor groups have passed once with `--release`, not all on the same commit:
 
-**For PR 43: e48d40f5 (`removed-files`), which Port core has merged on `flare-pr` and is testing,** on top of `journal-renames` (f6c021da), with PR 42 merged in.
+- On `flare-off`: `plugin_recordings/recordings_tests` (20 tests, 17.0 GB) and `flare_recordings/recordings_tests` (4, 14.4 GB).
+- On `flare-player-trial` (e40e9d12), which adds Port terminals' `recording-player` at 8eb3f9d4 only for measuring: `actions/pickers_tests` (7, 19.2 GB), `recordings/read_tests` with `suite_tests` (68, 18.0 GB), and the three groups with the guide's tests (14, at most 9.7 GB).
+
+**The user has said yes (2026-12-27): `crash-red-differences` (22d6d061),** for the next bundle after Flare. Since the yes, it also has a line in the header of `tools/crash-red` (`--start` runs with nothing beside it that writes to the same disk), 20 GB for `tools/play-recordings`, and an idea in `IDEAS.md` that waits for the user. In the bundle, a normal and a `--big` run belong to it. If a resumed text isn't one of Rust red's, the test types the same keys into the port again, without a crash. It says "lost work" unless the port itself had that text at one of the keys that count. Any other difference shows both texts and still ends the run with status 1, unless its seed is given with `--looked-at`. Tried on the second Mac:
+
+- 400 normal runs: no lost work, and only seed 80 differs from Rust red. Status 1, and 0 for seed 80 alone with `--looked-at 80`.
+- 60 runs with `--big`: no failure.
+- With a resume that I broke on purpose, 41 texts came back changed, and all 41 were reported as lost work.
+
+**In `main` with PR 45 (da4864c6): `find-text` and `safe-saves`.** `red --resume` finds crashed files and texts without a name again. Saving syncs the text, notices a file that another program replaced, and repairs only its own broken file. A key that saves and quits stays if the save fails, and a damaged saved workspace is kept.
+
+**The complete run of 38f9a085, the commit of PR 45, on the second Mac found nothing to repair:**
+
+- All 1,546 editor tests and the other packages pass. `red/system` had one timeout in the first run and none in the second.
+- `red/session` passes with `--release` and in the Linux container. Built as in the CI, 4 of 197 tests take longer than 30 seconds on that Mac, and the same 4 do so on `main`.
+- `check-editor` 48 of 48, `check-sessions` 15 of 15, `check-tty` complete. `crash-red`: `--big` 200 of 200, `--start` and `--start --big` 278 checks each.
+- `crash-red` with small files: 199 of 200. Seed 80 isn't lost work, the port has the same text without a crash. After `r`, `gv` selects one character less than in Rust red (`PLAN.md`), so `>gg` indents one line instead of two.
+
+**Explained: two suspicions about crashes.** The reds that stood still in a `write` to the terminal were the measuring script's fault: `Window.read(0)` in `tools/crash-red` reads nothing, so a red that drew more than 1,024 bytes before its save waited forever, Rust red too. And seed 9150 of `crash-files --nameless` lost no finished line: Port agents marked the keys that red had handled, and with PR 45 none of 1,057 finished lines was lost.
+
+**Next:** the last Linux results for the pull request's text, and a look at `terminals`, if Port terminals asks. The idea "Read a saved file back before saying written" in `IDEAS.md` waits for the user too. After the beta, `self-check-terminals`.
+
+**In `main`: `helper-names`.** The test of a plugin's helper program names the helper that didn't answer in time and goes on with the others. Only that test changes, and its limit of five seconds stays. It passes on this Mac, and with a limit of 40 ms it names seven helpers. The branch also has the rare programs that only fail when started (`PLAN.md`), and what the next pin means for plugins, files and the file tree (end of `CATCHUP.md`).
+
+**In `main`: e48d40f5 (`removed-files`),** on top of `journal-renames` (f6c021da).
 
 - An open file that a plugin or a language server renames, moves or removes has its new name after a crash. Until now the old one could stay, also after a normal quit. The same goes for a "save as" that fails or gets cancelled.
 - An open file that was removed counts as unsaved, so `:bd` asks first. Rust red closes it without asking if nothing was changed before, and the text is gone (`BUGS.md`).
@@ -20,14 +44,14 @@ On the branches `find-text` and, on top of it, `safe-saves` in `~/code/red-port.
 
 **In PR 35:** `blood-moments` (red #630, #635 and #636) and `tmux-title` (M7).
 
-**Merged into `small-fixes`: 61069e89 (`small-fixes-2`),** for the beta.
+**In `main`: 61069e89 (`small-fixes-2`),** for the beta.
 
 - `:qa`, `:wqa` and `:xa` close every read-only preview and quit, as in Rust red. Unsaved text still stops `:qa`, but not `:qa!`.
 - `u`, `U` and `~` after a mouse selection from Insert mode leave the cursor where Rust red has it, also after a triple click or if nothing changes.
 - 99 new recordings in `red/fixtures/next/mouse_insert.jsonl`. `gv` after `r` isn't among them, because the port differs there on purpose (`PLAN.md`).
 - Passed: 59 editor tests on this Mac, 43 small ones and the linter on the second Mac.
 
-**In `small-fixes`: de7c2569 (`long-socket`).** A detached session whose socket path is too long gets a message with the path and the limit, before anything starts. Rust red only says "run red --self-check". `install/README.md` has a line about downloads with a browser. Tried with a release build at 103, 104 and more bytes.
+**In `main`: de7c2569 (`long-socket`).** A detached session whose socket path is too long gets a message with the path and the limit, before anything starts. Rust red only says "run red --self-check". `install/README.md` has a line about downloads with a browser. Tried with a release build at 103, 104 and more bytes.
 
 **For after the beta: 7b4567b6 (`self-check-terminals`, on top of `terminals`).** W37: `red --self-check` runs a command in a real terminal and says whether that works, and Ghostty's six licenses come along. It stays off `main` until red may depend on Ghostty's library.
 
@@ -41,8 +65,6 @@ On the branches `find-text` and, on top of it, `safe-saves` in `~/code/red-port.
 
 - **A plugin's program that can't be started.** Tried in both real editors on this Mac: a program that's missing or not executable, or whose `#!` line names a missing one, fails at once in the port too, and the rest of the key runs. The port still finds out later, and drops the rest, for a program built for another processor and for a `#!` line with a relative path, a very long one, a folder or a file that isn't executable. My advice is to leave that for the beta.
 - **`a plugin hears what went wrong with its helper program`** failed once because an answer took more than the test's own five seconds. The likely reason is load, which isn't proven. The test now names the recording when that happens.
-
-**Next:** nothing is waiting for me. After PR 43, a look at `terminals` if Port terminals asks. After the beta, `self-check-terminals` goes in together with the terminal windows.
 
 **On the second Mac** I have no files of my own any more: Port core has cleaned up there on 2026-12-26. The shared copy for recordings, `side/.rust/on-main`, is still there, with the pinned Rust red. The one in the big lane is gone, so `tools/recorder/on-main tools/recorder/setup` has to run before anyone records there.
 

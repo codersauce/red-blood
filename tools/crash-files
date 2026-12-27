@@ -2,6 +2,7 @@
 """Works in several files at once as people do, ends red in different ways, and looks for lost or changed text.
 
     tools/crash-files BINARY [--nameless | --together | --replaced] [--runs 100] [--from SEED] [--at-once 4] [--keep] [--trace]
+    tools/crash-files --marked [--nameless | --together] ...
 
 The user types or pastes lines "user-N-end" into four files, saves some of them, and goes back and forth with commands, the
 pickers, the file tree and splits. Files get renamed in the tree, and another program adds lines to them on the disk. Then
@@ -12,6 +13,10 @@ red quits, gets SIGTERM, SIGHUP or SIGKILL, and `--resume` brings it back, up to
 Nothing gets deleted in the tree, because that would go to the real trash.
 
 --nameless, --together and --replaced do something else: see tools/crash_nameless.py, crash_together.py and crash_replaced.py.
+
+--marked takes a copy of the port instead, built here, that writes down each key it has finished. Most signals then come while
+the user is still typing. Exactly the lines whose last key was finished have to be there, and each other one gets printed.
+Building the copy took 26 GB on the second Mac, so it doesn't fit beside other work on a Mac that people use.
 
 --trace looks for the lines after each step and names the step that made one disappear. The runs are slower then.
 
@@ -46,6 +51,7 @@ crash_red = importlib.util.module_from_spec(importlib.util.spec_from_loader("cra
 loader.exec_module(crash_red)
 WORK = ROOT / ".rust/crash-files"
 crash_files = sys.modules[__name__]
+MARKED = WORK / "red-marked"
 FILES = ["one.txt", "two.txt", "sub/three.txt", "sub/four.txt"]
 ESCAPE = crash_red.SENT["Escape"]
 CONTROL_W = "\x17"
@@ -85,6 +91,25 @@ end }
 """
 
 
+# The marked copy writes a line for each key or paste that it has finished: its text, or nothing for a special key.
+MARK = """priv fn process_scheduled_event(
+    mut editor: Editor,
+    event: tty.Event,
+    services: Services
+) -> ProcessedEvent needs { red.ui.FilterWorkers, ActionServices } fails { Error } {
+    let mark = ""
+    if event is .Key(key) && key.code is .Char(letter) { mark.push_char(letter) }
+    if event is .Paste(text) { mark.push(text) }
+    mark.push("\\n")
+    let counts = event is .Key(_) | .Paste(_)
+    let result = try handle_scheduled_event(mut editor, event, services)
+    if counts { let _ = try std.os.Libc.write(9, mark) }
+    (move result)?
+}
+
+priv fn handle_scheduled_event("""
+
+
 @dataclasses.dataclass(frozen=True)
 class Text:
     path: str
@@ -98,13 +123,43 @@ def plain(seen):
 
 
 class User:
+    marked = False  # Whether red is the marked copy.
+
     def __init__(self, home, rng, trace):
         self.home, self.folder, self.rng = home, home / "folder", rng
         self.names = {name: name for name in FILES}  # The files as they were called first, and as they're called now.
         self.typed, self.lines, self.done, self.window, self.trace = [], 0, [], None, trace
+        self.fresh = []  # Typed since this red started.
+        self.unfinished = []  # What red hadn't finished when a signal ended it.
         # Undoing the last unsaved line lets red load what another program wrote. The line is then on another branch of the
         # undo history (`u`, `g-`, Ctrl-r), also in Rust red. So a run has only one of the two.
         self.undoes = rng.random() < 0.5
+
+    def start(self, binary, number, *arguments):
+        self.marks, self.fresh = self.home / f"marks-{number}", []
+        self.window = crash_red.Window(binary, self.home, *arguments, marks=self.marks.name)
+        return self.window
+
+    def end(self, end, types_on=True):
+        """Ends red with this signal. With the marked copy, the user mostly types on until then, so that it comes in the middle.
+        The lines that red hadn't finished are no longer wanted. Returns them."""
+        if not self.marked or not types_on or self.rng.random() < 0.3:
+            self.settle()
+        else:
+            for _ in range(self.rng.randint(1, 4)):
+                word = self.next_word()
+                self.window.type(f"{TO_THE_TEXT}o{word}{ESCAPE}")
+            self.alive(self.rng.choice([0.001, 0.003, 0.01, 0.03, 0.1]))
+        unread = f", {self.window.freeze()} bytes unread" if self.marked and end == "SIGKILL" else ""
+        assert self.window.end(getattr(signal, end)) is not None, f"{end} doesn't end red"
+        if not self.marked:
+            return []
+        # A letter is a line of its own, and an empty line is a special key, so this only joins letters that came in a row.
+        finished = re.sub(r"(?<=[^\n])\n", "", self.marks.read_text())
+        lines = [word for word in self.fresh if word in self.typed and word not in finished]
+        self.typed[:] = [word for word in self.typed if word not in lines]
+        self.unfinished += [f"{word} at {end}{unread}" for word in lines]
+        return lines
 
     def alive(self, seconds):
         assert self.window.read(seconds), f"red ended by itself: {plain(self.window.seen)[-600:]}"
@@ -142,9 +197,15 @@ class User:
     def a_name(self):
         return self.names[self.rng.choice(FILES)]
 
-    def type_line(self):
+    def next_word(self):
         word = f"user-{self.lines}-end"
         self.lines += 1
+        self.typed.append(word)
+        self.fresh.append(word)
+        return word
+
+    def type_line(self):
+        word = self.next_word()
         self.window.type(TO_THE_TEXT + self.rng.choice(["o", "O", "Go", "ggO"]))
         if self.rng.random() < 0.2:
             self.window.type(f"\x1b[200~{word}\x1b[201~")
@@ -153,7 +214,6 @@ class User:
                 self.window.type(part)
                 self.alive(self.rng.choice([0, 0, 0.02, 0.2]))
         self.window.type(ESCAPE)
-        self.typed.append(word)
         self.alive(self.rng.choice([0.05, 0.15]))
 
     def command(self, line):
@@ -188,6 +248,8 @@ class User:
     def undo_and_redo(self):
         count = self.rng.randint(1, 3)
         self.keys("u" * count, "\x12" * count)
+        if self.marked:
+            self.settle()  # Between the two, lines are rightly away.
 
     def change_outside(self):
         """Another program adds a line, as a script or `git pull` does."""
@@ -234,17 +296,24 @@ class User:
         texts = [text.words for text in open_texts.values()] + [path.read_text() for path in self.folder.rglob("*.txt")]
         return [word for word in self.typed if not any(word in text for text in texts)]
 
-    def open_texts(self, when):
+    def ask_for_texts(self):
         folder = self.home / "texts"
         shutil.rmtree(folder, ignore_errors=True)
         folder.mkdir()
         self.window.type(f"{TO_THE_TEXT}\x1b[20~")
+
+    def has_told(self):
+        folder = self.home / "texts"
+        return (folder / "count").exists() and len(list(folder.glob("text-*[0-9]"))) >= int((folder / "count").read_text())
+
+    def open_texts(self, when):
+        self.ask_for_texts()
         limit = time.time() + 10
-        while not (folder / "count").exists() or len(list(folder.glob("text-*[0-9]"))) < int((folder / "count").read_text()):
+        while not self.has_told():
             assert time.time() < limit, f"red never tells its texts {when}: {plain(self.window.seen)[-600:]}"
             self.alive(0.05)
         texts = []
-        for file in folder.glob("text-*[0-9]"):
+        for file in (self.home / "texts").glob("text-*[0-9]"):
             path, dirty, active, words = file.read_bytes().decode().split("\n", 3)
             texts.append(Text(path, dirty == "true", active == "true", words))
         return texts
@@ -282,8 +351,7 @@ def run(rng, binary, home, windows, trace):
     user = User(home, rng, trace)
 
     def start(*arguments):
-        user.window = crash_red.Window(binary, home, *arguments)
-        windows.append(user.window)
+        windows.append(user.start(binary, len(windows), *arguments))
         assert user.window.wait_for(rb"NORMAL"), f"no text shows after {arguments}: {plain(user.window.seen)[-600:]}"
         user.window.read(0.4)
 
@@ -297,11 +365,11 @@ def run(rng, binary, home, windows, trace):
         ends.append(end)
         # A kill in the middle of typing can come before red has read the last line. Everything before it still counts.
         on_the_way = []
-        if rng.random() < 0.5 or before:
-            user.settle()
+        if user.marked or rng.random() < 0.5 or before:
+            user.end(end, types_on=not before)
         else:
             on_the_way = user.typed[-1:]
-        assert user.window.end(getattr(signal, end)) is not None, f"{end} doesn't end red"
+            assert user.window.end(getattr(signal, end)) is not None, f"{end} doesn't end red"
         start("--resume")
         after = user.texts(f"after-{crash}")
         if before:
@@ -316,12 +384,15 @@ def run(rng, binary, home, windows, trace):
     assert status == 0, f"quitting ended with {status}"
     counts = collections.Counter(ends)
     counts.update({"lines kept": len(user.typed), "exact comparisons": compared, "renamed": user.done.count("rename")})
+    if user.unfinished:
+        counts["not finished"] = user.unfinished
     return counts
 
 
 def attempt(arguments):
     seed, options = arguments
-    binary = str(options.binary.resolve())
+    binary = str(MARKED if options.marked else options.binary.resolve())
+    User.marked = options.marked
     folder = Path(tempfile.mkdtemp(prefix="crash-files-")).resolve()
     failure, windows = None, []
     try:
@@ -349,19 +420,26 @@ def attempt(arguments):
 
 
 def main():
-    options = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    options.add_argument("binary", type=Path)
-    options.add_argument("--runs", type=int, default=100)
-    options.add_argument("--from", type=int, default=1, dest="first")
-    options.add_argument("--at-once", type=int, default=4)
-    options.add_argument("--keep", action="store_true")
-    options.add_argument("--trace", action="store_true")
-    kind = options.add_mutually_exclusive_group()
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("binary", type=Path, nargs="?")
+    parser.add_argument("--marked", action="store_true")
+    parser.add_argument("--runs", type=int, default=100)
+    parser.add_argument("--from", type=int, default=1, dest="first")
+    parser.add_argument("--at-once", type=int, default=4)
+    parser.add_argument("--keep", action="store_true")
+    parser.add_argument("--trace", action="store_true")
+    kind = parser.add_mutually_exclusive_group()
     kind.add_argument("--nameless", action="store_true")
     kind.add_argument("--replaced", action="store_true")
     kind.add_argument("--together", action="store_true")
-    options = options.parse_args()
+    options = parser.parse_args()
+    if bool(options.binary) == options.marked:
+        parser.error("either BINARY or --marked")
+    if options.marked and options.replaced:
+        parser.error("--replaced ends no red with a signal, so --marked changes nothing there")
     WORK.mkdir(parents=True, exist_ok=True)
+    if options.marked:
+        crash_red.build_changed(MARKED, "red/editor/events/process.blood", crash_red.HANDLE, MARK)
     failed, counts = 0, collections.Counter()
     seeds = [(seed, options) for seed in range(options.first, options.first + options.runs)]
     with multiprocessing.Pool(options.at_once) as pool:
@@ -370,7 +448,11 @@ def main():
                 failed += 1
                 print(f"seed {seed}: {failure[:1500]}", flush=True)
             else:
+                lines = result.pop("not finished", [])
+                for line in lines:
+                    print(f"seed {seed}: not finished, so it may be missing: {line}", flush=True)
                 counts.update(result)
+                counts["lines not finished"] += len(lines)
     print(f"{options.runs} runs, {failed} failed. In the others:", ", ".join(f"{name} {count}" for name, count in sorted(counts.items())))
     sys.exit(failed > 0)
 

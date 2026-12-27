@@ -1017,7 +1017,7 @@ def second_window():
 def drawn(screen, data):
     """The screen after these bytes, as {(row, column): character}. Red only sends the cells that change."""
     screen, row, column = dict(screen), 1, 1
-    for part in re.finditer(r"(\x1b\[([0-9;?<>=]*)[A-Za-z])|\x1b[^\[]|([^\x1b])", data.decode(errors="replace")):
+    for part in re.finditer(r"(\x1b\[([0-9;?<>= ]*)[A-Za-z])|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[^\[]|([^\x1b])", data.decode(errors="replace")):
         escape, place, character = part[1], part[2], part[3]
         if character:
             if character >= " ":
@@ -1145,6 +1145,54 @@ def agent(editor):
     assert server not in processes("stand_in_codex"), "the agent is still running"
 
 
+def inline_discussions():
+    """The answer to an inline request, and a comment of its, get into the agent's window as a draft. Nothing is sent until
+    the user does it."""
+    escape = crash_red.SENT["Escape"]
+    # Closing the answer first leaves only its comment.
+    for way, keys in {"the answer": "A", "a comment": f"{escape} v"}.items():
+        editor = Editor(str(BINARY[0]), f"inline_discussions_{way.split()[1]}")
+        log = editor.home / "agent.log"
+        turns = lambda: log.read_text().split("\n").count("turn/start") if log.exists() else 0
+
+        def shows(words, what):
+            def there():
+                cells = drawn({}, editor.seen)
+                lines = ["".join(cells.get((row, column), " ") for column in range(1, 161)) for row in range(1, 25)]
+                return any(words in line for line in lines)
+            try:
+                editor.until(there, f"{way}: {what}")
+            except AssertionError:
+                (WORK / f"{editor.home.name}.log").write_bytes(editor.seen)
+                raise
+
+        file = editor.folder / "text"
+        file.write_text("quiet\n")
+        editor.command("e text")
+        shows("quiet", "the file is open")
+        editor.type(" i")
+        editor.read(0.5)
+        editor.type("is this loud\r")
+        shows("Too quiet.", "the comment shows")
+        assert turns() == 1, f"{way}: {turns()} turns for the inline request"
+        editor.read(0.5)
+        editor.type(keys)
+        if way == "a comment":
+            shows("Inline comment", "the comment opens")
+            editor.type("\x1bOP")  # F1. The key A doesn't get there, in Rust red neither (BUGS.md).
+            shows("ask Agent", "F1 lists what the comment can do")
+            editor.type("\r")
+        shows("Outcome: kept" if way == "the answer" else "My question:", "the draft is in the agent's window")
+        editor.read(0.5)
+        assert turns() == 1, f"{way}: the draft was sent without the user"
+        editor.type("please\r")
+        shows("Trust workspace", "the question about the folder shows")
+        editor.read(0.5)
+        editor.type("\t\r")
+        editor.until(lambda: file.read_text() == "QUIET\n", f"{way}: the agent works on the draft")
+        editor.quits()
+
+
 def agent_terminals():
     """An agent runs commands in a terminal of red's, sees how they end, and none of them outlives red."""
     ways = {"quit": None, "kill": signal.SIGTERM, "closed window": signal.SIGHUP, "crash": signal.SIGKILL}
@@ -1190,6 +1238,198 @@ def agent_runs_commands(editor, lasting, way, asked):
     assert status is not None and (asked or status == 0), f"{way}: red ends with {status}"
     gone(lambda: processes(lasting), f"{way}: the agent's command")
     gone(lambda: running(agent), f"{way}: the agent")
+
+
+def waiting_mention():
+    """While the agent works, two messages wait. Only the one that mentions the user's terminal shares it."""
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as folder:  # As in agent_terminals.
+        editor = Editor(str(BINARY[0]), Path(folder).resolve() / "home", settings=TERMINAL)
+        log = editor.home / "agent.log"
+        turns = lambda: log.read_text().split("turn/start")[1:] if log.exists() else []
+        editor.command("terminal")
+        editor.read(1)
+        editor.type("echo mine-$((6 * 7))\r")
+        editor.until(lambda: b"mine-42" in editor.seen, "the user's shell answers")
+        editor.type("\x17k\x1ba")
+        editor.read(0.5)
+        editor.type("run: sleep 1\r")
+        editor.until(lambda: b"Trust workspace" in editor.seen, "the question about the folder shows")
+        editor.read(0.5)
+        editor.type("\t\r")
+        editor.until(turns, "the agent works")
+        for message in ("run: true\r", "run: true @shell \r"):
+            editor.type(message)
+            editor.read(0.2)
+        assert len(turns()) == 1, "the agent has finished too early for this check"
+        editor.until(lambda: len(turns()) == 3 and "written" in turns()[2], "all three messages have an answer")
+        shares = ["shares a terminal" in turn for turn in turns()]
+        assert shares == [False, False, True], f"these messages share the user's terminal: {shares}"
+        editor.quits()
+
+
+class Talk:
+    """A conversation with the stand-in for Codex, or the one for Claude Code, in a folder of its own."""
+    def __init__(self, folder, claude=False):
+        home = Path(folder).resolve() / "home"
+        program = ROOT / "red/providers/fixtures/stand_in_claude.py"
+        words = ["-c", "agent.backend=claude", "-c", f"agent.claude_command={json.dumps(str(program))}", str(home / "text")]
+        self.editor = Editor(str(BINARY[0]), home, settings=TERMINAL, words=words if claude else None)
+        if claude:  # It asks about the folder by itself, before red starts it. See claude_setup.
+            trusted = {"projects": {str(self.editor.folder): {"hasTrustDialogAccepted": True}}}
+            (home / ".claude.json").write_text(json.dumps(trusted))
+        self.trusted = claude
+        self.log = self.editor.home / "agent.log"
+        self.turns = 0
+
+    def heard(self):
+        return self.log.read_text().split("written ")[1:] if self.log.exists() else []
+
+    def sends(self, message, question=b""):
+        """Sends the message, and waits for red's question if there's one."""
+        self.editor.seen = b""
+        self.editor.type(f"{message}\r")
+        if not self.turns and not self.trusted:
+            self.editor.until(lambda: b"Trust workspace" in self.editor.seen, "the question about the folder shows")
+            self.editor.read(0.5)
+            self.editor.type("\t\r")
+        self.turns += 1
+        if question:
+            self.editor.until(lambda: question in self.editor.seen, f"red asks after {message!r}")
+            self.editor.read(0.6)
+            assert len(self.heard()) < self.turns, f"after {message!r} the agent hears an answer that nobody gave"
+
+    def hears(self, what):
+        """What the agent hears at the end of its turn."""
+        self.editor.until(lambda: len(self.heard()) == self.turns, f"the agent hears the answer to {what!r}")
+        self.editor.read(0.3)
+        return self.heard()[-1]
+
+    def asks(self, message, question=b"", keys=""):
+        """Sends the message, answers red's question in its window, and returns what the agent hears."""
+        self.sends(message, question)
+        self.editor.type(keys)
+        return self.hears(message)
+
+    def calls(self, tool, arguments, question=b"", keys=""):
+        """The same for one of red's tools, with what the tool says."""
+        return self.said(self.asks(f"call: {tool} {json.dumps(arguments)}", question, keys))
+
+    def said(self, heard):
+        heard = json.loads(heard)
+        assert "contentItems" in heard and not heard.get("isError"), f"instead of a result the agent hears {heard}"
+        return json.loads(heard["contentItems"][0]["text"])
+
+
+DECLINE, SECOND, THIRD = crash_red.SENT["Escape"], "\x1b[C\r", "\x1b[C\x1b[C\r"
+
+
+def asked_for_a_terminal():
+    """The agent asks for one of the user's terminals. It hears what they pick in the window, and may do that much."""
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as folder:  # As in agent_terminals.
+        talk = Talk(folder)
+        for word in ("mine", "other"):
+            talk.editor.command("terminal")
+            talk.editor.read(1)
+            talk.editor.type(f"echo {word}-$((6 * 7))\r")
+            talk.editor.until(lambda: f"{word}-42".encode() in talk.editor.seen, "the user's shell answers")
+            talk.editor.type("\x17k")
+        talk.editor.type("\x17a")
+        talk.editor.read(0.5)
+        for access, keys, can_read, can_run in [
+            ("read", DECLINE, False, False), ("read", SECOND, True, False), ("run", THIRD, True, True),
+        ]:
+            told = talk.calls("request_terminal", {"terminal": "%shell", "access": access}, b"Decline", keys)
+            assert told["ok"] == can_read and told.get("declined", False) != can_read, f"after {keys!r} the agent hears {told}"
+            told = talk.calls("read_terminal", {"terminal": "%shell"})
+            assert told["ok"] == can_read, f"after {keys!r} reading @shell says {told}"
+            assert not can_read or "mine-42" in told["output"], f"@shell shows {told}"
+            for number, (terminal, allowed) in enumerate([("%shell", can_run), ("%shell-2", False)]):
+                command = f"echo typed-{number}-$((6 * 7))"
+                told = talk.calls("run_in_terminal", {"terminal": terminal, "command": command})
+                assert told["ok"] == allowed, f"after {keys!r} running in {terminal} says {told}"
+                assert not allowed or f"typed-{number}-42" in told["output"], f"{terminal} shows {told}"
+            told = talk.calls("read_terminal", {"terminal": "%shell-2"})
+            assert not told["ok"] and "not agreed" in told["error"]["message"], f"reading the other terminal says {told}"
+        assert b"typed-1-42" not in talk.editor.seen, "nothing was typed into the other terminal"
+        talk.editor.quits()
+
+
+def handed_to_claude():
+    """Claude Code's own rules don't apply in a terminal that the user hands over. The question says so, and in a small
+    window nobody hands it over before they have scrolled there."""
+    def says_so():
+        rows = {}
+        for (row, _), character in sorted(drawn(before, talk.editor.seen).items()):
+            rows[row] = rows.get(row, "") + character
+        return {"rules", "Bash"} <= set(" ".join(rows.values()).split())
+
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as folder:  # As in agent_terminals.
+        talk = Talk(folder, claude=True)
+        talk.editor.command("terminal")
+        talk.editor.read(1)
+        talk.editor.type("echo mine-$((6 * 7))\r")
+        talk.editor.until(lambda: b"mine-42" in talk.editor.seen, "the user's shell answers")
+        talk.editor.type("\x17k\x17a")
+        talk.editor.read(0.5)
+        wish = f"call: request_terminal {json.dumps({'terminal': '%shell', 'access': 'run'})}"
+        before = drawn({}, talk.editor.seen)
+        talk.sends(wish, b"Decline")
+        assert says_so(), "the question doesn't say that Claude Code's rules don't apply"
+        talk.editor.type(DECLINE)
+        assert talk.said(talk.hears(wish))["declined"], "the agent has a terminal that the user declined"
+
+        # Smaller before red asks: what was in sight once counts as read, also after the window has changed.
+        before, talk.editor.seen = {}, b""
+        fcntl.ioctl(talk.editor.terminal, termios.TIOCSWINSZ, struct.pack("HHHH", 12, 40, 0, 0))
+        talk.editor.read(1)
+        before = drawn({}, talk.editor.seen)
+        talk.sends(wish, b"Decline")
+        assert not says_so(), "the window is too large for this check"
+        talk.editor.type(THIRD)
+        talk.editor.read(1)
+        assert len(talk.heard()) < talk.turns, "the terminal is handed over before the end of the question was in sight"
+        read = False
+        for _ in range(20):
+            talk.editor.type("\x1b[B")
+            talk.editor.read(0.1)
+            read = read or says_so()
+        assert read, "scrolling through the question doesn't show that Claude Code's rules don't apply"
+        talk.editor.type("\r")
+        assert talk.said(talk.hears(wish))["access"] == "run", "the agent hasn't got the terminal"
+        told = talk.calls("run_in_terminal", {"terminal": "%shell", "command": "echo typed-$((6 * 7))"})
+        assert "typed-42" in told["output"], f"after the terminal is handed over, a command in it gives {told}"
+        talk.editor.quits()
+
+
+def agent_questions():
+    """The agent hears what the user picks about a command and about an edit to a file with unsaved changes."""
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as folder:  # As in agent_terminals.
+        talk = Talk(folder)
+        file = talk.editor.folder / "text"
+        talk.editor.type("\x17a")
+        talk.editor.read(0.5)
+        for keys, decision in [(DECLINE, "decline"), (SECOND, "accept")]:
+            told = talk.asks("allow: true", b"native command", keys)
+            assert json.loads(told) == {"decision": decision}, f"after {keys!r} the agent hears {told}"
+
+        before, after = "quiet\n\n\nMINE\n", "QUIET\n\n\nMINE\n"
+        for keys, on_disk, in_red in [(DECLINE, "quiet\n\n\n", before), ("\r", "quiet\n\n\n", after), (SECOND, after, after)]:
+            file.write_text("quiet\n\n\n")
+            talk.editor.type(crash_red.SENT["Escape"] * 3 + "\x17l")  # The agent's window is on the left.
+            talk.editor.read(0.3)
+            talk.editor.command("e! text")
+            talk.editor.read(0.3)
+            talk.editor.type("GoMINE" + crash_red.SENT["Escape"])
+            talk.editor.read(0.3)
+            talk.editor.type("\x17a")
+            talk.editor.read(0.3)
+            told = talk.asks("make it loud", b"Unsaved changes", keys)
+            assert file.read_text() == on_disk, f"after {keys!r} the file has {file.read_text()!r}, the agent hears {told}"
+            talk.editor.type(crash_red.SENT["Escape"] * 3 + "\x17l")
+            talk.editor.read(0.3)
+            talk.editor.command("w")
+            talk.editor.until(lambda: file.read_text() == in_red, f"after {keys!r} red has {in_red!r}")
+        talk.editor.quits()
 
 
 def texts_beside_terminals():
@@ -2112,8 +2352,8 @@ CHECKS = [
     second_window, agent_check,
     text_from_the_shell, other_stdin,
     git_message, claude_setup, blood_mode, blood_moments,
-    terminal, ends_terminals, failed_terminals, agent_terminals,
-    texts_beside_terminals
+    terminal, ends_terminals, failed_terminals, agent_terminals, waiting_mention, asked_for_a_terminal, handed_to_claude, agent_questions,
+    texts_beside_terminals, inline_discussions
 ]
 
 
@@ -2139,7 +2379,8 @@ def main():
                          second_window, agent_check,
                          text_from_the_shell,
                          other_stdin, git_message, claude_setup, ends_terminals, failed_terminals, agent_terminals,
-                         texts_beside_terminals):
+                         waiting_mention, texts_beside_terminals, asked_for_a_terminal, handed_to_claude, agent_questions,
+                         inline_discussions):
                 check()
             else:
                 editor = Editor(str(binary), check.__name__, settings=SETTINGS.get(check, ""))
