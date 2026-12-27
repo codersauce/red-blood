@@ -25,6 +25,9 @@ As of the morning of 2026-12-27. Five are open, and none is urgent. Everything e
 - **Flare, not in the beta:** if you ask Flare for a code action and no language server is running, Flare's window stays at the bottom in the port. In Rust red it jumps to the top. The recording `lsp_code_action` shows it, and it gets a row in `later.tsv`.
 - **Terminals, not in the beta:** if red closes a terminal whose program it may not end, such as `sudo`, text that the program hasn't read yet is lost. Rust red still delivers it. That's rare, and waiting would hold up closing.
 
+**With red 0.18.0**
+- **"What's new" leaves out "See more Mermaid diagrams",** its fifth story, because the port doesn't have Mermaid diagrams. The other stories stay.
+
 **Kept texts and deleted files** (Rust red does the same in both)
 - **A file that another program deleted** gets the mark `[DELETED]`, and `:q` closes it without asking if you hadn't changed it. Only a file that red itself removes counts as unsaved.
 - **After `red --resume` and `:q!`** the next `red --resume` offers the same session again, before older ones. Remembering that would need a new note in the session's folder, so I'd leave it for now. It's the same after you delete a text without a name on purpose, once for each old session that has it.
