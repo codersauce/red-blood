@@ -1,6 +1,6 @@
 # Questions for the next stop
 
-As of the morning of 2026-12-27. Four are open, and none is urgent. Everything else is below as "I'd do it like this unless you object".
+As of the morning of 2026-12-27. Five are open, and none is urgent. Everything else is below as "I'd do it like this unless you object".
 
 ## Please decide
 
@@ -8,6 +8,7 @@ As of the morning of 2026-12-27. Four are open, and none is urgent. Everything e
 2. **Should red take keys while it writes its first recovery copy?** On hold: you lean towards yes and wanted a simpler explanation first. Measured since: in 35 of 35 starts, seven of red's own plugins had already asked for something, and then early keys aren't safe. So with the default settings it would save nothing. My advice is to drop it, together with the idea about syncing the session's folder. The first key stays slower than in Rust red then, 107 against 63 ms.
 3. **May two ideas make the first picture come sooner?** (`IDEAS.md`) Today it's there after 73 ms in the port and 58 in Rust red. Getting the plugins ready on several threads saves about 5 ms and touches nothing that saves your work. Syncing the session's folder beside other work saves up to 4.5 ms, touches crash safety, and only makes sense together with taking keys earlier (question 2). I recommend yes to the first one, after the terminals and Flare, and to drop the second one if you drop question 2.
 4. **Should red wait with loading a changed file as long as you can still redo something?** If you have unsaved lines, another program changes the file, and you undo the last of your lines, red loads the version from disk at once. Ctrl-r then does nothing, because your lines are on another branch of the undo history: `u`, `g-` and Ctrl-r bring them back. Rust red does the same, so nothing is lost and nothing is different. Port agents found it with random runs. I'd leave it, unless it bothers you. If it does, please change it in Rust red too.
+5. **May the crash search for red's start wait for marks too?** You said yes to that for `tools/crash-files` on 2026-12-27. `tools/crash-red --start` types "hey" while red starts, kills it half a second later, and expects "hey" after `--resume`. On a busy disk, red sometimes hasn't taken a key by then, and the check fails although nothing is lost: 1 of 278 in Flare's tests, and 12 of 400 when Port plugins repeated that case beside other programs. Alone, 200 of 200 pass. It would wait until red has really finished the last key, for at most 10 seconds, and also say how long that took, so that a slower start shows. **I recommend yes.** Until then, it runs with nothing beside it.
 
 ## I'd do it like this unless you object
 
