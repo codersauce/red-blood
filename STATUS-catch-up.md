@@ -12,8 +12,9 @@ Port core gave the branch to Port terminals. Nothing of mine is running, and I r
 
 - **Read on 2026-12-27:** `flare-terminals-trial` 9f571c94, my 42de0d26 with `flare-off`. Five of the six places are as I meant them.
 - **The sixth is a fault of my a372b2ca:** `DetachedClipboard` in `plugin_recordings/player.blood` also stands in for the terminals' two services. So Flare's recordings with terminals can't open one. Port terminals has the repair. Only found by reading.
-- **`BEFORE-FLARE.md`:** Port terminals' version with my additions is feec2f95 on `flare-list`.
-- **Red's #643 (56f619ef7)** repairs `@@shell`, and a refused message that still shares its terminal. The port has both, the second one in `main`. It's newer than the pin, so the user decides. I recommend taking it.
+- **`BEFORE-FLARE.md`:** 1824f0db on `flare-list`, on top of Port terminals' version. It asks the user one question: may Flare be switched on, with red's repair #643 in it and after a try with a real shell.
+- **Red's #643 (56f619ef7), newer than the pin:** Port terminals puts Flare's half (`@@shell`) on `flare-terminals`, and I read it. Port agents repairs the agent's half (`.AgentSubmit`) for `main`.
+- **Next for me:** read that repair, and look at failures in Flare itself if the complete round finds any.
 
 ## Flare (W34)
 
