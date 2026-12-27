@@ -4,9 +4,11 @@ For a session that starts fresh. Session Port terminals, branch `terminals`, wor
 
 **`flare-terminals`** (2026-12-27) is Flare together with the terminals, the last step before Flare gets switched on. It isn't switched on there, and nothing of it goes into `main` before the user has said yes to `BEFORE-FLARE.md`.
 
-- **In it:** `flare-off` at 2f49adc8, and Flare's half of red's #643, which keeps quotes in Flare's draft from naming a terminal. Port catch-up has read the merge, this repair and the list.
-- **Checked** at 995ce8e1 on the second Mac: `red/terminal_recordings` 12 of 12, so all 258 sessions, with 10.4 GB at most. A finished program (`--release --lto thin`, 18.7 GB) passes all 54 checks of `check-editor`, and `compare-terminals` shows the same in all 60 steps. Flare is switched off in it. It's in `~/port/big/.blood/speed/flare-terminals`.
-- **Then:** a try with a real shell, before the switch. The other half of #643 comes from `main` (Port agents). Look by hand at how mentions are noted when merging it, also without a conflict.
+- **In it:** `main` with Flare switched off, `next-bundle` at 0446e582, red's #632 (what Flare says without Codex) and #643 (no quote in Flare's draft names a terminal), and two repairs that the try found: the plugins' queue refused the agent's actions, and a setting for Flare's first greeting didn't get saved.
+- **`flare-on-try`** is the same with the switch, only for trying it. It never goes into `main`. On 083ec113, before `next-bundle`, all 12 checks of `tools/check-flare` passed with both kinds of model.
+- **Measured** with `tools/time-flare`, up to four files of 60 MB: nothing to repair first. The numbers are in `BEFORE-FLARE.md`.
+- **Checked** so far on the current state (dbc7e148, with the switch): `blood check` and the tests that need up to 14 GB. The last checks of the whole program and of all 258 sessions were on 995ce8e1.
+- **Missing: the last round,** in the big lane of the second Mac, after Port syntax's rehearsal of the eighth package. First a build with Flare on and `check-flare`, then one with Flare off, `check-editor`, `compare-terminals`, the editor's tests and the 258 sessions. After that, line 14 of `BEFORE-FLARE.md` gets its commit, and Port core gets the list for the user.
 
 **`recording-player`** (2026-12-27) goes into `main` with Flare's pull request. An exported function in `red.editor` made nearly every test compile the whole editor, see "An `@export`" in `PORTING.md`. Now each of the two players has a package of its own.
 
