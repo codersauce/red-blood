@@ -1014,6 +1014,15 @@ Read in `src/editor/terminal_windows.rs` and `src/editor/agent_watch.rs` by the 
 - **Status:** suspected, not tried in Rust red.
 - **The port** does the same.
 
+## Codex
+
+### "collab spawn failed" in Codex's error output, seen once and not explained
+
+- **What:** `ERROR codex_core::tools::router: error=collab spawn failed: no thread with id: …`, in the error output of `codex app-server`. red copied it into its log when it quit. Seen once, in the live try of 2026-12-27 with the port and the real Codex (native, medium effort).
+- **Right before:** Codex had started `sh wait.sh` in red's terminal, and its reply had ended about three seconds earlier. At about the same second, a shell was opened by hand in the terminal of the finished `sh count.sh`, with Ctrl-w Enter. Whether the two belong together is open.
+- **Effect:** none seen. The command ran on, the shell worked, and so did the next message in a new red.
+- **Not looked at:** Codex's own files, because the try didn't allow that. Not tried with Rust red.
+
 ## Rust libraries
 
 ### unicode-width 0.2.1: two variation selectors keep Arabic lam and alef apart

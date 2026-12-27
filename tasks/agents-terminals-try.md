@@ -16,7 +16,7 @@ Codex and Claude Code keep these conversations in their history, like any other.
 | | Folder | Why this one |
 |---|---|---|
 | Codex | `/private/tmp/claude-501/s/002530427890/scratchpad/codex-native-test` | The empty project of the last try. Codex already has an entry for it, so its settings shouldn't change |
-| Claude Code | `/Users/fcoury/code/red-port.agents/.blood/live-agents/project` | Belongs to a checkout that Claude Code already trusts, so it shouldn't ask |
+| Claude Code | `/private/tmp/claude-501/s/002530427890/scratchpad/claude-try` | A new Git repository outside of any checkout, so its question about trust comes up, as in any new project |
 | red's own settings | `.blood/live-agents/config`, through `XDG_CONFIG_HOME` | Nothing gets into `~/.config` |
 
 Both projects only get these two scripts, which write no files and use no network:
@@ -42,14 +42,25 @@ red starts with `follow_tool_calls = true`, in a window of at least 150 by 40. W
 
 After each red: status 0, and none of the programs it started is left. I look for them by their process IDs. At the very end, both projects are unchanged except for the two scripts.
 
-**What is left, in this order: 4, 6, 5,** one message each. The driver (`LIVE_SHARE=1 LIMIT=6 sh live-start.sh real FOLDER -c 'agent.backend="claude"'`) runs red in a tmux session of its own, and the user sees the same red with `sh .blood/live-agents/watch.sh`. The driver types the messages, the user answers the questions. That was tried with the stand-in.
+## What is left: Claude Code, with 3 messages and the user
+
+`.blood/live-agents/claude-try.sh` opens red in a shared window, with fresh settings, in a new Git repository outside of any checkout. It sends nothing. The user joins with `sh .blood/live-agents/watch.sh`. I type the messages, the user answers every question. That was tried with the stand-in, and with the real Claude Code up to its first question.
+
+| Message | Question | What the user picks, if they want the step |
+|---|---|---|
+| none yet, after Alt-n | Claude Code: "Trust this folder?" "No, exit" is selected first | "Yes, I trust this folder". Claude Code then keeps an entry for this folder. With a no, the try ends here |
+| 1. `sh count.sh`, then `sh wait.sh` left running (step 4) | red: "Let Claude Code run this in a terminal you can watch?", once for each command. "Decline" is selected first | "Allow", twice |
+| 2. `sh count.sh` in a new conversation (step 5). red remembers a yes for the same command within a conversation | The same question | "Decline" |
+| 3. The user's own shell (step 6) | red: "Let Claude Code use your terminal …?" with "Decline", "Let it read" and "Hand over" | "Hand over". Ctrl-w Enter takes the shell back |
+
+Anything else that asks is a surprise. Then nobody types until the user has decided.
 
 **The order before that was 1, 2, 4, 3, 5, 6.** 1 and 2 should work without a question, so they come first. A message whose question nobody answers is used up all the same. So before 4, I tell the user that a question comes next. If they want to answer it themselves, red stays open in a terminal that they can look at. If they don't, 5 and 6 are left out, because they'd only show the same question again.
 
 ## What gets written in the home folder
 
 - `~/.codex` and `~/.claude`: the conversations, as with every use, and whatever the two programs note about themselves.
-- `~/.codex/config.toml`: expected is nothing. I don't read it, and only compare its size and time before and after. If it changed, the user hears about it.
+- `~/.codex/config.toml`: expected is nothing. I don't look at it any more, not even at its size and time.
 - Nothing else. I don't sign in or out, and change no settings.
 
 ## When I stop

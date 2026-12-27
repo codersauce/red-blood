@@ -10,9 +10,10 @@
 
 - **No question came up.** Native Codex was allowed in this one folder on 2026-12-26 with the user's yes, and red's test settings still had that. No other folder was tried.
 - **Other than the stand-in:** Codex names a terminal after each job, so the second command opened a second window. The stand-in uses one name, and it can't take typed keys, so that was new too.
-- **Unexplained:** Codex wrote "collab spawn failed: no thread with id" to its error output, 3 seconds after its reply to message 2. Nothing on the screen, and no effect seen. red only copies it into its log.
+- **Unexplained:** Codex wrote "collab spawn failed: no thread with id" to its error output, about 3 seconds after its reply to message 2. No effect seen. See `BUGS.md`.
 - **Unchanged:** both projects, and size and time of Codex's settings file.
-- **Claude Code, without a message:** starts in red and didn't ask about trust, because its folder is in a checkout that it trusts. Whether something comes with the first message is open.
+- **Claude Code, without a message:** in the first folder it didn't ask about trust, because that lies in a checkout it trusts. So this part uses a new Git repository outside of any checkout, and fresh settings for red. There "Trust this folder?" comes up right after Alt-n. Nobody answered it: that red was ended from outside.
+- **Two mistakes of my driver, none of red's:** a reply that `tmux` didn't expect showed up as text on the screen, and an Escape was typed as text. Both are repaired.
 - **Not tried with Codex:** handing over the shell, because red asks first.
 
 **Searches for lost text, 2026-12-26:** Seed 9150 is closed: no finished line is missing in 226 runs of 38f9a085. `--together` with it, with the other terminals really read: 100 runs (seeds 4000 to 4099), 0 failed, 371 reds started beside another one, 16 damaged workspaces.
