@@ -50,6 +50,7 @@ Use a copy of a file for the first round.
 ## Different from Rust red
 
 - **A search that Flare no longer needs** doesn't hang. The port follows red's later repair (#640).
+- **Without Codex,** Flare says how to go on with Claude Code: `red-blood -c agent.backend=claude`. That's from a later version of red too (#632). In the red that the port follows, it only says that Codex wasn't found. (tested with a recorded session)
 - **"Code actions" without a language server:** Flare's window stays at the bottom. In Rust red it jumps to the top. (played)
 - **A terminal whose program doesn't start within two seconds** is closed again. Rust red would wait for it. Until then, red waits too. (tested with stand-ins)
 - **One more `u` in a rare case:** a macro agrees to a step that changes another file (W34d). (read)
