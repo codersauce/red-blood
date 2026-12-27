@@ -905,6 +905,11 @@ From phase 7:
 From phase 10, the user's terminals and agents:
 
 - **Mentioning a terminal is newer than the pin** (red #643, 56f619ef7): a message that the agent's queue refuses shares no terminal. In the pinned red, the next message shares it (`BUGS.md`). The part of #643 for Flare comes with Flare.
+- **Each message to the agent shares only the terminals that it mentions itself,** and only when it goes out. In Rust red, all waiting messages have one list, so an earlier one shares the terminals of a later one, even if that gets discarded (`BUGS.md`). What follows from that:
+  - After "Decline", the agent may ask again once your next message goes out. In Rust red, sending it to the queue is enough.
+  - A message that's sent again in a new conversation, because the old one was lost, shares its terminal there too. So does "Retry". In Rust red, the agent has to ask. If you took the terminal back with Ctrl-w Enter after the message had gone out, sending it again doesn't share it.
+  - A prompt that a plugin sends by itself shares nothing. In Rust red, it takes the mentions of the messages that wait.
+  - Waiting messages aren't saved in a session, so `red --resume` brings back neither them nor their mentions, as in Rust red.
 
 From phase 10, language servers for agents:
 

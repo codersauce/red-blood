@@ -457,9 +457,9 @@ On a drive that doesn't number its files, red asks before it repairs a file that
 - **Where:** `share_mentioned_terminals` in `src/editor/shared_terminals.rs`. All waiting messages share one list of mentions, and the first one that goes out takes the whole list.
 - **What happens:** while the agent works, you send "go on" and then "what went wrong in @shell?". As soon as "go on" goes out, the agent gets the end of the terminal's text and may read the rest. The message that names the terminal goes out without that text. If you discard the queue in between, the agent can still read the terminal, although no message named it. It stays readable for the whole conversation, until you press Ctrl-w Enter in the terminal, or its shell ends.
 - **What you see of it:** the message "Codex can read @shell", which comes too early, and the terminal's title.
-- **Status:** confirmed in the port by three tests (4aba2341, on `mentions-taken`), with and without the repair above. For Rust red only read in the code, which is the same.
-- **Fix, not built:** keep the mentions with their message in the queue, and share them when that message goes out.
-- **The port** does the same.
+- **Status:** confirmed in the port by three tests (4aba2341, on `mentions-taken`), before the port had its repair. For Rust red only read in the code, which is the same.
+- **Fix:** keep the mentions with their message in the queue, and share them when that message goes out.
+- **The port** does that since `message-mentions`. In Rust red, nothing is changed or reported before the user decides.
 
 ### red 0.18 (881ac191): after `--resume`, the pictures that the agent looked at are missing
 
