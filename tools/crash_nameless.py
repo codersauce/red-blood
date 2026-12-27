@@ -10,6 +10,7 @@ that has a name.
 """
 import re
 import signal
+import time
 
 FILES = ["one.txt", "two.txt"]
 ENDS = [":q", ":q", ":wq", ":qa!", "SIGKILL", "SIGKILL", "SIGHUP", "SIGTERM"]
@@ -24,6 +25,7 @@ class Reds:
         self.folder = home / "folder"
         self.story, self.kept, self.name, self.running = [], 0, "", False
         self.fresh = []  # Typed since this red started.
+        self.first, self.slowest = first or self, 0  # The longest wait for a save.
         self.together = first.together if first else []
         self.together.append(self)
         if first:
@@ -144,8 +146,12 @@ class Reds:
             self.user.settle()
             file = self.folder / f"kept-{self.name}{self.kept}.txt"
             self.user.command(f"w! {file.name}")
+            began = time.time()
+            while not file.exists():
+                assert time.time() < began + 10, f"red doesn't write {file.name}: {self.files.plain(self.user.window.seen)[-600:]}"
+                self.user.alive(0.05)
+            self.first.slowest = max(self.first.slowest, time.time() - began)
             self.user.settle()
-            assert file.exists(), f"red doesn't write {file.name}: {self.files.plain(self.user.window.seen)[-600:]}"
             self.kept += 1
             count += 1
         return count
@@ -173,7 +179,8 @@ def run(crash_files, binary, home, rng, windows):
         reds.finish()
 
     looks, tries = check_all(reds, count, rng.random() < 0.5)
-    return {"windows": count, "lines kept": len(reds.user.typed), "times --resume to look": looks, "times --resume to save": tries}
+    return {"windows": count, "lines kept": len(reds.user.typed), "times --resume to look": looks, "times --resume to save": tries,
+            "saves slower than 0.3 s": reds.slowest > 0.3}
 
 
 def check_all(reds, count, looks_first):

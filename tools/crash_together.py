@@ -77,4 +77,5 @@ def run(crash_files, binary, home, rng, windows):
         path, rest = damaged
         assert path.exists() and path.read_bytes() == rest, "red doesn't keep the damaged file:\n" + "\n".join(first.story)
     return {"windows": count, "beside another one": together, "lines kept": len(first.user.typed), "damaged": bool(damaged),
-            "times --resume to look": looks, "times --resume to save": tries}
+            "times --resume to look": looks, "times --resume to save": tries,
+            "saves slower than 0.3 s": first.slowest > 0.3}
