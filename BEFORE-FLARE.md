@@ -13,9 +13,12 @@ Nobody has tried Flare together with a real shell yet.
 ## To decide
 
 1. **May Flare be switched on?** It then works as in Rust red, except for what's listed under "Different from Rust red".
-2. **Does `@@shell` get repaired in Rust red first?** `Tab` hands your request to the agent as a draft. What Flare said, or what you asked before, is quoted there without its `@`, so that it doesn't share a terminal. But only one `@` goes away: `@@shell` becomes `@shell`, and once you send the draft, the agent can read that terminal. You see the draft before you send it. Both versions have this fault.
+2. **Does the port take red's repair #643 before that?** It's from 2026-12-26 (56f619ef7), so newer than the red that the port follows. It repairs two ways in which the agent may read a terminal that you didn't name. The port still has both:
 
-   *Recommended:* repair it in red, and the port follows before the switch.
+   - **In Flare:** `Tab` hands your request to the agent as a draft. What Flare said, or what you asked before, is quoted there without its `@`, so that it doesn't share a terminal. But only one `@` goes away: `@@shell` becomes `@shell`, and once you send the draft, the agent can read that terminal. You see the draft before you send it.
+   - **In the agent's window, without Flare too:** you name `@shell` in a message, and red refuses it because the queue is full. The next message that goes out still shares that terminal. This is in `main` since the terminals are. (read)
+
+   *Recommended:* yes, both. It's a few lines, and Flare already has red's repair #640 in the same way.
 
 ## To know
 
@@ -69,8 +72,11 @@ Use a copy of a file for the first round.
 
 One commit, the last one:
 
-- **`red/config/later.blood`:** the entry `Flare` goes. It's the last one, so the message at the start and its code can go too.
+- **`red/config/later.blood`:** the entry `Flare` goes. It's the last one, so the whole file can go, and with it the message at the start (`report_later_features` in `red/startup.blood`), its test in `red/startup_tests.blood`, `UNPORTED` in `tools/compare-terminals` and the rule in `PORTING.md`.
+- **`Guide.available`:** goes, with the questions about it in `dispatch.blood`, `pickers.blood` and `guide/keys.blood`. Rust red has no such switch.
 - **`red/assets/bundled/default_config.toml`:** `"Alt-g" = "Guide"` and the comment about `flare_model`, as in Rust red, and with them the checksum in `red/assets/files.c`
 - **`red/editor/guide/switch_tests.blood`:** goes, and so does the check for a switched-off Flare in `red/config/recordings_tests.blood`.
 - **`without_flare` in `tools/check-editor`:** turns into a check that `Alt-g` opens Flare, without a real model.
 - **`install/README.md` and `install/NOTES.md`:** "except for Flare" and the entry under "What's missing" go.
+
+**What stays missing is written down elsewhere:** Helix mode, Husk plugins, Mermaid diagrams and updates are in `install/NOTES.md`. The message at the start never named them.
