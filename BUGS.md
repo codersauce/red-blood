@@ -436,6 +436,14 @@ On a drive that doesn't number its files, red asks before it repairs a file that
 
 - **The other seven of the 12 problems** are in the same table.
 
+### red after 0.18 (881ac1915): after your first message to the agent, the focus jumps back to the pane while you type in the file
+
+- **Where:** `commit_sent_prompt` in the bundled agent plugin's `pane.lua:67`. After the first message in a new pane, it focuses the message field once the message has reached the agent, even if you have left the pane by then.
+- **What happens:** open the pane, send a message, and go back to the file to type while the agent still starts. As soon as it has started, the rest of your words lands in the message field, and Enter would send them to the agent. The file stays in Insert mode, so the next command you type there becomes text, such as "O". Nothing is deleted, but the word in the file is cut off.
+- **Shortest test:** a stand-in for Codex, a new pane, "go on", yes to the question about trust, and typing in the file right away. "user-0-end" becomes "user-0" in the file and "-end" in the message field.
+- **Status:** confirmed in the real programs with `tools/crash-agents` before it waited for the agent (3d8f753e): in 16 of 80 runs with the port, and in Rust red with the same seeds.
+- **The port** does the same, because it's the same plugin.
+
 ### red 0.18 (881ac191): after `--resume`, the pictures that the agent looked at are missing
 
 - **Where:** `shows_session` in the bundled agent plugin's `recovery.lua`
@@ -830,6 +838,7 @@ None of them loses work, and the port does the same unless noted.
 | `src/editor.rs`, motions | A movement that goes nowhere, such as `3k` on the first line, takes away the cursor that red draws and shows the terminal's instead, until the next key. |
 | `src/main.rs:319` | If red ends with a panic, the terminal keeps sending mouse and color reports, because the panic hook forgets those two. |
 | `src/editor/save.rs:969` | A binding such as `["Save", { Quit = true }]` quits even if the save failed, and the changes are lost. It takes a binding of your own. `:wq` waits for the save. The port runs nothing after the failed save. |
+| `src/editor.rs:27872` | `:wq` in a file that's formatted by its language server: if a program is still running in a terminal, red saves and then stays open without a word. After a plain `:q` it says what's running. Nothing is lost, and `:q!` quits. The port says it in both cases. |
 | `src/editor.rs:17342` | Two backticks don't jump back to the last position, although two apostrophes do. red asks for a letter instead. |
 | `src/editor.rs:19548` | A jump to a mark in a closed file that can't be opened any more puts the mark into the file on the screen. |
 | `src/editor.rs:15469` | A digit of another script, such as `٣`, starts a count and then adds nothing to it. |
@@ -1079,6 +1088,14 @@ None of them loses work, and the port does the same unless noted.
 - **Status:** confirmed by Ada with a small test of red's parser. Not tried in a running red.
 - **The port** does the same.
 
+### Terminals in red 881ac1915: kept and frozen output loses the gaps that tabs leave
+
+- **Where:** `TerminalSession::transcript` in `src/embedded_terminal/session.rs:1352`, with `sgr::parse`, which drops every escape sequence except colors.
+- **What happens:** where a program moved the cursor over empty cells, with a tab or `ESC[5C`, the live window shows the gap, and the kept output doesn't. On macOS, `ls` uses tabs, so `:terminal ls /usr` shows `sbinshare`. The same goes for output frozen with `Ctrl-w [`, and for text copied from it.
+- **Shortest test:** `:terminal printf 'sbin\tshare\n'` shows `sbinshare`.
+- **Status:** confirmed by running Rust red and the port next to each other. The cause is only read: Ghostty probably writes such a gap as a movement of the cursor. No issue filed.
+- **The port** does the same.
+
 ### Terminals in red 881ac1915: small slips in windows and in Follow
 
 Read in `src/editor/terminal_windows.rs` and `src/editor/agent_watch.rs` by the workers who translated them. None can lose work.
@@ -1086,6 +1103,7 @@ Read in `src/editor/terminal_windows.rs` and `src/editor/agent_watch.rs` by the 
 - **AltGr with a key bound directly to the toggle:** the character is taken as the shortcut instead of going to the program.
 - **Two mouse buttons at once in a terminal:** when the second press comes before the first release, the selection and its owner stay behind.
 - **Closing the last window of a terminal** doesn't forget which window to return to.
+- **Moving the pointer never reaches a program,** even one that asks for it (`?1003h`): `src/editor.rs:12107` drops every movement unless a dialog is open. So one only arrives under a popup that leaves the terminal the keyboard. The code behind it that would pass it on (14683) shows that this wasn't the plan. Red's recorded session `drags_for_the_program` confirms it.
 - **The agent's commands:** when the full output replaces the streamed one, the received bytes count twice.
 - **More than eight commands:** Follow keeps eight. If red runs all of them for the agent, there can be more. Dropping the oldest can also hit a command that still runs with its window open, or leave Follow pointing at a command that's gone.
 - **Status:** suspected, not tried in Rust red.
