@@ -1,5 +1,6 @@
 # The fourth port session: phase 10, "Agents"
 
+**Ready to merge: `leftovers` 0bb9d27e,** which contains `agent-handoff` dc9bcf99. The agent hears what the user answers about their own terminal, `:dt` works, and a test runs every action once. The new tests pass, and without the two repairs the test names exactly `AgentTerminalAccess` and `DumpTimers`. `asked_for_a_terminal` and `agent_questions` passed 3 of 3 times in a finished program with the same editor code. Lint: only the two known advices in other files. The complete tests didn't run.
 **Ready to merge: `refused-mentions` bb6032c3.** A message that the agent's queue refuses shares no terminal, as in red #643. The new test fails with the old code and passes with the repair, all 12 tests of the file passed on the second Mac with three trial tests among them, and check and lint ran on the commit itself.
 **Ready to merge: `message-mentions` 5d6b6b64,** on top of it. Each message shares only the terminals it mentions, when it goes out. `calls_tests` 15 of 15, and 4 of them fail with the code before the repair. `tools/check-editor waiting_mention` passes in the finished program and fails with the package from before. The agent pane, conversations and shared terminals match their recordings. The three trial tests are on `mentions-taken`, 4aba2341.
 **Waits for the user, through Port core:** whether Rust red gets that repair too. Nothing is changed there.
@@ -9,6 +10,24 @@
 | "Retry" doesn't share a terminal again that the user has taken back since | Ctrl-w Enter is the user's last word about that terminal | 0f482abe |
 | A prompt that a plugin sends by itself shares nothing | The user hasn't named a terminal in it | 0f482abe |
 | Ctrl-w Enter counts for waiting messages too (Port core's wish) | It came later than the message | 5359fbd7 |
+
+**Leftovers that say "not ported yet" in `main`, 2026-12-27.** Repairs are on `leftovers`, on top of `agent-handoff` dc9bcf99.
+
+| What | Who gets there | What they see | Rust red | Now |
+|---|---|---|---|---|
+| `AgentTerminalAccess`: "Decline", "Let it read" and "Hand over" for one of the user's own terminals | Everybody with an agent, also in the installed red | The message, and the question comes back after every answer. The agent hears nothing | The agent gets the answer | Repaired |
+| Actions of agent and completion that a plugin queues | red's own agent plugin | "Plugin call … is not ported yet" | They run | Repaired by Port terminals, dc9bcf99 |
+| `DumpTimers`: `:dt` and "Dump timers" in the palette | Everybody | The message | Two lines in the log, always "0" timers, because nothing there counts them | Repaired, same lines |
+| `ToggleMarkdownMermaid`, `:markdown-mermaid` | Everybody, also through the palette | The message | Mermaid diagrams on and off | Really not ported. In `PLAN.md` |
+| `Guide`, `GuideAnswer` | Only with a key binding of one's own, or one copied from Rust red's settings (Alt-g). The port's settings leave it out | The message | Flare | Waits for Flare. In `PLAN.md` |
+| `ClearDiagnostics`, `BufferText`, `ShowProgress`, `DoPing` | Only with a key binding of one's own | The message | The first three are used by nothing, `DoPing` is an empty search | Stays loud. In `PLAN.md` |
+| "Menu selection is not ported yet" (`events/runtime.blood`) | Nobody: only a test opens that menu | - | Has no such menu | Left alone |
+| `:!` in `unported_command` | Nobody: shell commands are taken out before | - | - | Left alone |
+
+- **Plugin calls:** each one has a handler. `plugin_call_area` counts only `CompanionCall` as later, and the main loop takes that one before the editor sees it.
+- **`PLAN.md` was out of date:** it still listed what an inline request remembers about an agent's rename. That is ported, under other names (`check_outcome_capacity`, `record_outcome_edit`, `sync_change_summaries`).
+- **Read only, not run:** about 230 arms such as `_ => ()`. I found nothing swallowed there, but reading is weaker than a test.
+- **My tests missed the first row** because they called the function behind the window. `tools/check-editor` now answers through the window: `asked_for_a_terminal` for the user's terminals, `agent_questions` for commands and for unsaved text.
 
 **The live try of the agents' terminals, 2026-12-27: Codex is done with 3 of the 6 messages. Claude Code has one message left, which waits for the user,** who has to answer red's question. Program: the package of 85e7c094, whose code is the one in `main` 239211e3. Before that, 4 checks of `tools/check-editor` passed with it: `agent`, `agent_terminals`, `ends_terminals`, `texts_beside_terminals`.
 
