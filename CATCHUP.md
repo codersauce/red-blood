@@ -457,7 +457,7 @@ By Port plugins, on 2026-12-26, for red up to bbf225723 (#639). That's three com
 
 ## The next pin: red 0.18.0
 
-Decided by the user on 2026-12-27: tag `v0.18.0`, commit 1e992cf47c84bbd5d0006433d2ac87f62270e2f7. It comes once Flare is switched on. By Port catch-up on the same day, **only by reading:** the final code of 0.18.0 against `main` at 6b9ad2fe and `flare-terminals` at cff1242b. Nothing was built, played or recorded. The numbers M1 to M15 are the rows of the section above. M16 (#643) is on `flare-terminals`.
+Decided by the user on 2026-12-27: tag `v0.18.0`, commit 1e992cf47c84bbd5d0006433d2ac87f62270e2f7. It comes once Flare is switched on. By Port catch-up on the same day, **only by reading:** the final code of 0.18.0 against `main` at 6b9ad2fe and `flare-terminals` at cff1242b. Only the recorder was built and tried after that, see "The recorder is ready". The numbers M1 to M15 are the rows of the section above. M16 (#643) is on `flare-terminals`.
 
 **In short:** 22 commits. Two small pieces of behavior are still to port, a sentence and a hint. After them come the version number, four bundled documents and the recordings. No library changes, vimlet stays at 0.2.2, and nothing needs a new dependency.
 
@@ -473,7 +473,7 @@ Decided by the user on 2026-12-27: tag `v0.18.0`, commit 1e992cf47c84bbd5d000643
 | 73ff1788a (#631), M6 | A forbidden command decides for the whole line of a Codex rule check | Done in `red/terminal/approval/rules.blood`, compared line by line: 10 s for a command, 30 for the line, nothing asked after a refusal |
 | f55a71a0a (#632), M7 | In tmux, red asks the terminal nothing | Done, `Detection.can_be_asked` |
 | f55a71a0a (#632), **M8** | Without Codex, Flare says how to go on with Claude Code | **To port** |
-| 57c9d644f (#634), **M9** | The question before you hand over a terminal says that Claude Code's rules for Bash don't apply there | **To port** |
+| 57c9d644f (#634), **M9** | The question before you hand over a terminal says that Claude Code's rules for Bash don't apply there | **Done** on `handed-over-rules`, for the next bundle |
 | 5ab34c53f (#633) | Revide paints blood as a liquid | Doesn't concern the port |
 | 2e5f74f36 (#635), M10 | `calm_blood` | Done, PR 35 |
 | 519f91520 (#636), M11 | The first `.blood` file bleeds once | Done, PR 35 |
@@ -505,7 +505,7 @@ Compared with the final code, because later commits could have changed it again:
 ### Version and documents
 
 - **The number:** `RED_VERSION` in `red/editor/onboarding/state.blood` and `VERSION` in `red/update/update.blood`. A test compares the two.
-- **Tools that write "0.17.0" by hand:** `tools/check-editor` (two places), `tools/crash-red`, `tools/time-plugins`, `tools/time_red/terminal.py` and `tools/recorder/record-copilot`. **They have to change in the same commit.** Otherwise red opens its release notes over the file, and `crash-red` would type into those and report lost work that isn't lost. Better: ask the program for its version, as red's own test does since ac4251b39.
+- **Tools that write "0.17.0" by hand:** `tools/check-editor` (two places), `tools/crash-red`, `tools/time-plugins`, `tools/time_red/terminal.py` and `tools/recorder/record-copilot`. **They have to change in the same commit.** Otherwise red opens its release notes over the file, and `crash-red` would type into those and report lost work that isn't lost. **So the first commit of the pin's branch** makes all five read it from one place, `RED_VERSION`, and only the second one changes it. `tools/check-older` starts older packages in the home that today's `crash-red` makes (`tools/older_home.py`), so there the version has to come from the program (`--version`), as in red's own test since ac4251b39.
 - **Four bundled files,** then `make-embed`: `manual/GETTING_STARTED.md` (blood mode), `manual/AGENT_WORKFLOW.md` (Claude Code's rules), `release/CHANGELOG.md` and `release/campaign.toml`. The other ten manuals are the same. `default_config.toml` already has `calm_blood`, and Flare's lines come with its switch.
 - **"What's new" shows the first five stories** of the release: terminals, Flare, pictures for the agent, long answers, and "See more Mermaid diagrams". The port has no Mermaid. **A question for the user:** leave that one out in the port? I'd leave it out and list it under the differences.
 
@@ -528,14 +528,26 @@ I expect no old session to change because of `J`, `gJ` or `.`: those that join a
 
 **New ones,** which the old pin couldn't play or doesn't have:
 
-1. **Red's own three new tests in `tests/editing.rs`,** by `record-red editing`: about 93 sessions (6 with a key of your own for joining, 12 for dot, 75 for every key of Visual mode with dot after it). **The 75 need care:** the test takes the keys from a `HashMap`, so their order, and with it each session's number, changes with every run. The recorder's copy has to sort them first.
+1. **Red's own three new tests in `tests/editing.rs`,** by `record-red editing`: about 93 sessions (6 with a key of your own for joining, 12 for dot, 75 for every key of Visual mode with dot after it). **The 75 needed care:** the test takes the keys from a `HashMap`, so their order, and with it each session's number, would change with every run. `edit-red` sorts them now. At the old pin that changes nothing, because the test isn't there.
 2. **`found`:** `J` and `gJ` with `gv` after it, `3.` then `u` and `.`, a selection of one line, empty lines, and a macro with `J` and `.`.
 3. **Flare:** `edit.join` in all three Visual modes, and the five cases of #640, where the old pin hangs. `guide_search_tests.blood` has them as tests so far.
 4. **Handing over a terminal to Claude Code** (M9). `Script.set_kind` in 0.18.0 makes the recorder's stand-in Claude.
 
 `red/blood_mode/fixtures/spills.jsonl` stays. `record-blood` can use the pinned copy afterwards instead of one of its own.
 
-**The recorder:** I tried its patches and `edit-red` on a copy of 0.18.0, without building it. All patches apply except `red-removed.patch`, which red has itself now and which goes. `edit-red` changes the same 78 lines as at the old pin. The places that `record-shared-terminals` looks for in `shared_terminals.rs` are there as well. Only a build shows whether it all compiles.
+**The recorder is ready for it,** tried on 2026-12-27 in a folder of its own (`.jobs/pin-018`). Its examples, red's tests and the part with terminals compile, with these changes that belong into the pin's commit:
+
+1. `red-removed.patch` goes, because red has it itself: the file, its line in `setup` and the one in `save-patch`. All other patches apply. `edit-red` changes the same 78 lines as at the old pin.
+2. `Fact` in `red_parts/guide.rs` needs `searching: false`. Nothing that draws asks for it.
+3. `red_parts/welcome.rs` picks one of three versions, and 0.17.0 there stands for red's own. It has to become 0.18.0, or no welcome window shows the new stories.
+
+**No session of the terminals changes** in what I played: 97 of `shared_terminals` and 84 of `agent_terminals` are the same to the byte.
+
+**`editing`, recorded twice with 0.18.0 as a trial:**
+
+- **Old sessions:** 779 of 817 are the same except for the version and the configuration's name. The other 38 are the ones in `as-keys.tsv`, which `record-as-keys` records again afterwards.
+- **New ones:** 93, the same in both takes. The 75 keep their order now.
+- **Record it on a quiet Mac.** The branch in the status line comes from the background. With six reds at once it was late in 3 to 5 sessions per take, others each time, and `record-red` then leaves them out. That's the known "replays differently", not a change in red.
 
 **The places with the pin:** `tools/recorder/setup`, `tools/recorder/record-terminals`, `PLAN.md`, and the jail. `NEWER_SETTINGS` in `red/config/recordings_tests.blood` and "Blood mode is newer than the pin" in `PLAN.md` go.
 
