@@ -76,13 +76,17 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **Fix:** before the save, move the damaged file aside, and say so.
 - **The port** moves the damaged file to `damaged.json` next to it, before anything replaces it, and says so in red. It keeps only the last one per folder.
 
-### Port: three narrow gaps when another program writes at the same moment
+### Port: narrow gaps when another program writes at the same moment
 
-All three were found by Ada in the review `safe-saves-review`, by reading. None has been tried.
+The first three were found by Ada in the review `safe-saves-review`, by reading. None of them has been tried.
 
 - **A damaged workspace file that another program replaces:** red checks `latest.json` and then renames it to `damaged.json` (`move_damaged_aside` in `red/session/damaged_workspace.blood`). If something puts a good file there in between, although red holds the lock, that one gets the name `damaged.json`, and red goes on with the version before it. Nothing is deleted. Other windows of red respect the lock.
 - **A forced save that fails on a new file:** red then removes the empty file that it made (`remove_empty_file` in `red/text/buffer/disk.blood`). If another program puts a file with text there between the check and the removal, that file is deleted. Rust red doesn't have this: it leaves the empty file, and the next `:w` then takes it for somebody else's.
 - **A "save as" that's refused while an older save waits for its formatter,** in a key's own list that quits afterwards: red takes the older save for this one, and quits after it. The text is in its own file then, only the copy is missing.
+
+- **A known limit: another program writes into the crash journal, and only the file's times could show it.** While red checks the journal before it saves a snapshot (`scan_growing_journal` in `red/session/journal/read.blood`, the same since 2d009533 of 2026-12-23), it notices a write that keeps the length only by the file's times. Some Linux systems move those on in steps: 4 ms on kernel 5.15, where 19,992 of 20,000 quick pairs of writes got the same times. A write in the same step as red's own last one stays unseen, and the snapshot is saved.
+  - **No text gets lost by it.** The snapshot itself has all texts. It's the same as a write right after the check, which no check can see. Reading the journal later finds the damage by its checksums: the test "every cut and byte flip yields only intact actions or an error" in `red/session/journal/read_tests.blood` flips a bit in each byte (`check_flips`).
+  - **Rust red** has no journal. Reading ours twice for each snapshot would take time and only make the gap smaller, so it stays.
 
 On a drive that doesn't number its files, red asks before it repairs a file that its own save broke, as for any file that somebody else has changed. That's the safe side, and `:w!` still works. The second review tried this one.
 
