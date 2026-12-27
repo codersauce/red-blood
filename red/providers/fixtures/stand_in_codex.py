@@ -107,7 +107,8 @@ def answer(message):
     elif "id" in message:
         if method == "command/exec":
             return execute(message)
-        inline = "inline" in (message["params"].get("threadId"), message["params"].get("serviceName", "")[4:10])
+        params = message.get("params") or {}
+        inline = params.get("threadId") == "inline" or params.get("serviceName") == "red-inline-assist"
         if inline and method == "thread/start":
             send(id=message["id"], result={**ANSWERS[method], "thread": {"id": "inline"}})
         elif method in ANSWERS:
