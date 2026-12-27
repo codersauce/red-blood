@@ -1,8 +1,17 @@
 # Where the speed work stands
 
-For a session that starts fresh. One branch is open, and it doesn't change red's code: `speed-first-key` (the design for taking keys while the first snapshot is written, and its crash scenarios). The worktree is `/Users/fcoury/code/red-port.audit/.jobs/speed/probe`. Everything from the older branches is in `main`. `SPEED.md` has the goal, the table and what was tried.
+For a session that starts fresh. The worktree is `/Users/fcoury/code/red-port.audit/.jobs/speed/probe`. `SPEED.md` has the goal, the table and what was tried. Last updated 2026-12-26, 21:15.
 
-**Next, on `speed-first-key`:** `tasks/first-key-order.md` is the second version, after Ada's review. Ada's second review of c02926f1 is running, started by Port core. The code waits until the beta is out. `tools/crash-red --start` checks a crash, a signal and a quit at every step of the start. It needs no terminal of its own, and takes about two minutes on the second Mac.
+**Open branches, in the order in which they go in:**
+
+| Branch | What | State |
+|---|---|---|
+| `read-short-snapshots` | The first step of improvement 35: reads snapshots that have a big unchanged file's text only once, and still writes the old form. `--resume` prefers unsaved work that it can open to a session of a newer red, and names that one. | Reviewed, and the review's points are in (807ca72c). The page is `tasks/read-short-snapshots.md`. Still missing: the complete tests, and the tries with the finished programs, also with a session of the package that the user has. |
+| `calmer-file-watch` | The file watch looks every 250 ms instead of every 50 (`IDEAS.md`, "Wake up less often while nobody types"). | One commit on top of the bundle. Its tests and the count before and after are queued. |
+| `smaller-snapshots` | The second step of improvement 35: writes the short form. On top of the first step. | Waits until nobody wants to go back to a version that can't read it. Still missing: the editor's session tests, `compare-sessions`, the recordings, the measurement of the 175 ms and of the disk space, a page for the review. |
+| `speed-first-key` | Only a design, for taking keys while the first snapshot is written. | On hold until the user has decided. |
+
+**Tests and measurements:** big runs on the second Mac, one paid run on GitHub per pull request, and only Port core opens those.
 
 **Files I'm changing:** `tools/time-red`, `tools/time_red/`, `SPEED.md`, `red/speed-board.json`, `pkg/rope/scan.blood`, `red/session/`, `red/session_writer.blood`, `red/editor/turn.blood`, `red/editor/run_loop.blood`, `red/editor/perf_trace.blood`, `red/editor/prompt/saves.blood`, `red/onboarding/preferences/saving.blood`, `red/editor/markdown/`, and on a branch of its own, `speed-registry`, on top of Port plugins' work: `red/plugin/registry`, `red/plugin/runtime`, `red/plugin/lua`, `red/editor/display_layout/lines.blood`.
 
