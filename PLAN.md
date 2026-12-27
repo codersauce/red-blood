@@ -912,6 +912,8 @@ From phase 10, the user's terminals and agents:
   - After "Decline", the agent may ask again once your next message goes out. In Rust red, sending it to the queue is enough.
   - A message that's sent again in a new conversation, because the old one was lost, shares its terminal there too. So does "Retry". In Rust red, the agent has to ask.
   - Taking a terminal back with Ctrl-w Enter counts for every message from before it, whether that waits or gets sent again. The message goes out unchanged, but doesn't share the terminal. In Rust red, a waiting message shares it again.
+    **Two gaps are left,** and red's own repair closes both (b8c1e59f8, #651, after 0.18.0). If the agent can't see the terminal yet, Ctrl-w Enter changes nothing in a message that waits: only discarding the message keeps the terminal private. And a message to Claude Code that hasn't been confirmed yet shares the terminal again if it has to be sent a second time.
+  - The terminals are shared just before the message is sent, so also if sending it then fails. Red's own repair shares them only once the agent has taken the message.
   - A prompt that a plugin sends by itself shares nothing. In Rust red, it takes the mentions of the messages that wait.
   - Waiting messages aren't saved in a session, so `red --resume` brings back neither them nor their mentions, as in Rust red.
 
