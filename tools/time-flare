@@ -1,20 +1,20 @@
 #!/usr/bin/env python3
-"""Measures what one step of Flare costs with a large file open: how long red draws nothing, and how much memory it takes.
+"""Measures what one step of Flare costs with a large file open: how long a key waits, and how much memory it takes.
 
-    tools/limited --gb 24 --seconds 1800 -- tools/time-flare RED [RED ...] [--mb 1,10,60] [--runs 3]
+    tools/limited --gb 24 --seconds 1800 -- tools/time-flare RED [RED ...] [--mb 1,10,60] [--runs 3] [--files 1]
 
-Only for macOS. The model is the stand-in of `tools/check-flare`. While it answers, a key gets typed every 10 ms, and red
-draws each one at once unless it's busy. So the longest pause between two things it draws is how long a key can wait. The
+Only for macOS. The model is the stand-in of `tools/check-flare`. While it answers, letters get typed into Flare, each one
+10 ms after the last one or as soon as that one shows. The longest time until one shows is how long a key can wait. The
 same without a step comes first, for comparison. The first request splits the window, the second one joins two lines, with
-the file in two windows then.
+the file in two windows then. At last the key J joins two more, without Flare.
 """
 import argparse
 import ctypes
 import importlib.machinery
 import importlib.util
+import itertools
 import json
-import os
-import select
+import re
 import statistics
 import sys
 import threading
@@ -57,42 +57,65 @@ class Memory(threading.Thread):
         return self.top
 
 
-def longest_pause(editor, seconds, go=None):
-    """Types a letter every 10 ms and gives the longest time in ms in which red drew nothing."""
-    start = drawn = time.perf_counter()
-    longest, typed = 0, 0
-    while (now := time.perf_counter()) - start < seconds:
-        if now - start > typed * 0.01:
-            # A long line in Flare would make its layer grow, so each other key takes the letter away again.
-            editor.type("x" if typed % 2 == 0 else "\x7f")
-            typed += 1
-            if typed == 20 and go:
-                go.touch()
-        if select.select([editor.terminal], [], [], 0.001)[0]:
-            editor.read(0.0001)
-            drawn, longest = time.perf_counter(), max(longest, time.perf_counter() - drawn)
-    return max(longest, time.perf_counter() - drawn) * 1000
+def longest_wait(editor, seconds, go=None):
+    """Types letters into Flare, one after the other, and gives the longest time in ms until one shows. Each takes the
+    place of the last one, so that Flare's layer keeps its size, and none of them is anywhere else on the screen."""
+    letters, longest, start = itertools.cycle("бгджзийлпфцчшщъыьэюя"), 0, time.perf_counter()
+    editor.type(next(letters))
+    editor.read(0.2)
+    for typed, letter in enumerate(letters):
+        if typed == 20 and go:
+            go.touch()
+        shown, sent = len(editor.seen), time.perf_counter()
+        if sent - start > seconds:
+            return longest
+        editor.type("\x7f" + letter)
+        while letter.encode() not in editor.seen[shown:]:
+            assert time.perf_counter() - sent < 30, "a letter never shows"
+            editor.read(0.0005)
+        longest = max(longest, (time.perf_counter() - sent) * 1000)
+        editor.read(max(0, sent + 0.01 - time.perf_counter()))
 
 
-def measured(binary, size):
+def join_by_hand(editor):
+    """The time in ms from the key J until the next line shows in the place of the joined one."""
+    editor.closes()
+    editor.read(0.5)
+    sent = time.perf_counter()
+    editor.type("J")
+    editor.until(lambda: any(re.search(r" 2 +let value_0000003", row) for row in editor.rows()), "J joins two lines", 30)
+    return (time.perf_counter() - sent) * 1000
+
+
+def measured(binary, size, files):
     check_flare.BINARY[:] = [str(Path(binary).resolve())]
     lines = size * 1_000_000 // len(LINE.format(0))
     text = "".join(map(LINE.format, range(lines)))
     plans = [{"says": [f"{step}\nDone with {name}."], "after": f"go-{name}"} for name, step in STEPS]
-    editor = check_flare.Editor("time_flare", plans, text)
+    check_flare.WORK.mkdir(parents=True, exist_ok=True)
+    more = [check_flare.WORK / f"time_flare_{number}" for number in range(1, files)]
+    for file in more:
+        file.write_text(text)
+    names = [str(file) for file in [check_flare.WORK / "time_flare/text", *more]]
+    editor = check_flare.Editor("time_flare", plans, text, words=names)
     editor.read(4)
     results = {}
     editor.opens()
-    results["nothing"] = longest_pause(editor, 1.5), footprint(editor.pid), footprint(editor.pid)
+    results["nothing"] = longest_wait(editor, 1.5), footprint(editor.pid), footprint(editor.pid)
     for name, _ in STEPS:
         editor.asks(name, opens=False)
         editor.read(0.5)
         before, memory = footprint(editor.pid), Memory(editor.pid)
-        pause = longest_pause(editor, 3, editor.home / f"go-{name}")
-        results[name] = pause, before, memory.most()
+        wait = longest_wait(editor, 3, editor.home / f"go-{name}")
+        results[name] = wait, before, memory.most()
         editor.until_shown(f"Done with {name}.", 30)
-        assert not editor.shows("Not done"), f"{name} didn't work"
+        done = " 1 +let value_0000000" if name == "split" else " 2 +let value_0000002"
+        assert sum(len(re.findall(done, row)) for row in editor.rows()) == 2, f"{name} didn't work"
+    before, memory = footprint(editor.pid), Memory(editor.pid)
+    results["J"] = join_by_hand(editor), before, memory.most()
     editor.end()
+    for file in more:
+        file.unlink()
     return results
 
 
@@ -100,14 +123,15 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("red", nargs="+")
     parser.add_argument("--mb", default="1,10,60")
+    parser.add_argument("--files", type=int, default=1, help="how many files of that size are open, one of them in a window")
     parser.add_argument("--runs", type=int, default=3)
     args = parser.parse_args()
     for size in map(int, args.mb.split(",")):
         for binary in args.red:
-            runs = [measured(binary, size) for _ in range(args.runs)]
+            runs = [measured(binary, size, args.files) for _ in range(args.runs)]
             for name in runs[0]:
-                pauses, before, most = zip(*(run[name] for run in runs))
-                print(f"{size:3} MB  {Path(binary).name:16} {name:8} pause {statistics.median(pauses):7.1f} ms, at most {max(pauses):7.1f}"
+                waits, before, most = zip(*(run[name] for run in runs))
+                print(f"{size:3} MB  {Path(binary).name:16} {name:8} wait {statistics.median(waits):7.1f} ms, at most {max(waits):7.1f}"
                       f"   memory {statistics.median(before):7.0f} -> {max(most):7.0f} MB", flush=True)
 
 
