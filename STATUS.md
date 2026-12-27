@@ -126,7 +126,7 @@ Current at every start of an area. The other sessions read this first, and I rea
 - **`blood test --dev` isn't faster everywhere.** Port catch-up measured 34 seconds instead of 4.5 minutes for 16 tests. For 109 tests of `red/editor/{session,agent,input}` it made no difference: 344 and 312 seconds of processor time with it, 314 without. Try both for the files you work on. The last run before a hand-over is always without it.
 - **The Mac crashed on 2026-12-25 at 02:19** because of an error in the firmware for the external display, not because of our work. Nothing in this repository was lost, and the usual rules for builds and tests hold.
 - **`tools/check-editor` needs 26 GB,** so start it with `tools/limited --gb 26 --seconds 580`. Without `failed_start`, 16 GB are enough. Its last check, `failed_start`, compiles a copy of the editor. On a full Mac that alone takes longer than the limit, so run it by itself: `tools/check-editor FILE failed_start`.
-- **The CI doesn't build `red` itself,** so run `blood build red.main --release --lto thin -o FILE` here before a hand-over.
+- **The CI builds `red` for x86-64 Linux only** (since PR 35), so run `blood build red.main --release --lto thin -o FILE` on a Mac before a hand-over.
 - **The first run,** without any cache (whether loading one is faster than compiling again hasn't been measured):
 
   | Job | Time | Most memory | `.blood` | `~/.cache/blood` | `/opt/blood` |
