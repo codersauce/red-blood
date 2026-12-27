@@ -1,0 +1,178 @@
+// Private working directory and nonblocking transport from src/guide/voice.rs.
+// Both providers need whole frames and Flare's own disconnect diagnostics.
+namespace red.providers
+
+priv fn spawn_guide(
+    mut session: GuideSession, version: str, briefing: str, now: u64
+) needs { GuideNeeds } fails { GuideModelError } {
+    let claude = session.config.backend is .Claude
+    if claude { session.model = guide_model(session.config)? }
+    let command = if claude { session.config.claude_command.clone() ?? "claude" }
+        else { session.config.command.clone() ?? "codex" }
+    let executable = red.system.utils.find_executable(command)
+        ?? fail guide_error("${guide_provider(session)} was not found")
+    let absolute = red.system.workspace_paths.absolute(executable)
+    if !absolute.is_absolute() { fail guide_error(red.system.utils.io_message(.NotFound)) }
+    session.folder = guide_directory()?
+    if !claude { session.model = guide_model(session.config)? }
+    let spec = guide_spec(session, absolute, briefing)?
+    let program = red.system.json_rpc.MessagePrograms.start(move spec, guide_protocol(session)) catch {
+        error => fail guide_spawn_error(session, error)
+    }
+    session.program = .Some(program)
+    if claude { session.outgoing.push_back(guide_control("red-start", false)) }
+    else { open_guide_thread(mut session, version, briefing, now) }
+}
+
+/// Create exclusively with private permissions from the outset.
+priv fn guide_directory() -> str needs { GuideNeeds } fails { GuideModelError } {
+    let base = red.system.workspace_paths.absolute(std.path.OsPath.from_str(std.sys.temp_dir()))
+    let id = std.Uuid.v4() catch { error => fail guide_directory_error(error.code) }
+    let folder = std.path.join(base.to_str_lossy(), "red-flare-${id.text()}")
+    std.os.mkdir(folder, 0o700) catch { error => fail guide_directory_error(error.code) }
+    folder
+}
+
+priv fn guide_directory_error(code: i32) -> GuideModelError {
+    guide_error("Cannot create a working directory: ${red.system.utils.io_message(std.sys.io_of(code, "").kind)}")
+}
+
+priv fn guide_spec(
+    session: GuideSession, executable: std.path.OsPath, briefing: str
+) -> red.system.children.Spec needs { std.sys.Fs } fails { GuideModelError } {
+    let args: Vec<str> = []
+    let env: Vec<std.sys.EnvEntryBytes> = []
+    if session.config.backend is .Claude {
+        // Other users can read command lines.
+        let file = std.path.join(session.folder, "briefing")
+        write_guide_briefing(file, briefing) catch {
+            error => fail guide_error("Cannot write the briefing: ${red.system.utils.io_message(error.kind)}")
+        }
+        args = ["--effort", "low", "-p", "--verbose", "--input-format", "stream-json",
+            "--output-format", "stream-json", "--include-partial-messages", "--restricted",
+            "--strict-mcp-config", "--tools", "", "--disable-slash-commands", "--no-session-persistence",
+            "--model", session.model.clone(), "--system-prompt-file", move file]
+        env = [guide_env("CLAUDE_CODE_ENTRYPOINT", "red"), guide_env("MAX_THINKING_TOKENS", "0")]
+    } else {
+        args = ["app-server", "--stdio"]
+        args.append_cloned(session.config.args)
+        for (feature, _) in THREAD_FEATURES {
+            args.push("-c")
+            args.push("features.$feature=false")
+        }
+        session.config.env.for_each { key, value => env.push(guide_env(key, value)) }
+    }
+
+    let argv: Vec<std.bytes.Bytes> = [std.path.OsPath.into_bytes(executable.clone())]
+    for arg in args { argv.push(program_word(arg)) }
+    red.system.children.Spec {
+        argv: move argv, env: .Inherit(move env), cwd: .Some(std.path.OsPath.from_str(session.folder)),
+        stdin: .Pipe { messages: STDIN_MESSAGES, bytes: STDIN_BYTES, large_alone: true },
+        stdout: .Lines { limit: guide_protocol(session).max_incoming + 1, overflow: .Count },
+        stderr: .Null, events: STDOUT_MESSAGES, end: .Leader
+    }
+}
+
+/// Like std::fs::write, let the caller's umask apply inside the private directory.
+priv fn write_guide_briefing(path: str, briefing: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o666)?
+    defer std.sys.Fs.close_quiet(move file)
+    std.sys.Fs.write_all(file, briefing)?
+}
+
+priv fn guide_env(key: str, value: str) -> std.sys.EnvEntryBytes {
+    std.sys.EnvEntryBytes { key: program_word(key), value: program_word(value) }
+}
+
+priv fn guide_protocol(session: GuideSession) -> red.system.json_rpc.Options {
+    // Flare writes Claude prompts with framing::write_frame, which has no size limit.
+    if session.config.backend is .Claude {
+        red.system.json_rpc.Options { max_outgoing: .None, ..CLAUDE_MESSAGES }
+    } else { CODEX_MESSAGES }
+}
+
+priv fn flush_guide(
+    mut session: GuideSession, program: red.system.json_rpc.Program, now: u64
+) -> bool needs { red.system.json_rpc.MessagePrograms } fails { GuideModelError } {
+    let wrote = false
+    while session.started {
+        let bytes = if session.unsent.take() is .Some(pending) { move pending } else {
+            let .Some(frame) = session.outgoing.pop_front() else { break }
+            red.system.json_rpc.encode_frame(guide_protocol(session), frame)
+                ?? fail guide_limit(session)
+        }
+        match (try red.system.json_rpc.MessagePrograms.write(program, bytes)) {
+            .Err(.Full) => {
+                session.unsent = .Some(move bytes)
+                break
+            },
+            .Err(error) => fail guide_error(guide_io_error(error)),
+            .Ok(_) => {
+                wrote = true
+                session.last_word = now
+                if session.codex.setup.is_some() { session.codex.reply_end = now + SETUP_TIMEOUT_NS }
+            },
+        }
+    }
+    wrote
+}
+
+priv fn guide_event(
+    mut session: GuideSession,
+    event: red.system.json_rpc.ProgramEvent,
+    mut heard: std.VecDeque<GuideHeard>,
+    now: u64
+) fails { GuideModelError } {
+    match event {
+        .Other(.Started) => session.started = true,
+        .Other(.Finished(completion)) => {
+            if completion.error is .Some(.Spawn(code)) { fail guide_spawn_error(session, .Spawn(code)) }
+            fail guide_disconnected(session)
+        },
+        .Other(.Closed { stream: .Stdout, .. }) => fail guide_disconnected(session),
+        .Other(.InputFailed(error)) => fail guide_error(guide_io_error(error)),
+        .Message(.Ok(.Some(.Answer { envelope, .. }))) => {
+            session.last_word = now
+            if session.config.backend is .Claude { guide_claude_frame(mut session, envelope, mut heard)? }
+            else if session.codex.setup.is_some() { guide_setup_answer(mut session, envelope, mut heard)? }
+            else { guide_codex_frame(mut session, envelope, mut heard)? }
+        },
+        .Message(.Err(.InvalidJson { detail, .. })) if session.codex.setup.is_some() => fail guide_error(detail),
+        .Message(.Err(.InvalidUtf8)) => fail guide_disconnected(session),
+        .Message(.Err(.TooLarge { .. })) => fail guide_limit(session),
+        .Other(.Output { stream: .Stdout, message }) => {
+            if !(message.boundary is .Partial) { fail guide_limit(session) }
+            if session.codex.setup.is_some() { fail guide_error("Codex app-server stopped in the middle of a frame") }
+            // read_line also yields a last line without a newline.
+            let decoded = try red.system.json_rpc.decode(guide_protocol(session), message.bytes)
+            guide_event(mut session, .Message(move decoded), mut heard, now)?
+        },
+        _ => {},
+    }
+}
+
+priv fn guide_spawn_error(session: GuideSession, error: red.system.children.Error) -> GuideModelError {
+    guide_error("Cannot start ${guide_provider(session)}: ${guide_io_error(error)}")
+}
+
+priv fn guide_io_error(error: red.system.children.Error) -> str {
+    match error {
+        .Spawn(code) | .Io(code) => red.system.utils.io_message(std.sys.io_of(code, "").kind),
+        .Poll(kind) => red.system.utils.io_message(kind),
+        .Gone => red.system.utils.io_message(.BrokenPipe),
+        _ => "$error",
+    }
+}
+
+priv fn guide_disconnected(session: GuideSession) -> GuideModelError {
+    if session.config.backend is .Claude {
+        return guide_error("Claude Code stopped. It has to be $MINIMUM_CLAUDE_VERSION or newer and signed in (`claude auth status`).")
+    }
+    if session.codex.setup.is_some() { return guide_error("Codex app-server stopped during setup") }
+    guide_error("Codex stopped. Check `codex login status`.")
+}
+
+priv fn guide_limit(session: GuideSession) -> GuideModelError {
+    if session.config.backend is .Codex { return guide_error("Codex app-server frame exceeds the limit") }
+    guide_error("Claude Code frame exceeds the limit")
+}

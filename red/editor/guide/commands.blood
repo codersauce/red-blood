@@ -1,0 +1,315 @@
+// Runs one of red's commands as a step. From src/editor/guide/commands.rs. What came of it is in outcome.blood, and the
+// commands that open a menu are in menus.blood.
+namespace red.editor
+
+priv const FORMAT_COMMAND: str = "lsp.format"
+priv const SAVE_AND_QUIT: str = "file.save_and_quit"
+
+/// Where the next step acts: the focused pane, its buffer and the cursor.
+@derive(Eq)
+priv struct StepPlace {
+    priv focus: Option<FocusTarget>
+    priv buffer: red.text.buffer.BufferId
+    priv line: u64
+    priv column: u64
+}
+
+/// How things were before a command.
+priv struct BeforeStep {
+    priv texts: Vec<(red.text.buffer.BufferId, Option<str>)>
+    priv looks: str
+    priv look: GuideLook
+    priv known: Vec<red.text.buffer.BufferId>
+}
+
+/// What a command can change, for comparing before and after.
+priv fn guide_fingerprint(editor: Editor) -> str {
+    let print = ""
+    for pane in editor.screen.window_manager.windows() {
+        let buffer = editor.documents.buffers[pane_buffer_index(editor.documents, pane)]
+        let (x, y) = (pane.position.x, pane.position.y)
+        print.push("${pane.id.value} $x $y ${pane.size.0} ${pane.size.1} ${pane.wrap} ${buffer.id().as_u64()} ")
+        print.push("${buffer.is_dirty()} ${pane.cursor_line()} ${pane.cx}; ")
+    }
+    for (id, change) in guide_changes(editor) { print.push("${id.as_u64()} ${change ?? "-"}; ") }
+    let layout = guide_layout(editor)
+    print.push("${layout.focus} ${layout.zoomed} ${layout.relative_line_numbers}")
+    print
+}
+
+/// Where each buffer is in its undo history.
+priv fn guide_changes(editor: Editor) -> Vec<(red.text.buffer.BufferId, Option<str>)> {
+    [(buffer.id(), latest_change(buffer)) for buffer in editor.documents.buffers]
+}
+
+priv fn guide_step_place(editor: Editor) -> StepPlace {
+    let active = window(editor.screen)
+    StepPlace {
+        focus: current_focus_target(editor.screen), buffer: current_buffer(editor.documents).id(),
+        line: active.cursor_line(), column: active.cx
+    }
+}
+
+/// After a step that moved the focus: whether an edit has a file to act on.
+priv fn note_guide_place(mut editor: Editor) {
+    let on_file = !editor.screen.panels.has_focused_panel() && first_file_window(editor).is_some()
+        && first_file_window(editor) == editor.screen.window_manager.active_stable_window_id()
+    editor.guide.request.off_file = !on_file
+}
+
+priv fn run_guide_command(
+    mut editor: Editor,
+    mut runtime: red.plugin.Runtime,
+    command: red.guide.Command,
+    services: Services
+) -> red.ui.GuideFact needs { PluginTurn } fails { Error } {
+    let now = services.now.monotonic
+    check_guide_places(mut editor)
+    // Something that changed nothing must not replace what `u` takes back.
+    let turn = editor.guide.request.turn
+    let earlier = take_earlier_checkpoint(mut editor.guide.undo, turn)
+    if needs_normal_mode(editor.guide.catalog, command) { end_typing_for_guide(mut editor, mut runtime, services)? }
+    remember_for_guide(mut editor)
+    let snapshot = event_snapshot(editor.documents, editor.screen, editor.input.mode)
+    let before = BeforeStep {
+        texts: guide_changes(editor), looks: guide_fingerprint(editor), look: guide_look(editor),
+        known: [buffer.id() for buffer in editor.documents.buffers]
+    }
+    let fact = match (try try_guide_command(mut editor, mut runtime, command, services)) {
+        .Ok(fact) => fact,
+        .Err(error) => guide_command_failed(mut editor, command, error),
+    }
+    note_guide_places(mut editor, command.id == red.guide.GO_TO && fact.done)
+    note_after_step(mut editor, command, move before, move earlier, now)
+    tell_plugins_of_guide(mut editor, mut runtime, move snapshot, services)?
+    // For every command alike, so that none can be forgotten: a step that did not work leaves the next one in a place
+    // that the model did not mean.
+    let waits = editor.guide.late.is_some() || fact.searching
+    if !fact.done && !fact.already && !waits { editor.guide.request.broken = true }
+    fact
+}
+
+priv fn note_after_step(
+    mut editor: Editor,
+    command: red.guide.Command,
+    move before: BeforeStep,
+    move earlier: Option<GuideCheckpoint>,
+    now: u64
+) {
+    let BeforeStep { texts, looks, look, known } = move before
+    let opened = buffers_opened_since(editor, known)
+    for (id, change) in move texts { note_guide_edit(mut editor, id, move change) }
+    let changed = guide_fingerprint(editor) != looks
+    if changed { light_up_changes(mut editor, look, command.window, .Ember, now) }
+    let waits = editor.guide.late.is_some()
+    note_guide_step(mut editor.guide.undo, opened, changed, waits, move earlier)
+    note_guide_windows(mut editor)
+}
+
+/// Another window must not go on with what was being typed in this one.
+priv fn needs_normal_mode(catalog: red.guide.Catalog, command: red.guide.Command) -> bool {
+    let effect = catalog.effect(command.id)
+    let display_only = catalog.command(command.id).is_none() || effect is .Some(.Looks | .Toggles)
+    let leaves = red.guide.focus_after(command.id, effect) != .Kept || closes_windows(command.id)
+    leaves || !display_only
+}
+
+/// By key, a command that fails shows a message. Here it is a step that failed.
+priv fn guide_command_failed(mut editor: Editor, command: red.guide.Command, error: Error) -> red.ui.GuideFact {
+    editor.guide.search = .None
+    let title = if editor.guide.catalog.command(command.id) is .Some(entry) { entry.title.clone() } else { "That" }
+    red.ui.GuideFact { told: .Some(title.clone()), ..guide_refused("$title: ${error.message}") }
+}
+
+/// Terminals and empty buffers that a command left behind.
+priv fn buffers_opened_since(
+    editor: Editor,
+    known: [red.text.buffer.BufferId]
+) -> Vec<red.text.buffer.BufferId> {
+    [buffer.id() for buffer in editor.documents.buffers 
+        if buffer.file.is_none() && !known.any({ id => id == buffer.id() })]
+}
+
+/// What the user is typing becomes their own undo step. It has to end before the place in the history is noted, or `u`
+/// would take it back too.
+priv fn end_typing_for_guide(
+    mut editor: Editor,
+    mut runtime: red.plugin.Runtime,
+    services: Services
+) needs { PluginTurn } fails { Error } {
+    if is_insert(editor.input.mode) { run_quietly(mut editor, mut runtime, .App(.EnterMode(.Normal)), services)? }
+}
+
+priv fn try_guide_command(
+    mut editor: Editor,
+    mut runtime: red.plugin.Runtime,
+    command: red.guide.Command,
+    services: Services
+) -> red.ui.GuideFact needs { PluginTurn } fails { Error } {
+    if command.window is .Some(id) && guide_buffer_in(editor, .Some(id)).is_none() {
+        return guide_refused("That window is not open any more")
+    }
+    if command.id == red.guide.FOCUS {
+        let assert .Some(id) = command.window
+        return focus_for_guide(mut editor, red.editing.window.WindowId { value: id })
+    }
+    if command.id == red.guide.GO_TO { return guide_go_to(mut editor, mut runtime, command, services)? }
+    let .Some(known) = editor.guide.catalog.command(command.id) else {
+        return guide_refused("That command is not available here")
+    }
+    let entry = known.to_owned()
+    if red.guide.focus_after(command.id, entry.effect) == .Menu {
+        return open_guide_menu(mut editor, mut runtime, command, entry, services)?
+    }
+    act_for_guide(mut editor, mut runtime, command, entry, services)?
+}
+
+priv fn focus_for_guide(
+    mut editor: Editor,
+    target: red.editing.window.WindowId
+) -> red.ui.GuideFact needs { LanguageLookup } {
+    let before = guide_fingerprint(editor)
+    let key = guide_focus_key(editor, target)
+    let _ = focus_target(mut editor.documents, mut editor.screen, .Window(target))
+    show_for_guide(mut editor)
+    note_guide_windows(mut editor)
+    let name = guide_window_name(editor, target)
+    let arrived = current_focus_target(editor.screen) == .Some(.Window(target))
+    note_guide_place(mut editor)
+    if !arrived { return guide_refused("The focus cannot go to $name") }
+    if guide_fingerprint(editor) == before {
+        return red.ui.GuideFact { already: true, ..guide_refused("The focus is already on $name") }
+    }
+    red.ui.GuideFact { key: move key, ..guide_done("Focus on $name") }
+}
+
+/// The key that would have moved the focus there, if one press does it.
+priv fn guide_focus_key(editor: Editor, target: red.editing.window.WindowId) -> Option<str> {
+    let index = editor.screen.window_manager.window_index(target)?
+    for id in ["window.left", "window.right", "window.up", "window.down"] {
+        let .Some(direction) = focus_direction(id) else { continue }
+        if editor.screen.window_manager.find_window_in_direction(direction) != .Some(index) { continue }
+        return first_shortcut(editor.guide.catalog.command(id)?)
+    }
+    .None
+}
+
+priv fn first_shortcut(entry: red.commands.CommandPaletteEntry) -> Option<str> { entry.shortcuts.get_cloned(0) }
+
+/// Runs a command in its window, as its key would, and compares before and after.
+priv fn act_for_guide(
+    mut editor: Editor,
+    mut runtime: red.plugin.Runtime,
+    command: red.guide.Command,
+    entry: red.commands.CommandPaletteEntry,
+    services: Services
+) -> red.ui.GuideFact needs { PluginTurn } fails { Error } {
+    let before = guide_fingerprint(editor)
+    let origin = current_focus_target(editor.screen)
+    go_to_window_of(mut editor, command, entry.effect)
+    let target = window(editor.screen).id
+    let action = action_for_guide(mut editor, command, entry, target) catch {
+        StepRefused { why } => return guide_refused(why),
+    }
+    let title = title_of_step(editor, command, entry, target)
+    let from = guide_spot(editor)
+    let file = from.r#view.id
+    // Going to the window that it acts on is not yet what the user asked for.
+    let untouched = guide_fingerprint(editor)
+    let place = guide_step_place(editor)
+
+    // W26: with a side, a new terminal opens beside its window.
+    let earlier_message = editor.notifications.last_error.take()
+    let ran = try execute_plugin_input(mut editor, mut runtime, action, services)
+    let message = message_after_command(editor.notifications)
+    if message.is_none() { editor.notifications.last_error = move earlier_message }
+    let acted = guide_fingerprint(editor) != untouched
+    let arrived = guide_step_place(editor) != place
+    let line = buffer_line(editor.screen) + 1
+    match entry.effect {
+        .Some(.Toggles) => note_guide_toggle(mut editor, target, action),
+        .Some(.Moves | .Edits) => note_guide_jump(mut editor, target, move from),
+        _ => {},
+    }
+    settle_guide_focus(mut editor, command, entry.effect, origin, arrived)
+    if (move ran)? { editor.guide.quit = true }
+    show_for_guide(mut editor)
+    note_guide_windows(mut editor)
+    // A plugin may open a picker a moment later.
+    if entry.effect.is_none() { expect_guide_menu(mut editor.guide, guide_time(services)) }
+
+    let changed = guide_fingerprint(editor) != before
+    let outcome = StepOutcome {
+        window: target, file, line, acted, arrived, changed, saves: files_saved_by(editor, command.id, file), message
+    }
+    fact_of_step(mut editor, command, entry, action, move title, outcome, guide_time(services))
+}
+
+/// The focus goes back to where it was, unless the command was to move it.
+priv fn settle_guide_focus(
+    mut editor: Editor,
+    command: red.guide.Command,
+    effect: Option<red.commands.Effect>,
+    origin: Option<FocusTarget>,
+    arrived: bool
+) needs { LanguageLookup } {
+    let focuses = effect == .Some(.Focuses)
+    let stays = red.guide.focus_after(command.id, effect) == .Kept
+    if origin is .Some(target) && (stays || (focuses && !arrived)) {
+        let _ = focus_target(mut editor.documents, mut editor.screen, target)
+    }
+    if focuses && command.id != red.guide.NEW_TERMINAL && command.id != "terminal.toggle" {
+        note_guide_place(mut editor)
+    } else if focuses || effect == .Some(.Moves) { editor.guide.request.off_file = false }
+}
+
+/// Window commands act on the active window, so the one that is meant becomes that. Without a named one, what acts on text
+/// goes to a file.
+priv fn go_to_window_of(
+    mut editor: Editor,
+    command: red.guide.Command,
+    effect: Option<red.commands.Effect>
+) needs { LanguageLookup } {
+    if red.guide.takes(command.id) == .Nothing && command.id != "window.balance" { return }
+    let target: Option<red.editing.window.WindowId> = if command.window is .Some(id) { .Some(red.editing.window.WindowId { value: id }) }
+        else if acts_on_text(command.id, effect) { first_file_window(editor) } else { .None }
+    // They act on a focused pane when there is one.
+    editor.screen.panels.focus_editor()
+    if target is .Some(id) && editor.screen.window_manager.window_index(id) is .Some(index) {
+        let _ = set_active_window(mut editor.documents, mut editor.screen, index)
+    }
+}
+
+/// Why red must not run a step here.
+priv struct StepRefused { priv why: str }
+
+/// What red has to run for a step.
+priv fn action_for_guide(
+    mut editor: Editor,
+    command: red.guide.Command,
+    entry: red.commands.CommandPaletteEntry,
+    target: red.editing.window.WindowId
+) -> red.config.Action needs { ActionServices } fails { StepRefused } {
+    if entry.effect == .Some(.Edits) && !is_certain_place(editor.guide.places, target) {
+        fail StepRefused { why: "${entry.title}: not done, because the cursor or the text changed in the meantime" }
+    }
+    if command.whole {
+        let .Some(lines) = guide_defined_lines(mut editor) else {
+            fail StepRefused { why: "Go to a function or type first" }
+        }
+        let sized = red.guide.Command { cells: .Some(lines), ..command.clone() }
+        return sized.action(entry)
+    }
+    let action = command.action(entry)
+    // "Comment these lines" means the selected ones.
+    if action is .Lines(.ToggleCommentLines(_)) && command.cells.is_none() && is_visual(editor.input.mode) {
+        return .Lines(.ToggleCommentSelection)
+    }
+    action
+}
+
+/// Commands that make no sense in a terminal. Without a named window they go to a file.
+priv fn acts_on_text(id: str, effect: Option<red.commands.Effect>) -> bool {
+    effect is .Some(.Edits | .Moves) || id is "file.save" | "file.reload" | "file.save_and_quit"
+        || (effect == .Some(.Opens) && id.starts_with("lsp."))
+}

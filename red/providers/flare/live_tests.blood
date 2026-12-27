@@ -1,0 +1,75 @@
+// A real child and its private folder from src/guide/voice.rs. The shell
+// speaks the first exchange of claude_answers and stays alive until release.
+namespace red.providers
+
+priv const GUIDE_SCRIPT: str = r#"#!/bin/sh
+test -f briefing || exit 1
+IFS= read -r greeting || exit 1
+printf '%s\n' '{"type":"control_response","response":{"request_id":"red-start"}}'
+IFS= read -r question || exit 1
+printf '%s\n' '{"type":"stream_event","event":{"delta":{"type":"text_delta","text":"One"}}}'
+printf '%s\n' '{"type":"result","is_error":false}'
+IFS= read -r another
+"#
+
+test "Flare releases a live Claude program and its private folder" {
+    provide { StartHost } {
+        let home = std.r#test.TempDir.with_prefix("guide-live")?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let program = guide_test_program(home.path(), GUIDE_SCRIPT)?
+        let children = red.system.children.Service.open()?
+        defer red.system.children.Service.close(move children)?
+        let decoder = red.system.json_rpc.Decoder.new()
+        defer red.system.json_rpc.Decoder.close(move decoder)
+        let wake = std.sync.Channel.new<bool>(1)
+        defer std.sync.Channel.release(move wake)
+        let seen: Vec<GuideHeard> = []
+        let folder = ""
+        scope {
+            let programs = fork { try children.serve({ => { let _ = wake.try_send(true) } }) }
+            defer { assert std.tasks.Task.join_ok(move programs) == .Ok([]) }
+            defer children.shutdown()
+            let reader = fork { decoder.serve({ => { let _ = wake.try_send(true) } }) }
+            defer std.tasks.Task.join_ok(move reader)
+            defer decoder.shutdown()
+            folder = run_live_guide(children, decoder, program, wake, mut seen)?
+            // Check before shutting the service down, which would itself kill a leaked child.
+            let end = std.sys.Clock.now() + PATIENCE_NS
+            while children.counts().programs != 0 || children.counts().slots != 0 {
+                if std.sys.Clock.now() >= end { fail TooLate {} }
+                let _ = wake.recv_timeout(20_000_000)
+            }
+        }
+        assert seen == [.Ready("sonnet"), .Text { turn: 1, text: "One" }, .Done(1)]
+        assert !folder.is_empty() && !std.sys.Fs.exists(folder)?
+    }
+}
+
+priv fn run_live_guide(
+    children: red.system.children.Service,
+    decoder: red.system.json_rpc.Decoder,
+    program: str,
+    wake: std.sync.Channel<bool>,
+    mut seen: Vec<GuideHeard>
+) -> str needs { StartNeeds } fails { TooLate } {
+    provide { red.system.json_rpc.MessagePrograms.Live(children, decoder) } {
+        let config = red.config.AgentConfig { backend: .Claude, claude_command: .Some(program.clone()) }
+        let now = std.sys.Clock.now()
+        let voice = GuideVoice.start(config, "0.17.0", "briefing", now)
+        defer GuideVoice.release(move voice)
+        let folder = voice.session.folder.clone()
+        let words: std.VecDeque<GuideSay> = std.VecDeque.new()
+        let heard: std.VecDeque<GuideHeard> = std.VecDeque.new()
+        words.push_back(.Ask { turn: 1, text: "Hello \"you\"\né😀" })
+        while std.sys.Clock.now() < now + PATIENCE_NS {
+            let progress = voice.advance(mut words, mut heard, std.sys.Clock.now())
+            while heard.pop_front() is .Some(event) {
+                let finished = event is .Lost(_) | .Done(_)
+                seen.push(move event)
+                if finished { return folder }
+            }
+            if !progress { let _ = wake.recv_timeout(20_000_000) }
+        }
+        fail TooLate {}
+    }
+}

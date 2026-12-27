@@ -59,7 +59,7 @@ On 2026-12-26:
 - **What the port answers differently with the new pin** (red 881ac1915, commit 89680d16), yes to all five:
   - 15 sessions wait for Flare and terminals, because the palette counts 122 commands in red and 119 in the port. The tests name the three missing commands and the three missing settings.
   - Six new sessions with Helix mode are left out.
-  - Three Copilot sessions wait for Flare, because red writes `guide_greeted` into its settings.
+  - Three Copilot sessions waited for Flare, because red writes `guide_greeted` into its settings. On `flare` the port does too, so they pass and left `later.tsv`.
   - Four sessions that copy a line with an action are played with keys (improvement 9).
   - In three sessions the port keeps its own answer: the colors of typed stars in Markdown (improvement 14), another first row for the same screen, and where the last selection began after a `.` that changes nothing.
 
