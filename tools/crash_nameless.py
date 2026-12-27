@@ -108,8 +108,10 @@ class Reds:
         end = self.rng.choice(ENDS)
         self.tell(f"  {end}")
         if end.startswith("SIG"):
-            for word in self.user.end(end):
-                self.tell(f"  hadn't finished {word}")
+            before = len(self.user.fresh)
+            unfinished = self.user.end(end)
+            if self.user.marked:
+                self.tell(f"  typed on {self.user.fresh[before:]}, not finished {unfinished}")
             self.running = False
             return
         self.user.settle()
