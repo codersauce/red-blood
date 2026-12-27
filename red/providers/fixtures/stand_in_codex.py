@@ -2,8 +2,8 @@
 """A small Codex app-server for `tools/check-editor`, which lets red run it as a real program.
 
 It answers what red needs for a conversation. In each turn it reads the file "text", writes it back in capitals, and says
-what it did. After a message with a line "run: COMMAND" it runs that in red's terminal instead. It never talks to anyone
-but red.
+what it did. After a message with a line "run: COMMAND" it runs that in red's terminal instead. An inline request gets the
+comment "Too quiet." on its first line. It never talks to anyone but red.
 
 $HOME/agent.log gets one line per message: the method, or "answer", and what red's tools say at the end of a turn. The first
 line is the process id, and "end" comes last, when red closes the input. It ends by itself after a minute at the latest.
@@ -33,9 +33,9 @@ def send(**message):
         print(json.dumps(message), flush=True)
 
 
-def tool(number, name, **arguments):
+def tool(number, name, thread="thread", **arguments):
     send(id=number, method="item/tool/call", params={
-        "threadId": "thread", "turnId": "turn", "callId": f"call-{number}", "tool": name, "arguments": arguments
+        "threadId": thread, "turnId": "turn", "callId": f"call-{number}", "tool": name, "arguments": arguments
     })
 
 
@@ -91,7 +91,9 @@ def command_in(message):
 def answer(message):
     method = message.get("method")
     if method is None:
-        if message["id"] == 1:
+        if message["id"] == 3:
+            send(method="turn/completed", params={"threadId": "inline", "turn": {"id": "turn", "status": "completed"}})
+        elif message["id"] == 1:
             read = result(message)
             tool(2, "write_file", path="text", expected_revision=read["revision"], content=read["content"].upper())
         else:
@@ -105,11 +107,16 @@ def answer(message):
     elif "id" in message:
         if method == "command/exec":
             return execute(message)
-        if method in ANSWERS:
+        inline = "inline" in (message["params"].get("threadId"), message["params"].get("serviceName", "")[4:10])
+        if inline and method == "thread/start":
+            send(id=message["id"], result={**ANSWERS[method], "thread": {"id": "inline"}})
+        elif method in ANSWERS:
             send(id=message["id"], result=ANSWERS[method])
         else:
             send(id=message["id"], error={"code": -32601, "message": "the stand-in doesn't know this"})
-        if method == "turn/start" and (command := command_in(message)):
+        if method == "turn/start" and inline:
+            tool(3, "submit_comments", thread="inline", comments=[{"start_line": 1, "message": "Too quiet."}])
+        elif method == "turn/start" and (command := command_in(message)):
             tool(2, "run_in_terminal", command=command, terminal="job", wait_seconds=2)
         elif method == "turn/start":
             tool(1, "read_file", path="text")
