@@ -18,6 +18,7 @@ use crate::lsp::client::recorder::scripted;
 
 pub mod completion;
 pub mod diagnostic_cache;
+pub mod flare;
 pub mod graphics;
 pub mod plugins;
 pub mod rpc;
@@ -84,6 +85,9 @@ pub struct Step {
     /// What red sent to its language servers. Each message comes with the server's number, in the order they started.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sent: Vec<(usize, Value)>,
+    /// What red did with the session behind Flare, and said in it. See `flare.rs`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub flare: Vec<Value>,
     /// What went to the terminal for the pictures on the screen, in the modes that send any. See `graphics.rs`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub graphics: Vec<String>,
@@ -126,6 +130,10 @@ pub enum Input {
     Write(BTreeMap<String, String>),
     /// Rounds of background work, until code explore has read the project or a long file.
     Explored,
+    /// The model behind Flare does something, and a round of background work follows.
+    Flare(flare::Model),
+    /// Rounds of background work, until Flare has looked through the project.
+    Searched,
     /// The test itself changed these parts of the state.
     Set(Value),
 }
@@ -223,6 +231,7 @@ impl Editor {
                 screen: Vec::new(),
                 files: BTreeMap::new(),
                 sent: Vec::new(),
+                flare: Vec::new(),
                 graphics: Vec::new(),
                 terminals: Vec::new(),
             });
@@ -258,6 +267,7 @@ impl Editor {
             screen: Vec::new(),
             files: BTreeMap::new(),
             sent: Vec::new(),
+            flare: Vec::new(),
             graphics: Vec::new(),
             terminals: Vec::new(),
         });
@@ -295,12 +305,14 @@ impl Editor {
         let changed_files = changed_files(&self.recorder.files, &files);
         self.recorder.state = state;
         self.recorder.files = files;
+        let quits = self.guide_quits();
         if let Some(step) = self.recorder.recording.as_mut().and_then(|r| r.steps.last_mut()) {
             step.result = result;
             step.state = changed_state;
             step.screen = screen;
             step.files = changed_files;
             step.sent = scripted::sent();
+            step.flare = flare::told(quits);
             step.graphics = graphics;
             step.terminals = terminals::asked();
         }
@@ -568,12 +580,16 @@ impl Editor {
                 self.background_after(input).await
             }
             Input::Wait(time) => {
+                // Time alone can change the screen, so the step begins before it goes on.
+                let recorded = self.record_before(|| input);
                 if let Some(manager) = self.scripted_manager() {
                     crate::lsp::manager::recorder::postpone(manager, Duration::from_millis(time), false);
                     plugins::wait(time);
                     scripted::time_passes();
                 }
-                self.background_after(input).await
+                let result = self.test_service_background().await;
+                self.record_after(recorded, result.as_ref().err().map(|error| error.to_string()));
+                result
             }
             Input::Write(files) => {
                 for (name, text) in files {
@@ -582,6 +598,11 @@ impl Editor {
                 self.background_after(input).await
             }
             Input::Explored => self.test_finish_exploring().await,
+            Input::Flare(does) => {
+                flare::does(does);
+                self.background_after(input).await
+            }
+            Input::Searched => self.finish_flare_search().await,
             // The next input notices the change and records it.
             Input::Set(state) => self.replay_set(&state),
         }

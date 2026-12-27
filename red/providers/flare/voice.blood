@@ -1,0 +1,167 @@
+// The model session behind Flare, from src/guide/voice.rs. The editor drives
+// both ends of Rust's select loop and the child service owns the pipes.
+namespace red.providers
+
+/// Give it to `release` in the end. It is an ordinary struct because it lives in the agent provider, like the agents.
+pub struct GuideVoice {
+    priv session: GuideSession
+}
+
+priv struct GuideSession {
+    priv config: red.config.AgentConfig
+    priv model: str = ""
+    priv folder: str = ""
+    priv program: Option<red.system.json_rpc.Program> = .None
+    priv failed: Option<str> = .None
+    priv started: bool = false
+    priv outgoing: std.VecDeque<std.json.Value> = std.VecDeque.new()
+    priv unsent: Option<Vec<u8>> = .None
+    priv waiting: Option<GuideSay> = .None
+    priv turn: Option<u64> = .None
+    priv prompt: str = ""
+    priv stopping: Option<str> = .None
+    priv codex: GuideCodex = GuideCodex {}
+    priv last_word: u64
+}
+
+pub bundle GuideNeeds = { red.system.json_rpc.MessagePrograms, std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Random }
+
+/// A turn without a word for this long is given up.
+priv const GUIDE_SILENCE: u64 = 40_000_000_000
+/// Stopping is quick. A session that cannot do it is replaced.
+priv const GUIDE_STOPPING: u64 = 10_000_000_000
+/// Leave the editor time even if the program writes continuously.
+priv const GUIDE_EVENTS: u64 = 64
+
+pub fn GuideVoice.start(
+    config: red.config.AgentConfig,
+    version: str,
+    briefing: str,
+    now: u64
+) -> GuideVoice needs { GuideNeeds } {
+    let session = GuideSession { config: config.clone(), last_word: now }
+    if (try spawn_guide(mut session, version, briefing, now)) is .Err(error) {
+        close_guide(mut session)
+        session.failed = .Some(error.message.clone())
+    }
+    GuideVoice { session: move session }
+}
+
+/// Takes what the editor says and what the program wrote. Returns whether anything happened.
+pub fn GuideVoice.advance(
+    mut voice: GuideVoice,
+    mut says: std.VecDeque<GuideSay>,
+    mut heard: std.VecDeque<GuideHeard>,
+    now: u64
+) -> bool needs { GuideNeeds } {
+    if voice.session.failed.take() is .Some(reason) {
+        heard.push_back(.Lost(move reason))
+        return true
+    }
+    let .Some(program) = voice.session.program else { return false }
+    advance_guide(mut voice.session, program, mut says, mut heard, now) catch {
+        error => {
+            close_guide(mut voice.session)
+            heard.push_back(.Lost(move error.message))
+            true
+        }
+    }
+}
+
+/// When advance has something to do even if nobody says anything.
+pub fn GuideVoice.deadline(voice: GuideVoice) -> Option<u64> {
+    if voice.session.failed.is_some() { return .Some(voice.session.last_word) }
+    if voice.session.program.is_none() { return .None }
+    guide_deadline(voice.session)
+}
+
+/// Ends the program and takes its folder away.
+pub fn GuideVoice.release(move voice: GuideVoice) needs { red.system.json_rpc.MessagePrograms, std.os.Libc } {
+    let GuideVoice { session } = move voice
+    close_guide(mut session)
+}
+
+priv fn close_guide(mut session: GuideSession) needs { red.system.json_rpc.MessagePrograms, std.os.Libc } {
+    if session.program.take() is .Some(program) { red.system.json_rpc.MessagePrograms.release(program) }
+    if !session.folder.is_empty() {
+        // Like TempDir's drop, removal is best effort.
+        if (try std.os.remove_all(session.folder)).is_err() { return }
+        session.folder = ""
+    }
+}
+
+priv fn guide_deadline(session: GuideSession) -> Option<u64> {
+    if session.codex.setup.is_some() {
+        return .Some(std.num.min(session.codex.setup_end, session.codex.reply_end))
+    }
+    if session.stopping.is_some() { return .Some(session.last_word + GUIDE_STOPPING) }
+    if session.turn.is_some() { return .Some(session.last_word + GUIDE_SILENCE) }
+    .None
+}
+
+priv fn advance_guide(
+    mut session: GuideSession,
+    program: red.system.json_rpc.Program,
+    mut says: std.VecDeque<GuideSay>,
+    mut heard: std.VecDeque<GuideHeard>,
+    now: u64
+) -> bool needs { GuideNeeds } fails { GuideModelError } {
+    if session.codex.setup.is_some() && now >= session.codex.setup_end {
+        fail guide_error("Codex did not start in time: deadline has elapsed")
+    }
+    let progress = flush_guide(mut session, program, now)?
+    for _ in 0..GUIDE_EVENTS {
+        if session.started && session.codex.setup.is_none() && session.unsent.is_none() && !says.is_empty() {
+            if says.pop_front() is .Some(word) {
+                session.last_word = now
+                guide_word(mut session, move word)?
+            }
+        } else {
+            let event = red.system.json_rpc.MessagePrograms.next(program) catch {
+                _ => fail guide_disconnected(session)
+            }
+            let .Some(next) = move event else { break }
+            guide_event(mut session, next, mut heard, now)?
+        }
+        progress = true
+        guide_waiting(mut session)?
+        let _ = flush_guide(mut session, program, now)?
+    }
+    if guide_deadline(session) is .Some(end) && now >= end {
+        if session.codex.setup.is_some() { fail guide_error("Codex app-server setup timed out: deadline has elapsed") }
+        fail guide_error("${guide_provider(session)} did not answer")
+    }
+    progress
+}
+
+priv fn guide_word(mut session: GuideSession, move word: GuideSay) needs { std.sys.Random } fails { GuideModelError } {
+    if word is .Ask { .. } {
+        session.waiting = .Some(move word)
+        return
+    }
+    session.waiting = .None
+    if session.turn.is_none() { return }
+    match session.config.backend {
+        .Claude => stop_guide_claude(mut session)?,
+        .Codex => {
+            if session.codex.id.is_none() { session.codex.stop_when_named = true }
+            else { stop_guide_codex(mut session) }
+        }
+    }
+}
+
+priv fn guide_waiting(mut session: GuideSession) needs { std.sys.Random } fails { GuideModelError } {
+    if session.turn.is_some() || session.stopping.is_some() { return }
+    let .Some(.Ask { turn, text }) = session.waiting.take() else { return }
+    session.turn = .Some(turn)
+    match session.config.backend {
+        .Claude => ask_guide_claude(mut session, text)?,
+        .Codex => ask_guide_codex(mut session, text),
+    }
+}
+
+priv fn guide_error(message: str) -> GuideModelError { GuideModelError { message: message.clone() } }
+
+priv fn guide_provider(session: GuideSession) -> str {
+    if session.config.backend is .Claude { "Claude Code" } else { "Codex" }
+}

@@ -1,0 +1,171 @@
+// Sessions from src/guide/voice.rs, recorded by tools/recorder/red_parts/guide_voice.rs.
+namespace red.providers
+
+priv struct GuideReplay {
+    priv folder: str
+    priv names: Vec<str> = []
+    priv asked: std.json.Value = .Null
+    priv words: std.VecDeque<GuideSay> = std.VecDeque.new()
+    priv heard: std.VecDeque<GuideHeard> = std.VecDeque.new()
+}
+
+priv bundle GuideTestNeeds = { GuideNeeds, std.r#test.Asserts }
+
+/// Inspect the actual launch, including what the child inherits, before sending Started.
+priv layer InspectGuide(specification: Mutex<Option<red.system.children.Spec>>): red.system.json_rpc.MessagePrograms
+    needs { red.system.json_rpc.MessagePrograms }
+{
+    fn start(
+        move spec: red.system.children.Spec, protocol: red.system.json_rpc.Options
+    ) -> red.system.json_rpc.Program fails { red.system.children.Error } {
+        specification.with { saved => saved = .Some(spec.clone()) }
+        red.system.json_rpc.MessagePrograms.start(move spec, protocol)?
+    }
+    ..
+}
+
+test "Flare speaks and hears every step of the Rust sessions" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.r#test.TempDir.with_prefix("guide-recordings")?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let program = guide_test_program(home.path(), "#!/bin/sh\n")?
+        let rows = provider_rows("guide_voices", 142, "WORK")?
+        for row in rows {
+            let script = Mutex.new(ScriptedPrograms {})
+            defer { let _ = Mutex.into_inner(move script) }
+            let launch = Mutex.new(Option<red.system.children.Spec>.None)
+            defer { let _ = Mutex.into_inner(move launch) }
+            replay_guide_row(row, program, script, launch)?
+        }
+    }
+}
+
+priv fn replay_guide_row(
+    row: std.json.Value,
+    program: str,
+    script: Mutex<ScriptedPrograms>,
+    launch: Mutex<Option<red.system.children.Spec>>
+) needs { std.sys.Env, std.sys.Random, std.sys.Fs, std.os.Libc, std.r#test.Asserts } fails { NotFound, std.sys.IoError, std.json.Bad, std.Malformed } {
+    provide { ProgramScript(script), InspectGuide(launch) } {
+        check_guide_row(row, program, script, launch)?
+    }
+}
+
+priv fn check_guide_row(
+    row: std.json.Value,
+    program: str,
+    script: Mutex<ScriptedPrograms>,
+    launch: Mutex<Option<red.system.children.Spec>>
+) needs { GuideTestNeeds } fails { NotFound, std.sys.IoError, std.json.Bad, std.Malformed } {
+    let config = guide_settings(field(row, "agent")?, program)?
+    let steps = items_at(row, "steps")?
+    let name = text_at(row, "name").get()?
+    let voice = GuideVoice.start(config, "0.17.0", text_at(row, "briefing").get()?, 123)
+    let replay = GuideReplay { folder: voice.session.folder.clone() }
+    {
+        defer GuideVoice.release(move voice)
+        let spec = launch.with { saved => saved.take() }
+        let expected = field(steps[0], "started")?
+        if spec is .Some(started) {
+            check_guide_launch(started, expected, program, replay.folder)?
+            does(script, .Started)
+        } else { assert expected.is_null() }
+        for i in 0..steps.len() {
+            let action = field(steps[i], "does")?
+            if action.as_str() == .Some("leaves") {
+                assert i + 1 == steps.len()
+                break
+            }
+            guide_step(mut replay, script, action)?
+            let _ = voice.advance(mut replay.words, mut replay.heard, 123)
+            check_guide_exchange(mut replay, script, steps[i], "$name step $i")?
+        }
+    }
+    if !replay.folder.is_empty() {
+        assert !std.sys.Fs.exists(replay.folder)?
+        assert script.with({ state => state.released.contains(1) })
+    }
+    let last = steps[steps.len() - 1]
+    if text_at(last, "does") == .Some("leaves") {
+        // The Rust task cannot see a closed channel during setup. Release above is immediate.
+        assert flag_at(last, "then/folder_is_gone") == .Some(name != "codex_leaves_during_the_setup")
+        check_guide_exchange(mut replay, script, last, name)?
+    }
+}
+
+priv fn guide_step(
+    mut replay: GuideReplay, script: Mutex<ScriptedPrograms>, action: std.json.Value
+) fails { NotFound } {
+    if action.as_str() == .Some("start") { return }
+    if action.as_str() == .Some("stop") {
+        replay.words.push_back(.Stop)
+        return
+    }
+    if action.as_str() == .Some("exits") {
+        ends(script, .None)
+        return
+    }
+    if action.get_view("ask") is .Some(ask) {
+        let turn = ask.at(0)?.as_u64().get()?
+        replay.words.push_back(.Ask { turn, text: ask.at(1)?.as_str().get()? })
+        return
+    }
+    let line = if text_at(action, "line") is .Some(raw) { raw.clone() }
+        else if action.get_view("answers") is .Some(result) {
+            json_object([("id", replay.asked.clone()), ("result", result.to_owned())]).encode()
+        } else if action.get_view("refuses") is .Some(error) {
+            json_object([("id", replay.asked.clone()), ("error", error.to_owned())]).encode()
+        } else { guide_expand(replay, field(action, "says")?.encode()) }
+    // With no child there is no receiver. Still compare the entire step.
+    if !replay.folder.is_empty() { said(script, .Message(try red.system.json_rpc.decode(CODEX_MESSAGES, line))) }
+}
+
+priv fn check_guide_exchange(
+    mut replay: GuideReplay, script: Mutex<ScriptedPrograms>, step: std.json.Value, label: str
+) needs { std.r#test.Asserts, std.sys.Fs } fails { NotFound, std.json.Bad, std.Malformed, std.sys.IoError } {
+    let written = script.with { state => std.mem.take(mut state.written) }
+    for message in written {
+        if message.get_view("id") is .Some(id) { replay.asked = id.to_owned() }
+        for key in ["uuid", "request_id"] {
+            if text_at(message, key) is .Some(id) && id != "red-start" {
+                assert std.Uuid.parse(id)?.text() == id
+                assert !replay.names.contains(id)
+                replay.names.push(id.clone())
+            }
+        }
+    }
+    let expected = field(step, "then")?
+    let sent = std.json.Value.parse(guide_expand(replay, field(expected, "said")?.encode()))?
+    check_guide_json(label, sent, json_list(move written))
+    let events: Vec<std.json.Value> = []
+    while replay.heard.pop_front() is .Some(event) {
+        if event is .Lost(_) && !replay.folder.is_empty() {
+            assert !std.sys.Fs.exists(replay.folder)?
+            assert script.with({ state => state.released.contains(1) })
+        }
+        events.push(guide_heard_json(event))
+    }
+    check_guide_json(label, field(expected, "heard")?, json_list(move events))
+}
+
+priv fn guide_expand(replay: GuideReplay, encoded: str) -> str {
+    let folder = std.json.encode(replay.folder)
+    let text = encoded.replace("{folder}", folder[1..folder.len() - 1])
+    for i in 0..replay.names.len() { text = text.replace("{name ${i + 1}}", replay.names[i]) }
+    text
+}
+
+priv fn guide_heard_json(event: GuideHeard) -> std.json.Value {
+    match event {
+        .Ready(model) => json_object([("ready", json_text(model))]),
+        .Lost(reason) => json_object([("lost", json_text(reason))]),
+        .Done(turn) => json_object([("done", std.json.Value.from_u64(turn))]),
+        .Text { turn, text } => json_object([("text", json_list([std.json.Value.from_u64(turn), json_text(text)]))]),
+    }
+}
+
+priv fn check_guide_json(label: str, expected: std.json.Value, actual: std.json.Value) needs { std.r#test.Asserts } {
+    let want = red.system.sorted_json(expected).encode()
+    let got = red.system.sorted_json(actual).encode()
+    std.r#test.assert_msg(want == got, "$label expected $want, got $got")
+}

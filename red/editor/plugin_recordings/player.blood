@@ -24,18 +24,6 @@ priv layer NoTrash: red.plugin.filesystem.Trash {
     }
 }
 
-/// The recorded folders aren't in a repository, so Git never starts.
-priv layer NoGit: red.system.children.Programs {
-    fn run(
-        move spec: red.system.children.Spec,
-        _input: [u8],
-        _deliver: (red.system.children.Stream, [u8]) -> bool
-    ) -> red.system.children.Completion fails { red.system.children.Error } {
-        let _ = move spec
-        fail .Invalid
-    }
-}
-
 /// What `time.now` answers. It counts from the start of the recording, not from the first question.
 priv layer RecordedPluginClock: red.plugin.PluginClock needs { std.sys.Clock } {
     fn elapsed_ms() -> i64 { (std.sys.Clock.now() / 1_000_000).to_i64() }
@@ -117,7 +105,46 @@ priv fn wants_plugin_replay(recording: Recording) -> bool {
     recording.steps[0].input is .Plugins
 }
 
+/// For everything with a plugin host, so also for Flare. What differs between them is decided while they run: Blood
+/// compiles the whole editor once more for each other set of stand-ins.
 priv fn report_plugin_recording(
+    disk: PlayedDisk,
+    recording: Recording,
+    shared: std.json.Value,
+    setup: Option<red.lsp.Initialization>
+) needs {
+    ReplayHost, red.plugin.ModuleFiles, lua.Vm, red.system.executable.Native, trash.Unix, std.tasks.Tasks,
+    std.sys.Process, red.system.children.Native
+} {
+    // Git takes real time, unlike the rest of a recording.
+    provide { std.sys.Clock.Live, std.sys.Poll.Live, std.sys.ProcSys, std.os.KqueueSys } {
+        let service = red.system.children.Service.open() catch { error => {
+            std.sys.Stdio.eprintln("failed $error")
+            return
+        } }
+        lend_programs(service, disk, recording, shared, setup)
+        if (try red.system.children.Service.close(move service)) is .Err(error) { std.sys.Stdio.eprintln("failed $error") }
+    }
+}
+
+priv fn lend_programs(
+    service: view red.system.children.Service,
+    disk: PlayedDisk,
+    recording: Recording,
+    shared: std.json.Value,
+    setup: Option<red.lsp.Initialization>
+) needs {
+    ReplayHost, red.plugin.ModuleFiles, lua.Vm, red.system.executable.Native, trash.Unix, std.tasks.Tasks,
+    red.system.children.Host
+} {
+    provide { red.system.children.Programs.Alone(service), DetachedClipboard } {
+        provide { PlayedGit(disk, recording.repository), PlayedClipboard(!recording.guide), std.sys.Clock.Test } {
+            report_with_plugins(disk, recording, shared, setup)
+        }
+    }
+}
+
+priv fn report_with_plugins(
     disk: PlayedDisk,
     recording: Recording,
     shared: std.json.Value,
@@ -131,8 +158,7 @@ priv fn report_plugin_recording(
     let outcome = provide { red.plugin.filesystem.EntryFiles.Live } {
         provide {
             DiskInFolder(disk), ModulesInFolder(disk), EntriesInFolder(disk), RenamesInFolder(disk),
-            RecordedPluginClock, ReplayedAskers(programs), HeardAskers(programs), DetachedClipboard, NoTrash, NoGit,
-            std.sys.Poll.Live
+            RecordedPluginClock, ReplayedAskers(programs), HeardAskers(programs), NoTrash, std.sys.Poll.Live
         } {
             // Approved grammars belong to the recording's disk too.
             provide { red.lsp.grammar.ApprovalStorage } { try play_plugin_recording(recording, shared, setup) }
@@ -159,6 +185,7 @@ priv fn play_plugin_recording(
     }
     // Without servers the recorder made the buffers before it went to this folder, so red thinks that their files are new.
     if setup.is_some() { install_recorded_files(recorded_folder(recording), recording.files)? }
+    if recording.repository { commit_recorded_files(recorded_folder(recording))? }
     let editor = build_replay_editor(recording, shared, services)?
     if setup.is_none() { install_recorded_files(recorded_folder(recording), recording.files)? }
     make_recorded_programs(recording)?
@@ -171,6 +198,7 @@ priv fn play_plugin_recording(
     let host = PickerHost.new(red.ui.PickerWorkers.new(wake, wake))
     let work = PluginWork.new()
     let search = WorkspaceSearchService.new(red.search.WorkspaceSearch.from_env())
+    let explorer = ExploreHost.new()
     let played = try {
         let trees = editor.open_trees(false)?
         provide { red.syntax.Trees.Live(move trees), RecordedWallClock } {
@@ -178,12 +206,14 @@ priv fn play_plugin_recording(
             lent.pickers = .Some(host)
             lent.plugin_work = .Some(work)
             lent.workspace_search = .Some(search)
+            if recording.guide { lent.explore = .Some(explorer) }
             play_plugins_with_settings(mut editor, recording, move expected, setup, mut lent)?
         }
     }
     PickerHost.close(move host)
     PluginWork.close(move work)
     WorkspaceSearchService.close(move search)
+    ExploreHost.close(move explorer)
     std.sys.Waker.release(move wake)
     let closed = try std.sys.Poll.close(mut driver)
     (move played)?
@@ -230,6 +260,7 @@ priv fn play_plugin_steps(
     let script = Mutex.new(StandIns {})
     defer { let _ = Mutex.into_inner(move script) }
     let arrived = Arrived {}
+    let talk = GuideTalk {}
     if setup is .Some(servers) { editor.connect_language_servers(servers.clone()) }
     check_replay_frame(mut editor, mut drawing, expected, .None, recording.styles, folder, services)?
     editor.plugins.program = .Some("/red")
@@ -240,6 +271,7 @@ priv fn play_plugin_steps(
         // The parent needs the current input even if the next call traps.
         std.sys.Stdio.eprintln("step ${i + 1}")
         let step: view ReplayStep = recording.steps[i]
+        if step.input is .Flare(does) { play_guide_model(mut editor, mut talk, does) }
         let result = if setup.is_some() {
             play_plugins_with_servers(mut editor, mut runtime, script, mut arrived, step.input, mut services)?
         } else { play_plugin_input(mut editor, mut runtime, step.input, mut services)? }
@@ -254,6 +286,7 @@ priv fn play_plugin_steps(
         expected.system_words = has_system_words(recording.name, i + 1)
         check_replay_frame(mut editor, mut drawing, expected, result, recording.styles, folder, services)?
         check_sent_messages(script, step.sent)?
+        check_guide_talk(mut editor, mut talk, step.flare, guide_quits(mut editor.guide))?
     }
 }
 
@@ -279,7 +312,8 @@ priv fn play_plugins_with_servers(
         begin_plugin_turn(mut editor, mut runtime, services)?
         deliver_server_events(mut editor, script, mut arrived, services)?
         finish_plugin_turn(mut editor, mut runtime, services)?
-        if take_deferred_quit(mut editor, services.now.monotonic) { result = .Some("quit") }
+        // Where Flare ends red, the recording has that in what Flare did, and not as the step's result.
+        if !editor.guide.quit && take_deferred_quit(mut editor, services.now.monotonic) { result = .Some("quit") }
     } else { result = play_plugin_input(mut editor, mut runtime, input, mut services)? }
     exchange_with_servers(mut editor, script, mut arrived, services)?
     // In Rust red a plugin hears at once that there's no server.
@@ -304,24 +338,34 @@ priv fn play_plugin_input(
             if settle_editor_view(mut editor) { note_change(mut editor.changes, .Layout) }
             false
         },
-        .Action(action) => try execute_plugin_input(mut editor, mut runtime, action, services),
+        .Action(action) => try {
+            let quits = execute_plugin_input(mut editor, mut runtime, action, services)?
+            // In Rust red, Flare's steps are a part of the action that agrees to them.
+            if !quits && editor.guide.consent.begins { finish_plugin_commands(mut editor, mut runtime, services)? }
+            else { quits }
+        },
         .Event(event) => try { process_plugin_input(mut editor, mut runtime, event, services)?.quit },
-        .Background => try {
+        // What Flare's model does has reached red already.
+        .Background | .Flare(_) => try {
             begin_replayed_scans(mut editor, services)
             service_plugin_background(mut editor, mut runtime, services)?
-            take_deferred_quit(mut editor, services.now.monotonic)
+            guide_quits(mut editor.guide) || take_deferred_quit(mut editor, services.now.monotonic)
         },
         .Wait(milliseconds) => try {
             std.sys.Clock.TestControl.advance(std.time.Duration { ns: (milliseconds * 1_000_000).to_i64() })
             services.now = replayed_now()
             service_plugin_background(mut editor, mut runtime, services)?
-            take_deferred_quit(mut editor, services.now.monotonic)
+            guide_quits(mut editor.guide) || take_deferred_quit(mut editor, services.now.monotonic)
         },
         .Answers(milliseconds) => try {
             std.sys.Clock.TestControl.advance(std.time.Duration { ns: (milliseconds * 1_000_000).to_i64() })
             services.now = replayed_now()
             answer_replayed_requests(mut editor, mut runtime, services)?
-            take_deferred_quit(mut editor, services.now.monotonic)
+            guide_quits(mut editor.guide) || take_deferred_quit(mut editor, services.now.monotonic)
+        },
+        .Searched => try {
+            finish_guide_search(mut editor, mut runtime, services)?
+            false
         },
         .Lookup(_) | .Set(_) | .Server(_) | .ServerFails(_) | .Terminal(_) | .Write(_) | .Explored => {
             fail Error { message: "this input doesn't work with plugins" }

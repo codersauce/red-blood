@@ -1,0 +1,157 @@
+// Time and pipe pressure in src/guide/voice.rs. Use the Rust exchanges
+// with a clock controlled by the test instead of sleeping through the limits.
+namespace red.providers
+
+test "Flare times out silent answers, interrupts and the whole Codex setup" {
+    provide { std.sys.Host, std.os.Libc } {
+        let rows = provider_rows("guide_voices", 142, "WORK")?
+        let count: u64 = 0
+        for row in rows {
+            let name = text_at(row, "name").get()?
+            if name != "claude_answers" && name != "codex_answers" { continue }
+            for stopping in [false, true] {
+                let script = Mutex.new(ScriptedPrograms {})
+                defer { let _ = Mutex.into_inner(move script) }
+                check_guide_limits(script, row, stopping)?
+                count += 1
+            }
+        }
+        assert count == 4
+    }
+}
+
+priv fn check_guide_limits(
+    script: Mutex<ScriptedPrograms>, row: std.json.Value, stopping: bool
+) needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.os.Libc, std.r#test.Asserts }
+    fails { NotFound, std.sys.IoError, std.json.Bad, std.Malformed }
+{
+    provide { ProgramScript(script) } {
+        let config = guide_settings(field(row, "agent")?, "/bin/sh")?
+        let voice = GuideVoice.start(config, "0.17.0", text_at(row, "briefing").get()?, 100)
+        defer GuideVoice.release(move voice)
+        let replay = GuideReplay { folder: voice.session.folder.clone() }
+        does(script, .Started)
+        if config.backend is .Codex && stopping {
+            check_guide_setup_clock(mut voice, mut replay, script)
+        } else {
+            check_guide_full_pipe(mut voice, mut replay, script, row)?
+            check_guide_turn_clock(mut voice, mut replay, script, stopping)
+        }
+        assert !std.sys.Fs.exists(replay.folder)?
+        assert script.with({ state => state.released.contains(1) })
+        assert voice.deadline().is_none()
+        assert !voice.advance(mut replay.words, mut replay.heard, 99_000_000_000)
+    }
+}
+
+priv fn check_guide_setup_clock(
+    mut voice: GuideVoice, mut replay: GuideReplay, script: Mutex<ScriptedPrograms>
+) needs { GuideTestNeeds } {
+    assert voice.advance(mut replay.words, mut replay.heard, 100)
+    assert voice.deadline() == .Some(30_000_000_100)
+    says(script, "{'id':'red-initialize','result':{}}")
+    assert voice.advance(mut replay.words, mut replay.heard, 20_000_000_100)
+    assert voice.session.codex.reply_end == 50_000_000_100
+    assert voice.deadline() == .Some(30_000_000_100)
+    assert !voice.advance(mut replay.words, mut replay.heard, 30_000_000_099)
+    assert voice.advance(mut replay.words, mut replay.heard, 30_000_000_100)
+    assert replay.heard.pop_front() == .Some(.Lost("Codex did not start in time: deadline has elapsed"))
+}
+
+/// Block each write up to and including the first question. On retry the entire
+/// exchange must still match, including initialized before config/read.
+priv fn check_guide_full_pipe(
+    mut voice: GuideVoice, mut replay: GuideReplay, script: Mutex<ScriptedPrograms>, row: std.json.Value
+) needs { GuideTestNeeds } fails { NotFound, std.sys.IoError, std.json.Bad, std.Malformed } {
+    for step in items_at(row, "steps")? {
+        let action = field(step, "does")?
+        guide_step(mut replay, script, action)?
+        script.with { state => state.full = true }
+        assert voice.advance(mut replay.words, mut replay.heard, 200)
+        assert !voice.advance(mut replay.words, mut replay.heard, 200)
+        assert script.with({ state => state.written.is_empty() })
+        script.with { state => state.full = false }
+        let wrote = voice.advance(mut replay.words, mut replay.heard, 200)
+        assert wrote == (items_at(step, "then/said")?.len() > 0)
+        check_guide_exchange(mut replay, script, step, "pipe reopened")?
+        if action.get_view("ask").is_some() { return }
+    }
+    assert false
+}
+
+priv fn check_guide_turn_clock(
+    mut voice: GuideVoice, mut replay: GuideReplay, script: Mutex<ScriptedPrograms>, stopping: bool
+) needs { GuideTestNeeds } {
+    assert voice.deadline() == .Some(40_000_000_200)
+    if stopping {
+        replay.words.push_back(.Stop)
+        assert voice.advance(mut replay.words, mut replay.heard, 300)
+        assert voice.deadline() == .Some(10_000_000_300)
+    }
+    let patience: u64 = if stopping { 10_000_000_000 } else { 40_000_000_000 }
+    replay.words.push_back(.Ask { turn: 2, text: "And?" })
+    assert voice.advance(mut replay.words, mut replay.heard, 400)
+    assert voice.deadline() == .Some(patience + 400)
+
+    // Even an unrelated message restarts the timer. Leave one for the next round.
+    for _ in 0..65u64 { says(script, "{}") }
+    assert voice.advance(mut replay.words, mut replay.heard, 500)
+    assert script.with({ state => state.queues[0].len() }) == 1
+    assert voice.advance(mut replay.words, mut replay.heard, 600)
+    assert voice.deadline() == .Some(patience + 600)
+    assert !voice.advance(mut replay.words, mut replay.heard, patience + 599)
+    assert voice.advance(mut replay.words, mut replay.heard, patience + 600)
+    let why = if voice.session.config.backend is .Claude { "Claude Code did not answer" } else { "Codex did not answer" }
+    assert replay.heard.pop_front() == .Some(.Lost(move why))
+}
+
+test "Flare reports a working directory it cannot create once" {
+    provide { std.sys.Host, std.os.Libc, red.system.json_rpc.MessagePrograms.None } {
+        let home = std.r#test.TempDir.with_prefix("guide-no-folder")?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let missing = std.path.join(home.path(), "missing")
+        let environment = std.sys.EnvMap.from([("TMPDIR", missing.clone())])?
+        provide { std.sys.Env.Fixed(move environment) } {
+            let voice = GuideVoice.start(red.config.AgentConfig { command: .Some("/bin/sh") }, "", "", 100)
+            defer GuideVoice.release(move voice)
+            let words: std.VecDeque<GuideSay> = std.VecDeque.new()
+            let heard: std.VecDeque<GuideHeard> = std.VecDeque.new()
+            assert voice.advance(mut words, mut heard, 100)
+            let .Some(.Lost(why)) = heard.pop_front() else { assert false; return }
+            assert why.starts_with("Cannot create a working directory: ")
+            assert !std.sys.Fs.exists(missing)?
+            assert !voice.advance(mut words, mut heard, 101)
+        }
+    }
+}
+
+test "Flare removes the briefing when the child service reports a failed launch" {
+    provide { std.sys.Host, std.os.Libc } {
+        let script = Mutex.new(ScriptedPrograms {})
+        defer { let _ = Mutex.into_inner(move script) }
+        check_guide_spawn_failure(script)?
+    }
+}
+
+priv fn check_guide_spawn_failure(
+    script: Mutex<ScriptedPrograms>
+) needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.os.Libc, std.r#test.Asserts } fails { std.sys.IoError } {
+    provide { ProgramScript(script) } {
+        let config = red.config.AgentConfig { backend: .Claude, claude_command: .Some("/bin/sh") }
+        let voice = GuideVoice.start(config, "", "briefing", 100)
+        defer GuideVoice.release(move voice)
+        let folder = voice.session.folder.clone()
+        assert std.sys.Fs.exists(std.path.join(folder, "briefing"))?
+        does(script, .Finished(red.system.children.Completion {
+            status: .None, error: .Some(.Spawn(std.os.ENOENT)), input_error: .None,
+            stdout_error: .None, stderr_error: .None, cleanup: .NeverStarted
+        }))
+        let words: std.VecDeque<GuideSay> = std.VecDeque.new()
+        let heard: std.VecDeque<GuideHeard> = std.VecDeque.new()
+        assert voice.advance(mut words, mut heard, 101)
+        assert heard.pop_front() == .Some(.Lost("Cannot start Claude Code: ${red.system.utils.io_message(.NotFound)}"))
+        assert !std.sys.Fs.exists(folder)?
+        assert script.with({ state => state.released.contains(1) && state.written.is_empty() })
+        assert !voice.advance(mut words, mut heard, 102)
+    }
+}
