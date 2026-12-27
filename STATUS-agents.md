@@ -1,5 +1,8 @@
 # The fourth port session: phase 10, "Agents"
 
+**Ready to merge: `refused-mentions` bb6032c3.** A message that the agent's queue refuses shares no terminal, as in red #643. The new test fails with the old code and passes with the repair, all 12 tests of the file passed on the second Mac with three trial tests among them, and check and lint ran on the commit itself.
+**Waits for the user, through Port core:** a message also shares the terminals of the messages that wait behind it, in both reds (`BUGS.md`). My proposal is to keep the mentions with their message. Nothing is built. The trial tests are on `mentions-taken`, 4aba2341.
+
 **The live try of the agents' terminals, 2026-12-27: Codex is done with 3 of the 6 messages. Claude Code has one message left, which waits for the user,** who has to answer red's question. Program: the package of 85e7c094, whose code is the one in `main` 239211e3. Before that, 4 checks of `tools/check-editor` passed with it: `agent`, `agent_terminals`, `ends_terminals`, `texts_beside_terminals`.
 
 | # | Real Codex, medium effort | Result |
