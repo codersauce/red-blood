@@ -24,7 +24,7 @@ crash_files = load("crash-files")
 crash_red = crash_files.crash_red
 check_sessions = load("check-sessions")
 ESCAPE = crash_red.SENT["Escape"]
-MORE_CONFIG = '\n[updates]\nmode = "off"\n[terminal]\nshell = "/bin/sh"\n'
+MORE_CONFIG = '\n[terminal]\nshell = "/bin/sh"\n'
 
 
 class Home:
