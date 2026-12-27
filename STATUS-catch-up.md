@@ -6,6 +6,10 @@ Port core owns `STATUS.md`, `main` and all merges. Last updated 2026-12-27. What
 
 **`macro-quit` is in `main`** (PR 38). A macro and `.` could end the port after a plugin's command or a suspend.
 
+## The next pin: red 0.18.0 (2026-12-27)
+
+The list is ready on `next-pin-018` (0c1c9295, only `CATCHUP.md`, worktree `.jobs/pin-018`), by reading only. Still to port: the warning about Claude Code's rules before a terminal is handed over (M9, better now than with the pin) and Flare's hint without Codex (M8). Port core has it, and decides who does M9. The pin moves after Flare's switch.
+
 ## Now (2026-12-27): Port terminals finishes `flare-terminals`
 
 Port core gave the branch to Port terminals. Nothing of mine is running, and I read what they send me. The terminals are in `main` (PR 46), and Flare follows from `flare-off`, still switched off.
