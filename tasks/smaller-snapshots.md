@@ -10,7 +10,9 @@ red is a text editor. This project translates it from Rust to Blood. This is an 
 
 **What it's about.** This is the second step of improvement 35 (`IMPROVEMENTS.md`). The first one, `tasks/read-short-snapshots.md`, explains the files and how such a snapshot is read. Now red also writes it: a big unchanged file's snapshot has `contents` and leaves out `saved_contents`. The journal's block gets version 2 then, so that an older port stops instead of taking the missing text for unknown.
 
-**Where to look:** `git diff read-short-snapshots...smaller-snapshots`. The core is `encode_buffer` in `red/session/json_text.blood`, and `Arranger` and `assemble_snapshot` in `red/session/snapshot_json.blood`.
+**Where to look:** `git diff origin/main...smaller-snapshots` (the first step is in `main` since 443a92b2). The core is `encode_buffer` in `red/session/json_text.blood`, and `Arranger` and `assemble_snapshot` in `red/session/snapshot_json.blood`.
+
+Two smaller changes keep the memory down. The clean-up and `--resume` look through older sessions without keeping their texts (`texts: .Skip` in `red/session/generation.blood`). And `read_bounded_bytes` in `red/system/file_io.blood`, which many parts of red use, reads files from 1 MB on into whole megabytes.
 
 The rules it's meant to keep:
 
@@ -28,6 +30,8 @@ Questions:
 - `left_out` is an estimate from the encoded text. Can the whole form still get larger than the limit?
 - One snapshot can have several buffers, some short and some whole. Is the version right in every mixture, also if a buffer's part comes from the cache of an earlier snapshot?
 - `latest.json` and `previous.json` can have different versions, and the journal can go on from either. Does replaying it stay right in both directions?
+- Does reading with `.Skip` refuse exactly the snapshots that reading with the texts refuses? Does anything that decides about keeping or deleting a session need a text that's no longer there?
+- Does `read_bounded_bytes` still keep to its limit, and notice a file that grows while it's read?
 - Do `red/session/short_snapshot_tests.blood` and `red/editor/session/short_snapshot_tests.blood` prove what their names say?
 
 What has been tried so far:
@@ -47,10 +51,30 @@ What has been tried so far:
 | Finished programs, killed with `kill -9` and opened with `--resume`, between this branch, the first step, the beta (4f1e8cae) and Rust red | 8605465b | 62 of 63 are right, in every combination. The 63rd was a mistake in the check (see `tasks/read-short-snapshots.md`). An older port refuses with "the session's journal has an unknown format" |
 | The user's package 288d2aac with five crashed sessions of this branch: `--resume`, a start without a file, and one with the same file | 8605465b | It refuses, or starts normally. None of the files changed in any of the 15 tries |
 | `blood check red`, and `short_snapshot_tests.blood`, `read_short_tests.blood` and `newer_sessions_tests.blood` in `red/session` | 4c08bd89 | passes, 13 of 13 |
+| The editor's session tests, after `.Skip` came in | 3d6132cc | 77 of 77 pass |
+| `blood check red`, `blood lint red` | 5278c31b | pass. Since then only `QUESTIONS.md` changed |
+| Eight test files in `red/session` and `red/system`, with everything that this branch changes there | 73fbbddf | 64 of 64 pass |
+
+**Measured in red itself** (second Mac, M3 Pro, 2026-12-27; before = e814df57, whose code is `main` 443a92b2; after = 73fbbddf; Rust red 881ac1915; times are medians, with nothing beside them):
+
+| | Before | After | Rust red |
+|---|---|---|---|
+| 60 MB unchanged: start until the first key is answered, 12 starts | 272 ms | 224 ms | 91 ms |
+| of that, from the first picture on (the "175 ms") | 184 ms | 138 ms | 3 ms |
+| the same start in pairs | | 52 ms sooner (22 to 89) | |
+| 0.3 MB: start until the first key is answered, 24 starts | 104 ms | 106 ms, no difference in pairs | 60 ms |
+| each later snapshot writes | 248 MB | 124 MB | 124 MB |
+| a session on the disk | 248 MB | 124 MB | 248 MB |
+| most memory, no older session | 272 MB | 272 MB | |
+| most memory, with one to three older sessions | 579 MB | 273 MB | |
+| most memory during the timed starts | 578 MB | 272 MB | 210 MB |
+
+A first series had a check of another branch running beside it. It came out nearly the same: 277 and 217 ms, 56 ms sooner in pairs.
+
+**The memory took two repairs.** The first version of this branch needed 1,201 MB, because the clean-up read all older snapshots with their texts. After `.Skip` it still grew by about 124 MB per older session: macOS only gives a big freed block to a request that isn't larger, and the snapshots differ by a few bytes. Whole megabytes make them fit (418c195d).
 
 **Still missing**, because the complete runs wait until it's this branch's turn:
 
-- the editor's session tests, `compare-sessions`, the recordings and `crash-red` on the final commit. Since the runs above, the limit counts what's left out (e7947ec5), and `main` was merged several times.
-- the measurement in red itself: the 175 ms before the first key with 60 MB, the space on the disk, what later snapshots write, and the memory. The numbers in `IDEAS.md` are an estimate from a script outside of red.
+- the editor's session tests, `compare-sessions`, the recordings and `crash-red` on the final commit. Since the runs above, the limit counts what's left out (e7947ec5), older sessions are read without their texts (3d6132cc), files are read into whole megabytes (418c195d), and `main` was merged several times. `read_bounded_bytes` is used all over red, so all of the editor's tests should run, not only those of the sessions.
 
 A small test that shows a finding helps. Use only temporary folders for it, and run single test files, not all tests. Reply with the findings, the most serious first, each with the file and line, what a user would notice, and the repair. Say which ones you only read in the code. If there are none, say so. Leave out matters of taste, and don't change any files.
