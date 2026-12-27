@@ -113,8 +113,10 @@ class Reds:
                 return
             self.tell("  red stays, so :qa!")
         self.give_up([text.words for text in self.open_texts() if text.path and text.dirty])
-        if not self.quits(":qa!", 3):
-            # Another red owns the folder's workspace, so this one can't leave texts without a name there.
+        beside = any(red.running for red in self.together if red is not self)
+        if not self.quits(":qa!", 3 if beside else 10):
+            # Another red can own the folder's workspace. Then this one can't leave texts without a name there.
+            assert beside, f"`:qa!` doesn't quit: {self.files.plain(self.user.window.seen)[-600:]}"
             self.tell(f"  red still stays, so it saves {self.save_open_texts()} texts and tries again")
             assert self.quits(":qa!", 10), f"`:qa!` doesn't quit: {self.files.plain(self.user.window.seen)[-600:]}"
 
