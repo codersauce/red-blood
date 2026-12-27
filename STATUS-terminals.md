@@ -2,6 +2,13 @@
 
 For a session that starts fresh. Session Port terminals, branch `terminals`, worktree `/Users/fcoury/code/red-port.terminals`. Last updated 2026-12-27. The plan and the list of C functions are in `TERMINALS.md`.
 
+**`flare-terminals`** (2026-12-27) is Flare together with the terminals, the last step before Flare gets switched on. It isn't switched on there, and nothing of it goes into `main` before the user has said yes to `BEFORE-FLARE.md`.
+
+- **In it:** `flare-off` at 2f49adc8, and Flare's half of red's #643, which keeps quotes in Flare's draft from naming a terminal. Port catch-up has read the merge, this repair and the list.
+- **Checked:** `blood check` at 4ed5de4f, and the few tests that changed. **Not yet:** any recording, `check-editor` or a finished program.
+- **Next,** in the second Mac's big lane after Flare's round: `red/terminal_recordings`, all 12 tests, with 24 GB at most. Then a finished program with `check-editor` and `compare-terminals`. If a recording fails, Port catch-up gets it, and no expected value changes. Afterwards the marks in `BEFORE-FLARE.md` need an update.
+- **Then:** a try with a real shell, before the switch. The other half of #643 comes from `main` (Port agents). Look by hand at how mentions are noted when merging it, also without a conflict.
+
 **`recording-player`** (2026-12-27) goes into `main` with Flare's pull request. An exported function in `red.editor` made nearly every test compile the whole editor, see "An `@export`" in `PORTING.md`. Now each of the two players has a package of its own.
 
 - **Memory:** 17 of the editor's 25 test groups take 8.4 to 13.0 GB instead of 19.4 to 24.0 (second Mac, `--release`, 4 jobs). The other 8 contain files with `RecordingHost`. Port syntax puts those files together on `recordings-together`.
