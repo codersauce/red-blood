@@ -1,0 +1,175 @@
+#!/usr/bin/env python3
+"""Do two finished reds leave each other's preferences.json alone? For the entry `guide_greeted`, which only Flare's code adds.
+
+    tools/check-preferences OLD NEW [--both-write] [--only TEXT]
+
+OLD and NEW are finished programs: OLD keeps `guide_greeted` if it's there, NEW always writes it. Both take turns in one
+home of their own, with the clipboard off and no real Codex or Claude. Each start types one command, which has to be in
+the history afterwards. Everything else in the file has to stay as it was. Exit 1 if something differs.
+
+--both-write is for an OLD that has Flare's code too, switched on or off (packages since the seventh, 0ab643f3): it also
+always writes the entry. Without it, the two cases fail in which OLD is the first to write a file without the entry.
+"""
+import argparse, importlib.machinery, importlib.util, json, os, stat, sys, tempfile, time, traceback
+from concurrent.futures import ProcessPoolExecutor
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.dont_write_bytecode = True
+
+
+def load(name):
+    loader = importlib.machinery.SourceFileLoader(name.replace("-", "_"), str(ROOT / "tools" / name))
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+    loader.exec_module(module)
+    return module
+
+
+crash_red = load("crash-red")
+MISSING = "missing"
+WRITERS = {"new"}  # Who always writes the entry.
+KNOWN = {
+    "command_history": ["set wrap", "w"], "search_history": ["needle"], "picker_history": {"files": ["main.rs"]},
+    "plugin_storage": {"somebody:words": {"a": [1, 2, None], "b": "é😀"}}, "last_seen_version": "0.17.0",
+    "panel_layouts": {"/somewhere/else": {"files": {"side": "left", "vertical_size": 31, "horizontal_size": None}}},
+    "copilot_setup_hint_seen": True, "learn_completed_lessons": ["moving"], "welcome_completed": True,
+    "tutorial_progress": {"curriculum_version": 1, "track": "guided", "lesson_index": 2, "phase": 0,
+                          "completed": False},
+}
+
+
+class Home:
+    def __init__(self, folder, greeted):
+        self.home, self.typed = folder / "home", 0
+        self.config, self.file = crash_red.empty_home(self.home)
+        self.path = self.config / "preferences.json"
+        self.write(KNOWN | ({} if greeted == MISSING else {"guide_greeted": greeted}))
+
+    def write(self, values):
+        """Like a program that saves: a new file takes the place of the old one."""
+        new = self.path.with_name("new.json")
+        new.write_text(json.dumps(values))
+        new.chmod(0o600)
+        new.replace(self.path)
+
+    def read(self):
+        return json.loads(self.path.read_text())
+
+    def start(self, binary):
+        window = crash_red.Window(binary, self.home, str(self.file))
+        assert window.wait_for(rb"NORMAL"), f"never draws its first screen: {window.seen[-300:]!r}"
+        window.read(0.4)
+        return window
+
+    def quit(self, window):
+        """Types a command that's new to the history, and quits."""
+        self.typed += 1
+        copy = self.home / f"copy{self.typed}"
+        crash_red.written(window, copy)
+        window.type(":qa!\r")
+        status = window.end(None)
+        assert status == 0, f"quits with {status}"
+        return f"w! {copy}"
+
+    def check(self, greeted, commands, who):
+        now = self.read()
+        found = now.get("guide_greeted", MISSING)
+        assert found is greeted or found == greeted == MISSING, f"{who}: guide_greeted is {found}, not {greeted}"
+        for command in commands:
+            history = now["command_history"]
+            assert command in history, f"{who}: {command!r} isn't in the history {history}"
+        for key, value in KNOWN.items():
+            if key == "command_history":
+                assert now[key][:len(value)] == value, f"{who}: the old history is now {now[key]}"
+            elif key in ("plugin_storage", "panel_layouts", "picker_history"):  # Red's own plugins add theirs.
+                same = all(now.get(key, {}).get(name) == kept for name, kept in value.items())
+                assert same, f"{who}: {key} is now {now.get(key)}"
+            else:
+                assert now.get(key) == value, f"{who}: {key} is now {now.get(key)}"
+        assert not (extra := now.keys() - KNOWN.keys() - {"guide_greeted"}), f"{who}: new entries {extra}"
+        assert stat.S_IMODE(self.path.stat().st_mode) == 0o600, f"{who}: others can read the file"
+        aside = [path.name for path in self.config.glob("preferences*") if path != self.path and path.suffix != ".lock"]
+        assert not aside, f"{who}: put aside {aside}"
+
+
+def turns(home, reds, greeted, order):
+    commands = []
+    for number, which in enumerate(order, 1):
+        if which in WRITERS and greeted == MISSING:
+            greeted = False
+        commands.append(home.quit(home.start(reds[which])))
+        home.check(greeted, commands, f"start {number}, the {which} one")
+
+
+def beside(home, reds, first, second):
+    """The second one starts and quits while the first is open. Then the first quits."""
+    window = home.start(reds[first])
+    commands = [home.quit(home.start(reds[second]))]
+    greeted = False if second in WRITERS else MISSING
+    home.check(greeted, commands, f"the {second} one beside the {first} one")
+    commands.append(home.quit(window))
+    home.check(False, commands, f"the {first} one, which was open all the time")
+
+
+def greets_meanwhile(home, reds, which):
+    """Flare greets in another window while this one is open. With Flare switched off red can't, so the check writes it."""
+    window = home.start(reds[which])
+    home.write(home.read() | {"guide_greeted": True})
+    home.check(True, [home.quit(window)], f"the {which} one, open during the greeting")
+
+
+CASES = {
+    "never greeted, old new old new": (MISSING, turns, ("old", "new", "old", "new")),
+    "never greeted, new old new old": (MISSING, turns, ("new", "old", "new", "old")),
+    "greeted, old new old new": (True, turns, ("old", "new", "old", "new")),
+    "greeted, new old new old": (True, turns, ("new", "old", "new", "old")),
+    "noted as not greeted, old new old new": (False, turns, ("old", "new", "old", "new")),
+    "both open, the old one first": (MISSING, beside, "old", "new"),
+    "both open, the new one first": (MISSING, beside, "new", "old"),
+    "greeted while the old one is open, no entry before": (MISSING, greets_meanwhile, "old"),
+    "greeted while the new one is open, no entry before": (MISSING, greets_meanwhile, "new"),
+    "greeted while the old one is open, false before": (False, greets_meanwhile, "old"),
+    "greeted while the new one is open, false before": (False, greets_meanwhile, "new"),
+}
+
+
+def one(name, reds, writers):
+    WRITERS.update(writers)  # In a process of its own.
+    greeted, check, *rest = CASES[name]
+    began = time.time()
+    with tempfile.TemporaryDirectory(prefix="prefs-") as folder:
+        try:
+            home = Home(Path(folder).resolve(), greeted)
+            if check is turns:
+                turns(home, reds, greeted, rest[0])
+            else:
+                check(home, reds, *rest)
+            return name, None, time.time() - began
+        except AssertionError as error:
+            return name, str(error), time.time() - began
+        except Exception:
+            return name, traceback.format_exc(), time.time() - began
+
+
+def main():
+    options = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    options.add_argument("old")
+    options.add_argument("new")
+    options.add_argument("--both-write", action="store_true")
+    options.add_argument("--only", default="")
+    args = options.parse_args()
+    reds = {"old": os.path.abspath(args.old), "new": os.path.abspath(args.new)}
+    names = [name for name in CASES if args.only in name]
+    failed = 0
+    with ProcessPoolExecutor(4) as pool:
+        writers = ("old", "new") if args.both_write else ("new",)
+        for name, problem, seconds in pool.map(one, names, [reds] * len(names), [writers] * len(names)):
+            failed += problem is not None
+            print(f"{'FAIL ' if problem else 'ok   '} {name} ({seconds:.0f} s)" + (f"\n      {problem}" if problem else ""),
+                  flush=True)
+    print(f"{len(names)} cases, {failed} failed")
+    sys.exit(1 if failed or not names else 0)
+
+
+if __name__ == "__main__":
+    main()
