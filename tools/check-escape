@@ -1,0 +1,162 @@
+#!/usr/bin/env python3
+"""Types random keys everywhere in the finished editor, presses Escape, and checks that commands still run.
+
+    tools/check-escape BINARY [--runs 60] [--from SEED] [--at-once 4] [--only PLACE ...]
+
+Keys such as `d`, `"` or `2` wait for another one. Whatever they wait for, Escape has to end it, or `:w` and `:q` no longer
+work and unsaved text is stuck. Each run opens one place, such as the listing of a folder, types a few keys there, then
+Escape three times, and asks red to write a file. A run that fails is repeated with fewer keys, to name the shortest way.
+BINARY is the port or Rust red. Homes are temporary, and the places with files get no key that says yes to a question.
+"""
+import argparse
+import importlib.machinery
+import importlib.util
+import random
+import re
+import subprocess
+import sys
+import tempfile
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+loader = importlib.machinery.SourceFileLoader("crash_red", str(Path(__file__).resolve().parent / "crash-red"))
+crash_red = importlib.util.module_from_spec(importlib.util.spec_from_loader("crash_red", loader))
+loader.exec_module(crash_red)
+ESCAPE = crash_red.SENT["Escape"]
+
+LATER = "<later>"  # What comes after it waits until the first keys had their effect.
+
+# How to get there from a text, what shows there, and whether a "yes" could delete or move files there.
+PLACES = {
+    "text": ("", b"NORMAL", False),
+    "listing": (":e sub.d\r", b"inside", False),
+    "listing in a split": (":split sub.d\r", b"inside", False),
+    "tree": ("\x05", b"sub.d", True),
+    "messages": (" m", b"Messages", False),
+    "git": (" G", b"Untracked", True),
+    "agent": ("\x1ba", b"Agent", False),
+    "agent, reading": (LATER.join(["\x1ba", ESCAPE, ESCAPE]), b"actions", False),
+    "files": ("\x10", b"inside", False),
+    "shortcuts": ("\x1bOP", b"Keyboard", False),
+}
+DOUBLE_CLICK = "\x1b[<0;30;4M\x1b[<0;30;4m" * 2
+DRAG = "\x1b[<0;30;3M\x1b[<32;36;4M\x1b[<0;36;4m"
+WAITING = ["d", "c", "y", ">", "<", "g", "z", "f", "t", "F", "T", "r", '"', "@", "q", "m", "'", "`", "[", "]", " ", "\x17"]
+OTHERS = ["2", "0", "a", "i", "j", "w", "u", "p", "x", "v", "V", "\x16", "$", "G", "%", "gu", "gc", "gv", "J", "s", "o", "/", "?",
+          "\x0e", ".", DOUBLE_CLICK, DRAG]
+# After a prefix these close red, start a shell or stop red for the shell, and none of that belongs here.
+NEVER = {"\x17": "tcqo", "@": ":"}
+
+
+def random_keys(rng, careful):
+    keys = []
+    for _ in range(rng.randint(1, 5)):
+        key = rng.choice(WAITING if rng.random() < 0.6 else OTHERS)
+        if keys and key[0] in NEVER.get(keys[-1], ""):
+            continue
+        # In the tree and in Git, `d` and `x` ask first, and no other key here answers that.
+        if careful and key == "y":
+            continue
+        keys.append(key)
+    return keys
+
+
+class Red:
+    """One red with a folder of its own, and unsaved text in one.txt."""
+
+    def __init__(self, binary):
+        self.folder = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.home = Path(self.folder.name).resolve() / "home"
+        crash_red.empty_home(self.home)
+        files = self.home / "folder"
+        (files / "sub.d").mkdir()
+        (files / "sub.d/inside").write_text("inside\n")
+        (files / "one.txt").write_text("one\ntwo words here\nthree\n")
+        subprocess.run(["git", "init", "-q", files], check=True)
+        self.window = crash_red.Window(binary, self.home, "one.txt")
+        if not self.window.wait_for(rb"NORMAL"):
+            raise AssertionError("red never started")
+        self.window.read(0.3)
+
+    def works_after(self, place, keys):
+        way, shown, _ = PLACES[place]
+        self.window.type(ESCAPE)
+        self.window.read(0.05)
+        self.window.seen = self.window.seen if place == "text" else b""
+        for keys_there in way.split(LATER):
+            self.window.type(keys_there)
+            self.window.read(0.5 if LATER in way else 0)
+        if not self.window.wait_for(re.escape(shown)):
+            raise AssertionError(f"{shown.decode()} never shows")
+        self.window.read(0.3)
+        for key in keys:
+            self.window.type(key)
+            self.window.read(0.03)
+        self.window.type(ESCAPE)
+        self.window.read(0.05)
+        self.window.type(ESCAPE * 2 + "\x17l")  # From a pane at the left back to the text.
+        self.window.read(0.1)
+        self.window.type(":b one.txt\r")
+        self.window.read(0.1)
+        proof = self.home / "written"
+        try:
+            crash_red.written(self.window, proof)
+            return True
+        except AssertionError:
+            return False
+
+    def end(self):
+        self.window.end()
+        self.folder.cleanup()
+
+
+def works(binary, place, keys):
+    red = Red(binary)
+    try:
+        return red.works_after(place, keys)
+    finally:
+        red.end()
+
+
+def shortest(binary, place, keys):
+    """Leaves out one key after another as long as red still gets stuck."""
+    n = 0
+    while n < len(keys):
+        fewer = keys[:n] + keys[n + 1:]
+        if works(binary, place, fewer):
+            n += 1
+        else:
+            keys = fewer
+    return keys
+
+
+def main():
+    options = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    options.add_argument("binary", type=Path)
+    options.add_argument("--runs", type=int, default=60, help="for each place")
+    options.add_argument("--from", type=int, default=1, dest="first")
+    options.add_argument("--at-once", type=int, default=4)
+    options.add_argument("--only", nargs="+", choices=PLACES, default=list(PLACES))
+    options = options.parse_args()
+    binary = str(options.binary.resolve())
+
+    def attempt(run):
+        place, seed = run
+        keys = random_keys(random.Random(f"{place} {seed}"), PLACES[place][2])
+        try:
+            return None if works(binary, place, keys) else (place, seed, shortest(binary, place, keys))
+        except Exception as error:  # Every kind of failure belongs in the report.
+            return place, seed, f"{keys} {type(error).__name__}: {error}"
+
+    runs = [(place, seed) for place in options.only for seed in range(options.first, options.first + options.runs)]
+    with ThreadPoolExecutor(options.at_once) as pool:
+        stuck = [found for found in pool.map(attempt, runs) if found]
+    for place, seed, keys in stuck:
+        print(f"{place}, seed {seed}: stuck after {keys}")
+    print(f"{len(runs)} runs, {len(stuck)} stuck")
+    sys.exit(bool(stuck))
+
+
+if __name__ == "__main__":
+    main()
