@@ -76,8 +76,7 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **Where:** `Line::read` and `Line::add` in `src/claude/rules.rs`. `eval`, `trap`, `alias` and the shells read their words as a line of their own, and the walk through the tree reads the same text again. Inside each other, that grows exponentially. `MAX_DEPTH` and `MAX_COMMANDS` don't count it.
 - **What happens:** with any rule for Bash that denies or asks, `eval $(eval $(eval $(… a)))` with 20 levels (161 bytes) takes 1.7 to 2 s, with 22 levels (177 bytes) 4.8 s, and with 40 levels (320 bytes) it still ran after 40 s.
 - **Status:** confirmed with red's own `rules.rs` from b4459e206 in a small program. Not tried in the editor, so it's open whether only the agent's command waits or the whole screen.
-- **Fix:** a limit for all the text that one line may have read again, and "can't tell" beyond it.
-- **The port** does that (`MAX_READ_AGAIN`), on `claude-bash-rules`.
+- **Fixed in red's `main`** with #660 (80fc24c2a), before any release had it: one limit for all the work on a line. **The port** has the same limit since `newer-bash-rules`, and before that one of its own.
 
 ### red's `main` since #650 (b4459e206, not in 0.18.0), and the port: some commands get past Claude Code's rules
 
@@ -93,7 +92,7 @@ With a rule that denies `Read(~/secrets/**)`, in a folder with a link `one` to `
 - **A whole folder:** `grep -r x`, `git grep x` and `tar cf - sub` are "clear", also if a protected folder is further down. Tried to the end with `grep -rh`.
 
 **Status:** the verdicts come from red's own `rules.rs` in a small program, and the port gives the same ones. The pushes went to an empty repository on this Mac. Not tried in the editor.
-**Idea for the first one:** on a Mac, a command's name with a capital letter or a letter outside ASCII is a doubt. `Rscript` then only gets one more question.
+**Mostly fixed in red's `main`** with #661 (ac77eb881), before any release had it, and in the port on `newer-bash-rules`: the capital letters count, and options before a subcommand and files glued to an option lead to a question. **What stays "clear"** are commands in variables and other languages and a whole folder. Red's manual says since then that a rule can't see which files a program opens that the line doesn't name.
 
 ### red with Flare (881ac1915, 519f91520 and 23ff7163f): the editor hangs when a finished search isn't needed any more
 
