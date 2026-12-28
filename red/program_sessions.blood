@@ -3,6 +3,9 @@ namespace red.program
 
 /// Rust red asks tput, which says this without a terminal. The first client brings its own size.
 priv const OWNER_SIZE: (u16, u16) = (80, 24)
+/// How long a new owner tries to get its name, and how often.
+priv const LOOKING_LIMIT: u64 = 200_000_000
+priv const LOOKING_PAUSE: u64 = 5_000_000
 
 /// The owner has no terminal. Only clients show the editor.
 priv layer NoTerminal: red.editor.Terminal, red.editor.InputSource, red.editor.Interrupts, red.editor.JobControl needs { std.sys.Clock } {
@@ -31,8 +34,9 @@ priv fn run_owner(args: red.cli.Args, session: str) needs { Host } fails { red.e
     defer release_installation(move guard)
     provide { NoTerminal } {
         let host = red.editor.SessionHost.new()
-        let result = try run_prepared_editor(args, waker, host, .Some(sleeper))
-        if (try red.editor.SessionHost.close(move host)) is .Err(error) { print_error(error) }
+        let bound: Option<red.session.ipc.BoundSession> = .None
+        let result = try run_prepared_editor(args, waker, host, .Some(sleeper), mut bound)
+        end_session(move host, move bound)
         (move result)?
     }
 }
@@ -60,16 +64,47 @@ priv fn release_installation(move guard: Option<red.update.ManagedSessionGuard>)
 
 /// Only after the editor is ready. A client that finds the socket then gets an answer at once.
 priv fn bind_owner(
-    args: red.cli.Args
-) -> Option<red.session.ipc.BoundSession> needs { Host } fails { red.editor.Error } {
-    let .Some(session) = args.core_session else { return .None }
-    .Some(red.session.ipc.bind_session(red.config.Config.path("run"), session) catch {
-        error => fail red.editor.Error { message: error.message }
-    })
+    args: red.cli.Args,
+    mut bound: Option<red.session.ipc.BoundSession>
+) needs { Host } fails { red.editor.Error } {
+    let .Some(session) = args.core_session else { return }
+    let slot = Option.Some(bind_free_name(red.config.Config.path("run"), session)?)
+    std.mem.swap(mut bound, mut slot)
+    close_name(move slot)
 }
 
-/// Removes the socket, the token and the PID file.
-priv fn close_bound(move bound: Option<red.session.ipc.BoundSession>) needs { Host } {
+/// Whoever looks whether a name is free holds its lock for that moment, see `owner_is_present`. So a failure only counts if
+/// it lasts, or if a running owner answers.
+priv fn bind_free_name(
+    run: std.path.OsPath,
+    session: str
+) -> red.session.ipc.BoundSession needs {
+    red.session.ipc.BindEndpoint, std.sys.Clock, std.tasks.Tasks
+} fails { red.editor.Error } {
+    let deadline = std.sys.Clock.now() + LOOKING_LIMIT
+    loop {
+        match move (try red.session.ipc.bind_session(run, session)) {
+            .Ok(bound) => return move bound,
+            .Err(error) => {
+                let answers = (try red.session.ipc.session_is_active(run, session)) is .Ok(true)
+                if answers || std.sys.Clock.now() >= deadline { fail red.editor.Error { message: move error.message } }
+            },
+        }
+        std.tasks.sleep(std.time.nanos(LOOKING_PAUSE)) catch { error => fail red.editor.Error { message: "$error" } }
+    }
+}
+
+/// The name of a detached session is the last thing to get free. Whoever waits for it can then open the files of the
+/// session at once, also with `--resume`. Rust red keeps the name outside of the call that owns the editor, too.
+priv fn end_session(
+    move host: red.editor.SessionHost,
+    move bound: Option<red.session.ipc.BoundSession>
+) needs { std.sys.Fs, std.os.Libc, std.sys.Stdio, std.sys.Env } {
+    if (try red.editor.SessionHost.close(move host)) is .Err(error) { print_error(error) }
+    close_name(move bound)
+}
+
+priv fn close_name(move bound: Option<red.session.ipc.BoundSession>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
     if move bound is .Some(session) {
         if (try red.session.ipc.BoundSession.close(move session)) is .Err(error) { print_error(terminal_error(error)) }
     }

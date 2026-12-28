@@ -19,6 +19,9 @@ priv struct SessionRank {
     /// that one can open. Without such work, `--resume` stops at the newer one instead of hiding it.
     priv recoverable: bool
     priv interrupted: bool
+    /// An editor ended without the user's quit, and left text that is nowhere else. What the user has discarded later is
+    /// newer, but nobody looks for it.
+    priv missed: bool
     priv unsaved: bool
     /// Unsaved work that isn't in the workspace, too.
     priv only_here: bool
@@ -145,6 +148,8 @@ priv fn delete_candidate(
 /// versions, invalid or unreadable files, markers, unresolved tails and
 /// unsaved work. A suffix beyond the newest checkpoint stays until
 /// acknowledged by a snapshot, even if it claims to be clean.
+/// The texts get checked, but not kept: macOS holds on to big freed blocks, so each old session could cost another 120 MB.
+/// No test notices if they're kept again. Measured in `tasks/smaller-snapshots.md`.
 priv fn inspect_old_session(
     claim: EditorClaim
 ) -> Option<OldSession> needs { std.sys.Fs, std.os.Libc } fails { Error } {
@@ -152,11 +157,11 @@ priv fn inspect_old_session(
     let modified = session_metadata(directory.directory)?.modified
     let .Some(leaves) = clean_leaves(directory)? else { return .None }
     if !leaves.contains(LATEST) { return .None }
-    let latest = read_generation(directory, LATEST, .Rotate)?
+    let latest = read_generation(directory, LATEST, .Rotate, .Skip)?
     if has_unsaved_work(latest) { return .None }
     let checkpoint = checked_checkpoint(latest)?
     if leaves.contains(PREVIOUS) {
-        let previous = read_generation(directory, PREVIOUS, .Rotate)?
+        let previous = read_generation(directory, PREVIOUS, .Rotate, .Skip)?
         if has_unsaved_work(previous) || previous.generation >= latest.generation { return .None }
         if checked_checkpoint(previous)? is .Some(prior) {
             let .Some(current) = checkpoint else { return .None }
@@ -252,11 +257,19 @@ priv fn preferred_session(
     // This can only lower a rank, and it reads a lot, so a session that loses anyway doesn't need it.
     best_session(directory, excluded, { candidate =>
         if !candidate.rank.interrupted && candidate.rank.unsaved && candidate.is_newest_snapshot
-            && is_kept_in_workspace(directory, candidate.store, candidate.snapshot, mut kept) {
+            && is_kept_in_workspace(directory, candidate.store, candidate.snapshot, mut kept)
+            && has_folder(candidate.snapshot) {
             candidate.rank.only_here = false
             candidate.rank.recoverable = false
+            candidate.rank.missed = false
         }
     })?
+}
+
+/// No red can start in a folder that's gone, so nobody sees what its workspace keeps. The search for unsaved text doesn't
+/// look, because the folder can be on a drive that doesn't answer.
+priv fn has_folder(snapshot: SessionSnapshot) -> bool needs { std.sys.Fs } {
+    (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(snapshot.cwd))) is .Ok(folder) && folder.kind == .Dir
 }
 
 /// `lower` may lower the rank of a session that would win.
@@ -341,7 +354,7 @@ priv fn is_detached_owner(owner: str, session: str) -> bool {
 /// Only looks. A claim lasts for a moment, to see if an editor has the folder open, so that it's in nobody's way.
 priv fn holds_unclaimed_work(store: SessionStore) -> bool needs { std.sys.Fs, std.os.Libc } fails { Error } {
     if is_open_elsewhere(store)? { return false }
-    let ranked = rank_if_any(store) catch {
+    let ranked = rank_if_any(store, .LeaveAlone) catch {
         Error.Io(io) if io.kind == .NotFound => return false,
         error => fail error,
     }
@@ -362,12 +375,13 @@ priv fn is_open_elsewhere(store: SessionStore) -> bool needs { std.sys.Fs, std.o
 priv fn rank_session(
     store: SessionStore
 ) -> PreferredSession needs { std.sys.Fs, std.os.Libc } fails { Error } {
-    let .Some(session) = move rank_if_any(store)? else { fail .Invalid("no session snapshots found") }
+    let .Some(session) = move rank_if_any(store, .Compare)? else { fail .Invalid("no session snapshots found") }
     session
 }
 
 priv fn rank_if_any(
-    store: SessionStore
+    store: SessionStore,
+    old_files: OldFiles
 ) -> Option<PreferredSession> needs { std.sys.Fs, std.os.Libc } fails { Error } {
     let directory = open_read_directory(store)?
     defer close_directory(move directory)
@@ -380,8 +394,10 @@ priv fn rank_if_any(
         // From Rust red. A journal next to it is older, see begin_replay.
         has_unsaved_work(snapshot)
     } else { journal_work(store, snapshot) != .Clean }
+    let recoverable = unsaved && !is_from_newer_red(snapshot)
+    let missed = recoverable && is_marked_open(directory) && has_text_to_miss(store, snapshot, old_files)
     let rank = SessionRank {
-        recoverable: unsaved && !is_from_newer_red(snapshot), interrupted, unsaved, only_here: unsaved,
+        recoverable, interrupted, missed, unsaved, only_here: unsaved,
         saved_at_ms: snapshot.saved_at_ms, generation: snapshot.generation
     }
     let directory_id = open_file_identity(directory.directory)?

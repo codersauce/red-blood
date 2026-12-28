@@ -184,11 +184,13 @@ You want this one, later, as a change of its own in red.
 
 ## Write an unchanged file's text only once in a snapshot
 
+Built, and in `main` with the tenth package. The measured numbers are in `SPEED.md`.
+
 - **Where:** the port. Rust red's snapshots also have the text twice.
 - **Today:** a snapshot has each buffer's text as `contents` and once more as `saved_contents`, even if both are the same. With a text of 61 MB, the snapshot has 124 MB. (The third copy, `disk_contents`, is only there for files up to 8 MB.)
 - **Better:** leave `saved_contents` out if it's the same text. All syncs, the reading back and every check stay.
-- **Saves at the start:** with 60 MB, about 45 of the 175 ms that pass before the first key, and next to nothing with small files. This is an estimate: a script that writes, syncs, reads and hashes the same bytes outside of red takes 131 ms for the whole snapshot and 86 for half of it (M3 Max, alone, medians of 15 rounds, 2026-12-26). The spread is wide, 46 to 59 ms for writing the whole one.
-- **Saves later:** every later snapshot of a big unchanged file gets smaller too. This comes from the size above and from reading the code, not from a measurement:
+- **Saves at the start:** with 60 MB, about 45 of the 175 ms that pass before the first key, and next to nothing with small files. This is an estimate: a script that writes, syncs, reads and hashes the same bytes outside of red takes 131 ms for the whole snapshot and 86 for half of it (M3 Max, alone, medians of 15 rounds, 2026-12-26). The spread is wide, 46 to 59 ms for writing the whole one. **Measured in red** on 2026-12-27 (M3 Pro, branch `smaller-snapshots`): 52 ms sooner, and 138 instead of 184 ms from the first picture to the first answered key. With small files there's no difference.
+- **Saves later:** every later snapshot of a big unchanged file gets smaller too. Space and wear are now measured, and as expected (`tasks/smaller-snapshots.md`):
   - **Space:** a session keeps two snapshots, so about 124 instead of 248 MB.
   - **Wear:** each later snapshot writes both files in full, the new one and the copy of the last one. That's also about 124 instead of 248 MB each time. Moving the cursor is enough for a new one, at most every five seconds, so up to 1.5 instead of 3 GB a minute.
   - **Nothing** while the file has unsaved changes. Then both texts are needed.
@@ -249,6 +251,8 @@ You want this one, later, as a change of its own in red.
 - **Effort:** small, but it touches crash safety: a review by Ada, and a test in which another program writes into the file at each step of a save.
 
 ## Let the start's crash checks wait for marks instead of half a second
+
+You said yes on 2026-12-28. It comes after the tenth package, in a commit of its own.
 
 - **Where:** only `tools/crash-red --start`, not red.
 - **Today:** some checks hold red up at a step, type "hey", let red go on, and kill it 0.5 seconds later. Then `--resume` has to show "hey". Red takes no key before its journal is open. If the disk is busy, the kill can come before that, and the check fails although red has lost nothing. In Flare's round on 2026-12-27 that was 1 of 278 checks.
