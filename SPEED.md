@@ -160,6 +160,50 @@ The port gets its terminals after the beta. **A trial program of the port alread
 - **The program** (`tools/time_red/printer.py`) prints 3,000 colored lines a second. That's less than half of what Rust red can take in, so both editors get the same amount in the same four seconds.
 - **It works:** the same program twice came out at 0.98 to 1.03 in time. With a millisecond of work added to each write, typing fell to 0.71, scrolling to 0.82 and opening to 0.89. Printing only fell to 0.96, because it's mostly waiting. Its instructions fell to 0.62.
 
+## Blood 0.0.22 and 0.0.25
+
+The port moved to Blood 0.0.25 on 2026-12-28 (PR 52). **Nothing got slower by more than the spread.** The price is 50 MB more memory with a file of 60 MB, and more instructions in two places that don't show in the time.
+
+The tenth package (0.0.22) against 7cea2354 (0.0.25), both with `--lto thin`, in turns, on the M3 Max with nothing else running, load 2 to 4, 2026-12-28. Above 1.00, 0.0.25 is better. These are the ones that people feel most, and those with a difference:
+
+| Scenario | Instructions | Time | Most memory, MB | Rounds |
+|---|---|---|---|---|
+| Start with a text file | 1.00 (1.00 to 1.00) | 1.02 (0.95 to 1.07) | 18 → 17 | 5 |
+| Start for the second time with a text file | 1.00 (1.00 to 1.01) | 0.98 (0.87 to 1.03) | 18 → 18 | 5 |
+| Start with a Rust file | 1.00 (1.00 to 1.01) | 1.01 (0.92 to 1.11) | 19 → 19 | 5 |
+| Start with 60 MB of text | **0.97 (0.96 to 0.97)** | 1.00 (0.98 to 1.01) | **271 → 321** | 5 |
+| Quit | 1.00 (1.00 to 1.03) | 1.00 (0.96 to 1.10) | 20 → 19 | 5 |
+| Type in a text file | 1.00 (0.99 to 1.00) | 1.00 (0.90 to 1.10) | 19 → 18 | 9 |
+| Type in a Rust file | 0.99 (0.84 to 1.16) | 1.01 (0.93 to 1.22) | 25 → 25 | 9 |
+| Type whole blocks in a Rust file | 0.96 (0.91 to 1.01) | 0.98 (0.94 to 1.10) | 27 → 26 | 9 |
+| Type in a Markdown file | 1.03 (1.03 to 1.03) | 1.01 (1.00 to 1.07) | 39 → 38 | 9 |
+| Move and type in long wrapped lines | 1.00 (0.99 to 1.01) | 1.02 (0.85 to 1.17) | 21 → 21 | 9 |
+| Paste 1 MB, undo and redo it | **0.91 (0.91 to 0.91)** | 0.99 (0.91 to 1.02) | 33 → 33 | 9 |
+| Scroll a Rust file with j | 1.00 (0.99 to 1.00) | 0.98 (0.84 to 1.05) | 22 → 22 | 12 |
+| Half pages through 2 MB of Rust | 1.00 (0.99 to 1.00) | 1.00 (0.96 to 1.09) | 37 → 39 | 12 |
+| Search in 2 MB of Rust | 1.00 (0.99 to 1.00) | 1.01 (0.97 to 1.08) | 33 → 34 | 5 |
+| Jump around in 60 MB of text | 1.00 (0.99 to 1.01) | 1.01 (0.90 to 1.14) | **397 → 448** | 5 |
+| Save the session twice with 60 MB of text | 0.99 (0.99 to 1.00) | 1.00 (0.86 to 1.03) | **769 → 819** | 5 |
+
+- **The other scenarios of the board,** without the second start with 60 MB, are between 0.98 and 1.04 in time, with 1.00 inside the spread, and at 0.99 to 1.00 in instructions. The most memory is within 2 MB.
+- **50 MB more with 60 MB of text,** the same in both starts: the buffer for reading a file starts at 16 MB and grows. Since 0.0.25, what it grew out of still counts as red's memory, 16 and 32 MB. It stays in use, and saving the session adds nothing to it. `BUGS.md` has a small program for it. Files up to 16 MB aren't affected.
+- **Pasting 1 MB needs 9% more instructions.** Why isn't known yet.
+- **Indenting in Rust** (five rounds, scenarios of this comparison only): 50 lines again at 1.00 for instructions and 0.98 (0.88 to 1.07) for the time, typing nested blocks at 0.99 and 1.02 (0.96 to 1.03).
+- **Moving by words in a very long line** with plain text, one accent every 14 words or many other characters: 0.99, 1.00 and 1.00 for instructions, and 0.99 to 1.00 for the time.
+- **Typing in a Rust file varies a lot between runs,** by up to 16% in instructions, with either version. Five rounds gave 0.93 once and 0.98 once, nine gave 0.99. So a single comparison with five rounds says little there.
+
+**Detached sessions** (`tools/time-sessions`, medians of 14 rounds in turns, in milliseconds):
+
+| | 0.0.22 | 0.0.25 |
+|---|---|---|
+| A letter | 6.1 | 6.1 |
+| The wheel | 8.3 | 8.5 |
+| A whole redraw | 9.4 | 9.4 |
+| A paste of 1.5 MB | 185.7 | 185.2 |
+| Coming back | 66.2 | 66.2 |
+
+**A detached session that nobody uses** takes 2.79 ms of processor time a second (2.73 to 2.86), and 2.85 with 0.0.22 (2.83 to 2.87). It wakes up 17.8 and 18.7 times a second. That's from the system's exact counters, three times 100 seconds for each version in turns. `tools/check-sessions` had shown 4, 6 and 8 ms, but it only counts in steps of 2.
+
 ## What was tried
 
 | Step | Expected | Measured | Kept |
