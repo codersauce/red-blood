@@ -36,6 +36,39 @@ test "a line built to take long is a doubt" {
     }
 }
 
+test "a line that reads itself again and again is a doubt, and takes no longer" {
+    provide { TestHost } {
+        let evals = "a"
+        for _ in 0..40 { evals = "eval $$($evals)" }
+        let shells = "a"
+        for _ in 0..40 { shells = "sh -c $$($shells)" }
+        let mixed = "no1 a"
+        for _ in 0..20 { mixed = "eval $$(sh -c \"$$($mixed)\")" }
+        for line in [evals, shells, mixed] {
+            let started = std.sys.Clock.now()
+            assert verdict(test_table(), line) != .Clear
+            assert std.sys.Clock.now() - started < 3_000_000_000
+        }
+        // Up to the limit, the denied command is found.
+        assert denies(verdict(test_table(), "eval $$(eval $$(eval $$(no1 a)))"))
+        assert denies(verdict(test_table(), "sh -c '${"echo a;".repeat(10_000)} no1 a'"))
+    }
+}
+
+test "every kind of space separates words" {
+    provide { TestHost } {
+        let rules = test_rules(["Bash(export *)", "Bash(unset *)", "Bash([[ -f *)", "Bash(git push *)"], [])
+        for c in [0x0bu32, 0x0c, 0x85, 0xa0, 0x2000, 0x2003, 0x2028, 0x3000] {
+            let space = ""
+            space.push_char(std.text.Char(c))
+            for line in ["[[${space}-f x ]]", "git${space}push a ("] { assert denies(verdict(rules, line)) }
+            // To the grammar, the others are part of a word.
+            let is_ascii = c < 0x80
+            for line in ["export${space}A=1", "unset${space}X"] { assert denies(verdict(rules, line)) == is_ascii }
+        }
+    }
+}
+
 test "an ask rule is named and comes after a deny rule" {
     provide { TestHost } {
         for line in ["ask1 a", "echo a && ask1 b", "echo $$(ask1 a)", "sudo ask1"] {
@@ -127,7 +160,8 @@ priv fn in_folder(rule: str, folder: str) -> Verdict needs { langpack.Runtime, s
 
 test "a path that can't be followed is a doubt only if something is there" {
     provide { TestHost } {
-        assert real_path(std.path.OsPath.from_bytes([0x2f, 0xff])).is_none()
+        let disk = red.system.DiskNames.new()
+        assert real_path(std.path.OsPath.from_bytes([0x2f, 0xff]), mut disk).is_none()
         // Linux can have such names. A Mac refuses to make one.
         if std.os.target() is .Linux {
             let root = std.r#test.TempDir.with_prefix("claude-rules")?
@@ -186,6 +220,66 @@ test "a link into a protected folder is a doubt" {
         for line in ["cd plain && cat key", "cat other", "cd sub && ls", "cat deep"] {
             assert rules.check(line, work) == .Clear
         }
+    }
+}
+
+test "a protected folder under another spelling is a doubt" {
+    provide { TestHost } {
+        // Only the usual disk of a Mac takes these for the same name.
+        if !std.os.macos() { return }
+        let root = std.r#test.TempDir.with_prefix("claude-rules")?
+        defer { let _ = try root.close() }
+        for (stored, typed) in [
+            ("secrets", "\u{17f}ecrets"), ("strasse", "stra\u{df}e"), ("caf\u{e9}", "cafe\u{301}"), ("vault", "VAULT"),
+        ] {
+            std.sys.Fs.make_dir_all("${root.path()}/$stored")?
+            if !std.sys.Fs.exists("${root.path()}/$typed")? { continue }
+            let rules = test_rules(["Read(~/$stored/**)"], [])
+            let place: Option<std.path.OsPath> = .Some(std.path.OsPath.from_str(root.path()))
+            assert rules.check("cat $typed", place) == .Unknown
+            assert rules.check("cd $typed && cat key", place) == .Unknown
+            assert rules.check("cargo test", .Some(std.path.OsPath.from_str("${root.path()}/$typed"))) == .Unknown
+            assert rules.check("cargo test", place) == .Clear
+        }
+    }
+}
+
+test "many names in a full folder are looked up in time" {
+    provide { TestHost } {
+        let root = std.r#test.TempDir.with_prefix("claude-rules")?
+        defer { let _ = try root.close() }
+        let line = "git add"
+        for i in 0..900u64 {
+            std.sys.Fs.make_dir_all("${root.path()}/file$i")?
+            line.push(" file$i")
+        }
+        let started = std.sys.Clock.now()
+        let rules = test_rules(["Read(~/secrets/**)", "Read(~/a/**)", "Read(~/b/**)"], [])
+        assert rules.check(line, .Some(std.path.OsPath.from_str(root.path()))) == .Clear
+        // Each of these gets compared with every file, until red gives up.
+        if std.sys.Fs.exists("${root.path()}/FILE1")? {
+            assert rules.check(line.replace("file", "FILE"), .Some(std.path.OsPath.from_str(root.path()))) == .Unknown
+        }
+        assert std.sys.Clock.now() - started < 2_000_000_000
+    }
+}
+
+test "a chain of links that is too long to follow is a doubt" {
+    provide { TestHost } {
+        let root = std.r#test.TempDir.with_prefix("claude-rules")?
+        defer { let _ = try root.close() }
+        let at = root.path().clone()
+        std.sys.Fs.make_dir_all("$at/plain")?
+        std.sys.Fs.symlink("$at/plain", "$at/hop0")?
+        for i in 1..=60u64 { std.sys.Fs.symlink("$at/hop${i - 1}", "$at/hop$i")? }
+        std.sys.Fs.symlink("$at/nothing", "$at/dangling")?
+        let rules = test_rules(["Read(~/secrets/**)"], [])
+        for (folder, expected) in [("hop3", Verdict.Clear), ("hop60", .Unknown), ("dangling", .Clear)] {
+            assert rules.check("ls", .Some(std.path.OsPath.from_str("$at/$folder"))) == expected
+            assert rules.check("cat $folder", .Some(std.path.OsPath.from_str(at))) == expected
+        }
+        // A name that is too long isn't there, as in the message of a commit.
+        assert rules.check("git commit -m ${"a".repeat(5000)}", .Some(std.path.OsPath.from_str(at))) == .Clear
     }
 }
 
