@@ -10,7 +10,7 @@ Port core owns `STATUS.md`, `main` and all merges. Last updated 2026-12-28. What
 
 - **Parts A to C are being reviewed:** Port core has read them, a separate Claude has, and no model outside of Claude has (OpenAI's filter refused, and it isn't sent again). All findings are handled. `claude-bash-rules` e26d4132, from 0eef93c0, all by me. It finds the commands in a line and says what the user's rules say about them. **Nothing in red calls it yet.** Checked here: Rust red's 4,943 lines, 7,380 verdicts and 3,000 patterns, red's 13 own tests, `blood check` and lint.
 - **Asking and refusing in terminals (D and E) come with the pin,** because all recordings with Claude Code change.
-- **The next pin is 0.18.1 if it's out when the ninth package is done** (the user, 2026-12-28), otherwise 0.18.0. `CATCHUP.md` on `next-pin-018` (72083af1) has every commit up to b4459e206, the recorder's trial, and what a user of 0.18.1 has that the port doesn't.
+- **The next pin is red 0.18.1,** planned for 2026-12-29, once it's out and Port core says so. `CATCHUP.md` on `next-pin-018` (e52eaecd) has every commit up to ac77eb881, which is the code of the release's open pull request (#659). Waiting for Port core's word on two pieces that don't need the pin: `RM -rf` and `SUDO` run without a question in a terminal that was handed over (tried for `RM -rf`, also in red 0.18.0, repaired in red with #661), and #660 and #661 for `claude-bash-rules`.
 - **Blood on this Mac:** somebody made 0.0.25 the default on 2026-12-28 at 00:00:59. My commands set `BLOOD_TOOLCHAIN=0.0.22`.
 - **Files I'm changing there:** only new ones, `red/providers/claude/rules/` and `tools/recorder/{claude_rules,record-claude-rules}`, and two lines in `red/providers/package.blood`.
 
