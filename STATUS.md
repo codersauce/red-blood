@@ -60,7 +60,7 @@ The user decided on 2026-12-25 how the port gets finished: first a beta without 
 
 - **Off limits for every session:** `~/.local/bin`, `~/.config/red` and `~/.config/red-blood`. Every run needs a home of its own. The user's windows are processes called `red`, so stop only programs you started, by id.
 - **What loses text, damages a file or ends red comes first,** before the terminals and Flare.
-- **Packages:** Port syntax builds a Mac package after each merge that changes the program, and tries the update with unsaved text from the versions before, there and back. The user has the eighth (77acd65e, SHA-256 438e5ac0…) since the evening of 2026-12-27. Before that they had the sixth (443a92b2). **The ninth (9b97e342, SHA-256 e5926675…) is ready since the night to 2026-12-28:** Flare is switched on, and it's the tested program byte for byte. Its folder is `release-9b97e342`.
+- **Packages:** Port syntax builds a Mac package after each merge that changes the program, and tries the update with unsaved text from the versions before, there and back. Before the ninth, the user had the eighth (77acd65e, SHA-256 438e5ac0…) and the sixth (443a92b2). **Before `smaller-snapshots` is merged, write to the user's other session first:** the user wants to hear about it beforehand. **The ninth (9b97e342, SHA-256 e5926675…) is the user's red since 2026-12-28, 03:01:** Flare is switched on, and it's the tested program byte for byte. Its folder is `release-9b97e342`.
 - **A change to the format of sessions or settings:** the user hears of it before the merge. The one that's known is improvement 35, smaller snapshots.
 
 **The next ones, in this order:**
