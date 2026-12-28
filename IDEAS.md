@@ -280,3 +280,10 @@ Built, and in `main` with the tenth package. The measured numbers are in `SPEED.
 - **Doesn't help:** if the other program writes after the comparison. The watch for changed files has to notice that, as for any later change.
 - **Could break:** a drive that changes texts while it stores them, such as line endings, would never count as saved.
 - **Effort:** small, but it touches crash safety: a review by Ada, and a test in which another program writes into the file at each step of a save.
+
+## Open a damaged session's snapshot instead of leaving it alone
+
+- **Where:** the port, `SessionStore.resume_beside` and `recover_session_journal`. Rust red has no journal.
+- **Today:** if the journal is missing or `replaying.json` is damaged, `red --resume` leaves the session alone and names its folder. `latest.json` in there often still has most of the text.
+- **Better:** open that snapshot, and say clearly that the last changes may be missing.
+- **Costs:** nobody may take the older text for the whole one, so the damaged files have to stay as they are next to it. Found by Port core in the review of `resume-goes-on`.
