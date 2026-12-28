@@ -635,6 +635,8 @@ A to C are on `claude-bash-rules` (e26d4132), written by Port catch-up, in `red/
 
 **When red's `main` has its repair for nested commands** (planned before 0.18.1): compare its limit with the port's, 256 KB of text plus 64 bytes per read. If red says "can't tell" from another point on, red's limit counts, and `recorded.jsonl` gets new rows for it. The commands in `BUGS.md` that get past the rules go into `recorded.jsonl` too, also those that red leaves as they are. Until red has decided, the port stays as it is.
 
+**`rules.rs` changes again before 0.18.1:** the nested commands and the capital letters get repaired. For options before `push`, files attached to options and `grep -r`, red first checks Claude Code's documentation. So once 0.18.1 is out, compare `claude-bash-rules` (code of e26d4132) with its `rules.rs`, move the pin in `tools/recorder/record-claude-rules` from b4459e206 to it, and record the verdicts for these commands.
+
 **A to C can go into `main` after the ninth package,** once their Linux test has run. They don't have to wait for the pin, because nothing calls them.
 
 With D and E, the sentence "Your Claude Code rules for Bash do not apply there." goes, and so does the difference in `PLAN.md`.
