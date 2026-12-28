@@ -9,6 +9,8 @@ priv struct Rotation {
     priv journal: Option<red.system.file_io.FileFingerprint>
     priv generation: u64
     priv backup: Option<Vec<u8>>
+    /// See `leaves_short_snapshot`.
+    priv needs_short_reader: bool
 }
 
 @derive(Copy)
@@ -17,6 +19,7 @@ priv struct SnapshotHeader {
     priv generation: u64
     priv checkpoint: u64 = 0
     priv origin: u64 = 0
+    priv needs_short_reader: bool = false
 }
 
 priv linear struct SnapshotWriteDirectory {
@@ -269,11 +272,12 @@ priv fn publish_with_decoder(
     let rotation = prepare_rotation(directory, snapshot, last, read)?
     let original = snapshot_header(snapshot)
     let published = false
+    // `needs_short_reader` comes back with it, but the next try reads it from the disk again.
     defer { if !published { set_snapshot_header(mut snapshot, original) } }
     let origin = if original.origin == 0 { rotation.generation } else { original.origin }
     set_snapshot_header(mut snapshot, SnapshotHeader {
         version: SESSION_SCHEMA_VERSION, generation: rotation.generation,
-        checkpoint: rotation.generation, origin
+        checkpoint: rotation.generation, origin, needs_short_reader: rotation.needs_short_reader
     })
     check_rotation_binding(snapshot)?
 
@@ -349,7 +353,24 @@ priv fn prepare_rotation(
         let .Some(saved) = guard else { fail .Journal("replay marker disappeared") }
         check_marked_rotation(directory, saved, selected, incoming, backup, previous)?
     }
-    Rotation { latest, previous, marker, journal, generation: generation + 1, backup: move backup }
+    let needs_short_reader = leaves_short_snapshot(directory, selected, previous)
+    Rotation { latest, previous, marker, journal, generation: generation + 1, backup: move backup, needs_short_reader }
+}
+
+/// Whether previous.json has SHORT_SNAPSHOT_VERSION after this rotation. Then latest.json needs it too, even if it has all
+/// texts: an older red could read latest.json otherwise and show the text, but then refuse to write because of
+/// previous.json. Nothing typed from then on would be safe. So a session keeps this number once it has it.
+priv fn leaves_short_snapshot(
+    directory: SnapshotWriteDirectory,
+    selected: Option<CheckedGeneration>,
+    previous: Option<red.system.file_io.FileFingerprint>
+) -> bool needs { std.sys.Fs, std.os.Libc } {
+    if selected is .Some(kept) { return kept.needs_short_reader }
+    // The writer goes on although neither file is what it wrote. The damaged previous.json stays, and can still have the number.
+    if previous.is_none() { return false }
+    // Nobody knows the number of a file that can't be read. Then it's safer that an older red stops.
+    let .Ok(bytes) = try stamped_snapshot_bytes(directory, PREVIOUS, previous) else { return true }
+    (try decode_snapshot_with(bytes, .Skip)) is .Ok(damaged) && damaged.needs_short_reader
 }
 
 priv fn describes(checked: Option<CheckedGeneration>, bytes: [u8]) -> bool {
@@ -395,7 +416,9 @@ priv fn check_marked_rotation(
 }
 
 priv fn snapshot_header(snapshot: SessionSnapshot) -> SnapshotHeader {
-    let header = SnapshotHeader { version: snapshot.version, generation: snapshot.generation }
+    let header = SnapshotHeader {
+        version: snapshot.version, generation: snapshot.generation, needs_short_reader: snapshot.needs_short_reader
+    }
     if snapshot.journal is .Some(checkpoint) {
         header.checkpoint = checkpoint.generation
         header.origin = checkpoint.position.stream.base_generation
@@ -406,6 +429,7 @@ priv fn snapshot_header(snapshot: SessionSnapshot) -> SnapshotHeader {
 priv fn set_snapshot_header(mut snapshot: SessionSnapshot, header: SnapshotHeader) {
     snapshot.version = header.version
     snapshot.generation = header.generation
+    snapshot.needs_short_reader = header.needs_short_reader
     let journal = std.mem.take(mut snapshot.journal)
     if move journal is .Some(checkpoint) {
         let checkpoint = move checkpoint
@@ -512,7 +536,7 @@ priv fn write_again(
     let rotation = Rotation {
         latest: entry_stamp(directory, LATEST)?, previous: entry_stamp(directory, PREVIOUS)?,
         marker: entry_stamp(directory, REPLAY_MARKER)?, journal: entry_stamp(directory, JOURNAL_NAME)?,
-        generation: 0, backup: .None
+        generation: 0, backup: .None, needs_short_reader: false
     }
     red.system.save.write_pieces(.Some(directory.directory), std.path.OsPath.from_str(LATEST), json,
         snapshot_options(rotation.latest.is_some()), { _ => try check_rotation(directory, lock, rotation, true) },

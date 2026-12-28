@@ -923,18 +923,18 @@ From phase 10, Flare:
 - **"Code actions" without a language server:** Flare's window stays at the bottom. In Rust red it jumps to the top.
 - **A terminal whose program doesn't start within two seconds** is closed again. Rust red would wait for it. Until then, red waits too.
 - **One more `u` in a rare case:** a macro agrees to a step that changes another file (W34d in `CATCHUP.md`).
-- **Very large files:** before each step, Flare copies the text of all open files, and before the first step of a request that of each window's file once more. Rust red shares it instead. How long the next key waits, as the middle of three runs on the second Mac (`tools/time-flare`, at 083ec113):
+- **Very large files:** before each step, Flare copies the text of all open files, and before the first step of a request that of each window's file once more. Rust red shares it instead. How long the next key waits, as the middle of three runs on the second Mac (`tools/time-flare`, at 75008070):
 
   | Open files | Step | Port | Rust red |
   |---|---|---|---|
-  | one of 10 MB | split the window | 6 ms | 17 ms |
-  | one of 10 MB | join two lines | 50 ms | 68 ms |
-  | one of 60 MB | split the window | 25 ms | 6 ms |
-  | one of 60 MB | join two lines | 215 ms | 206 ms |
-  | four of 60 MB | split the window | 39 ms | 10 ms |
-  | four of 60 MB | join two lines | 272 ms | 193 ms |
+  | one of 10 MB | split the window | 8 ms | 9 ms |
+  | one of 10 MB | join two lines | 60 ms | 71 ms |
+  | one of 60 MB | split the window | 32 ms | 10 ms |
+  | one of 60 MB | join two lines | 219 ms | 215 ms |
+  | four of 60 MB | split the window | 54 ms | 13 ms |
+  | four of 60 MB | join two lines | 262 ms | 204 ms |
 
-  Without Flare, the same join with `J` takes 10 to 12 ms in the port with 60 MB files. The port needs less memory, with the four files at most 1.7 GB against 2.4 GB.
+  Without Flare, the same join with `J` takes 15 ms in the port with 60 MB files, and 28 to 31 ms in Rust red. The port needs less memory, with the four files at most 1.7 GB against 2.5 GB.
 
 From phase 10, language servers for agents:
 

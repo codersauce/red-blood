@@ -1,0 +1,315 @@
+// A snapshot has the text of a big unchanged file only once. The number in its journal block says so, because an older port
+// takes a missing saved text for unknown. Rust red writes both, and takes a missing one for the same text.
+namespace red.session
+
+/// Big enough to leave out the saved one.
+priv fn big_text(last: str) -> str { "${"line \"one\" é\n".repeat(SHORT_FROM_BYTES / 13)}$last" }
+
+priv fn write_snapshots(claim: EditorClaim, texts: [(str, str)]) needs { red.system.file_io.TestFiles } fails { Error } {
+    let writer = claim.writer()?
+    for i in 0..texts.len() { write_snapshot(mut writer, claim, i, texts[i])? }
+}
+
+/// The journal starts behind the first one, as in a real session.
+priv fn write_snapshot(
+    mut writer: SnapshotWriter, claim: EditorClaim, i: u64, texts: (str, str)
+) needs { red.system.file_io.TestFiles } fails { Error } {
+    let revisions = store_revisions()
+    let _ = revisions.parts.remove(.Buffer(0))
+    revisions.parts.insert(.Buffer(1), i)
+    revisions.parts.insert(.Journal, i)
+    let snapshot = snapshot_of(texts.0, texts.1)
+    publish_capture(mut writer, claim.directory, mut snapshot, revisions, .Periodic, { _ => () })?
+    if i == 0 { JournalWriter.close(move JournalWriter.open(claim, test_binding(snapshot), { _ => () })?)? }
+}
+
+/// The number in the file, and whether the file has the saved text.
+priv fn form_of(claim: EditorClaim, name: str) -> (u64, bool) needs { std.sys.Fs, std.r#test.Asserts } fails {
+    std.sys.IoError, std.Malformed, std.json.Bad, std.Overflow
+} {
+    let file = std.json.Value.parse(std.sys.Fs.read_text_os(claim.store.directory.join_str(name))?)?
+    let assert .Some(block) = file.get_view(JOURNAL_FIELD)
+    let assert .Some(version) = block.get_view("version")
+    let assert .Some(buffers) = file.get_view("buffers")
+    let assert .Some(buffer) = buffers.at_view(0)
+    (version.encode().parse_u64()?, buffer.get_view("saved_contents").is_some())
+}
+
+test "only a big text that's the same as the saved one stays out" {
+    let big = big_text("")
+    let edge = "x".repeat(SHORT_FROM_BYTES)
+    check_form(big, .Some(big), false, true)
+    check_form(edge, .Some(edge), false, true)
+    let below = "x".repeat(SHORT_FROM_BYTES - 1)
+    check_form(below, .Some(below), false, false)
+    // The flag alone is never enough, and neither are equal texts.
+    check_form(big, .Some(big_text("other")), false, false)
+    check_form(big, .None, false, false)
+    check_form(big, .Some(big), true, false)
+}
+
+priv fn check_form(text: str, saved: Option<view str>, dirty: bool, is_short: bool) needs { std.r#test.Asserts } {
+    let buffer = journal_snapshot(0).buffers[0]
+    buffer.contents = text.clone()
+    buffer.saved_contents = saved.map { move known => known.to_owned() }
+    buffer.dirty = dirty
+    let whole = std.json.encode(buffer).len()
+    let json = encode_buffer(buffer, false, .UnlessSame)
+    let is_same = buffer.saved_contents == .Some(text.clone())
+    assert part_length(encode_buffer(buffer, false, .Always)) == whole
+    buffer.saved_contents = .None
+    assert (json.left_out > 0) == is_short
+    assert part_length(json) == (if is_short { std.json.encode(buffer).len() } else { whole })
+    assert part_length(json) + json.left_out == whole
+    // The editor has compared them already then, and doesn't send the second one.
+    if is_same { assert encode_buffer(buffer, true, .UnlessSame).left_out == json.left_out }
+}
+
+test "each snapshot is read by its own number, also after the other one is damaged" {
+    provide { red.system.file_io.TestFiles } {
+        let big = big_text("")
+        let edited = "x$big"
+        // Before the first edit and after it, and the other way round after `u`.
+        for turned in [false, true] {
+            let same = (big.clone(), big.clone())
+            let changed = (edited.clone(), big.clone())
+            let (first, second) = if turned { (move changed, move same) } else { (move same, move changed) }
+            let dir = session_temp()?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let claim = journal_claim(dir.path())?
+            defer EditorClaim.release(move claim)?
+            write_snapshots(claim, [first.clone(), second.clone()])?
+
+            for (name, texts) in [(PREVIOUS, first.clone()), (LATEST, second.clone())] {
+                let is_short = texts.0 == texts.1
+                // Behind a short one, a whole one has its number too.
+                let number: u64 = if is_short || name == LATEST { 2 } else { 1 }
+                assert form_of(claim, name)? == (number, !is_short)
+                let found = read_generation(claim.directory, name, .Recover)?
+                assert found.buffers[0].contents == texts.0
+                assert found.buffers[0].saved_contents == .Some(texts.1.clone())
+                assert found.buffers[0].dirty != is_short
+                assert test_binding(found).version == JOURNAL_VERSION && !found.journal_is_damaged
+            }
+
+            // First only the journal block is damaged, and then the whole file.
+            let _ = damage_latest(claim)?
+            for _ in 0..2 {
+                let base = chosen(claim)?
+                assert base.generation == 1
+                assert base.buffers[0].contents == first.0 && base.buffers[0].saved_contents == .Some(first.1.clone())
+                std.sys.Fs.write_os(claim.store.latest_path(), b"{")?
+            }
+        }
+    }
+}
+
+test "after a short snapshot, an older red can't go on with the session any more" {
+    provide { red.system.file_io.TestFiles } {
+        let big = big_text("")
+        let same = (big.clone(), big.clone())
+        let typed = ("x$big", big.clone())
+        let more = ("xy$big", big.clone())
+        let small = ("one\n", "one\n")
+        // It only looks at latest.json before it shows the text, and at previous.json when it writes. So latest.json has to
+        // stop it whenever previous.json would. A new writer, as after --resume, only knows that from the files.
+        for starts_anew in [false, true] {
+            for (texts, numbers) in [
+                ([same.clone(), typed.clone(), more.clone(), same.clone(), typed.clone()], [2u64, 2, 2, 2, 2]),
+                ([typed.clone(), same.clone(), typed.clone(), more.clone(), typed.clone()], [1, 2, 2, 2, 2]),
+                ([small.clone(), ("two\n", "one\n"), small.clone(), small.clone(), small.clone()], [1, 1, 1, 1, 1])
+            ] {
+                let dir = session_temp()?
+                defer std.r#test.TempDir.close_quiet(move dir)
+                let claim = journal_claim(dir.path())?
+                defer EditorClaim.release(move claim)?
+                let writer = claim.writer()?
+                for i in 0..texts.len() {
+                    if starts_anew { writer = claim.writer()? }
+                    write_snapshot(mut writer, claim, i, texts[i])?
+                    let is_short = texts[i].0 == texts[i].1 && numbers[i] == 2
+                    assert form_of(claim, LATEST)? == (numbers[i], !is_short)
+                    if i > 0 { assert form_of(claim, PREVIOUS)?.0 == numbers[i - 1] }
+                    let found = read_generation(claim.directory, LATEST, .Rotate)?
+                    assert found.buffers[0].contents == texts[i].0
+                    assert found.buffers[0].saved_contents == .Some(texts[i].1.clone())
+                    assert !found.journal_is_damaged
+                }
+            }
+        }
+    }
+}
+
+test "a damaged snapshot that stays behind still counts with its number" {
+    provide { red.system.file_io.TestFiles } {
+        let big = big_text("")
+        for (text, number) in [(big.clone(), 2u64), ("small\n", 1)] {
+            let dir = session_temp()?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let claim = journal_claim(dir.path())?
+            defer EditorClaim.release(move claim)?
+            assert !leaves_short_snapshot(claim.directory, .None, .None)
+            write_snapshots(claim, [(text.clone(), text.clone()), (text.clone(), text.clone())])?
+            replace_in(claim.store, PREVIOUS, "\"position\":{\"stream\":{\"high\":1", "\"position\":{\"stream\":{\"high\":3")?
+            assert decode_snapshot(std.sys.Fs.read_os(claim.store.directory.join_str(PREVIOUS))?)?.journal_is_damaged
+            assert leaves_short_snapshot(claim.directory, .None, entry_stamp(claim.directory, PREVIOUS)?) == (number == 2)
+            // An older red passes over a file like this.
+            std.sys.Fs.write_os(claim.store.directory.join_str(PREVIOUS), b"{")?
+            assert !leaves_short_snapshot(claim.directory, .None, entry_stamp(claim.directory, PREVIOUS)?)
+        }
+    }
+}
+
+test "beside a previous snapshot that nobody can read, the writer takes the number of a short one" {
+    provide { red.system.file_io.TestFiles } {
+        let dir = session_temp()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let claim = journal_claim(dir.path())?
+        defer EditorClaim.release(move claim)?
+        let writer = claim.writer()?
+        let texts = ("one\n", "one\n")
+        for i in 0..2 { write_snapshot(mut writer, claim, i, texts)? }
+        assert form_of(claim, LATEST)? == (1, true)
+
+        std.sys.Fs.write_os(claim.store.latest_path(), b"{")?
+        let previous = std.sys.Fs.open_os(claim.store.directory.join_str(PREVIOUS), .ReadWrite)?
+        defer std.sys.Fs.close_quiet(move previous)
+        std.sys.Fs.truncate(previous, MAX_SESSION_SNAPSHOT_BYTES + 1)?
+        write_snapshot(mut writer, claim, 2, texts)?
+        assert form_of(claim, LATEST)? == (2, true)
+    }
+}
+
+test "a whole snapshot with the number of a short one is read as it is" {
+    let big = big_text("")
+    let snapshot = snapshot_of("x$big", big)
+    snapshot.needs_short_reader = true
+    let other = snapshot.clone()
+    // After a failed save, nobody knows what's on the disk. Such a buffer always counts as changed.
+    other.buffers[0].saved_contents = .None
+    for image in [move snapshot, move other] {
+        let parts = cache_snapshot(image)?
+        let found = decode_snapshot(joined(SnapshotJson { arrangement: assemble_snapshot(image, parts)?, parts: move parts }))?
+        assert found.needs_short_reader && !found.journal_is_damaged
+        assert found.buffers[0].contents == image.buffers[0].contents
+        assert found.buffers[0].saved_contents == image.buffers[0].saved_contents
+    }
+}
+
+/// A big buffer, unchanged or not, a big one with a change, and a small one.
+priv fn three_buffers(cwd: str, first_changed: bool) -> SessionSnapshot {
+    let big = big_text("")
+    let snapshot = snapshot_of(big, if first_changed { "old\n" } else { big.clone() })
+    snapshot.cwd = cwd.clone()
+    let changed = snapshot.buffers[0].clone()
+    changed.index = 1
+    changed.contents = "x$big"
+    changed.saved_contents = .Some(big.clone())
+    changed.dirty = true
+    let small = snapshot.buffers[0].clone()
+    small.index = 2
+    small.contents = "small\n"
+    small.saved_contents = .Some("small\n")
+    small.dirty = false
+    snapshot.buffers.push(move changed)
+    snapshot.buffers.push(move small)
+    let assert .Some(checkpoint) = snapshot.journal.take()
+    checkpoint.buffers.push(JournalBuffer.capture(2, 1, snapshot.buffers[1].undo_history))
+    checkpoint.buffers.push(JournalBuffer.capture(3, 2, snapshot.buffers[2].undo_history))
+    checkpoint.next_buffer_id = 4
+    snapshot.journal = .Some(move checkpoint)
+    move snapshot
+}
+
+test "short and whole buffers go through the writer together, also from its cache" {
+    provide { red.system.file_io.TestFiles } {
+        let dir = session_temp()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let claim = journal_claim(dir.path())?
+        defer EditorClaim.release(move claim)?
+        let writer = claim.writer()?
+        // Each has another folder. In the second one, only that is new, and the third one changes the first buffer.
+        for (folder, first_changed, from_cache) in [("/a", false, false), ("/b", false, true), ("/c", true, false)] {
+            let revisions = store_revisions()
+            let _ = revisions.parts.remove(.Buffer(0))
+            for id in 1..4 { revisions.parts.insert(.Buffer(id), if id == 1 && first_changed { 2 } else { 1 }) }
+            revisions.parts.insert(.Workspace, folder.byte(1).to_u64())
+            revisions.parts.insert(.Journal, 1)
+            let expected = three_buffers(folder, first_changed)
+            let snapshot = expected.clone()
+            if from_cache { writer.drop_texts(mut snapshot) }
+            if first_changed { writer.got_texts(1, false) }
+            publish_capture(mut writer, claim.directory, mut snapshot, revisions, .Periodic, { _ => () })?
+            assert form_of(claim, LATEST)? == (2, first_changed)
+            let found = read_generation(claim.directory, LATEST, .Rotate)?
+            assert found.cwd == folder && !found.journal_is_damaged
+            for i in 0..3 {
+                assert found.buffers[i].contents == expected.buffers[i].contents
+                assert found.buffers[i].saved_contents == expected.buffers[i].saved_contents
+                assert found.buffers[i].dirty == expected.buffers[i].dirty
+            }
+        }
+    }
+}
+
+test "the clean-up keeps a session with a number that it doesn't know" {
+    provide { red.system.file_io.TestFiles } {
+        let big = big_text("")
+        let dir = session_temp()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let claim = journal_claim(dir.path())?
+        defer EditorClaim.release(move claim)?
+        write_snapshots(claim, [(big.clone(), big.clone())])?
+        assert inspect_old_session(claim)?.is_some()
+        let _ = change_latest(claim, "\"version\":2", "\"version\":3")?
+        assert (try inspect_old_session(claim)) is .Err(.Unsupported(_))
+    }
+}
+
+test "without a journal block, a snapshot that would leave out a text isn't written" {
+    provide { red.system.file_io.TestFiles } {
+        for (text, is_short) in [(big_text(""), true), ("small", false)] {
+            let dir = session_temp()?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let claim = journal_claim(dir.path())?
+            defer EditorClaim.release(move claim)?
+            let writer = claim.writer()?
+            let snapshot = snapshot_of(text, text)
+            snapshot.journal = .None
+            let result = try publish_capture(mut writer, claim.directory, mut snapshot, store_revisions(), .Periodic, { _ => () })
+            let written = entry_metadata(claim.directory, LATEST)?.is_some()
+            assert result.is_ok() == !is_short && written == !is_short
+            if is_short { assert result is .Err(.Invalid(why)) && why.contains("left out") }
+        }
+    }
+}
+
+test "a short snapshot is only written if the whole one would stay below the limit" {
+    let text = big_text("")
+    let snapshot = snapshot_of(text, text)
+    let parts = cache_snapshot(snapshot)?
+    // Repeating a span makes the buffer as big as wanted, without the memory for it.
+    let short = encode_buffer(snapshot.buffers[0], false, .UnlessSame)
+    let assert .Some(contents) = short.order.find({ span => span.is_text })
+    let size = contents.to - contents.from
+    // With this many, the text would take half of the limit.
+    let half = MAX_SESSION_SNAPSHOT_BYTES / 2 / size
+    for (repeats, fits) in [(half - 2, true), (half + 2, false)] {
+        let order = Vec.filled(repeats, contents)
+        let big = PartJson { bytes: short.bytes.clone(), order: move order, left_out: repeats * size }
+        assert part_length(big) < MAX_SESSION_SNAPSHOT_BYTES * 2 / 3
+        parts.insert(.Buffer(buffer_identity(snapshot, 0)), move big)
+        let result = try assemble_snapshot(snapshot, parts)
+        if fits { assert result.is_ok() } else { assert result is .Err(.Invalid(_)) }
+    }
+    // The checksum of the whole one can have more digits, so a text that would only just fit is too much.
+    parts.insert(.Buffer(buffer_identity(snapshot, 0)), move short)
+    let length = joined(SnapshotJson { parts: parts.clone(), arrangement: assemble_snapshot(snapshot, parts)? }).len()
+    let digits = "${std.u32.MAX}".len()
+    for (left, fits) in [(digits, true), (digits - 1, false), (0, false)] {
+        let assert .Some(part) = parts.remove(.Buffer(buffer_identity(snapshot, 0)))
+        part.left_out = MAX_SESSION_SNAPSHOT_BYTES - length - left
+        parts.insert(.Buffer(buffer_identity(snapshot, 0)), move part)
+        assert (try assemble_snapshot(snapshot, parts)).is_ok() == fits
+    }
+}
