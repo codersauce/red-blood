@@ -38,19 +38,16 @@ pub bundle RecordingHost = {
     std.sys.SystemProcess, red.system.children.Native
 }
 
-/// The screens of terminals are plain ones, without colors.
-pub fn play_recordings(
-    filter: RecordingFilter
-) -> RecordingReport needs { RecordingHost } fails { Error } {
-    let screens = red.terminal.PlainScreens.new()
-    defer { let _ = red.terminal.PlainScreens.close(move screens) }
-    provide { red.terminal.PlainEmulator(screens) } { play_recordings_on(filter)? }
+/// Those with terminals are in red/terminal_recordings, for `play_terminal_recordings`. Blood compiles the whole editor for
+/// each set of stand-ins that a test can reach, so neither function reaches the sets of the other.
+pub fn play_recordings(filter: RecordingFilter) -> RecordingReport needs { RecordingHost } fails { Error } {
+    play_recordings_with(filter) { mut report, recording, shared => try run_isolated(mut report, recording, shared) }?
 }
 
-/// red/emulator plays recordings on the screens of Ghostty's library, which isn't here.
-pub fn play_recordings_on(
-    filter: RecordingFilter
-) -> RecordingReport needs { RecordingHost, red.terminal.Emulator } fails { Error } {
+priv fn play_recordings_with(
+    filter: RecordingFilter,
+    run: (mut RecordingReport, Recording, std.json.Value) -> Result<(), Error>
+) -> RecordingReport needs { std.sys.Fs } fails { Error } {
     let fixtures = if filter.plugins { "red/fixtures/plugins" } else { "red/fixtures" }
     let contents = expand_recording(read_fixture("$fixtures/configs.json")?)
     let shared = std.json.Value.parse(contents) catch {
@@ -84,7 +81,7 @@ pub fn play_recordings_on(
                 if listed_later(later, path, recording_name(lines[i]) ?? "") { listed -= 1 }
                 continue
             }
-            run_recording_line(mut report, lines[i], "$path line ${i + 1}", filter, shared, names, later)
+            run_recording_line(mut report, lines[i], "$path line ${i + 1}", filter, shared, names, later, run)
         }
     }
     if filter.name.is_empty() && filter.exact_names.is_empty() && report.left_out + report.for_3c != listed {
@@ -121,8 +118,9 @@ priv fn run_recording_line(
     filter: RecordingFilter,
     shared: std.json.Value,
     names: red.config.ActionNames,
-    later: [LeftOut]
-) needs { RecordingHost, red.terminal.Emulator } {
+    later: [LeftOut],
+    run: (mut RecordingReport, Recording, std.json.Value) -> Result<(), Error>
+) needs { std.sys.Fs } {
     let .Some(name) = recording_name(line) else {
         report.failures.push("$location invalid name")
         return
@@ -132,6 +130,7 @@ priv fn run_recording_line(
     let outcome = try {
         let recording = read_recording(expand_recording(line), names)?
         recording.guide = location.starts_with("flare")
+        recording.has_terminals = location.starts_with("flare_terminals")
         if line.contains("linked") { recording.linked = read_linked_files()? }
         if recording.name != name { fail Error { message: "inconsistent recording name" } }
         let selected = if filter.editing { belongs_to_3c(recording, names)? }
@@ -146,12 +145,14 @@ priv fn run_recording_line(
         }
         if listed {
             report.left_out += 1
-            if passes(recording, shared) { fail Error { message: "passes now, so take it off later.tsv" } }
+            // It has to come back as soon as it passes, so none gets forgotten.
+            let trial = RecordingReport {}
+            if run(mut trial, recording, shared) is .Ok(_) { fail Error { message: "passes now, so take it off later.tsv" } }
             return
         }
         report.selected += 1
         report.steps += recording.steps.len()
-        run_isolated(mut report, recording, shared)?
+        run(mut report, recording, shared)?
         report.played += 1
         report.played_names.push(move recording.name)
     }
@@ -190,7 +191,9 @@ priv fn read_left_out() -> Vec<LeftOut> needs { std.sys.Fs } fails { Error } {
     move entries
 }
 
-// A left-out recording has to come back as soon as it passes, so none gets forgotten.
+/// red looks for its config folder there, and stops if there's none.
+priv const PLAYED_HOME: str = "/home/user"
+
 /// Rust red has none in its tests either.
 priv layer NoClipboard: Clipboard {
     fn is_available() -> bool { false }
@@ -202,18 +205,31 @@ priv layer NoClipboard: Clipboard {
     fn copy_for_edit(_text: str, _primary: bool, mut _output: std.bytes.Bytes) {}
 }
 
-priv fn passes(recording: Recording, shared: std.json.Value) -> bool needs { RecordingHost, red.terminal.Emulator } {
-    let trial = RecordingReport {}
-    (try run_isolated(mut trial, recording, shared)) is .Ok(_)
-}
-
-// child_report gives each recording a separate process, stderr pipe and
-// five-second alarm. Require both a clean exit and proof of the last step.
 priv fn run_isolated(
     mut report: RecordingReport,
     recording: Recording,
     shared: std.json.Value
-) needs { RecordingHost, red.terminal.Emulator } fails { Error } {
+) needs { RecordingHost } fails { Error } {
+    if records_terminals(recording) { fail Error { message: "has terminals, so red/terminal_recordings has to play it" } }
+    isolate(mut report, recording, shared) { root, setup =>
+        provide {
+            std.sys.Env.Test, std.sys.Clock.Test, NoClipboard, Interrupts.None, NoPrograms, red.terminal.NoPrograms,
+            red.terminal.NoEmulator
+        } {
+            std.sys.Env.Test.set("HOME", PLAYED_HOME)
+            play_without_terminals(root, recording, shared, setup)
+        }
+    }?
+}
+
+// child_report gives each recording a separate process, stderr pipe and
+// five-second alarm. Require both a clean exit and proof of the last step.
+priv fn isolate(
+    mut report: RecordingReport,
+    recording: Recording,
+    shared: std.json.Value,
+    play: (str, Option<red.lsp.Initialization>) -> ()
+) needs { std.sys.Fs, std.sys.Env, std.os.Libc, std.r#test.TrapChild } fails { Error } {
     let setup = server_setup(recording)?
     // Here and not in the child, so that nothing stays behind if the child crashes.
     let folder = std.r#test.TempDir.new() catch {
@@ -230,15 +246,7 @@ priv fn run_isolated(
             std.sys.Fs.symlink("/bin/sh", "$root/bin/sh")?
         } catch { std.sys.IoError { kind, .. } => fail Error { message: "/bin/sh ${kind.message()}" } }
     }
-    let (status, output) = std.r#test.child_report() {
-        provide { std.sys.Env.Test, std.sys.Clock.Test, NoClipboard, Interrupts.None, NoPrograms, red.terminal.NoPrograms } {
-            // red looks for its config folder there, and stops if there's none.
-            std.sys.Env.Test.set("HOME", "/home/user")
-            if records_terminals(recording) { play_with_terminals(root, recording, shared, setup) } else {
-                provide { red.terminal.NoEmulator } { play_without_terminals(root, recording, shared, setup) }
-            }
-        }
-    } catch {
+    let (status, output) = std.r#test.child_report() { play(root, setup) } catch {
         errno => fail Error { message: "cannot isolate recording $errno" }
     }
     check_child_report(mut report, recording, status, output)?
@@ -268,21 +276,6 @@ priv fn play_without_terminals(
     } else {
         provide { std.sys.MemFs } { report_recording(recording, shared, setup, .None) }
     }
-}
-
-priv fn play_with_terminals(
-    root: str,
-    recording: Recording,
-    shared: std.json.Value,
-    setup: Option<red.lsp.Initialization>
-) needs { ReplayHost, std.tasks.Tasks, std.sys.Process, red.system.children.Native } {
-    let disk = PlayedDisk { root: root.clone(), current_folder: recorded_folder(recording) }
-    let script = red.terminal.programs.Script.new()
-    provide { red.terminal.programs.Scripted(script), Stage(script) } {
-        report_recording_on_disk(disk, recording, shared, setup)
-    }
-    // The process ends here, and with it the terminals that the recording left open.
-    red.terminal.programs.Script.close(move script)
 }
 
 /// Whether red looks for `/bin/sh`, which stands for Copilot's program. Nothing runs it.
