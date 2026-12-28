@@ -1516,6 +1516,20 @@ Found in 0.0.19. Issues #917, #717 and #1610 are still open. Tried again with 0.
 - **Status:** seen in 0.0.25 with the commit before the workaround, no small test yet. 0.0.22 builds it.
 - **The port** works around it: the second search has a function with a scratch of its own (`matched_groups`).
 
+### `blood test` can repeat the whole check at each run
+
+- **Where:** the compiler, its store. The profile of `blood test --self-profile` then names a stage `fallback_full_stage`, and `check` is `0/1`.
+- **What happens:** after some edits Blood checks everything again at each test run and doesn't save the result. The tests are right, only slower: with `red/detach`, 54 s instead of 30 s in 0.0.25, and 75 s instead of 28 s in 0.0.22.
+- **Shortest way there:** run the tests twice, remove one test file, and run them twice again. A new function in `red/text` costs only about 1.4 s for each run, a new comment nothing.
+- **Status:** confirmed in 0.0.22 and 0.0.25, on 2026-12-28. No issue filed.
+- **Way around:** run `blood check` once. The next test run still checks everything, and the ones after it are quick.
+
+### Since 0.0.23 or later: `blood test` keeps no results for packages that link C
+
+- **Where:** the compiler. It says `test verdict cache disabled for red/detach: native link inputs could not be proved`.
+- **What happens:** it runs all tests each time. 0.0.22 takes 10 of the 51 results of `red/detach` from its cache. That made no difference in time that I could measure.
+- **Status:** seen in 0.0.25 with eight packages, not tried in 0.0.23 and 0.0.24. It stays the same with the C files of the grammars inside their package. No issue filed.
+
 ### Looking at a big struct copies it several times
 
 - **Where:** the compiler, in release builds too
