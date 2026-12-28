@@ -1,9 +1,9 @@
 # The fourth port session: phase 10, "Agents"
 
-**Reviewed by Port core, waits for its last run: `list-of-prefix-keys-2` ceca6f5f,** one commit on `next-bundle` 0eef93c0, for the ninth package. Not to be merged before the 145 recordings with terminals have passed on it.
+**Handed over: `list-of-prefix-keys-2` ceca6f5f,** one commit on `next-bundle` 0eef93c0. Port core has reviewed it, and Port syntax puts it into the ninth package's new final commit.
 - **What it does:** two checks expect the new line "Enter  Take or return control" in the list of keys after Ctrl-w, as Rust red's `main` draws it (e03a7092): step 4 of the recording `prefix_shows_its_keys`, and one step of the scene `windows` in `tools/compare-terminals`. The user said yes on 2026-12-28 (`QUESTIONS.md`).
 - **Shown:** all nine scenes are the same, and on that step's whole screen, the port draws what e03a7092 draws. The tool fails with a red that already has the line, and without the line in the port. A test shows the same for the recording's rows. Check and lint of the whole branch are fine.
-- **Still to run:** the 145 recordings, in the second Mac's big lane right behind Port plugins' `b1b`.
+- **Not run by me:** the 145 recordings with terminals on this commit. Port core asked me to withdraw that run, because Port plugins runs all recordings on the new final commit. I hear from them if one fails.
 - **For the next pin:** both exceptions have to go. The homes of the checks have to say 0.18 as the last version seen, or red's release notes cover the screen.
 - `list-of-prefix-keys` is the same on an older base, and isn't needed any more.
 - **Next time I touch `tools/compare-terminals`:** say at the top that it only runs on the Macs. The rows contain the prompt `sh-3.2$`, so on Linux it would ask to take the exception away for the wrong reason.
