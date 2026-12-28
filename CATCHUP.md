@@ -597,14 +597,14 @@ For the user, in one list. Smaller differences are in `PLAN.md`.
 
 ## Red 0.18.1 so far
 
-**The next pin is 0.18.1.** The user said yes to that on 2026-12-28. It's planned for 2026-12-29, once the release is out and Port core says so. As of 2026-12-28 it's still an open pull request (#659, `release/v0.18.1`, d118c506b), and its code is that of `main` at ac77eb881. It only adds the version, the changelog, the README and `release/campaign.toml`, so these texts can still change.
+**The next pin is 0.18.1.** The user said yes to that on 2026-12-28. It's planned for 2026-12-29, once the release is out and Port core says so. As of 2026-12-28, 18:00, it's still an open pull request (#659, `release/v0.18.1`, 62d0e1565), and its code is that of `main` at 69f0af6e4. It only adds the version, the changelog, the README and `release/campaign.toml`, so these texts can still change.
 
-By Port catch-up on 2026-12-27 and 28: the commits after 0.18.0 up to ac77eb881, read in the code. "Tried" means the finished port 77acd65e and Rust red 0.18.0, each in a home of its own. More can come until it's out. No library changes, and vimlet stays.
+By Port catch-up on 2026-12-27 and 28: the commits after 0.18.0 up to 69f0af6e4, read in the code. "Tried" means the finished port 77acd65e and Rust red 0.18.0, each in a home of its own. More can come until it's out. No library changes, and vimlet stays.
 
 | Commit | What | In the port |
 |---|---|---|
 | bbf764858 (#646), c9de53dd1 (#647) | CI and packages | Nothing to do |
-| bf8d02c20 (#648) | After a crash, red says that `--resume` has text, and an empty or discarded session no longer hides it | **The same mistake,** tried. Done on `unsaved-after-crash`, in the tenth package's bundle, see `tasks/unsaved-after-crash.md` there |
+| bf8d02c20 (#648) | After a crash, red says that `--resume` has text, and an empty or discarded session no longer hides it | **The same mistake,** tried. In `main` with the tenth package, see `tasks/unsaved-after-crash.md` |
 | 9adf71fff (#649), 1st part | A folder listing stays stuck after `d` or `y` | **Repaired earlier.** Tried: 0.18.0 stays stuck, and no key got out. The port refuses the operator, and Escape always ends it. What's left: after `d`, then Enter, `-` or a click, the operator still waits and takes the next key. In red #649, too, only the refusal ends it |
 | #649, 2nd part | `provide { app.Host }` gets its color in Blood files | To take over, one rule in `blood.scm`. Colors in the recordings may change |
 | #649, 3rd part | "No definition found" also says what the language server complained about | **To port.** Small: the port already watches those lines in `red/lsp/client/stderr_watch.blood`, but only after the first edit |
@@ -621,7 +621,8 @@ By Port catch-up on 2026-12-27 and 28: the commits after 0.18.0 up to ac77eb881,
 | b4459e206 (#658) | Tests start their stand-in programs through a shell | Nothing to do |
 | 80fc24c2a (#660) | One limit for all the work on a line with nested commands | Done on `newer-bash-rules`, see "What #660 and #661 change" |
 | ac77eb881 (#661), 1st part | Claude Code's rules take `GIT` for `git`, and options before a subcommand and files inside a word lead to a question | Done on `newer-bash-rules`, see there |
-| #661, 2nd part | `RM -f x` and `SUDO x` count as commands that can do harm, for Claude Code and for Codex | **The same mistake,** tried: in a terminal that the user handed over, the port asks before `rm -rf x`, but runs `RM -rf x` without a question. On a Mac both are the same program. It's in every package with terminals, and in red 0.18.0. Small: `destructive_word` in `red/terminal/approval/checks.blood`, with red's `fold_case`. Done on `destructive-capitals`, for the tenth package |
+| #661, 2nd part | `RM -f x` and `SUDO x` count as commands that can do harm, for Claude Code and for Codex | **The same mistake,** tried: in a terminal that the user handed over, the port asks before `rm -rf x`, but runs `RM -rf x` without a question. On a Mac both are the same program. It's in every package with terminals, and in red 0.18.0. Small: `destructive_word` in `red/terminal/approval/checks.blood`, with red's `fold_case`. In `main` with the tenth package |
+| 69f0af6e4 (#662) | `red --stop` fails if unsaved text can't be saved, and the session goes on | **Repaired earlier,** in `main` with the tenth package (`stop-keeps-text`). What's left is in "What #662 does differently" |
 
 **None of these repairs lost text or an ending red that the port has too,** except #648, which is in work.
 
@@ -671,18 +672,23 @@ Compared by Port catch-up on 2026-12-28 with red's own `rules.rs` from both comm
 ### Texts of 0.18.1
 
 - **Six bundled files change** from the pin to 0.18.1, two more than with 0.18.0: `manual/DETACH.md` (#652) and `manual/SESSION_RECOVERY.md` (#648). Copy all six from the release and run `make-embed`.
+- **`DETACH.md` has one more paragraph** since #662, about a session that can't be stopped. It's true for the port once the message names `kill`, see below.
 - **"What's new" has other stories** than 0.18.0. The first five for the editor are Claude Code's rules, unsaved text after a crash, Revide on Linux, the folder listing, and when the agent sees a terminal. **There's no Mermaid story any more,** so that question to the user is gone. Instead, the port has no Revide, so the third one is a question: I'd leave it out and list it under the differences.
 - **The first story is only true with D and E.** Without them, the port must not say that Claude Code's rules apply.
 
-### Not in 0.18.1
+### What #662 does differently
 
-**#662, `red --stop` with unsaved text that can't be saved,** is an open pull request (3e7c74ce3). It repairs what `stop-keeps-text` repairs in the port: `--stop` fails with the reason, and the session goes on. So with 0.18.1 this stays a difference in `PLAN.md`. To compare once it's merged:
+Merged on 2026-12-28 as 69f0af6e4, the same code as 3e7c74ce3, and in 0.18.1. Read against `main` at e703b840, nothing tried. Both refuse in the same case: there's unsaved text, and it can't be written for `--resume`. After a yes, neither lets anything change the text any more.
 
-- Red always writes a snapshot before the answer. The port doesn't need to if its journal has everything.
-- Red's message names `kill PID` as the way to give the text up, the port's names the texts and says `:qa!` only in `PLAN.md`.
-- Red's client waits up to 15 seconds for the answer, the port's 10.
+- **The message, to change with the pin.** Red's says: "the session was not stopped, because its unsaved text can't be kept for `red --resume`: REASON. Fix that and try again, or attach and save the text somewhere else. To end the session without the text, run `kill PID`". The port's names the texts, but no `kill`. The new `DETACH.md` says that the message names the command, so that sentence would be wrong for the port. I'd take red's message and keep the names of the texts in it. The command itself works in the port: the owner of a detached session ends at once then (`PLAN.md`, "Ending from outside"; only a red with a window of its own saves first). Its language servers and plugins' programs aren't stopped in order by that, so try that once when the message changes.
+- **When a snapshot is written:** red always tries one before it answers. The port doesn't need to if its journal has everything, so it also stops on a full disk if no text is lost by that. This stays, and is a line for `PLAN.md`.
+- **An empty text without a name** that was changed doesn't count for red. `unsaved_texts` in `red/editor/session/before_stop.blood` counts it, so the port can refuse although nothing would be lost. Small, to port with the pin.
+- **How long the client waits:** red's up to 15 seconds for the answer, the port's 10.
+- **`HeadlessClient.stop`** passes red's reason on. The port's says "unexpected stop response" with the whole answer in it. `red --stop` doesn't use it.
 
-**A to C can go into `main` after the ninth package,** once their Linux test has run. They don't have to wait for the pin, because nothing calls them.
+With the pin, the entry "`red --stop` refuses if unsaved text would be lost" in `PLAN.md` goes, except for the second point.
+
+**A to C are in `main`** with the tenth package. Nothing calls them yet. Their changes from #660 and #661 are on `newer-bash-rules`.
 
 With D and E, the sentence "Your Claude Code rules for Bash do not apply there." goes, and so does the difference in `PLAN.md`.
 
@@ -700,14 +706,11 @@ Sent by Port agents on 2026-12-28:
 
 ### What a user of 0.18.1 has and the port doesn't
 
-As of ac77eb881, compared with 0eef93c0. The list for 0.18.0 above still holds, except for Flare and the two sentences: 0eef93c0 has all three. New since then:
+As of 69f0af6e4, compared with `main` at e703b840. The list for 0.18.0 above still holds, except for Flare and the two sentences, which `main` has. New since then:
 
 - **Claude Code's rules for Bash in red's terminals** (#650). `claude-bash-rules` has the check itself, but nothing calls it. Until D and E are there, the port asks before every new command, as 0.18.0 does, and says that the rules don't apply.
-- **The hint about unsaved text after a crash** (#648). It comes with `unsaved-after-crash`.
-- **An orderly end after `red --stop`** (#652). It comes with `stop-waits`, in the tenth package's bundle.
 - **The reason after "No definition found"** (#649).
 - **The color of `provide { app.Host }`** in Blood files (#649).
-- **A question before `RM -f` and `SUDO`** in a terminal that was handed over (#661).
 - **Ctrl-w Tab in the frozen output** of a terminal of one's own (#653). It comes with the pin.
 
 ### 0.18.0 or 0.18.1 as the next pin?
