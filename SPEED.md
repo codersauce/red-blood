@@ -24,8 +24,8 @@ How fast the Blood port is next to Rust red, step by step. **The goal is twice a
 
 <!-- The table, written by tools/time-red -->
 
-- **Instructions: 1.53 times fewer than Rust red** over all scenarios. Worse in 2 of them: Start with 60 MB of text and move at once, Start with 60 MB of text.
-- **Time: 1.03 times as fast as Rust red** over all scenarios. Worse in 10 of them: Start with 60 MB of text and move at once, Start with 60 MB of text, Start with a text file and move at once, Start without a file, Quit, Start with a text file, for the second time, Start with a text file, Start without a file, for the second time, Start with a Rust file, Start with a Rust file, no plugins.
+- **Instructions: 1.33 times fewer than Rust red** over all scenarios. Worse in 4 of them: Move by words in a very long line with é, 漢 and 👋, Type in a text file with an é in each line, Start with 60 MB of text and move at once, Start with 60 MB of text.
+- **Time: 0.97 times as fast as Rust red** over all scenarios. Worse in 12 of them: Move by words in a very long line with é, 漢 and 👋, Start with 60 MB of text and move at once, Start with 60 MB of text, Start with a text file and move at once, Start without a file, Quit, Start with a text file, for the second time, Start with a text file, Start without a file, for the second time, Type in a text file with an é in each line, Start with a Rust file, Start with a Rust file, no plugins.
 
 | Scenario | Instructions | Time | Rust red, p50 and p95 | Port, p50 and p95 | Memory, MB | Output, KB | Commit, date, load, Mac |
 |---|---|---|---|---|---|---|---|
@@ -43,6 +43,8 @@ How fast the Blood port is next to Rust red, step by step. **The goal is twice a
 | Type whole blocks in a Rust file | 1.37 (1.36 to 1.44) | 1.27 (1.27 to 1.29) | 5.2 and 29.1 ms | 4.8 and 23.6 ms | 27 → 26 | 201 → 200 | 9284ad1e against 881ac191, 2026-12-26, 2 to 4, M3 Max |
 | Type in a Markdown file | 1.77 (1.76 to 1.77) | 1.11 (1.10 to 1.20) | 17.8 and 19.9 ms | 15.9 and 18.2 ms | 36 → 37 | 50 → 51 | 9284ad1e against 881ac191, 2026-12-26, 2 to 3, M3 Max |
 | Move and type in long wrapped lines | 1.45 (1.45 to 1.45) | 1.37 (1.32 to 1.45) | 2.3 and 12.7 ms | 1.8 and 5.8 ms | 21 → 28 | 42 → 54 | 9284ad1e against 881ac191, 2026-12-26, 2 to 2, M3 Max |
+| Type in a text file with an é in each line | **0.50 (0.50 to 0.51)** | **0.68 (0.60 to 0.70)** | 2.8 and 9.3 ms | 4.6 and 11.9 ms | 19 → 23 | 41 → 41 | eae1e0d0 against 881ac191, 2026-12-28, 2 to 3, M3 Max |
+| Move by words in a very long line with é, 漢 and 👋 | **0.06 (0.06 to 0.06)** | **0.27 (0.23 to 0.28)** | 7.1 and 20.6 ms | 18.1 and 86.0 ms | 23 → 21 | 57 → 57 | eae1e0d0 against 881ac191, 2026-12-28, 2 to 3, M3 Max |
 | Search in a Rust file | 1.69 (1.68 to 1.71) | 1.37 (1.23 to 1.50) | 1.5 and 2.3 ms | 1.2 and 2.0 ms | 21 → 20 | 55 → 53 | 9284ad1e against 881ac191, 2026-12-26, 2 to 2, M3 Max |
 | Search in 2 MB of Rust | 2.54 (2.54 to 2.56) | 3.19 (2.61 to 3.25) | 8.8 and 17.6 ms | 1.9 and 6.0 ms | 39 → 45 | 308 → 302 | 9284ad1e against 881ac191, 2026-12-26, 2 to 2, M3 Max |
 | Find a file by its name | 1.65 (1.64 to 1.66) | 1.58 (1.42 to 1.77) | 3.7 and 28.0 ms | 3.4 and 9.7 ms | 24 → 21 | 96 → 108 | 9284ad1e against 881ac191, 2026-12-26, 2 to 2, M3 Max |
@@ -61,13 +63,24 @@ How fast the Blood port is next to Rust red, step by step. **The goal is twice a
 
 <!-- End of the table -->
 
-**What the table says.** It's from the quiet M3 Max (2026-12-26, from 11:09 to 11:29), with the port at 9284ad1e and Rust red at the pin, 881ac191. **2x isn't reached yet:** the time is 1.03 times as fast.
+**What the table says.** It's from the quiet M3 Max (2026-12-26, from 11:09 to 11:29), with the port at 9284ad1e and Rust red at the pin, 881ac191. The two scenarios with characters outside ASCII are from 2026-12-28, with the program of 7cea2354, which has the same code as the eae1e0d0 in their rows. **2x isn't reached yet:** the time is 0.97 of Rust red's speed.
+
+**The average only got worse because text with characters like `é` is measured now.** Red didn't get slower. Over the 29 scenarios from before, 27 of them with a time, everything is as it was:
+
+| | Without the two new ones | With them |
+|---|---|---|
+| Instructions | 1.53 | 1.33 |
+| Processor time | 1.61 | 1.48 |
+| Time | 1.03 | 0.97 |
+| Time, without starts and quitting | 1.44 | 1.26 |
+
+The port was slower in such text all along, and no scenario showed it. A letter in a line with one `é` takes 4.6 ms, and 2.8 in Rust red. Moving by words in a line of about 29,000 characters with many of them takes 18.1 ms and 7.1 (medians). The reason and two ideas are under "Sessions" below and in `IDEAS.md`.
 
 - **The first key after an everyday start is answered after 107 ms, and after 63 in Rust red.** That's what one feels most, and saving is the bigger part of it. Below is where the 44 ms go.
-- **Everything after the start is at least as fast as in Rust red:** 1.44 times over the 17 scenarios that are neither a start nor quitting. The slowest is pasting 1 MB, at 1.04.
-- **The ten that are slower by the clock** are the nine starts and quitting, all of them because the port makes sure that work is safe on the disk, or because of the plugins ("Where 2x can't be reached").
+- **Everything after the start is at least as fast as in Rust red, except in text with characters outside ASCII:** 1.44 times over the 17 other scenarios that are neither a start nor quitting. The slowest is pasting 1 MB, at 1.04.
+- **The ten others that are slower by the clock** are the nine starts and quitting, all of them because the port makes sure that work is safe on the disk, or because of the plugins ("Where 2x can't be reached").
 - **Against the table before** (5dffc412): typing in text went from 0.94 to 1.08, long wrapped lines from 1.07 to 1.37, and typing in Rust from 1.09 to 1.19, all from the faster search for suggestions. No scenario got slower by more than the spread. Two starts are new in the table, those for the second time. Without them, the time went from 1.04 to 1.07, and the instructions from 1.49 to 1.55.
-- **Processor time** is 1.61 times less than Rust red's, instructions are 1.53 times fewer. Only the two starts with 60 MB need more instructions.
+- **Processor time** is 1.61 times less than Rust red's without the two new scenarios, instructions are 1.53 times fewer. Of those, only the two starts with 60 MB need more instructions.
 - **Kept aside** (`--spare`, three rounds): 1.55 for instructions and 1.18 for the time. Selecting is at 1.32, typing in Lua at 1.02, and repeating a macro at 0.98, which is within what counts as "the same". Only the start with a Lua file is slower (0.70).
 - **A detached session** (`tools/time-sessions`): a letter takes 6.1 ms and 5.0 in Rust red (0.82) in the test's text, which has emoji and Chinese characters in every line. In plain ASCII text the port is faster, see "Sessions" below. The wheel is at 1.09 and a whole redraw at 1.10. A paste and coming back are the same in both (1.02 and 1.01).
 - **How exact the times are:** the same program twice came out at 0.95 to 1.01. So a time between about 0.9 and 1.1 means "the same". Instructions were at 0.99 to 1.00.
@@ -130,7 +143,7 @@ How fast the Blood port is next to Rust red, step by step. **The goal is twice a
   | Plain ASCII | 3.90 ms | 3.34 ms | 1.17 |
   | The same without suggestions | 4.11 ms | 3.15 ms | 1.30 |
 
-  It's not only detached sessions: in a normal window, a single `é` in each line already takes the port from 9.0 to 16.4 million instructions for a letter, and Rust red from 10.3 to 11.3. In a line of about 29,000 characters with many of them, moving by words takes about 40 ms for a key, and 2.5 in Rust red. **No scenario of the board has such text,** so it didn't show there.
+  It's not only detached sessions: in a normal window, a single `é` in each line already takes the port from 9.0 to 16.4 million instructions for a letter, and Rust red from 10.3 to 11.3. In a line of about 29,000 characters with many of them, moving by words takes about 40 ms for a key, and 2.5 in Rust red. **Since 2026-12-28 the board has two scenarios with such text.** Before, it didn't show there.
 
   Two ideas for it are in `IDEAS.md`: "Count characters outside ASCII in groups" and "Send a detached session's answer before the background work".
 - **Only compare numbers of the same run.** On 2026-12-26 a letter was at 4.5 → 5.4 ms, and within an hour the redraw went from 15.0 → 15.4 to 9.6 → 9.0.
