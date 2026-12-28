@@ -130,7 +130,7 @@ How fast the Blood port is next to Rust red, step by step. **The goal is twice a
   | Plain ASCII | 3.90 ms | 3.34 ms | 1.17 |
   | The same without suggestions | 4.11 ms | 3.15 ms | 1.30 |
 
-  It's not only detached sessions: in a normal window, a single `é` in each line already takes the port from 9.0 to 16.4 million instructions for a letter, and Rust red from 10.3 to 11.3. In a line of 20,000 characters with many of them, moving by words takes about 40 ms for a key, and 2.5 in Rust red. **No scenario of the board has such text,** so it didn't show there.
+  It's not only detached sessions: in a normal window, a single `é` in each line already takes the port from 9.0 to 16.4 million instructions for a letter, and Rust red from 10.3 to 11.3. In a line of about 29,000 characters with many of them, moving by words takes about 40 ms for a key, and 2.5 in Rust red. **No scenario of the board has such text,** so it didn't show there.
 
   Two ideas for it are in `IDEAS.md`: "Count characters outside ASCII in groups" and "Send a detached session's answer before the background work".
 - **Only compare numbers of the same run.** On 2026-12-26 a letter was at 4.5 → 5.4 ms, and within an hour the redraw went from 15.0 → 15.4 to 9.6 → 9.0.

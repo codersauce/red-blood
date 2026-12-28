@@ -192,7 +192,7 @@ You want this one, later, as a change of its own in red.
   |---|---|---|---|
   | Type, lines of about 90 characters | 10.3 → 9.0 | 11.3 → **16.4** | 16.1 → **66.0** |
   | Move by words, the same lines | 2.9 → 1.8 | 3.0 → **3.4** | 4.9 → **11.9** |
-  | Move by words in a line of about 20,000 characters | 8.3 → 5.6 | 24.6 → **77.1**, with an `é` every 14 words | 62.9 → **1,917** |
+  | Move by words in a line of about 20,000 characters | 8.3 → 5.6 | 24.6 → **77.1**, with an `é` every 14 words | 62.9 → **1,917**, about 29,000 characters |
 
   In everyday lines nobody feels that yet: a letter in text with one `é` in each line takes a millisecond or two in both. In the long line with many such characters, a key takes about 40 ms, and 2.5 in Rust red. Minified files and long paragraphs without line breaks come close to that.
 - **Better:** count such groups at once too. Every byte that isn't in the middle of a character begins one, and `scalar_byte` in the same file already counts that way.
