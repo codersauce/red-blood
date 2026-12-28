@@ -2,15 +2,14 @@
 
 For a session that starts fresh. Session Port terminals, branch `terminals`, worktree `/Users/fcoury/code/red-port.terminals`. Last updated 2026-12-27. The plan and the list of C functions are in `TERMINALS.md`.
 
-**`flare-terminals`** (2026-12-27) is Flare together with the terminals, the last step before Flare gets switched on. It isn't switched on there, and nothing of it goes into `main` before the user has said yes to `BEFORE-FLARE.md`.
+**`flare-terminals`** (2026-12-27) switches Flare on. The user said yes that day, see `QUESTIONS.md`. It goes into the bundle for the ninth package.
 
-- **In it:** `main` with Flare switched off, `next-bundle` at 0446e582, red's #632 (what Flare says without Codex) and #643 (no quote in Flare's draft names a terminal), and two repairs that the try found: the plugins' queue refused the agent's actions, and a setting for Flare's first greeting didn't get saved.
-- **`flare-on-try`** is the same with the switch, only for trying it. It never goes into `main`. On 083ec113, before `next-bundle`, all 12 checks of `tools/check-flare` passed with both kinds of model.
-- **Measured** with `tools/time-flare`, up to four files of 60 MB: nothing to repair first. The numbers are in `BEFORE-FLARE.md`.
-- **The last round** (2026-12-27, second Mac): with the switch (dbc7e148), all 12 checks of `check-flare` with both kinds of model, and every action once (`every_action_tests.blood`). Without it (31075883), `check-editor` 59 of 59, `red/terminal_recordings` 12 of 12 with 10.4 GB, `handover_tests` and `compare-terminals`. The last one needs the tool from `compare-without-updates` (e4d543e3): since 0.18.0 is out, Rust red says so at the start.
-- **The rest of it, without the switch too:** `requests_tests`, `panel_requests_tests` (14) and `every_action_tests` pass, with 8.1 GB at most, each file on its own.
-- **Now:** the user has `BEFORE-FLARE.md` with the question (2026-12-27). Nothing gets switched on until Port core sends their yes. `main` at 77acd65e is merged, which only brought documents.
-- **After the yes, in one go:** merge the bundle with `mentions-as-red` (Port agents, `red/editor/terminals/control.blood`), make the two commits under "What the switch changes", then run on the second Mac: a build, `check-flare` with both kinds of model, `check-editor`, `compare-terminals`, `red/terminal_recordings`, the tests for terminals, and `tools/time-flare` with 1, 10 and 60 MB and with four files. Correct the table in the list if the times have changed: they're from 083ec113.
+- **In it:** the switch (07165240), the palette's new recording (450b59ee), red's #632 and #643 for Flare, and two repairs that the try found. What was decided is in `BEFORE-FLARE.md` at 841760e2. Its differences from Rust red are in `PLAN.md` now, "From phase 10, Flare".
+- **The palette:** `RED_ONLY=palette RED_QUICK=1 tools/recorder/record-parts` takes 20 seconds. In each of the 16 rows only Flare is new.
+- **Before the switch, a complete round passed** on 31075883: `check-editor` 59 of 59, all 258 sessions with terminals, `compare-terminals`, and `check-flare` 12 of 12 with both kinds of model.
+- **Next:** merge `mentions-as-red` once it's in the bundle, and look by hand at both keys in every kind of terminal, also in frozen output: Alt-g for Flare, and Ctrl-w Enter. Port plugins runs the complete round on the bundle's final commit, with `check-flare`. On that commit, `tools/time-flare` runs again with 1, 10 and 60 MB and with four files, and the table in `PLAN.md` gets corrected if the times have changed.
+- **Not tried yet:** the real Claude Code or Codex together with red's terminals, a limit of the account that's been reached, a lost connection, several questions at once with the real programs, and what those write into their own folders meanwhile.
+- **Rust red's weak spot too:** a formatter that Flare starts holds up the editor for as long as it runs, at most 30 seconds. Read, not tried.
 
 **`recording-player`** (2026-12-27) goes into `main` with Flare's pull request. An exported function in `red.editor` made nearly every test compile the whole editor, see "An `@export`" in `PORTING.md`. Now each of the two players has a package of its own.
 

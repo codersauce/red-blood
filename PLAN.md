@@ -905,7 +905,7 @@ From phase 7:
 
 From phase 10, the user's terminals and agents:
 
-- **Mentioning a terminal is newer than the pin** (red #643, 56f619ef7): a message that the agent's queue refuses shares no terminal. In the pinned red, the next message shares it (`BUGS.md`). The part of #643 for Flare comes with Flare.
+- **Mentioning a terminal is newer than the pin** (red #643, 56f619ef7): a message that the agent's queue refuses shares no terminal. In the pinned red, the next message shares it (`BUGS.md`). The port has the part of #643 for Flare too: what its draft for the agent quotes names no terminal, however many `@` are in front.
 - **Flare without Codex is newer than the pin** (red #632, f55a71a0a): it says how to go on with Claude Code, with `red-blood -c agent.backend=claude` until the release. The pinned red only says that Codex wasn't found.
 - **The question before a terminal is handed over is newer than the pin** (red #634, 57c9d644f): with Claude Code it says "Your Claude Code rules for Bash do not apply there.", and "Hand over" only works once that was in sight. The pinned red doesn't say it. "Let it read" waits for that too, if the agent asked to run commands. Nothing changes for Codex, whose rules red checks, or if the agent only asks to read. The manual (`AGENT_WORKFLOW.md`) gets its sentence about this with the pin.
 - **Each message to the agent shares only the terminals that it mentions itself,** and only when it goes out. In Rust red, all waiting messages have one list, so an earlier one shares the terminals of a later one, even if that gets discarded (`BUGS.md`). What follows from that:
@@ -916,6 +916,25 @@ From phase 10, the user's terminals and agents:
   - The terminals are shared just before the message is sent, so also if sending it then fails. Red's own repair shares them only once the agent has taken the message.
   - A prompt that a plugin sends by itself shares nothing. In Rust red, it takes the mentions of the messages that wait.
   - Waiting messages aren't saved in a session, so `red --resume` brings back neither them nor their mentions, as in Rust red.
+
+From phase 10, Flare:
+
+- **A search that Flare no longer needs** doesn't hang: newer than the pin (red #640).
+- **"Code actions" without a language server:** Flare's window stays at the bottom. In Rust red it jumps to the top.
+- **A terminal whose program doesn't start within two seconds** is closed again. Rust red would wait for it. Until then, red waits too.
+- **One more `u` in a rare case:** a macro agrees to a step that changes another file (W34d in `CATCHUP.md`).
+- **Very large files:** before each step, Flare copies the text of all open files, and before the first step of a request that of each window's file once more. Rust red shares it instead. How long the next key waits, as the middle of three runs on the second Mac (`tools/time-flare`, at 083ec113):
+
+  | Open files | Step | Port | Rust red |
+  |---|---|---|---|
+  | one of 10 MB | split the window | 6 ms | 17 ms |
+  | one of 10 MB | join two lines | 50 ms | 68 ms |
+  | one of 60 MB | split the window | 25 ms | 6 ms |
+  | one of 60 MB | join two lines | 215 ms | 206 ms |
+  | four of 60 MB | split the window | 39 ms | 10 ms |
+  | four of 60 MB | join two lines | 272 ms | 193 ms |
+
+  Without Flare, the same join with `J` takes 10 to 12 ms in the port with 60 MB files. The port needs less memory, with the four files at most 1.7 GB against 2.4 GB.
 
 From phase 10, language servers for agents:
 
