@@ -392,21 +392,28 @@ priv fn keeps_own_keys(mut shared: SharingDesk) needs { AgentDeskNeeds } fails {
     shared.desk.editor.settings.config.disable_ai = false
 
     let own: std.BTreeMap<str, red.config.KeyAction> = std.BTreeMap.new()
-    own.insert("Enter", .Single(.Windows(.ToggleTerminal)))
-    shared.desk.editor.settings.config.keys.normal.insert("Ctrl-w", .Nested(own.clone()))
-    let services: view Services = shared.desk.services
-    let press = tty.Event.Key(terminal_test_key("Ctrl-w"))
-    let assert .Some(.Some(.Nested(live))) = terminal_key_event(mut shared.desk.editor, press, services.now.monotonic)
-    assert live.get_view("Enter") is .Some(.Single(.Windows(.ToggleTerminal)))
-
-    // In frozen output too, and a prefix that means something else in Normal mode keeps that meaning.
-    terminal_keys(mut shared.desk.editor, services, "Ctrl-w [")?
-    let assert .Some(.Some(.Nested(frozen))) = terminal_key_event(mut shared.desk.editor, press, services.now.monotonic)
-    assert frozen.get_view("Enter") is .Some(.Single(.Windows(.ToggleTerminal)))
-    assert frozen.get_view("Tab") is .Some(.Single(.Windows(.NextTerminal)))
+    for key in ["Enter", "Tab"] { own.insert(key.clone(), .Single(.Windows(.ToggleTerminal))) }
+    shared.desk.editor.settings.config.keys.normal.insert("Ctrl-w", .Nested(move own))
+    // While the user types, and in frozen output.
+    for before in ["Ctrl-w y", "Ctrl-w ["] {
+        terminal_keys(mut shared.desk.editor, shared.desk.services, before)?
+        for key in ["Enter", "Tab"] {
+            let action = shared.after_prefix("Ctrl-w", key)
+            std.r#test.assert_msg(action == .Some(.Single(.Windows(.ToggleTerminal))), "after $before, red has taken $key")
+        }
+    }
+    // There, a prefix that means something else in Normal mode keeps that meaning.
     shared.desk.editor.settings.config.terminal.prefix = "Ctrl-b"
     shared.desk.editor.settings.config.keys.normal.insert("Ctrl-b", .Single(.Scrolling(.PageUp)))
-    assert terminal_key_event(mut shared.desk.editor, .Key(terminal_test_key("Ctrl-b")), services.now.monotonic).is_none()
+    assert shared.after_prefix("Ctrl-b", "Enter").is_none()
+}
+
+/// What this key does after the prefix. None if the prefix isn't one here.
+priv fn SharingDesk.after_prefix(mut shared: SharingDesk, prefix: str, key: str) -> Option<red.config.KeyAction>
+    needs { AgentDeskNeeds } {
+    let press = tty.Event.Key(terminal_test_key(prefix))
+    let action = terminal_key_event(mut shared.desk.editor, press, shared.desk.services.now.monotonic)
+    if action is .Some(.Some(.Nested(keys))) && keys.get_view(key) is .Some(found) { .Some(found.to_owned()) } else { .None }
 }
 
 test "a message that may not have arrived doesn't share a terminal that the user has taken back since" {
@@ -476,12 +483,19 @@ priv fn goes_on_after_a_broken_turn(mut shared: SharingDesk, agent: Mutex<AgentS
     shared.turn_ends("completed")
     assert shared.goes_out(agent, "what went wrong in @shell?")?.contains("The user mentioned @shell")
 
-    // Its own turn breaks. The user has taken the terminal back meanwhile, so trying again doesn't share it.
-    take_own_terminal_back(mut shared.desk.editor, shared.terminal, shared.desk.services.now.monotonic)
-    shared.turn_ends("error")
-    shared.asks(.AgentResolveInterruption { choice: "retry", transcript: "" })?
-    assert !shared.goes_out(agent, "retry")?.contains("The user mentioned @shell")
-    assert shared.reads_nothing(agent)
+    // Its own turn breaks. Trying again shares the terminal again, unless the user has taken it back meanwhile.
+    for taken_back in [false, true] {
+        shared.turn_ends("completed")
+        shared.submits("look at @shell")?
+        assert shared.goes_out(agent, "look at @shell")?.contains("The user mentioned @shell")
+        if taken_back {
+            take_own_terminal_back(mut shared.desk.editor, shared.terminal, shared.desk.services.now.monotonic)
+        }
+        shared.turn_ends("error")
+        shared.asks(.AgentResolveInterruption { choice: "retry", transcript: "" })?
+        assert shared.goes_out(agent, "retry")?.contains("The user mentioned @shell") != taken_back
+        assert if taken_back { shared.reads_nothing(agent) } else { shared.reads(agent) }
+    }
 }
 
 test "a message that never arrived shares nothing, and shares its terminal once in the new conversation" {
@@ -505,7 +519,9 @@ priv fn keeps_its_mention(mut shared: SharingDesk, agent: Mutex<AgentScript>)
     shared.session = "t2"
     let _ = pane_calls(mut shared.desk.editor.agents.pane)
     observe_pane(mut shared.desk.editor.agents.pane, "agent:session_created", plugin_object([("session_id", .Str("t2"))]))
-    let context = shared.goes_out(agent, "what went wrong in @shell?")?
+    let (text, context) = shared.next_message(agent)?
+    // The new conversation begins with a recap of the old one.
+    assert text.ends_with("what went wrong in @shell?")
     assert context.split("The user mentioned @shell").len() == 2
     assert shared.may_read("t2") && !shared.may_read("t") && !shared.is_declined()
     shared.turn_ends("completed")
@@ -573,14 +589,18 @@ priv fn SharingDesk.turn_ends(mut shared: SharingDesk, reason: str) {
 /// a broken turn.
 priv fn SharingDesk.goes_out(mut shared: SharingDesk, agent: Mutex<AgentScript>, what: str) -> str
     needs { AgentDeskNeeds } fails { Error } {
+    let (text, read) = shared.next_message(agent)?
+    std.r#test.assert_msg(what is "retry" | "continue" || text == what, "instead of ${red.text.debug_string(what)}, this went out: $text")
+    read
+}
+
+/// The pane's next message as the pane sends it, and as the agent reads it. Both are empty if nothing goes out.
+priv fn SharingDesk.next_message(mut shared: SharingDesk, agent: Mutex<AgentScript>) -> (str, str)
+    needs { AgentDeskNeeds } fails { Error } {
     for call in move pane_calls(mut shared.desk.editor.agents.pane) {
-        if call is .AgentPrompt { text, .. } {
-            std.r#test.assert_msg(what is "retry" | "continue" || text.ends_with(what), "went out: $text")
-            return shared.agent_reads(agent, call)?
-        }
+        if call is .AgentPrompt { text, .. } { return (text.clone(), shared.agent_reads(agent, call)?) }
     }
-    std.r#test.assert_msg(false, "nothing went out, but this should have: $what")
-    ""
+    ("", "")
 }
 
 /// Somebody other than the pane sends this, such as a plugin.
