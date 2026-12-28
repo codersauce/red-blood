@@ -6,6 +6,16 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 
 ## Can lose work, hang or crash the installed red
 
+### red 0.18.0 and the port up to the ninth package: `red --resume` refuses if the crashed session's folder is gone
+
+- **Where:** `src/startup.rs:61`, and in the port `prepare_session_editor` in `red/startup.blood`. Both change into the session's folder first, and end if that fails.
+- **What happens:** red crashes with unsaved text, and the folder in which it was started gets deleted or renamed, for example a worktree. From then on, every `red --resume` ends with "Error: No such file or directory (os error 2)". The text is still there, even if its file is in another folder. But red doesn't say which folder is missing, and it always chooses the same session again.
+- **Way out:** make an empty folder with the same path. Then `red --resume` shows the text. The path is the `cwd` in the newest `latest.json` under `sessions`, in red's settings folder.
+- **Shortest test:** `mkdir gone; cd gone; red ../text`, type a word, wait seven seconds, `kill -9`, `cd ..; rmdir gone; red --resume`.
+- **Status:** confirmed on macOS with the finished Rust red 0.18.0 and the ninth package. Both refused twice, and both showed the text once the folder was there again.
+- **Fix:** start in the current folder, say which one is missing, and leave the saved session of the current folder alone.
+- **For the port** that should come with `unsaved-after-crash`. There, a crashed session goes before newer ones, so one like this would block all others.
+
 ### red 0.18.0 and the port up to the ninth package: `red --stop` on a full disk ends the session, and unsaved text is lost
 
 - **Where:** `shutdown` in `src/editor.rs`, and in the port `finish_session_writes` in `red/editor/session/snapshot.blood`. Both only log it when the last recovery copy can't be saved. By then `--stop` has its answer already.
