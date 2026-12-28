@@ -476,6 +476,13 @@ Nothing gets lost in any of these, and only the last one was tried.
 - **Where:** `has_unsaved_detached_work` in `red/session/old_sessions.blood`, from `SessionStore::for_detached_owner` in red's `src/session.rs`. It only asks whether the last snapshot of that name has unsaved text, not how the session ended.
 - **Status:** tried with the port at 1d363c8d. In Rust red up to b4459e206 only read. The port stays like red: sessions of older versions have no note about how they ended, so asking for one would hide the text of a real crash.
 
+### The port: two errors in a row during `red --resume` can leave typed text only in the archive
+
+- **When:** red has written `replaying.json`, then a check right after that fails, and removing the file fails, too. The next `--resume` takes it for a crash during the last one. It puts the journal away and opens the older snapshot.
+- **What's lost:** nothing on the disk, the journal is in `failed-journals`. But red doesn't bring back what was typed after the snapshot, although the journal is fine.
+- **Where:** the two `errdefer` lines with `clear_marker` in `begin_replay`, `red/session/journal/set_aside.blood`. They drop the second error. `recover_session_journal` already tells of it for the time after that.
+- **Status:** found by Ada in the review of `resume-goes-on`, only read, not tried. It was there before that branch. Rust red has no journal.
+
 ### The port: while a session ends, its owner can run without a pause for up to five seconds
 
 - **When:** somebody stops the session but doesn't take the answer, and the attached window has typed something meanwhile. Nobody reads that any more, so its socket stays ready, and the owner never sleeps. Read by Port core, not tried.

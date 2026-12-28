@@ -105,7 +105,7 @@ test "--resume passes over every session that it can't claim, but not over a new
         let root = config.join_str("sessions")
         std.sys.Fs.create_dir_os(root)?
         let snapshot = crashed_session(config)
-        for (name, saved_at_ms) in [("editor-forbidden", 40u64), ("editor-odd", 30), ("editor-open", 20)] {
+        for (name, saved_at_ms) in [("editor-forbidden", 40u64), ("editor-odd", 30), ("editor-linked", 25), ("editor-open", 20)] {
             snapshot.saved_at_ms = saved_at_ms
             let _ = past_session(root, name, snapshot.clone(), false)?
         }
@@ -126,6 +126,9 @@ test "--resume passes over every session that it can't claim, but not over a new
                 .Err(_) => {},
             }
         }
+        let linked = root.join_str("editor-linked").join_str(EDITOR_LOCK)
+        std.sys.Fs.rename_os(linked, config.join_str("lock"))?
+        std.sys.Fs.symlink(config.join_str("lock").to_str_lossy(), linked.to_str_lossy())?
         let open = test_claim(SessionStore.for_owner(root, "editor-open")?)?
         defer EditorClaim.release(move open)?
         let newer = newer_session(root, config)?
@@ -135,13 +138,13 @@ test "--resume passes over every session that it can't claim, but not over a new
         let (claim, _) = SessionStore.resume_beside(root, mut left) catch { failure => fail failure.error.clone() }
         assert claim.store.directory == crash.directory
         EditorClaim.release(move claim)?
-        assert [folder_name(failure.path) for failure in left.unreadable] == ["editor-forbidden", "editor-odd"]
+        assert [folder_name(failure.path) for failure in left.unreadable] == ["editor-forbidden", "editor-odd", "editor-linked"]
         assert left.newer == [newer.directory.clone()] && left.damaged.is_empty()
 
         std.sys.Fs.rename_os(crash.directory, config.join_str("crash"))?
         let (beside_newer, both) = resumed(root, [])?
         assert beside_newer is .Err(reason) && reason.contains(newer.directory.to_str_lossy())
-        assert both == ["editor-forbidden", "editor-odd"]
+        assert both == ["editor-forbidden", "editor-odd", "editor-linked"]
 
         std.sys.Fs.rename_os(newer.directory, config.join_str("newer"))?
         let none = LeftAlone {}
@@ -154,5 +157,83 @@ test "--resume passes over every session that it can't claim, but not over a new
             // The first one is what somebody would look for.
             .Err(failure) => assert failure.folder is .Some(folder) && folder_name(folder) == "editor-forbidden",
         }
+    }
+}
+
+/// While somebody holds a lock, this disk can't read any snapshot. The sixth lock fails, so that a test always ends.
+priv layer FailsUnderLock(held: Atomic<u64>, locks: Atomic<u64>): std.sys.Fs needs { std.sys.Fs } {
+    fn lock(fd: std.os.Fd, how: std.os.FlockMode) fails { std.sys.IoError } {
+        if !(how is .Unlock) && locks.fetch_add(1, .Relaxed) > 5 { fail std.sys.io_of(std.os.ENOSPC, "still choosing") }
+        std.sys.Fs.lock(fd, how)?
+        // The search takes other locks for a moment, too.
+        let _ = if how is .Unlock { held.fetch_sub(1, .Relaxed) } else { held.fetch_add(1, .Relaxed) }
+    }
+    fn read_some_max(fd: std.os.Fd, mut bytes: std.bytes.Bytes, limit: u64) -> u64 fails { std.sys.IoError } {
+        if held.load(.Relaxed) > 0 { fail std.sys.io_of(std.os.EIO, "latest.json") }
+        std.sys.Fs.read_some_max(fd, mut bytes, limit)?
+    }
+    ..
+}
+
+priv fn resume_on_bad_disk(
+    root: std.path.OsPath, held: Atomic<u64>, locks: Atomic<u64>
+) -> ResumeFailure needs { red.system.file_io.TestFiles, std.sys.Clock, std.r#test.Asserts } fails { Error } {
+    let left = LeftAlone {}
+    provide { FailsUnderLock(held, locks) } {
+        match move (try SessionStore.resume_beside(root, mut left)) {
+            .Ok(found) => {
+                let (unexpected, _) = move found
+                EditorClaim.release(move unexpected)?
+                assert false
+                ResumeFailure { error: .Invalid("nothing failed"), folder: .None }
+            },
+            .Err(failure) => failure.clone(),
+        }
+    }
+}
+
+test "--resume ends if it can't read the chosen session again under its lock" {
+    provide { red.system.file_io.TestFiles, std.sys.Clock.Live } {
+        let dir = session_temp()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let config = std.path.OsPath.from_str(dir.path())
+        let root = config.join_str("sessions")
+        std.sys.Fs.create_dir_os(root)?
+        for (name, saved_at_ms) in [("editor-newest", 20u64), ("editor-older", 10)] {
+            let snapshot = crashed_session(config)
+            snapshot.saved_at_ms = saved_at_ms
+            let _ = past_session(root, name, move snapshot, false)?
+        }
+        let failure = resume_on_bad_disk(root, Atomic.new(0), Atomic.new(0))?
+        let assert .Io(io) = failure.error
+        assert io.path == "latest.json"
+        assert failure.folder is .Some(folder) && folder_name(folder) == "editor-newest"
+    }
+}
+
+test "--resume doesn't name a damaged session that was repaired while it waited" {
+    provide { red.system.file_io.TestFiles } {
+        let dir = session_temp()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let config = std.path.OsPath.from_str(dir.path())
+        let root = config.join_str("sessions")
+        std.sys.Fs.create_dir_os(root)?
+        let newest = crashed_session(config)
+        newest.saved_at_ms = 20
+        let store = past_session(root, "editor-newest", move newest, false)?
+        let other = past_session(root, "editor-other", crashed_session(config), false)?
+        let good = config.join_str("good")
+        std.sys.Fs.rename_os(other.latest_path(), good)?
+        std.sys.Fs.write_os(other.latest_path(), std.bytes.of_str("{"))?
+
+        let held = test_claim(store)?
+        defer EditorClaim.release(move held)?
+        let left = LeftAlone {}
+        provide { Changes(held.lock.file().borrow().raw_fd(), good, other.latest_path()) } {
+            let (claim, _) = SessionStore.resume_beside(root, mut left) catch { failure => fail failure.error.clone() }
+            defer EditorClaim.release(move claim)?
+            assert claim.store.directory == store.directory
+        }
+        assert left.damaged.is_empty()
     }
 }
