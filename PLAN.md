@@ -923,6 +923,7 @@ From phase 10, the user's terminals and agents:
 
 From phase 10, Flare:
 
+- **Red also asks before `RM -rf` and `SUDO`** in a terminal that was handed over: newer than the pin (red #661, ac77eb881). The pinned red only knows them in small letters, and on a Mac both start the same program (`BUGS.md`). None of the recorded command lines gets another answer.
 - **A search that Flare no longer needs** doesn't hang: newer than the pin (red #640).
 - **"Code actions" without a language server:** Flare's window stays at the bottom. In Rust red it jumps to the top.
 - **A terminal whose program doesn't start within two seconds** is closed again. Rust red would wait for it. Until then, red waits too.
