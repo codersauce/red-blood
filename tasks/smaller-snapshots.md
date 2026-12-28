@@ -88,9 +88,36 @@ A first series had a check of another branch running beside it. It came out near
 
 **The memory took two repairs.** The first version of this branch needed 1,201 MB, because the clean-up read all older snapshots with their texts. After `.Skip` it still grew by about 124 MB per older session: macOS only gives a big freed block to a request that isn't larger, and the snapshots differ by a few bytes. Whole megabytes make them fit (418c195d).
 
-**Still missing**, because the complete runs wait until it's this branch's turn:
+**The complete round on 356da2b5** (2026-12-28, second Mac; `main` with PR 50 merged in):
 
-- the editor's session tests, `compare-sessions`, the recordings and `crash-red` on the final commit. Since the runs above, the limit counts what's left out (e7947ec5), older sessions are read without their texts (3d6132cc), files are read into whole megabytes (418c195d), and `main` was merged several times. `read_bounded_bytes` is used all over red, so all of the editor's tests should run, not only those of the sessions.
+| What | Result |
+|---|---|
+| `red/editor`, in three parts | 1,602 of 1,602 pass |
+| `red/session`, and the other packages of the side lane | 216 of 216, and nothing new in the others |
+| `check-editor`, `check-sessions`, `check-flare` with both models, `check-recovery`, `compare-terminals`, `check-loops` | pass |
+| `check-older`, back to 443a92b2, 77acd65e and 9b97e342, with 239211e3 and 288d2aac as the ones that refuse | 371 of 371 pass, also with the packages that the user has had |
+| Recordings | 518 with 7,813 steps pass |
+| `compare-sessions` | 34 of 40 are equal. The other six (4, 8, 17, 19, 26, 39) are the known ones from `main` |
+| `crash-files`, also with `--nameless`, `--together`, `--replaced` and with marked tests | 560 runs, 0 failed |
+| `crash-red`, 200 runs, and 60 with `--big` | 0 failed |
+| `crash-red --start`, also with `--big` | 278 checks each, 0 failed |
+| `crash-agents`, `check-escape` | 100 and 600 runs, 0 failed |
+
+**Measured again on 356da2b5** (nothing beside it; before = the ninth package, 9b97e342):
+
+| | Before | After | Rust red |
+|---|---|---|---|
+| 61 MB unchanged: start until the first key is answered, 12 starts | 284 ms | 223 ms | 92 ms |
+| of that, from the first picture on | 195 ms | 136 ms | 3 ms |
+| the same start in pairs | | 57 ms sooner (40 to 70) | |
+| 0.3 MB: start until the first key is answered, 24 starts | 107 ms | 105 ms, no difference in pairs | 61 ms |
+| each later snapshot writes | 248 MB | 124 MB | 124 MB |
+| a session on the disk | 248 MB | 124 MB | 248 MB |
+| most memory during the timed starts | 579 MB | 273 MB | 210 MB |
+
+Beside 20 older sessions, all saved, whose newest snapshot has 91 MB, the ninth package reaches 3,484 MB for a moment. Together with `unsaved-after-crash` it's 192 MB, because the clean-up doesn't keep the texts any more. With 61 MB each there's no such jump (192 and 131 MB).
+
+**Still missing:** `unsaved-after-crash` goes into `main` first. After merging that, the pieces that go through the session's writer and the start run again, and the first key and the memory are measured again. A trial with both together (b0e6813c and 356da2b5) had nothing that loses text.
 
 **A known limit,** accepted by Port core on 2026-12-27: 443a92b2 reads version 2, but writes version 1 again. So this can happen, in exactly this order:
 
