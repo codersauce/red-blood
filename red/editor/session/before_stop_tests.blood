@@ -1,0 +1,96 @@
+// A disk that refuses snapshots while somebody wants to stop the session.
+namespace red.editor
+
+/// Refuses the snapshots whose turn is true, and hands all others on.
+priv fn refuse_some(
+    requests: std.sync.Channel<WriterRequest>,
+    accepted: std.sync.Channel<WriterRequest>,
+    replies: std.sync.Sink<WriterReply>,
+    refused: [bool]
+) {
+    let full = red.session.Error.Io(std.sys.IoError { path: "latest.json", kind: .Other(std.os.ENOSPC) })
+    let turn: u64 = 0
+    while (try requests.recv()) is .Ok(request) {
+        if request is .Snapshot(job) {
+            turn += 1
+            if turn <= refused.len() && refused[turn - 1] {
+                let reply = SnapshotReply { ticket: job.ticket, outcome: .Failed(full.clone()) }
+                if replies.send(.Snapshot(move reply)).is_err() { return }
+                continue
+            }
+        }
+        if accepted.send(move request).is_err() { return }
+    }
+    accepted.close()
+}
+
+@derive(Copy, Eq)
+priv enum Trouble {
+    /// There was no snapshot at the start, so there's no journal either.
+    NoStart
+    JournalBlocked
+    /// Only the snapshots fail.
+    JournalWorks
+}
+
+priv fn play_refused_stop(
+    host: SessionHost,
+    config: std.path.OsPath,
+    trouble: Trouble
+) needs { RestartHost, std.sys.Env.TestControl, std.r#test.Asserts } fails { Error } {
+    let services = input_services()
+    services.session = .Some(host)
+    let editor = fresh_editor(services, config)?
+    let accepted: std.sync.Channel<WriterRequest> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move accepted)
+    let requests: view std.sync.Channel<WriterRequest> = host.requests
+    let refusing = host.replies.sink()
+    defer std.sync.Sink.release(move refusing)
+    let writing = host.replies.sink()
+    defer std.sync.Sink.release(move writing)
+    host.start_writer()?
+    scope {
+        let gate = fork { refuse_some(requests, accepted, refusing, [trouble == .NoStart, true, true]) }
+        defer std.tasks.Task.join_ok(move gate)
+        let writer = fork { write_whole_snapshots(accepted, writing) }
+        defer std.tasks.Task.join_ok(move writer)
+        defer requests.close()
+
+        start_session_after_draw(mut editor, services)
+        // Nothing is unsaved yet, so nothing has to be written.
+        secure_unsaved_text(mut editor, services)?
+        if trouble == .JournalBlocked && editor.documents.journal.take() is .Some(journal) {
+            block_journal(mut journal, "a test")
+            editor.documents.journal = .Some(move journal)
+        }
+        insert_as_action(mut editor, services, "one ")
+        if trouble != .JournalWorks {
+            for _ in 0..2 {
+                let assert .Err(error) = try secure_unsaved_text(mut editor, services)
+                assert error.message.starts_with("the session goes on") && error.message.contains("No space left on device")
+                assert error.message.contains(editor.documents.buffers[0].name())
+            }
+            // The editor goes on, and the text with it.
+            insert_as_action(mut editor, services, "two ")
+        }
+        secure_unsaved_text(mut editor, services)?
+    }
+}
+
+test "session unsaved text is on the disk before anybody hears that the session has stopped" {
+    provide { RestartHost } {
+        std.sys.Env.Test.set("HOME", "/home/user")
+        for (trouble, text) in [
+            (Trouble.NoStart, "two one value\n"), (.JournalBlocked, "two one value\n"), (.JournalWorks, "one value\n")
+        ] {
+            let dir = std.r#test.TempDir.new()?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let config = std.path.OsPath.from_str(dir.path())
+            let host = SessionHost.new()
+            let played = try play_refused_stop(host, config, trouble)
+            SessionHost.close(move host)?
+            (move played)?
+            assert session_text_after_crash(config)? == text
+        }
+    }
+}
