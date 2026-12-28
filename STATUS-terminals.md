@@ -2,6 +2,16 @@
 
 For a session that starts fresh. Session Port terminals, branch `terminals`, worktree `/Users/fcoury/code/red-port.terminals`. Last updated 2026-12-27. The plan and the list of C functions are in `TERMINALS.md`.
 
+**`flare-terminals`** (2026-12-27) switches Flare on. The user said yes that day, see `QUESTIONS.md`. It goes into the bundle for the ninth package.
+
+- **In it:** the switch (07165240), the palette's new recording (450b59ee), red's #632 and #643 for Flare, and two repairs that the try found. What was decided is in `BEFORE-FLARE.md` at 841760e2. Its differences from Rust red are in `PLAN.md` now, "From phase 10, Flare".
+- **The palette:** `RED_ONLY=palette RED_QUICK=1 tools/recorder/record-parts` takes 20 seconds. In each of the 16 rows only Flare is new.
+- **Before the switch, a complete round passed** on 31075883: `check-editor` 59 of 59, all 258 sessions with terminals, `compare-terminals`, and `check-flare` 12 of 12 with both kinds of model.
+- **After the switch, with `next-bundle` e34ec8bc merged,** these pass at 496ea471: `blood check`, `blood lint` (only advice), 45 small tests about Flare, sharing and the terminals' keys, and `check-flare` 13 of 13 with both kinds of stand-in model. The new check `both_keys_in_a_terminal` presses Alt-g and Ctrl-w Enter in live and in frozen output. `check-editor`, `compare-terminals` and the recordings haven't run on it yet.
+- **Next:** Port plugins runs the complete round on the bundle's final commit. The recording `prefix_shows_its_keys` and the scene `windows` in `compare-terminals` fail there because of the new line "Enter Take or return control". The user has the question about it (`QUESTIONS.md`). When the round leaves a gap, `tools/time-flare` runs again alone with 1, 10 and 60 MB and with four files, and the table in `PLAN.md` gets corrected if the times have changed.
+- **Not tried yet:** the real Claude Code or Codex together with red's terminals, a limit of the account that's been reached, a lost connection, several questions at once with the real programs, and what those write into their own folders meanwhile.
+- **Rust red's weak spot too:** a formatter that Flare starts holds up the editor for as long as it runs, at most 30 seconds. Read, not tried.
+
 **`recording-player`** (2026-12-27) goes into `main` with Flare's pull request. An exported function in `red.editor` made nearly every test compile the whole editor, see "An `@export`" in `PORTING.md`. Now each of the two players has a package of its own.
 
 - **Memory:** 17 of the editor's 25 test groups take 8.4 to 13.0 GB instead of 19.4 to 24.0 (second Mac, `--release`, 4 jobs). The other 8 contain files with `RecordingHost`. Port syntax puts those files together on `recordings-together`.

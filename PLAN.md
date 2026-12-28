@@ -162,7 +162,7 @@ The port covers 201,625 lines of red and 6,688 of vimlet. Left out:
 
 - **Small helpers are ported early,** into the file the map gives them.
 - **Features stay out.** The code keeps its question, such as "is a panel open?", and calls `todo.port` behind it.
-- **Features that would start by themselves are switched off** in one list, `red/config/later.blood`, which the editor shows at startup. When a feature's phase begins, its entry gets deleted, and the compiler points to every place that has to change.
+- **Features that would start by themselves were switched off** in one list, `red/config/later.blood`, which the editor showed at startup. It went away with Flare, its last entry.
 
 An area is done when its recordings pass in both versions, its improvements pass their own checks, `blood test`, `blood check` and `blood lint` pass, it meets the speed limits, and any remaining difference is listed at the end of this plan. `rg 'todo\.port'` shows what's still missing.
 
@@ -706,9 +706,9 @@ Codex and Claude Code, the agent pane, inline assist, comments, history, reviews
 
 Updates, welcome, tutorial, lessons, what's new, self-check and the commands for red's built-in files. Then we catch up with red a second time, package the three platforms, and take over red's name and folder.
 
-- **The beta comes first,** see "The finish line". For it, `later.blood` may still have the terminals and Flare, and red gets built on your Mac instead of being packaged.
+- **The beta comes first,** see "The finish line". It may still lack the terminals and Flare, and red gets built on your Mac instead of being packaged.
 - **Before every package, `tools/check-loops`,** for each platform and on exactly the commit that gets packaged, as long as the port is on Blood 0.0.21 or 0.0.22. Those can compile one kind of loop wrongly (`BUGS.md`, "Blood"). A Mac checks the Linux packages too. If it finds a loop, there's no package until that one is looked at or rewritten.
-- **Done when** `later.blood` is empty and nothing calls `todo.port` any more, all recordings, tests and speed limits pass on all three platforms, sessions from Rust red open, and you've used it for your own work long enough to trust it.
+- **Done when** nothing calls `todo.port` any more, all recordings, tests and speed limits pass on all three platforms, sessions from Rust red open, and you've used it for your own work long enough to trust it.
 
 ## Astra and Ada
 
@@ -884,7 +884,7 @@ From phase 6:
 - The log names the server in each line about language servers, and says how each one ended. `:di` writes the problems as JSON, sorted by file, where Rust red prints its own data types in any order.
 - **Copilot:** its program starts a moment after the first request, because the loop starts all programs. When `config.toml` has a syntax error, the message about `:Copilot enable` can name other tokens than Rust red's. To offer Copilot, red looks for its program at most once a second. Rust red looks after every key, which takes most of a millisecond.
 - `ClearDiagnostics`, `BufferText`, `ShowProgress` and `DoPing` answer "not ported yet". Nothing in Rust red uses the first three. `DoPing` asks the servers for all symbols of the project, only to see whether they answer.
-- `ToggleMarkdownMermaid` and `:markdown-mermaid` answer the same until Mermaid diagrams are ported, and `Guide` as long as Flare is switched off. `red/editor/actions/every_action_tests.blood` has the whole list. It runs every action once and fails if another one says so.
+- `ToggleMarkdownMermaid` and `:markdown-mermaid` answer the same until Mermaid diagrams are ported. `red/editor/actions/every_action_tests.blood` has the whole list. It runs every action once and fails if another one says so.
 
 From phase 7:
 
@@ -905,16 +905,36 @@ From phase 7:
 
 From phase 10, the user's terminals and agents:
 
-- **Mentioning a terminal is newer than the pin** (red #643, 56f619ef7): a message that the agent's queue refuses shares no terminal. In the pinned red, the next message shares it (`BUGS.md`). The part of #643 for Flare comes with Flare.
+- **Mentioning a terminal is newer than the pin** (red #643, 56f619ef7): a message that the agent's queue refuses shares no terminal. In the pinned red, the next message shares it (`BUGS.md`). The port has the part of #643 for Flare too: what its draft for the agent quotes names no terminal, however many `@` are in front.
+- **Flare without Codex is newer than the pin** (red #632, f55a71a0a): it says how to go on with Claude Code, with `red-blood -c agent.backend=claude` until the release. The pinned red only says that Codex wasn't found.
 - **The question before a terminal is handed over is newer than the pin** (red #634, 57c9d644f): with Claude Code it says "Your Claude Code rules for Bash do not apply there.", and "Hand over" only works once that was in sight. The pinned red doesn't say it. "Let it read" waits for that too, if the agent asked to run commands. Nothing changes for Codex, whose rules red checks, or if the agent only asks to read. The manual (`AGENT_WORKFLOW.md`) gets its sentence about this with the pin.
-- **Each message to the agent shares only the terminals that it mentions itself,** and only when it goes out. In Rust red, all waiting messages have one list, so an earlier one shares the terminals of a later one, even if that gets discarded (`BUGS.md`). What follows from that:
-  - After "Decline", the agent may ask again once your next message goes out. In Rust red, sending it to the queue is enough.
-  - A message that's sent again in a new conversation, because the old one was lost, shares its terminal there too. So does "Retry". In Rust red, the agent has to ask.
-  - Taking a terminal back with Ctrl-w Enter counts for every message from before it, whether that waits or gets sent again. The message goes out unchanged, but doesn't share the terminal. In Rust red, a waiting message shares it again.
-    **Two gaps are left,** and red's own repair closes both (b8c1e59f8, #651, after 0.18.0). If the agent can't see the terminal yet, Ctrl-w Enter changes nothing in a message that waits: only discarding the message keeps the terminal private. And a message to Claude Code that hasn't been confirmed yet shares the terminal again if it has to be sent a second time.
-  - The terminals are shared just before the message is sent, so also if sending it then fails. Red's own repair shares them only once the agent has taken the message.
-  - A prompt that a plugin sends by itself shares nothing. In Rust red, it takes the mentions of the messages that wait.
+- **Each message to the agent shares only the terminals that it mentions itself,** and only once the agent has it. That's newer than the pin too (red #651, b8c1e59f8). In the pinned red, all waiting messages have one list, so an earlier one shares the terminals of a later one, even if that gets discarded (`BUGS.md`). What follows from that:
+  - After "Decline", the agent may ask again once it has your next message. In the pinned red, sending that to the queue is enough.
+  - If sending fails, nothing is shared, and "Decline" still counts. The message then shares its terminal in the new conversation. So does "Retry". In the pinned red, the agent has to ask.
+  - Taking a terminal back with Ctrl-w Enter counts for every message from before it, whether that waits, gets sent again, or may not have arrived. The message goes out unchanged, but doesn't share the terminal. If the agent couldn't see the terminal yet, red says "Your earlier message no longer shares @shell". In the pinned red, a waiting message shares it again.
+  - **Ctrl-w Enter works in every terminal of the user's own,** also in frozen output. If no agent can use the terminal and no waiting message names it, red says "This terminal is yours · mention @shell to share it with the agent". In the pinned red, the key does nothing there, so nobody ever saw that sentence (`BUGS.md`). It stays that way with `disable_ai`. The list of keys after Ctrl-w has a line for it, which the pinned red doesn't have. So one step of the recording `prefix_shows_its_keys` and one of `tools/compare-terminals` are compared with the list as red e03a7092 draws it (`red/fixtures/next/prefix_keys*`). Both fail once the pinned red draws another list, and then the exceptions have to go. All of that is as in red #653 (d9c5bcd4) and #654 (e03a7092). **For the next pin:** since #653, Ctrl-w Tab also shows the next terminal in the frozen output of a terminal of the user's own. The port doesn't do that yet, because the recordings `random_14` and `random_69` show the pinned red, where the key does nothing there. Then the condition for Tab in `add_control_keys` can go (`red/editor/terminals/keys.blood`). What the user has assigned stays: their own Ctrl-w Enter and Ctrl-w Tab in a terminal that isn't shared, and in its frozen output also a prefix that means something else in Normal mode, such as Ctrl-b. So whoever has a Ctrl-w Enter of their own can only discard a waiting message, not take the terminal out of it.
+  - A prompt that a plugin sends by itself shares nothing. In the pinned red, it takes the mentions of the messages that wait.
   - Waiting messages aren't saved in a session, so `red --resume` brings back neither them nor their mentions, as in Rust red.
+  - The manual (`AGENT_WORKFLOW.md`) gets its sentences about this with the pin.
+
+From phase 10, Flare:
+
+- **A search that Flare no longer needs** doesn't hang: newer than the pin (red #640).
+- **"Code actions" without a language server:** Flare's window stays at the bottom. In Rust red it jumps to the top.
+- **A terminal whose program doesn't start within two seconds** is closed again. Rust red would wait for it. Until then, red waits too.
+- **One more `u` in a rare case:** a macro agrees to a step that changes another file (W34d in `CATCHUP.md`).
+- **Very large files:** before each step, Flare copies the text of all open files, and before the first step of a request that of each window's file once more. Rust red shares it instead. How long the next key waits, as the middle of three runs on the second Mac (`tools/time-flare`, at 083ec113):
+
+  | Open files | Step | Port | Rust red |
+  |---|---|---|---|
+  | one of 10 MB | split the window | 6 ms | 17 ms |
+  | one of 10 MB | join two lines | 50 ms | 68 ms |
+  | one of 60 MB | split the window | 25 ms | 6 ms |
+  | one of 60 MB | join two lines | 215 ms | 206 ms |
+  | four of 60 MB | split the window | 39 ms | 10 ms |
+  | four of 60 MB | join two lines | 272 ms | 193 ms |
+
+  Without Flare, the same join with `J` takes 10 to 12 ms in the port with 60 MB files. The port needs less memory, with the four files at most 1.7 GB against 2.4 GB.
 
 From phase 10, language servers for agents:
 
