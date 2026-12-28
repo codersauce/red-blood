@@ -238,7 +238,7 @@ You approved these two from `IDEAS.md`. Their line numbers start at red's root f
 ### 35. A snapshot has an unchanged file's text only once
 
 - **Today:** A snapshot has each buffer's text as `contents` and once more as `saved_contents`, even if both are the same. A text of 61 MB makes a snapshot of 124 MB. Rust red does it too.
-- **In the port:** `saved_contents` stays out if both texts were compared and are the same, and the buffer counts as unchanged. Every sync, the reading back and all checks stay. Not built yet. It goes into `main` after the beta, when it fits between Flare and the terminals.
+- **In the port:** `saved_contents` stays out if both texts were compared and are the same, and the buffer counts as unchanged. Every sync, the reading back and all checks stay. Built, and in `main` with the tenth package (your yes of 2026-12-28).
 - **Keep:** What comes back after a crash, and what counts as saved. Your conditions before it goes in:
   - Restoring after a crash understands the shorter copy, also when it repeats the journal.
   - Rust red can really open it, tried and not only read in the code.

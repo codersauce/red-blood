@@ -912,6 +912,7 @@ From phase 10, the user's terminals and agents:
 - **The question before a terminal is handed over is newer than the pin** (red #634, 57c9d644f): with Claude Code it says "Your Claude Code rules for Bash do not apply there.", and "Hand over" only works once that was in sight. The pinned red doesn't say it. "Let it read" waits for that too, if the agent asked to run commands. Nothing changes for Codex, whose rules red checks, or if the agent only asks to read. The manual (`AGENT_WORKFLOW.md`) gets its sentence about this with the pin.
 - **`red --stop` waits until the session is gone:** newer than the pin (red #652, 64f6b643b). It comes back once the owner has saved its work and given up the name, or fails after 10 seconds. `--detach` waits as long for an owner of the same name that is just ending. An attached window hears that the session is over and ends without an error. In the pinned red, `--detach` right after `--stop` can fail with "already running", and the window ends with "Broken pipe". The manual (`DETACH.md`) gets its sentences about this with the pin.
 - **`red --stop` refuses if unsaved text would be lost:** if neither the journal nor a last snapshot can be written, for example on a full disk, the session goes on, and `--stop` names the texts and the reason and fails. Whoever wants to give the text up attaches and quits with `:qa!`. Rust red ends with status 0 there, and the text is gone (`BUGS.md`).
+- **Red also asks before `RM -rf` and `SUDO`** in a terminal that was handed over: newer than the pin (red #661, ac77eb881). The pinned red only knows them in small letters, and on a Mac both start the same program (`BUGS.md`). None of the recorded command lines gets another answer.
 - **Each message to the agent shares only the terminals that it mentions itself,** and only once the agent has it. That's newer than the pin too (red #651, b8c1e59f8). In the pinned red, all waiting messages have one list, so an earlier one shares the terminals of a later one, even if that gets discarded (`BUGS.md`). What follows from that:
   - After "Decline", the agent may ask again once it has your next message. In the pinned red, sending that to the queue is enough.
   - If sending fails, nothing is shared, and "Decline" still counts. The message then shares its terminal in the new conversation. So does "Retry". In the pinned red, the agent has to ask.
@@ -923,7 +924,6 @@ From phase 10, the user's terminals and agents:
 
 From phase 10, Flare:
 
-- **Red also asks before `RM -rf` and `SUDO`** in a terminal that was handed over: newer than the pin (red #661, ac77eb881). The pinned red only knows them in small letters, and on a Mac both start the same program (`BUGS.md`). None of the recorded command lines gets another answer.
 - **A search that Flare no longer needs** doesn't hang: newer than the pin (red #640).
 - **"Code actions" without a language server:** Flare's window stays at the bottom. In Rust red it jumps to the top.
 - **A terminal whose program doesn't start within two seconds** is closed again. Rust red would wait for it. Until then, red waits too.

@@ -1,13 +1,12 @@
 # Questions for the next stop
 
-As of the night to 2026-12-28. Four are open, and none is urgent. Everything else is below as "I'd do it like this unless you object".
+As of 2026-12-28, about 13:00. Three are open, and none is urgent. Everything else is below as "I'd do it like this unless you object".
 
 ## Please decide
 
 1. **Should red take keys while it writes its first recovery copy?** On hold: you lean towards yes and wanted a simpler explanation first. Measured since: in 35 of 35 starts, seven of red's own plugins had already asked for something, and then early keys aren't safe. So with the default settings it would save nothing. My advice is to drop it, together with the idea about syncing the session's folder. The first key stays slower than in Rust red then, 107 against 63 ms.
 2. **May two ideas make the first picture come sooner?** (`IDEAS.md`) Today it's there after 73 ms in the port and 58 in Rust red. Getting the plugins ready on several threads saves about 5 ms and touches nothing that saves your work. Syncing the session's folder beside other work saves up to 4.5 ms, touches crash safety, and only makes sense together with taking keys earlier (question 1). I recommend yes to the first one, after the terminals and Flare, and to drop the second one if you drop question 1.
 3. **Should red wait with loading a changed file as long as you can still redo something?** If you have unsaved lines, another program changes the file, and you undo the last of your lines, red loads the version from disk at once. Ctrl-r then does nothing, because your lines are on another branch of the undo history: `u`, `g-` and Ctrl-r bring them back. Rust red does the same, so nothing is lost and nothing is different. Port agents found it with random runs. I'd leave it, unless it bothers you. If it does, please change it in Rust red too.
-4. **May the crash search for red's start wait for marks too?** You said yes to that for `tools/crash-files` on 2026-12-27. `tools/crash-red --start` types "hey" while red starts, kills it half a second later, and expects "hey" after `--resume`. On a busy disk, red sometimes hasn't taken a key by then, and the check fails although nothing is lost: 1 of 278 in Flare's tests, and 12 of 400 when Port plugins repeated that case beside other programs. Alone, 200 of 200 passed, but on 2026-12-28 it also failed with nothing beside it, 1 of 278 in the round for the tenth package. In 3,040 repeats, the half second was too short 12 times, also with the ninth package, and every key that red had finished came back. It would wait until red has really finished the last key, for at most 10 seconds, and also say how long that took, so that a slower start shows. **I recommend yes.** Until then, it runs with nothing beside it.
 
 ## I'd do it like this unless you object
 
@@ -40,6 +39,17 @@ As of the night to 2026-12-28. Four are open, and none is urgent. Everything els
 - Quitting keeps saving the settings and then the session. Doing both at once would save up to 10 of 65 ms (estimate) and touches crash safety.
 
 ## Decided
+
+On 2026-12-28, about 13:00, through your other Claude session ("Yes to all 5 questions"):
+
+- **The smaller recovery copies may go into `main` with the tenth package: yes** (improvement 35).
+- **Four changed checks may go into `main`: yes.**
+  - `tools/crash_start.py`: after a crash and a later `:q!`, `red --resume` has to show the text of the crash, and the discarded text must still be in its own session.
+  - The test of the start in `red/startup_tests.blood`: if the session's folder is gone, red starts in the current one.
+  - `tools/crash-red`: its ordinary error now needs both folders to be missing. What it expects stays the same.
+  - `taken_over` in `tools/check-sessions`: another version of the port reads the journals, so none is set aside. Beside Rust red that's still expected.
+- **The crash search for red's start may wait until red has handled all keys: yes.** `tools/crash-red --start` then kills red only once the marks say so. A key that red had finished and that doesn't come back must still fail. It comes in a commit of its own and doesn't hold up the tenth package. The numbers are in `IDEAS.md`.
+- **The port moves to Blood 0.0.25 before the first beta for others: yes,** if the Linux round passes. It's a step of its own after the tenth package, with one complete round, so that a mistake can be traced to it. The new pin of red stays apart from it. Port core decides the order: first Blood, then the pin.
 
 On 2026-12-28, just after midnight, through your other Claude session:
 

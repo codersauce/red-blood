@@ -191,6 +191,18 @@ The port gets its terminals after the beta. **A trial program of the port alread
 - **Starting with 60 MB of text.** The port writes its first snapshot right after the first picture, because the crash journal builds on it, and Rust red writes its first one about five seconds later. **Until that snapshot is on the disk, the port takes no key.** The text is there sooner than in Rust red (51 against 104 ms), but a `j` pressed at that moment is answered after 126 ms, and after 7 in Rust red. So with 60 MB one can work after about 177 ms, and after 111 in Rust red. On the M3 Max it's 258 and 85. **Where that time goes** (a profile on the M3 Max, 2026-12-26): the snapshot takes 122 ms in a thread of its own. 47 are for writing the file, nearly all of it waiting until the disk really has it, 17 for bringing the text into the snapshot's format, and 58 for reading the file back and checking it, mostly SHA-256. With a small file it's 63 against 84 ms, though the `j` itself takes 29 against 5 (M5 Max, seven starts each, 2026-12-25). This page said before that nobody waits for this snapshot, which was wrong. The two scenarios that move at once show it now. A way out is in `IDEAS.md`. It touches crash safety, so it isn't built.
 - **Quitting.** The terminal is free again after about 0.5 ms, but the shell's prompt only comes once red has ended. That takes about 50 ms, in Rust red 21 to 25. On the M3 Max it's 65 and 44. Most of the time is waiting for the disk: with a 100 KB file, the port asks it 10 times to write everything down, which takes 39 to 46 ms, and Rust red twice, for 13 to 16 ms (M5 Max, 2026-12-25). Four of the ten are for the preferences, which the port saves before the plugins' last word and again after it, and Rust red doesn't sync them at all. The others are for the snapshot, the one before it, and the journal. With a 1.4 MB file it was 8 in an earlier version. After that, up to 18 ms go into freeing memory that macOS would take back anyway: the index of `:explore` and the syntax trees. Blood has no way to skip that. That's what crash safety costs, and it stays.
 
+- **With the smaller recovery copies** (improvement 35, tenth package), a 61 MB file on the M3 Max, 2026-12-28:
+
+  | | Ninth package | Tenth | Rust red |
+  |---|---|---|---|
+  | Recovery copies on the disk | 248 MB | 124 MB | 248 MB |
+  | Written for each copy | 248 MB | 124 MB | 124 MB |
+  | Start until the first key is answered | 267 ms | 227 ms | 91 ms |
+  | First picture until that key | 192 ms | 137 ms | 3 ms |
+  | Most memory | 579 MB | 273 MB | 210 MB |
+
+  A 0.3 MB file takes 106 ms until the first key in the ninth, 109 in the tenth and 60 in Rust red. Beside 20 old sessions of 92 MB, the search after the start needs at most 192 MB instead of 2.1 GB, and `:q` right after the start takes 0.1 seconds instead of 1.1 to 1.9.
+
 ## Where the memory goes
 
 The highest amount in each scenario, in MB, medians of three runs each on 2026-12-25. "Before" is 7d558e5d on `speed`, "now" is 3a842ee6 on `speed-memory`. The other ten scenarios that were measured are within 3 MB of Rust red:

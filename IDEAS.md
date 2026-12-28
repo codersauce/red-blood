@@ -184,6 +184,8 @@ You want this one, later, as a change of its own in red.
 
 ## Write an unchanged file's text only once in a snapshot
 
+Built, and in `main` with the tenth package. The measured numbers are in `SPEED.md`.
+
 - **Where:** the port. Rust red's snapshots also have the text twice.
 - **Today:** a snapshot has each buffer's text as `contents` and once more as `saved_contents`, even if both are the same. With a text of 61 MB, the snapshot has 124 MB. (The third copy, `disk_contents`, is only there for files up to 8 MB.)
 - **Better:** leave `saved_contents` out if it's the same text. All syncs, the reading back and every check stay.
@@ -249,6 +251,8 @@ You want this one, later, as a change of its own in red.
 - **Effort:** small, but it touches crash safety: a review by Ada, and a test in which another program writes into the file at each step of a save.
 
 ## Let the start's crash checks wait for marks instead of half a second
+
+You said yes on 2026-12-28. It comes after the tenth package, in a commit of its own.
 
 - **Where:** only `tools/crash-red --start`, not red.
 - **Today:** some checks hold red up at a step, type "hey", let red go on, and kill it 0.5 seconds later. Then `--resume` has to show "hey". Red takes no key before its journal is open. If the disk is busy, the kill can come before that, and the check fails although red has lost nothing. In Flare's round on 2026-12-27 that was 1 of 278 checks.
