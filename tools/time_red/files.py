@@ -1,4 +1,4 @@
-"""The files that both editors open: a copy of red's own source as a Git repository, and four generated ones."""
+"""The files that both editors open: a copy of red's own source as a Git repository, and some generated ones."""
 import random
 import subprocess
 from pathlib import Path
@@ -15,6 +15,8 @@ LUA = "plugins/git/dashboard.lua"
 MARKDOWN = "guide.md"  # 6,000 lines, with tables, lists and code
 TEXT = "notes.txt"  # 5,000 lines
 LONG_LINES = "letters.txt"  # 2,000 paragraphs, each a single line that takes several rows
+ACCENTS = "accents.txt"  # 5,000 lines with one é in each, as in most languages
+LONG_ACCENTS = "long-accents.txt"  # 20 lines of about 29,000 characters, with accents, Chinese characters and emoji
 BIG_TEXT = "big.txt"  # 60 MB
 SIGNS = "signs.txt"  # 3,000 lines, and each begins with another letter than its neighbours. ASCII has none of them.
 LETTERS = "".join(map(chr, range(0x100, 0x130)))
@@ -33,11 +35,14 @@ def prepare(folder):
     other = random.Random(2)  # so that the files above and below stay the same
     (folder / LONG_LINES).write_text("".join(paragraph(other) for _ in range(2000)))
     (folder / SIGNS).write_text("".join(f"{LETTERS[number % len(LETTERS)]} {prose(other)}" for number in range(3000)) + f"{END} the end\n")
+    accents = random.Random(3)
+    (folder / ACCENTS).write_text("".join(prose(accents).replace(".", " café.") for _ in range(5000)))
+    (folder / LONG_ACCENTS).write_text("".join(long_line(accents) for _ in range(20)))
     with (folder / BIG_TEXT).open("w") as big:
         part = "".join(prose(chance) for _ in range(20_000))
         while big.tell() < 60e6:
             big.write(part)
-    (folder / ".gitignore").write_text(f"{BIG_TEXT}\n{SIGNS}\n")
+    (folder / ".gitignore").write_text(f"{BIG_TEXT}\n{SIGNS}\n{ACCENTS}\n{LONG_ACCENTS}\n")
     git = ["/usr/bin/git", "-c", "user.name=Speed", "-c", "user.email=speed@example.com", "-c", "core.fsmonitor=false"]
     for command in (["init", "-q", "-b", "main"], ["add", "."], ["commit", "-q", "-m", "All files"]):
         subprocess.run([*git, *command], cwd=folder, check=True)
@@ -51,6 +56,12 @@ def prose(chance):
 
 def paragraph(chance):
     return " ".join(prose(chance).strip() for _ in range(chance.randint(4, 12))) + "\n"
+
+
+def long_line(chance):
+    """Every third word has other characters behind it."""
+    words = chance.choices(WORDS, k=4000)
+    return " ".join(word + " é漢字 👋" * (number % 3 == 0) for number, word in enumerate(words)) + "\n"
 
 
 def chapter(chance, number):
