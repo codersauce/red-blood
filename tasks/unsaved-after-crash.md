@@ -12,7 +12,7 @@ By Port catch-up on 2026-12-27, first written before the code. It follows red #6
 Each recovery session is a folder with an `editor.lock`, which the running editor holds. So far the file is empty.
 
 - **Form:** the five bytes `open` and a line feed. Only the length counts, nobody reads the words. Empty means that the editor ended in order.
-- **It's written** right before the first snapshot, in the writer's thread, and only with the light sync that keeps the order. The full sync of the snapshot then also covers the note, so it survives a crash of the whole computer without a sync of its own. The first key doesn't wait for it. A crash between the two does no harm, because without a snapshot there's nothing to bring back. If writing fails, the snapshot still comes, the next one tries again, and red logs it.
+- **It's written** right before the first snapshot, in the writer's thread, and only with the light sync that keeps the order. The full sync of the snapshot then also covers the note, so it survives a crash of the whole computer without a sync of its own. The first key does wait for it, because red answers that key only once the first snapshot is there (found by Port speed). How long that takes still has to be measured, and on Linux also what the light sync costs. A crash between the two does no harm, because without a snapshot there's nothing to bring back. If writing fails, the snapshot still comes, the next one tries again, and red logs it.
 - **It's taken away** when red quits because the user asked for it, after the last snapshot and after the journal is closed. It stays after a signal, a closed terminal window, an error, and `--stop`.
 - **It's read** at two moments: at a plain start in the background, and when `--resume` chooses a session. In both, red then looks whether there's text to miss: a file whose unsaved text differs from the disk, or a scratchpad that isn't blank. In the port, edits that are only in the journal count too.
 
@@ -22,7 +22,7 @@ Each recovery session is a folder with an `editor.lock`, which the running edito
 | Rust red 0.17 and 0.18.0 | No | Only claims the file. Never looks inside |
 | Rust red 0.18.1, as of d9c5bcd40 | Yes | As above |
 | Port, 6th package (443a92b2) and 8th (77acd65e) | No | Only claims the file. Checks its kind, owner and links, never its length |
-| Port, `smaller-snapshots` | No | The same code as the 8th |
+| Port, `smaller-snapshots` | No | The same code as the 8th for this file. Its short snapshots can only be opened by the 6th package or newer |
 | Port with this branch | Yes | As above |
 
 The code of the 6th, the 8th and `smaller-snapshots` that opens and checks the file is the same as in `main`, compared function by function. I didn't look at the 7th: the user never had it.
