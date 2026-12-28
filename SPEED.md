@@ -186,7 +186,7 @@ The tenth package (0.0.22) against 7cea2354 (0.0.25), both with `--lto thin`, in
 | Save the session twice with 60 MB of text | 0.99 (0.99 to 1.00) | 1.00 (0.86 to 1.03) | **769 → 819** | 5 |
 
 - **The other scenarios of the board,** without the second start with 60 MB, are between 0.98 and 1.04 in time, with 1.00 inside the spread, and at 0.99 to 1.00 in instructions. The most memory is within 2 MB.
-- **50 MB more with 60 MB of text,** the same in both starts: the buffer for reading a file starts at 16 MB and grows. Since 0.0.25, what it grew out of still counts as red's memory, 16 and 32 MB. It stays in use, and saving the session adds nothing to it. `BUGS.md` has a small program for it. Files up to 16 MB aren't affected.
+- **50 MB more with 60 MB of text,** the same in both starts: the buffer for reading a file starts at 16 MB and grows. Since 0.0.25, what it grew out of still counts as red's memory, 16 and 32 MB. It stays in use, and saving the session adds nothing to it. `BUGS.md` has a small program for it. Files up to 16 MB aren't affected. **Repaired:** files up to 256 MB now get all their room from the start, and with 60 MB the memory is at 271, 397 and 769 MB again (`tasks/read-big-files.md`).
 - **Pasting 1 MB needs 9% more instructions.** Why isn't known yet.
 - **Indenting in Rust** (five rounds, scenarios of this comparison only): 50 lines again at 1.00 for instructions and 0.98 (0.88 to 1.07) for the time, typing nested blocks at 0.99 and 1.02 (0.96 to 1.03).
 - **Moving by words in a very long line** with plain text, one accent every 14 words or many other characters: 0.99, 1.00 and 1.00 for instructions, and 0.99 to 1.00 for the time.

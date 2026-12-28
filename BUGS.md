@@ -1679,6 +1679,29 @@ Found in 0.0.19. Issues #917, #717 and #1610 are still open. Tried again with 0.
 - **Status:** seen in 0.0.25 with the commit before the workaround, no small test yet. 0.0.22 builds it.
 - **The port** works around it: the second search has a function with a scratch of its own (`matched_groups`).
 
+### New in 0.0.25: a big buffer that grows keeps the memory that it grew out of
+
+- **Where:** `std.bytes.Bytes`, tried with `read_some_max` on macOS. Smaller buffers and Linux weren't tried.
+- **What happens:** the buffer grows in the same steps as in 0.0.22, but the memory of each earlier size still counts as the program's. That's also more work, probably because the bytes are copied. Only the effect is known, nobody has looked for the place in Blood's code.
+- **Shortest test:** read a file of 60 MB into a buffer that starts with 16 MB, and look at the memory from outside:
+
+  ```blood
+  let contents = std.bytes.Bytes.with_capacity(16 * 1024 * 1024 + std.sys.READ_SPARE)
+  while std.sys.Fs.read_some_max(file, mut contents, std.u64.MAX)? > 0 {}
+  ```
+
+  | Release build, M5 Max, one run each | 0.0.22 | 0.0.25 |
+  |---|---|---|
+  | Most memory (`/usr/bin/time -l`) | 61 MB | 112 MB |
+  | Instructions | 53 million | 86 million |
+  | Memory 2 seconds later (`footprint`) | 59 MB | 107 MB |
+  | Memory 2 seconds later, with room for the whole file from the start | 59 MB | 59 MB |
+
+  The difference is 48 MB, the two sizes that it grew out of: 16 and 32 MB.
+- **In red:** starting with 60 MB of text took 271 MB at most with 0.0.22 and 321 with 0.0.25, and 3.4% more instructions, in the same time (M3 Max, 5 rounds in turns).
+- **Status:** confirmed in 0.0.25 on 2026-12-28. No issue filed.
+- **The port** works around it where it reads files: `FIRST_ROOM` in `red/system/file_io.blood` gives files up to 256 MB all their room from the start. Unused room takes no memory. With that, the start with 60 MB is at 271 MB again. Bigger files still grow.
+
 ### Not a bug: since 0.0.23, an error that leaves `main` is printed without its values
 
 - **What happens:** `fail std.sys.io(.UnexpectedEof, "terminal closed")` in `main` prints `blood failure: std.sys.IoError`. In 0.0.22 it was `blood failure: { kind: UnexpectedEof, path: terminal closed }`. An enum of ours only shows its type too, not which of its cases it was. Debug and release builds do the same, on macOS and Linux.
