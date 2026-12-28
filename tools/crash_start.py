@@ -6,7 +6,8 @@ runs --resume. What it has to keep to:
 
 - It shows the text after a whole number of the typed keys, never something else. How many may be missing isn't decided
   here, but the output says it.
-- An older session with unsaved work stays byte for byte as it was, and comes back if the new one has nothing.
+- An older session with unsaved work stays byte for byte as it was, and comes back if the new one has nothing, or if the
+  user has discarded what it had.
 - The file on disk is never newer than what --resume shows.
 
 The same steps are held up for a while instead, and then no key may be lost. tasks/first-key-order.md has the steps.
@@ -165,7 +166,8 @@ class Starts:
 
     def resumed(self, home):
         """The text that --resume shows, or None if there's nothing to resume, and all that red wrote."""
-        (home / "hold").unlink(missing_ok=True)
+        for left in ("hold", "resumed"):
+            (home / left).unlink(missing_ok=True)
         window = self.crash.Window(self.red, home, "--resume")
         if not window.wait_for(rb"NORMAL|no (recoverable )?session snapshots found"):
             raise AssertionError(f"--resume shows nothing: {window.seen[-300:]!r}")
@@ -221,8 +223,9 @@ class Starts:
             status = window.end(None)
             assert status == 0, f"red ended with {status}: {window.seen[-300:]!r}"
             assert file.read_text() == (typed if ending == "quit" else self.crash.START), "the file has the wrong text"
-            # What :q! throws away stays in the session, as in Rust red. After a save, nothing in it is unsaved.
-            shown = OLDER + self.crash.START if ending == "quit" else typed
+            # After a save, nothing in the new session is unsaved. And nobody looks for what they have thrown away with :q!, so
+            # the text that a crash has left comes first.
+            shown = OLDER + self.crash.START
         else:
             window.wait_for(rb"written") if ending == "save" else None
             window.read(0.5)
@@ -233,8 +236,21 @@ class Starts:
         assert all(now.get(name) == data for name, data in kept.items()), "the older session was changed"
         found, _ = self.resumed(home)
         assert found == shown, f"--resume shows {found!r} instead of {shown!r}"
+        if ending == "discard":
+            self.keeps_discarded(home, config / "sessions", {name: data for name, data in now.items() if name not in kept}, typed)
         shutil.rmtree(home)
         return "everything", 0, found
+
+    def keeps_discarded(self, home, sessions, own, typed):
+        """What :q! throws away stays in its session, as in Rust red. Without the other sessions, --resume shows it."""
+        now = contents(sessions)
+        assert all(now.get(name) == data for name, data in own.items()), "the session with the discarded text was changed"
+        folder, = {name.split("/")[0] for name in own}
+        for other in sessions.iterdir():
+            if other.is_dir() and other.name != folder:
+                shutil.rmtree(other)
+        found, _ = self.resumed(home)
+        assert found == typed, f"after :q! the session has {found!r} instead of {typed!r}"
 
     def interrupted(self, step, ending):
         """Holds a step up with keys typed meanwhile, and then a signal or Ctrl-Z comes. What red took has to be there."""
