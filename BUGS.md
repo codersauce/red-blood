@@ -470,8 +470,14 @@ On a drive that doesn't number its files, red asks before it repairs a file that
 - **What happens:** while the agent works, you send "go on" and then "what went wrong in @shell?". As soon as "go on" goes out, the agent gets the end of the terminal's text and may read the rest. The message that names the terminal goes out without that text. If you discard the queue in between, the agent can still read the terminal, although no message named it. It stays readable for the whole conversation, until you press Ctrl-w Enter in the terminal, or its shell ends.
 - **What you see of it:** the message "Codex can read @shell", which comes too early, and the terminal's title.
 - **Status:** confirmed in the port by three tests (4aba2341, on `mentions-taken`), before the port had its repair. For Rust red only read in the code, which is the same.
-- **Fix:** keep the mentions with their message in the queue, and share them when that message goes out.
-- **The port** does that since `message-mentions`. In Rust red, nothing is changed or reported before the user decides.
+- **Repaired in red** in b8c1e59f8 (#651), for 0.18.1: each message keeps its own mentions, and shares them once the agent has it. **The port** has that repair too.
+
+### red (0.18.0, also in `main` b8c1e59f8): Ctrl-w Enter does nothing in a terminal that no agent can use yet
+
+- **Where:** `add_control_keys` in `src/editor/terminal_windows.rs`. It only assigns the key if `active_terminal_control` finds something to take back.
+- **What happens:** the sentence that says how to share the terminal never shows. And what #651 added for this key, taking the terminal out of a message that waits, can't be reached: the message shares the terminal when it goes out. Discarding the message helps.
+- **Status:** confirmed in the installed 0.18.0, with a home of its own, and in the port with `tools/check-editor taken_from_a_waiting_message`. The session that repairs red confirmed it on `main`.
+- **Repaired in red** in d9c5bcd4 (#653), for 0.18.1: the key works in every terminal of the user's own, except with `disable_ai`. It also took some of the user's own key bindings away there, which e03a7092 (#654) repaired. **The port** does the same as both together (`PLAN.md`).
 
 ### red 0.18 (881ac191): after `--resume`, the pictures that the agent looked at are missing
 
