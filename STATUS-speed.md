@@ -1,8 +1,10 @@
 # Where the speed work stands
 
-For a session that starts fresh. The worktree is `/Users/fcoury/code/red-port.audit/.jobs/speed/probe`. `SPEED.md` has the goal, the table and what was tried. Last updated 2026-12-27, 06:35.
+For a session that starts fresh. The worktree is `/Users/fcoury/code/red-port.audit/.jobs/speed/bundle`. `SPEED.md` has the goal, the table and what was tried. Last updated 2026-12-28, 13:50.
 
-**The next pull request comes from `small-bundle`** (worktree `/Users/fcoury/code/red-port.audit/.jobs/speed/bundle`). It has `main` with the terminals (239211e3), `read-short-snapshots`, `calmer-file-watch`, `two-reds` 90ccc4d9 of Port agents with `windows-apart`, and `package-tests-limited` c54089ec of Port syntax. The complete round runs on its last commit, on the second Mac and with `tools/check-linux`. The results go into the pull request's text.
+**In `main` since PR 51** (3681c84f, 2026-12-28): `smaller-snapshots`, the second step of improvement 35. Results are in `tasks/smaller-snapshots.md`.
+
+**Next:** the same code with Blood 0.0.22 and 0.0.25, `main` 3681c84f against `blood-25-trial`: typing, indenting in Rust, moving by words in long lines, the start and the memory. It waits until Port core writes that 0.0.25 is on the second Mac and the branch is final.
 
 **Measurements** on the second Mac only while nothing else runs in either lane.
 
@@ -10,7 +12,6 @@ For a session that starts fresh. The worktree is `/Users/fcoury/code/red-port.au
 
 | Branch | What | State |
 |---|---|---|
-| `smaller-snapshots` | The second step of improvement 35: writes the short form. | **The complete round has passed on 356da2b5** (2026-12-28). It goes in after `unsaved-after-crash`, and only once the user has answered. After merging that one, the pieces that go through the session's writer and the start run again. Results and numbers are in its `tasks/smaller-snapshots.md`. |
 | `speed-first-key` | Only a design, for taking keys while the first snapshot is written. | On hold until the user has decided. |
 
 **Tests and measurements:** big runs on the second Mac, one paid run on GitHub per pull request, and only Port core opens those.
