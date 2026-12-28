@@ -4,9 +4,11 @@ In `~/code/red-port.plugins`. The first session owns `STATUS.md`, `main` and all
 
 **Files I'm changing:** none right now.
 
+**The second Mac's round for the move to Blood 0.0.25 is through, on 7cea2354.** No new difference from Rust red, nothing slower when saving, no more memory worth naming. The table is in `.jobs/blood-25-pull-request/table.md`, and Port core has it. Two things stay for the bundle after the move: Port speed's split of the slow tests in `red/session` (d6347dc5, measured), and the scene in `check-unsaved` that can kill red between the new file and its record in the journal. Port core asks the user about changing that check.
+
 **The second Mac's round for the tenth package is through, on 9715a864 and a724cacf.** The table with every result is in the text of PR 51. Nothing in it is a new difference from Rust red. `crash-red --start --big` failed once, 1 of 278: 3,040 repeats of that case never missed a key that red had finished, and then the whole check passed three times. The cause is likely, not proven, because the failed run's marks are gone.
 
-**Ready to merge: `start-waits-for-marks` (17b77d6e),** for the bundle after the move to Blood 0.0.25. `crash-red --start` waits until red has finished the typed keys, instead of half a second. The user said yes on 2026-12-28 (question 4). It still finds a red that loses finished keys, and it prints how long the slowest one took.
+**In next-bundle: `start-waits-for-marks` (17b77d6e),** for the bundle after the move to Blood 0.0.25. `crash-red --start` waits until red has finished the typed keys, instead of half a second. The user said yes on 2026-12-28 (question 4). It still finds a red that loses finished keys, and it prints how long the slowest one took.
 
 **The complete round for the ninth package is through, on 75008070.** Nothing in it is new or unexplained. Every result, with its commit, is in the text of the pull request, which Port core opens. Only the times of `time-flare` come later, from Port terminals. The first round, on 0eef93c0, found two mistakes:
 
