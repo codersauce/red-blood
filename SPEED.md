@@ -201,7 +201,11 @@ The port gets its terminals after the beta. **A trial program of the port alread
   | First picture until that key | 192 ms | 137 ms | 3 ms |
   | Most memory | 579 MB | 273 MB | 210 MB |
 
-  A 0.3 MB file takes 106 ms until the first key in the ninth, 109 in the tenth and 60 in Rust red. Beside 20 old sessions of 92 MB, the search after the start needs at most 192 MB instead of 2.1 GB, and `:q` right after the start takes 0.1 seconds instead of 1.1 to 1.9.
+  A 0.3 MB file takes 106 ms until the first key in the ninth, 109 in the tenth and 60 in Rust red.
+
+  **Beside 20 old, saved sessions,** the ninth package needs a lot more for a moment, because it keeps their texts while it cleans up. The tenth needs at most 192 MB in both measurements. How much the ninth takes depends on how it's measured:
+  - 3,484 MB on the M3 Max, with sessions whose newest snapshot has 91 MB (`tasks/smaller-snapshots.md`)
+  - 2.1 GB on the user's Mac (M5 Max), with 92 MB each, where `:q` right after the start took 1.1 to 1.9 seconds, and about 0.1 with the tenth
 
 ## Where the memory goes
 
