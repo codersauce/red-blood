@@ -591,7 +591,7 @@ Nothing gets lost in any of these, and only the last one was tried.
   2. Delete `journal` in the folder of the newest session.
   3. Start `red --resume`: it shows "OLDER", and `:messages` names the folder. End it with SIGKILL.
   4. Start `red --resume` again: it shows "OLDER", and `:messages` doesn't name the folder.
-- **Status:** seen with the finished program of cf555e51 on 2026-12-28, not repaired yet. The eleventh package opened nothing at all in this case. Rust red has no journal.
+- **Status:** seen with the finished program of cf555e51 on 2026-12-28, and repaired the same day on `names-damaged-sessions`. The search looks at every session anyway, and now also remembers those with unsaved text in their snapshot that can never be opened. Which one opens is the same as before. The shortest test is now `unreadable_is_named_every_time` in `tools/check-unsaved`. The eleventh package opened nothing at all in this case. Rust red has no journal.
 
 ### The port: while a session ends, its owner can run without a pause for up to five seconds
 

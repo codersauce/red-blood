@@ -1,0 +1,188 @@
+// `--resume` beside sessions with unsaved text that nobody can open any more, and that it doesn't come to, because another
+// one is newer. Rust red has no journal, and ends at the first problem.
+namespace red.session
+
+/// A session whose newest snapshot is from after the second action in its journal, which is missing.
+priv fn older_without_journal(
+    root: std.path.OsPath,
+    name: str,
+    dirty: bool = true
+) -> SessionStore needs { red.system.file_io.TestFiles } fails { Error } {
+    let claim = SessionStore.for_owner(root, name)?.for_editor()?
+    defer EditorClaim.release(move claim)?
+    let snapshot = journal_snapshot(2)
+    snapshot.buffers[0].dirty = dirty
+    save_journal_snapshot(claim, mut snapshot)?
+    claim.store.clone()
+}
+
+/// The journal of another session, so this one's edits are gone.
+priv fn older_with_foreign_journal(
+    root: std.path.OsPath,
+    config: std.path.OsPath,
+    name: str
+) -> SessionStore needs { red.system.file_io.TestFiles } fails { Error, std.sys.IoError } {
+    let snapshot = crashed_session(config)
+    let assert .Some(checkpoint) = snapshot.journal.take()
+    checkpoint.position.stream.high += 1
+    snapshot.journal = .Some(move checkpoint)
+    let other = past_session(root, "$name-other", move snapshot, true)?
+    let store = past_session(root, name, crashed_session(config), false)?
+    std.sys.Fs.rename_os(other.directory.join_str(JOURNAL_NAME), store.directory.join_str(JOURNAL_NAME))?
+    std.sys.Fs.rename_os(other.directory, config.join_str("$name-other"))?
+    store
+}
+
+/// A good session that every `--resume` prefers.
+priv fn newest_session(
+    root: std.path.OsPath,
+    config: std.path.OsPath
+) -> SessionStore needs { red.system.file_io.TestFiles } fails { Error } {
+    let snapshot = crashed_session(config)
+    snapshot.saved_at_ms = 50
+    past_session(root, "editor-newest", move snapshot, false)?
+}
+
+/// Opens the newest session and gives the names of the others that can never be opened.
+priv fn named_beside_newest(
+    root: std.path.OsPath
+) -> Vec<str> needs { std.sys.Fs, std.os.Libc, std.sys.Clock, std.r#test.Asserts } fails { Error } {
+    let left = LeftAlone {}
+    let (claim, _) = SessionStore.resume_beside(root, mut left) catch { failure => fail failure.error.clone() }
+    let opened = folder_name(claim.store.directory)
+    EditorClaim.release(move claim)?
+    assert opened == "editor-newest" && left.unreadable.is_empty() && left.damaged.is_empty()
+    let names = [folder_name(failure.path) for failure in left.unopenable]
+    names.sort()
+    names
+}
+
+test "--resume names every older session with unsaved text that can never be opened, each time, and changes nothing in it" {
+    provide { red.system.file_io.TestFiles, std.sys.Clock.Live } {
+        let dir = session_temp()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let config = std.path.OsPath.from_str(dir.path())
+        let root = config.join_str("sessions")
+        std.sys.Fs.create_dir_os(root)?
+        let newest = newest_session(root, config)?
+
+        let public = past_session(root, "editor-c-public", crashed_session(config), true)?
+        {
+            let journal = std.sys.Fs.open_os(public.directory.join_str(JOURNAL_NAME), .ReadWrite)?
+            defer std.sys.Fs.close_quiet(move journal)
+            std.os.fchmod(journal.borrow().raw_fd(), 0o644)?
+        }
+        let linked = past_session(root, "editor-d-linked", crashed_session(config), false)?
+        let lock = linked.directory.join_str(EDITOR_LOCK)
+        std.sys.Fs.rename_os(lock, config.join_str("lock"))?
+        std.sys.Fs.symlink(config.join_str("lock").to_str_lossy(), lock.to_str_lossy())?
+        // `--resume` makes this one's lock again.
+        let unlocked = past_session(root, "editor-y-unlocked", crashed_session(config), false)?
+        std.sys.Fs.remove_os(unlocked.directory.join_str(EDITOR_LOCK))?
+        let stores = [
+            older_without_journal(root, "editor-a-missing")?,
+            older_with_foreign_journal(root, config, "editor-b-foreign")?,
+            public.clone(), linked.clone(), unlocked.clone(), newest.clone(),
+            older_without_journal(root, "editor-x-saved", false)?,
+            past_session(root, "editor-z-good", crashed_session(config), true)?,
+        ]
+        let before = [contents_of(store)? for store in stores]
+        for _ in 0..2 {
+            assert named_beside_newest(root)? == ["editor-a-missing", "editor-b-foreign", "editor-c-public", "editor-d-linked"]
+        }
+        for i in 0..stores.len() { assert contents_of(stores[i])? == before[i] }
+    }
+}
+
+test "--resume doesn't name a session without its journal while a window has it open" {
+    provide { red.system.file_io.TestFiles, std.sys.Clock.Live } {
+        let dir = session_temp()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let config = std.path.OsPath.from_str(dir.path())
+        let root = config.join_str("sessions")
+        std.sys.Fs.create_dir_os(root)?
+        let _ = newest_session(root, config)?
+        let missing = older_without_journal(root, "editor-missing")?
+        {
+            let owner = test_claim(missing)?
+            defer EditorClaim.release(move owner)?
+            assert named_beside_newest(root)?.is_empty()
+            verify_claim(owner)?
+        }
+        assert named_beside_newest(root)? == ["editor-missing"]
+    }
+}
+
+/// This disk can't read any journal at the moment.
+priv layer UnreadableJournals(code: i32, refused: Atomic<u64>): std.sys.Fs needs { std.sys.Fs } {
+    fn read_at(fd: std.os.Fd, offset: u64, limit: u64, mut bytes: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        let _ = refused.fetch_add(1, .Relaxed)
+        fail std.sys.io_of(code, "journal")
+    }
+    ..
+}
+
+priv fn named_on_bad_disk(
+    root: std.path.OsPath, code: i32, refused: Atomic<u64>
+) -> Vec<str> needs { std.sys.Fs, std.os.Libc, std.sys.Clock, std.r#test.Asserts } fails { Error } {
+    provide { UnreadableJournals(code, refused) } { named_beside_newest(root)? }
+}
+
+test "--resume doesn't call a session damaged if only the disk is in the way" {
+    provide { red.system.file_io.TestFiles, std.sys.Clock.Live } {
+        let dir = session_temp()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let config = std.path.OsPath.from_str(dir.path())
+        let root = config.join_str("sessions")
+        std.sys.Fs.create_dir_os(root)?
+        let _ = newest_session(root, config)?
+        let _ = older_with_foreign_journal(root, config, "editor-foreign")?
+        for code in [std.os.EIO, std.os.ENOSPC] {
+            let refused = Atomic.new(0u64)
+            assert named_on_bad_disk(root, code, refused)?.is_empty()
+            assert refused.load(.Relaxed) > 0
+        }
+        assert named_beside_newest(root)? == ["editor-foreign"]
+    }
+}
+
+/// A `--resume` has moved this session's journal to the archive, and then ended. The next one goes on from there.
+priv fn note_archived(store: SessionStore, generation: u64) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno } {
+    let digest = std.enc.hex_str(std.crypto.sha256(b""))
+    let marker = ReplayMarker {
+        version: JOURNAL_VERSION, generation, position: .None, base_sha256: digest.clone(),
+        archive_leaf: "failed-test", archived_journal_sha256: .Some(digest)
+    }
+    let path = store.directory.join_str(REPLAY_MARKER)
+    std.sys.Fs.write_os(path, std.bytes.of_str(std.json.encode(marker)))?
+    let file = std.sys.Fs.open_os(path, .ReadWrite)?
+    defer std.sys.Fs.close_quiet(move file)
+    std.os.fchmod(file.borrow().raw_fd(), 0o600)?
+}
+
+test "--resume doesn't name a session that still opens from the archive" {
+    provide { red.system.file_io.TestFiles, std.sys.Clock.Live } {
+        let dir = session_temp()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let config = std.path.OsPath.from_str(dir.path())
+        let root = config.join_str("sessions")
+        std.sys.Fs.create_dir_os(root)?
+        let newest = newest_session(root, config)?
+
+        // Rust red went on with this one after that, and then its journal block was damaged.
+        let damaged = past_session(root, "editor-damaged", crashed_session(config), false)?
+        {
+            let claim = test_claim(damaged)?
+            defer EditorClaim.release(move claim)?
+            let _ = change_latest(claim, "\"generation\":1", "\"generation\":7")?
+        }
+        assert named_beside_newest(root)? == ["editor-damaged"]
+        note_archived(damaged, 0)?
+        assert named_beside_newest(root)?.is_empty()
+
+        // Of two that ended in the middle of a --resume, the newer one comes first.
+        note_archived(older_without_journal(root, "editor-archived")?, 1)?
+        note_archived(newest, 1)?
+        assert named_beside_newest(root)?.is_empty()
+    }
+}
