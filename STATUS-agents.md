@@ -1,8 +1,13 @@
 # The fourth port session: phase 10, "Agents"
 
-**Ready to merge: `mentions-as-red` 5c4a9a71,** for the next bundle. It follows red #651 (b8c1e59f8) and the key from #653 and #654 (d9c5bcd4, e03a7092): a message shares only the terminals it mentions, once the agent has it, and Ctrl-w Enter works in every terminal of the user's own. Port catch-up has read it, up to the last small change. The chosen tests, check, lint and the check in the real window pass.
-- **Open, waits for the user through Port core:** the list of keys after Ctrl-w has a new line for Enter, which the pinned red doesn't have. One recording fails because of it (`prefix_shows_its_keys`), and one scene of `compare-terminals` differs (`windows`). The other 144 recordings with terminals pass.
-- **In work: `list-of-prefix-keys`,** one exact exception for each of the two, with the lines from Rust red at e03a7092. Not to be merged before the user's yes.
+**In review: `list-of-prefix-keys-2` ceca6f5f,** one commit on `next-bundle` 0eef93c0, for the ninth package. Not to be merged before the 145 recordings with terminals have passed on it.
+- **What it does:** two checks expect the new line "Enter  Take or return control" in the list of keys after Ctrl-w, as Rust red's `main` draws it (e03a7092): step 4 of the recording `prefix_shows_its_keys`, and one step of the scene `windows` in `tools/compare-terminals`. The user said yes on 2026-12-28 (`QUESTIONS.md`).
+- **Shown:** all nine scenes are the same, and on that step's whole screen, the port draws what e03a7092 draws. The tool fails with a red that already has the line, and without the line in the port. A test shows the same for the recording's rows. Check and lint of the whole branch are fine.
+- **Still to run:** the 145 recordings, in the second Mac's big lane right behind Port plugins' `b1b`.
+- **For the next pin:** both exceptions have to go. The homes of the checks have to say 0.18 as the last version seen, or red's release notes cover the screen.
+- `list-of-prefix-keys` is the same on an older base, and isn't needed any more.
+
+**Merged into `next-bundle` (e34ec8bc): `mentions-as-red` 5c4a9a71.** It follows red #651 (b8c1e59f8) and the key from #653 and #654 (d9c5bcd4, e03a7092): a message shares only the terminals it mentions, once the agent has it, and Ctrl-w Enter works in every terminal of the user's own. Port catch-up has read it, up to the last small change.
 - **For the next pin:** Ctrl-w Tab in frozen output (`PLAN.md`).
 
 **Merged with PR 49:** `leftovers`, `refused-mentions` and `message-mentions`. The user said yes to the repair in Rust red, and it's in there as #651.
