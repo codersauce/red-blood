@@ -84,8 +84,7 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **Where:** `Line::read` and `Line::add` in `src/claude/rules.rs`. `eval`, `trap`, `alias` and the shells read their words as a line of their own, and the walk through the tree reads the same text again. Inside each other, that grows exponentially. `MAX_DEPTH` and `MAX_COMMANDS` don't count it.
 - **What happens:** with any rule for Bash that denies or asks, `eval $(eval $(eval $(… a)))` with 20 levels (161 bytes) takes 1.7 to 2 s, with 22 levels (177 bytes) 4.8 s, and with 40 levels (320 bytes) it still ran after 40 s.
 - **Status:** confirmed with red's own `rules.rs` from b4459e206 in a small program. Not tried in the editor, so it's open whether only the agent's command waits or the whole screen.
-- **Fix:** a limit for all the text that one line may have read again, and "can't tell" beyond it.
-- **The port** does that (`MAX_READ_AGAIN`), on `claude-bash-rules`.
+- **Fixed in red's `main`** with #660 (80fc24c2a), before any release had it: one limit for all the work on a line. **The port** has the same limit since `newer-bash-rules`, and before that one of its own.
 
 ### red's `main` since #650 (b4459e206, not in 0.18.0), and the port: some commands get past Claude Code's rules
 
@@ -101,7 +100,7 @@ With a rule that denies `Read(~/secrets/**)`, in a folder with a link `one` to `
 - **A whole folder:** `grep -r x`, `git grep x` and `tar cf - sub` are "clear", also if a protected folder is further down. Tried to the end with `grep -rh`.
 
 **Status:** the verdicts come from red's own `rules.rs` in a small program, and the port gives the same ones. The pushes went to an empty repository on this Mac. Not tried in the editor.
-**Idea for the first one:** on a Mac, a command's name with a capital letter or a letter outside ASCII is a doubt. `Rscript` then only gets one more question.
+**Mostly fixed in red's `main`** with #661 (ac77eb881), before any release had it, and in the port on `newer-bash-rules`: the capital letters count, and options before a subcommand and files glued to an option lead to a question. **What stays "clear"** are commands in variables and other languages and a whole folder. Red's manual says since then that a rule can't see which files a program opens that the line doesn't name.
 
 ### red with Flare (881ac1915, 519f91520 and 23ff7163f): the editor hangs when a finished search isn't needed any more
 
@@ -574,6 +573,13 @@ Nothing gets lost in any of these, and only the last one was tried.
 - **Where:** `has_unsaved_detached_work` in `red/session/old_sessions.blood`, from `SessionStore::for_detached_owner` in red's `src/session.rs`. It only asks whether the last snapshot of that name has unsaved text, not how the session ended.
 - **Status:** tried with the port at 1d363c8d. In Rust red up to b4459e206 only read. The port stays like red: sessions of older versions have no note about how they ended, so asking for one would hide the text of a real crash.
 
+### The port: two errors in a row during `red --resume` can leave typed text only in the archive
+
+- **When:** red has written `replaying.json`, then a check right after that fails, and removing the file fails, too. The next `--resume` takes it for a crash during the last one. It puts the journal away and opens the older snapshot.
+- **What's lost:** nothing on the disk, the journal is in `failed-journals`. But red doesn't bring back what was typed after the snapshot, although the journal is fine.
+- **Where:** the two `errdefer` lines with `clear_marker` in `begin_replay`, `red/session/journal/set_aside.blood`. They drop the second error. `recover_session_journal` already tells of it for the time after that.
+- **Status:** found by Ada in the review of `resume-goes-on`, only read, not tried. It was there before that branch. Rust red has no journal.
+
 ### The port: while a session ends, its owner can run without a pause for up to five seconds
 
 - **When:** somebody stops the session but doesn't take the answer, and the attached window has typed something meanwhile. Nobody reads that any more, so its socket stays ready, and the owner never sleeps. Read by Port core, not tried.
@@ -586,13 +592,13 @@ Both found by Ada in `red/editor/session/before_stop.blood` and only read, not t
 - **It can say yes too early:** if the journal on the disk was damaged without changing its length, red doesn't notice, because it only looks at the file's identity and length. If the last snapshot then fails, too, `--resume` loses the edits since the snapshot before it. Reading and checking everything before each stop would take too long for that.
 - **It can refuse although there's room:** if only the journal can't be written, red doesn't get as far as a new snapshot, because it syncs the journal first. The session goes on, and `:w` or `:qa!` helps. That's the safe side.
 
-### The port: one session that can't be read keeps `red --resume` from the others
+### The port: a snapshot of a newer red isn't recognized while the session is open
 
-- **Where:** `SessionStore.resume_for_editor` in `red/session/old_sessions.blood`, and `recover_startup` in `red/startup.blood`.
-- **What happens:** a damaged `replaying.json` counts as an interrupted `--resume`, which goes before all other sessions. Reading the same file then ends the start with an error, every time. A journal that is missing although the snapshot needs it does the same. The texts of the other sessions are still there, but nothing leads to them.
-- **Way out:** find the session's folder under `sessions`, in red's settings folder, and move it somewhere else. The error doesn't name it.
-- **Status:** found by Ada and read by me, not tried, except that a deleted journal ends `--resume` with "missing journal". Rust red has neither file.
-- **Fix:** go on with the next session and say which one was left alone. Planned for a branch of its own.
+- **Where:** `read_slot` in `red/session/checked_generation.blood`. Seen by reading (2026-12-28, Ada's review of 3c8103c7), not tried.
+- **What happens:** once red has written a snapshot, it only trusts its own ones. If somebody puts a newer red's `latest.json` into the folder of the open session, red takes it for a damaged file and replaces it with its next snapshot. Rust red looks at the version first and refuses.
+- **How likely:** somebody has to copy the file in by hand, because the open session's lock keeps a second red out. At the start, both editors refuse a newer snapshot.
+- **Fix:** ask an unknown file for its version (`check_prefix`) before it counts as damaged. That only costs something for a file that isn't ours.
+- **Beside it, only at exactly 256 MB:** `check_oversized` and `check_prefix` ask whether a token begins on the last byte that may be read, and Rust asks whether that byte was used. If a word such as `true` is cut off there, Rust refuses to replace the file, and the port probably does. It has no practical effect.
 
 ## red and vimlet
 
@@ -1341,6 +1347,13 @@ Read in `src/editor/terminal_windows.rs` and `src/editor/agent_watch.rs` by the 
 - **Status:** suspected, not tried in Rust red.
 - **The port** does the same.
 
+### `red --resume` says nothing about a session whose snapshots are both damaged
+
+- **Where:** red, `src/session.rs`, the choice of the session for `--resume`: an error while reading one is only kept as the last error, and that's shown only if no session can be opened.
+- **What happens:** if a crashed session has neither a readable `latest.json` nor a readable `previous.json`, `--resume` opens another one, even one without unsaved text, and nothing says that the crashed one is there. If no session can be opened, the error can be about another folder.
+- **How sure:** the port did the same, and a test in `red/startup_resume_tests.blood` showed it. In Rust red it's only read.
+- **In the port:** repaired in `resume-goes-on`. It opens the same session as before and names the damaged folder.
+
 ## Codex
 
 ### "collab spawn failed" in Codex's error output, seen once and not explained
@@ -1666,6 +1679,29 @@ Found in 0.0.19. Issues #917, #717 and #1610 are still open. Tried again with 0.
 - **Status:** seen in 0.0.25 with the commit before the workaround, no small test yet. 0.0.22 builds it.
 - **The port** works around it: the second search has a function with a scratch of its own (`matched_groups`).
 
+### New in 0.0.25: a big buffer that grows keeps the memory that it grew out of
+
+- **Where:** `std.bytes.Bytes`, tried with `read_some_max` on macOS. Smaller buffers and Linux weren't tried.
+- **What happens:** the buffer grows in the same steps as in 0.0.22, but the memory of each earlier size still counts as the program's. That's also more work, probably because the bytes are copied. Only the effect is known, nobody has looked for the place in Blood's code.
+- **Shortest test:** read a file of 60 MB into a buffer that starts with 16 MB, and look at the memory from outside:
+
+  ```blood
+  let contents = std.bytes.Bytes.with_capacity(16 * 1024 * 1024 + std.sys.READ_SPARE)
+  while std.sys.Fs.read_some_max(file, mut contents, std.u64.MAX)? > 0 {}
+  ```
+
+  | Release build, M5 Max, one run each | 0.0.22 | 0.0.25 |
+  |---|---|---|
+  | Most memory (`/usr/bin/time -l`) | 61 MB | 112 MB |
+  | Instructions | 53 million | 86 million |
+  | Memory 2 seconds later (`footprint`) | 59 MB | 107 MB |
+  | Memory 2 seconds later, with room for the whole file from the start | 59 MB | 59 MB |
+
+  The difference is 48 MB, the two sizes that it grew out of: 16 and 32 MB.
+- **In red:** starting with 60 MB of text took 271 MB at most with 0.0.22 and 321 with 0.0.25, and 3.4% more instructions, in the same time (M3 Max, 5 rounds in turns).
+- **Status:** confirmed in 0.0.25 on 2026-12-28. No issue filed.
+- **The port** works around it where it reads files: `FIRST_ROOM` in `red/system/file_io.blood` gives files up to 256 MB all their room from the start. Unused room takes no memory. With that, the start with 60 MB is at 271 MB again. Bigger files still grow.
+
 ### Not a bug: since 0.0.23, an error that leaves `main` is printed without its values
 
 - **What happens:** `fail std.sys.io(.UnexpectedEof, "terminal closed")` in `main` prints `blood failure: std.sys.IoError`. In 0.0.22 it was `blood failure: { kind: UnexpectedEof, path: terminal closed }`. An enum of ours only shows its type too, not which of its cases it was. Debug and release builds do the same, on macOS and Linux.
@@ -1681,7 +1717,7 @@ Release notes and `UPGRADE.md` of 0.0.23, 0.0.24 and 0.0.25, and the source of s
 
 - **JSON that is cut off inside a string, word or number fails with `found: .End`.** It was `.Other`. The place, which is where the string or word begins, and `expected` stay the same. `check_oversized` in `red/session/store.blood` took a damaged file above 256 MB that begins like that for one with only spaces so far, read on, and could then refuse to replace it. Five functions chose another message: `author_json_error`, `author_worker_json`, `installer_json_error`, `store_json_message` and the `syntax_error` of themes. All six now ask for the place too, which is right in both versions, and have tests that fail without that. `red/lsp/grammar.blood` prints the name of the token, so a damaged list of trusted grammars now says "found Token.End" there. That stays.
   - Older than this move, and left as it is: for a string that is cut off, Rust red says "EOF while parsing a string" and points to the end. Only `author_json_error` does that too. The other four say "expected value" and point to where the string starts, or say something else that doesn't mention the end.
-- **`EPERM` is `IoKind.NotPermitted`.** It was `.Denied`, which now only means `EACCES`. Its text is "Operation not permitted". The two conditions that need both have both: `pkg/trash/folders.blood` and `red/text/buffer/disk.blood`.
+- **`EPERM` is `IoKind.NotPermitted`.** It was `.Denied`, which now only means `EACCES`. Its text is "Operation not permitted". The three conditions that need both have both: `pkg/trash/folders.blood`, `red/text/buffer/disk.blood` and `stays_refused` in `red/session/store.blood`.
 - **An error that leaves `main` is printed without its values:** the entry above.
 - **JPEGs are written with other rounding,** so the files differ by a few bytes. Only `red/images/upload.blood` writes any, for a picture that is too big as a PNG. It needs no change.
 - **`sin`, `cos` and `sin_cos` of `f32` can differ in the last digit.** Only the effects of `red/blood_mode` and `red/ui/guide` use them. Their tests pass.
