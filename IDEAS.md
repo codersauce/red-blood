@@ -184,11 +184,13 @@ You want this one, later, as a change of its own in red.
 
 ## Write an unchanged file's text only once in a snapshot
 
+Built, and in `main` with the tenth package. The measured numbers are in `SPEED.md`.
+
 - **Where:** the port. Rust red's snapshots also have the text twice.
 - **Today:** a snapshot has each buffer's text as `contents` and once more as `saved_contents`, even if both are the same. With a text of 61 MB, the snapshot has 124 MB. (The third copy, `disk_contents`, is only there for files up to 8 MB.)
 - **Better:** leave `saved_contents` out if it's the same text. All syncs, the reading back and every check stay.
-- **Saves at the start:** with 60 MB, about 45 of the 175 ms that pass before the first key, and next to nothing with small files. This is an estimate: a script that writes, syncs, reads and hashes the same bytes outside of red takes 131 ms for the whole snapshot and 86 for half of it (M3 Max, alone, medians of 15 rounds, 2026-12-26). The spread is wide, 46 to 59 ms for writing the whole one.
-- **Saves later:** every later snapshot of a big unchanged file gets smaller too. This comes from the size above and from reading the code, not from a measurement:
+- **Saves at the start:** with 60 MB, about 45 of the 175 ms that pass before the first key, and next to nothing with small files. This is an estimate: a script that writes, syncs, reads and hashes the same bytes outside of red takes 131 ms for the whole snapshot and 86 for half of it (M3 Max, alone, medians of 15 rounds, 2026-12-26). The spread is wide, 46 to 59 ms for writing the whole one. **Measured in red** on 2026-12-27 (M3 Pro, branch `smaller-snapshots`): 52 ms sooner, and 138 instead of 184 ms from the first picture to the first answered key. With small files there's no difference.
+- **Saves later:** every later snapshot of a big unchanged file gets smaller too. Space and wear are now measured, and as expected (`tasks/smaller-snapshots.md`):
   - **Space:** a session keeps two snapshots, so about 124 instead of 248 MB.
   - **Wear:** each later snapshot writes both files in full, the new one and the copy of the last one. That's also about 124 instead of 248 MB each time. Moving the cursor is enough for a new one, at most every five seconds, so up to 1.5 instead of 3 GB a minute.
   - **Nothing** while the file has unsaved changes. Then both texts are needed.
@@ -250,9 +252,20 @@ You want this one, later, as a change of its own in red.
 
 ## Let the start's crash checks wait for marks instead of half a second
 
+You said yes on 2026-12-28. It comes after the tenth package, in a commit of its own.
+
 - **Where:** only `tools/crash-red --start`, not red.
 - **Today:** some checks hold red up at a step, type "hey", let red go on, and kill it 0.5 seconds later. Then `--resume` has to show "hey". Red takes no key before its journal is open. If the disk is busy, the kill can come before that, and the check fails although red has lost nothing. In Flare's round on 2026-12-27 that was 1 of 278 checks.
 - **Measured:** the same case 600 times on the second Mac. Alone, 200 of 200 pass. Beside two `tools/crash-files`, 388 of 400 do. In the other 12, red hadn't finished a single key.
+- **Measured again on 2026-12-28,** after 1 of 278 checks had failed with `--big` in the round for the tenth package, with nothing beside it: 3,040 runs of that case with the marks of every key. No finished key was ever missing. The half second was too short in 12 of them, also with the ninth package's program:
+
+  | Program | Runs | Not finished after 0.5 seconds |
+  |---|---|---|
+  | ninth package (33da323d) | 1,120 | 1 |
+  | the note about unsaved text, without the smaller copies (eb78262b) | 800 | 5 |
+  | candidate for the tenth (a724cacf) | 1,120 | 6 |
+
+  The usual time until the last key was the same: 115, 124 and 119 ms in the larger comparison. The slow runs came in short moments in which every step on the disk took longer. Five of the candidate's six have no times of their own, so that isn't shown for them. The failed check's own marks were gone, so its cause is likely, not proven. With this change, the check would have waited and passed, or shown a real loss.
 - **Better:** as in `finished-keys` for `tools/crash-files`: wait until the marks say that red has finished the last key, and only then kill it. Then all the text has to be there. A limit of about 10 seconds has to stay, so that a red that never goes on still fails.
 - **Could hide:** a start that got slower. So the output should say how long the slowest one took until its first key. In the 588 runs that passed, that was at most 0.3 seconds. In the 12 others, it was more than the 0.5 that they had.
 - **Effort:** small, one function and a run with a broken red, to see that the check still finds lost text.

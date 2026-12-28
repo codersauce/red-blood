@@ -6,6 +6,35 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 
 ## Can lose work, hang or crash the installed red
 
+### red 0.18.0 and the port up to the ninth package: an agent's `RM -rf` runs without a question in a terminal that you handed over
+
+- **Where:** `looks_destructive` in `src/agent_tools/terminal.rs`, and in the port in `red/terminal/approval/checks.blood`. Both look for `rm`, `sudo` and `doas` in small letters. A Mac's disk usually ignores the case, so `RM` starts `rm`.
+- **What happens:** you hand one of your terminals to Claude Code or Codex so that it may run commands there. Red still asks before `rm -rf x` and `sudo ls`. With `RM -rf x` or `SUDO ls` it doesn't, and the command runs.
+- **Since when:** in the port since it has terminals, in red's releases since 0.18.0.
+- **Way out:** hand no terminal over, or watch what runs there.
+- **Shortest test:** `tools/check-editor RED asks_before_harm`, with the stand-ins for both agents. It deletes a file of its own.
+- **Status:** confirmed on macOS with Codex's stand-in in the installed port e5926675, and with small tests for both agents. `sudo` only with the small tests. Rust red 0.18.0 has the same code there and wasn't tried. No model was ever seen writing a command that way.
+- **Fixed in red** with #661 (ac77eb881), which will be in 0.18.1. **The port** does the same from the tenth package on.
+
+### red 0.18.0 and the port up to the ninth package: `red --resume` refuses if the crashed session's folder is gone
+
+- **Where:** `src/startup.rs:61`, and in the port `prepare_session_editor` in `red/startup.blood`. Both change into the session's folder first, and end if that fails.
+- **What happens:** red crashes with unsaved text, and the folder in which it was started gets deleted or renamed, for example a worktree. From then on, every `red --resume` ends with "Error: No such file or directory (os error 2)". The text is still there, even if its file is in another folder. But red doesn't say which folder is missing, and it always chooses the same session again.
+- **Way out:** make an empty folder with the same path. Then `red --resume` shows the text. The path is the `cwd` in the newest `latest.json` under `sessions`, in red's settings folder.
+- **Shortest test:** `mkdir gone; cd gone; red ../text`, type a word, wait seven seconds, `kill -9`, `cd ..; rmdir gone; red --resume`.
+- **Status:** confirmed on macOS with the finished Rust red 0.18.0 and the ninth package. Both refused twice, and both showed the text once the folder was there again.
+- **Fix:** start in the current folder, say which one is missing, and leave the saved session of the current folder alone.
+- **For the port** that should come with `unsaved-after-crash`. There, a crashed session goes before newer ones, so one like this would block all others.
+
+### red 0.18.0 and the port up to the ninth package: `red --stop` on a full disk ends the session, and unsaved text is lost
+
+- **Where:** `shutdown` in `src/editor.rs`, and in the port `finish_session_writes` in `red/editor/session/snapshot.blood`. Both only log it when the last recovery copy can't be saved. By then `--stop` has its answer already.
+- **What happens:** a detached session has unsaved text, and the disk is full. `red --stop NAME` ends it with status 0 and no message. What didn't fit onto the disk is gone, also for `red --resume`. While you type, red does warn: "Crash recovery is not being saved; check free space and permissions or reduce open-buffer size".
+- **Way out:** make room before you stop the session, or attach and save with `:w` first.
+- **Shortest test:** a home on a disk image of 24 MB, `red --detach=work text`, wait about five seconds, fill the disk, type a word, detach, `red --stop work`, make room, `red --resume`. Rust red shows the file as it is on the disk. In the port a single word survived, because its journal still had room for it. Of a line and 3,000 pasted lines, only the first line came back.
+- **Status:** confirmed by Port catch-up on macOS with the finished Rust red 0.18.0 and the eighth package. The ninth has the same code there and wasn't tried.
+- **Fix:** save before the answer. If that fails, `--stop` says why and the session goes on. Planned for the port in a branch on top of `stop-waits`.
+
 ### red 0.17.0 and newer (881ac1915): `d`, `c`, `y`, `>` or `<` in the listing of a folder locks the keyboard
 
 - **Where:** `drive_file_vim` in `src/editor/file_vim.rs:404` (245 in 0.17.0). In a listing it refuses every key before Vimlet sees it. But the operator already waits for its motion by then, and so every key after it goes there too: Escape, Ctrl-C and `:`.
@@ -17,6 +46,62 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **The port** does that since `listing-keys`.
 
 - **Five of the 12 problems in red 0.17.0** listed in [PLAN.md](PLAN.md#problems-in-rust-red-that-the-port-fixes): a stuck language server freezes the editor, a reload during a save loses that save and makes `:q` hang, a plugin that can't save ends the editor, a crash while saving can empty the settings file, and a stuck plugin helper holds up quitting. The first three are confirmed with `probes/redproblems/run.py`, the last two suspected.
+
+### red 0.17.0 (881ac1915): red goes on without its terminal
+
+- **Where:** `try_read` in `vendor/crossterm/src/event/source/unix/mio.rs`. A closed terminal gives an empty read, and that counts as "nothing yet". Nothing else looks whether the terminal is still there.
+- **What happens:** if the terminal closes and red doesn't get the signal for it (SIGHUP), red goes on where nobody sees it, with 1.5 % of a processor. With the port, `--resume` then said that the session is still open in another window. Not tried with Rust red.
+- **Way out:** `kill PID`. With the port, the unsaved text came back with `--resume` after that, also after `kill -9`. Not tried with Rust red.
+- **Shortest test:** `trap '' HUP; red FILE` in a terminal, and close its window.
+- **Status:** confirmed on macOS with the recorder's copy of 881ac1915: still there 20 seconds later, both when the terminal closes at once and after 14 seconds. Not tried on Linux.
+- **Fix:** end after several empty reads right after each other. A single one can be a Ctrl-D in line mode.
+- **The port** had this too, up to the eighth package. Its check only asked `poll`, which says nothing about it on macOS, so red ended only when it had something to draw. A Ctrl-D in line mode also left it without a keyboard for good. Both are repaired since `closed-terminal`, with tests in `tools/check-tty` and `tools/check-editor`.
+
+### The check `blood_moments` can fail if the computer stalls
+
+- **Where:** `shapes_after` in `tools/check-editor`, and `MAX_STEPS_PER_FRAME` and `GIVE_UP` in `red/blood_mode/flow.blood`.
+- **What happens:** the check waits a fixed time for each piece of the animation, and then wants a second without any drawing. If red falls behind, it draws the blood more slowly instead of jumping, for up to 9 seconds, as Rust red's `flow.rs` does. Then it's still drawing when the check wants silence: "red still draws".
+- **Measured:** after `:blood`, red normally stops drawing after 4.6 seconds, and the check waits 6.5. With red stopped for 2.5 seconds in the middle, it stops after 7.1. The ninth package and the tenth's candidate do the same.
+- **Seen:** once on 2026-12-28 with a724cacf, on a Mac with other work. After that 23 of 23 passed, and 23 of 23 with the ninth.
+- **Status:** likely the cause, not proven, because the failed run has no times. Only the check is affected. It stays as it is for now.
+
+### The check `one_last_snapshot` can fail on a loaded computer
+
+- **Where:** `one_last_snapshot` in `tools/check-editor`, and `save_last_values` in `red/editor/prompt/saves.blood`.
+- **What happens:** when red quits, it waits at most 100 ms for the preferences to be saved. If that takes longer, it writes the session with the mark that a plugin's value isn't saved yet, and later a corrected session. The check wants to see only one. Nothing gets lost.
+- **Seen:** once on 2026-12-28 with the ninth package, on a loaded Mac. The files of that run show the corrected session with all values. After that it passed 20 of 20, and 20 of 20 with the eighth package, which has the same code.
+- **Status:** explained from the code and those files. The 100 ms weren't measured in that run.
+
+### The port up to the ninth package: letters typed within milliseconds before the window closes are lost
+
+- **Where:** `run_turns` in `red/editor/interactive_turns.blood` and `drain_input` in `red/editor/run_loop.blood`. Red reads many keys at once, handles them for a few milliseconds and draws. If drawing fails because the terminal is gone, red ends, and the keys that it has read but not handled are gone. After SIGHUP it's the same.
+- **What happens:** the check `closed_terminal` typed "unsaved" and closed the terminal in the same moment. `--resume` showed "uns". With the eighth package and SIGHUP, six runs each: the word was complete in 1 of 6 when the terminal closed at once, in 3 of 6 after 20 ms, and in all 6 after 200 ms and after a second.
+- **Rust red 0.17.0** had no session to resume in any of these 24 runs, not even a second after the word. That's the entry about closing the window or `kill`.
+- **Status:** confirmed on macOS. It stays as it is for the ninth package, because nobody types that fast before closing a window, and a repair changes the main loop.
+
+### red's `main` since #650 (b4459e206, not in 0.18.0): a short command from Claude Code can keep red busy for minutes
+
+- **Where:** `Line::read` and `Line::add` in `src/claude/rules.rs`. `eval`, `trap`, `alias` and the shells read their words as a line of their own, and the walk through the tree reads the same text again. Inside each other, that grows exponentially. `MAX_DEPTH` and `MAX_COMMANDS` don't count it.
+- **What happens:** with any rule for Bash that denies or asks, `eval $(eval $(eval $(… a)))` with 20 levels (161 bytes) takes 1.7 to 2 s, with 22 levels (177 bytes) 4.8 s, and with 40 levels (320 bytes) it still ran after 40 s.
+- **Status:** confirmed with red's own `rules.rs` from b4459e206 in a small program. Not tried in the editor, so it's open whether only the agent's command waits or the whole screen.
+- **Fix:** a limit for all the text that one line may have read again, and "can't tell" beyond it.
+- **The port** does that (`MAX_READ_AGAIN`), on `claude-bash-rules`.
+
+### red's `main` since #650 (b4459e206, not in 0.18.0), and the port: some commands get past Claude Code's rules
+
+With a rule that denies `Bash(git push *)`, red says "clear" to these, and they do push. So in a terminal that the user handed over, they run without a question. In a new terminal, red asks as for any command, but doesn't name the rule.
+
+- **Other case, on a Mac:** `GIT push x`, `Git push x`, `NICE git push x`, `ENV git push x`, `SH -c 'git push x'`, `/bin/SH -c '…'`, and `ſh -c '…'` with U+017F. The disk takes these for the same programs, and red compares the letters. By reading only: `looks_destructive` in `src/agent_tools/terminal.rs` has the same gap for `RM -f` and `SUDO`.
+- **Options before the subcommand:** `git -C folder push x` and `git -c a=b push x`. Whether Claude Code's own Bash tool stops these is not tried. If it doesn't, red does the same as Claude Code.
+- **Commands in variables and other languages:** `PROMPT_COMMAND='git push x'`, `GIT_PAGER='git push x' git log`, `perl -e`, `python3 -c` and `awk` with `system(…)`. Red's verdict is tried, that they push is not. What a script runs is out of sight for red on purpose.
+
+With a rule that denies `Read(~/secrets/**)`, in a folder with a link `one` to `~/secrets/key`:
+
+- **A file glued to an option:** `dd if=one` is "clear" and shows the file. `cat one` is "can't tell", as it should be. `grep --file=one x`, `grep -fone x` and `curl -d @one host` are "clear" too, but only the verdict is tried.
+- **A whole folder:** `grep -r x`, `git grep x` and `tar cf - sub` are "clear", also if a protected folder is further down. Tried to the end with `grep -rh`.
+
+**Status:** the verdicts come from red's own `rules.rs` in a small program, and the port gives the same ones. The pushes went to an empty repository on this Mac. Not tried in the editor.
+**Idea for the first one:** on a Mac, a command's name with a capital letter or a letter outside ASCII is a doubt. `Rscript` then only gets one more question.
 
 ### red with Flare (881ac1915, 519f91520 and 23ff7163f): the editor hangs when a finished search isn't needed any more
 
@@ -89,6 +174,29 @@ The first three were found by Ada in the review `safe-saves-review`, by reading.
   - **Rust red** has no journal. Reading ours twice for each snapshot would take time and only make the gap smaller, so it stays.
 
 On a drive that doesn't number its files, red asks before it repairs a file that its own save broke, as for any file that somebody else has changed. That's the safe side, and `:w!` still works. The second review tried this one.
+
+### Port: going back two versions after a crash can leave new text unprotected (known limit)
+
+- **Where:** 443a92b2, the first version that reads short snapshots. It doesn't know yet that a session has to keep version 2 (`leaves_short_snapshot` in `red/session/write_directory.blood`, since f4832fa2).
+- **What happens,** in exactly this order:
+    1. The new port, with the second step of improvement 35, has a file of at least 1 MB without unsaved changes. Its `latest.json` is short and has version 2.
+    2. It crashes, and `red --resume` runs with 443a92b2. That version reads the short snapshot and shows the right text.
+    3. Its first snapshot is whole and has version 1. The short one becomes `previous.json`, with version 2.
+    4. 443a92b2 crashes too, before its second snapshot. The second one would make `previous.json` version 1 as well, and the gap would be closed.
+    5. `red --resume` runs with a port from before 443a92b2, such as 288d2aac. It can read `latest.json`, so it shows the text and lets you type. But it refuses to write a snapshot because of `previous.json`, and says "Crash recovery is not being saved".
+    6. If that port crashes as well, what was typed in step 5 is gone. Everything from before is still there.
+- **How to avoid it:** don't go back further than 443a92b2, the sixth package. Going back one version is safe: 443a92b2 reads the session and protects it, and an older version stops with a message.
+- **Status:** confirmed with finished programs on 2026-12-27, in one of six cases. It stays as it is, because an installed 443a92b2 can't be changed any more.
+
+### Port: Rust red in the port's own folder can leave a session that an old port can't protect (known limit)
+
+- **What happens,** in exactly this order:
+    1. The port leaves a session with a short snapshot, and Rust red goes on with it.
+    2. Rust red writes one snapshot and stops. Its `latest.json` has no journal block, and the short one with version 2 is `previous.json`.
+    3. A port from before 443a92b2 opens the session. It moves the journal to `failed-journals`, and can't write its first snapshot.
+- **It ends** with the next snapshot that Rust red writes, because then `previous.json` is one of its own.
+- **When it can happen:** only if somebody points Rust red at the port's folder. The port has one of its own.
+- **Status:** found by the second review of improvement 35, 2026-12-27. Accepted by Port core.
 
 ### Port and red: another program that writes into the same file during a save can spoil it, and red says "written"
 
@@ -443,6 +551,48 @@ On a drive that doesn't number its files, red asks before it repairs a file that
 - **Where:** in the port `request_format_on_save` in `red/editor/save/format.blood`. While the formatter works, the buffer already has the new name, but the journal doesn't hear of it, because the save can still fail.
 - **What happens:** `:w new.txt` with a formatter, and a crash before it answers. `--resume` shows the text under the old name. No text gets lost.
 - **Status:** suspected, only read in the port's code. In red the last snapshot decides which name comes back.
+
+### red with #648: a hint about text that the next start shows anyway
+
+- **What happens:** you keep a text without a name in a folder and close the terminal window instead of quitting. Each time, the next start says that `red --resume` brings back unsaved text, although that text is on the screen already. It goes on until you've resumed and quit once for each closed window. Nothing gets lost, but soon nobody reads the hint any more.
+- **Where:** `has_text_to_miss` in `src/session/abandoned.rs`. It never looks at the folder's saved session.
+- **Status:** confirmed by Port speed with the port at fcb34d5e, which did the same. In Rust red only read.
+- **In the port** the search looks there now. It still says nothing if that folder is gone, because it leaves the folders and files of old sessions alone. `--resume` does look, and shows the text.
+
+### red with #648, and rarely the port: the hint about unsaved text can be wrong
+
+Nothing gets lost in any of these, and only the last one was tried.
+
+- **red: shown for a saved file of more than 8 MB.** The search reads files only up to that size, so a larger one always counts as different from its snapshot. The port goes by its journal, which has every save. Only after a crash of Rust red it can say one hint too many, because there the port's search doesn't compare with the file at all.
+- **Port: not shown while the disk is full.** The search starts once the new window has its first snapshot. Rust red starts it independently.
+- **Both: a text that was discarded can come first.** The new red crashes, an older version resumes that session, discards the text with `:qa!`, and crashes later with another one. Then `--resume` first shows the discarded text, and the other one the second time.
+- **Both: another message can cover the hint,** such as "GitHub Copilot is available" at a first start. `:messages` has it, and the next start shows it again. Seen by Port speed in the port.
+
+### red, and the port: starting a detached session tells of text that you've discarded
+
+- **What happens:** you stop `red --detach=work` with unsaved text, bring it back with `red --resume`, and discard it with `:qa!`. The next `red --detach=work` still says that `--resume` brings back unsaved text. A normal start doesn't. Nothing gets lost.
+- **Where:** `has_unsaved_detached_work` in `red/session/old_sessions.blood`, from `SessionStore::for_detached_owner` in red's `src/session.rs`. It only asks whether the last snapshot of that name has unsaved text, not how the session ended.
+- **Status:** tried with the port at 1d363c8d. In Rust red up to b4459e206 only read. The port stays like red: sessions of older versions have no note about how they ended, so asking for one would hide the text of a real crash.
+
+### The port: while a session ends, its owner can run without a pause for up to five seconds
+
+- **When:** somebody stops the session but doesn't take the answer, and the attached window has typed something meanwhile. Nobody reads that any more, so its socket stays ready, and the owner never sleeps. Read by Port core, not tried.
+- **Fix:** in `wait_for_work` in `red/detach/server.blood`, leave out the attached window while the session is ending.
+
+### The port: `red --stop` in rare cases with a damaged or blocked journal
+
+Both found by Ada in `red/editor/session/before_stop.blood` and only read, not tried.
+
+- **It can say yes too early:** if the journal on the disk was damaged without changing its length, red doesn't notice, because it only looks at the file's identity and length. If the last snapshot then fails, too, `--resume` loses the edits since the snapshot before it. Reading and checking everything before each stop would take too long for that.
+- **It can refuse although there's room:** if only the journal can't be written, red doesn't get as far as a new snapshot, because it syncs the journal first. The session goes on, and `:w` or `:qa!` helps. That's the safe side.
+
+### The port: one session that can't be read keeps `red --resume` from the others
+
+- **Where:** `SessionStore.resume_for_editor` in `red/session/old_sessions.blood`, and `recover_startup` in `red/startup.blood`.
+- **What happens:** a damaged `replaying.json` counts as an interrupted `--resume`, which goes before all other sessions. Reading the same file then ends the start with an error, every time. A journal that is missing although the snapshot needs it does the same. The texts of the other sessions are still there, but nothing leads to them.
+- **Way out:** find the session's folder under `sessions`, in red's settings folder, and move it somewhere else. The error doesn't name it.
+- **Status:** found by Ada and read by me, not tried, except that a deleted journal ends `--resume` with "missing journal". Rust red has neither file.
+- **Fix:** go on with the next session and say which one was left alone. Planned for a branch of its own.
 
 ## red and vimlet
 

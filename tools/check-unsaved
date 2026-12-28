@@ -1,0 +1,317 @@
+#!/usr/bin/env python3
+"""Ends the finished red in different ways and checks what the next start says about unsaved text, and what it brings back.
+
+    tools/check-unsaved BINARY [--only NAME ...] [--at-once 4]
+
+After a crash, the next start says that `--resume` brings back unsaved text, and `--resume` then shows that text, also if a
+later window was discarded or had nothing in it. Whoever quits in order isn't told anything. Each check has a home of its own
+in the system's temporary folder, and only stops programs that it started. The rules are in tasks/unsaved-after-crash.md.
+"""
+import sys
+
+sys.dont_write_bytecode = True  # Before the modules next to this file.
+
+import argparse
+import json
+import os
+import re
+import signal
+import subprocess
+import time
+import traceback
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+from older_home import ESCAPE, Home, end, quits, screen, until
+
+HINT = "bringsbackunsavedtext"  # Red leaves out blanks that are on the screen already.
+SNAPSHOT_SECONDS = 6.5  # Rust red takes one every five seconds, and has no journal in between.
+
+
+class Desk(Home):
+    """A home with two files, and one red whose windows come and go."""
+
+    def __init__(self, binary):
+        super().__init__()
+        self.binary = binary
+        # The news of a version that's new here would take the first keys.
+        env = os.environ | {"HOME": str(self.path), "XDG_CONFIG_HOME": f"{self.path}/.config"}
+        shown = subprocess.run([str(binary), "--version"], capture_output=True, text=True, env=env).stdout
+        version = re.search(r"\d+\.\d+\.\d+", shown)[0]
+        preferences = {"last_seen_version": version, "welcome_completed": True}
+        (self.config / "preferences.json").write_text(json.dumps(preferences))
+        for name in ("a.txt", "b.txt"):
+            (self.folder / name).write_text(f"file {name}\n")
+
+    def window(self, *args):
+        return self.start(self.binary, *args)
+
+    def typing(self, words, *args):
+        """A window with this text in front, which is also in a snapshot."""
+        window = self.window(*args)
+        window.type(f"i{words}{ESCAPE}")
+        window.read(SNAPSHOT_SECONDS)
+        return window
+
+    def says(self, *args):
+        """Whether a start tells of unsaved text. It looks in the background, so it gets a while."""
+        window = self.window(*args)
+        window.read(2)
+        found = hints(window)
+        quits(window, ":q\r")
+        return found
+
+    def resumed(self):
+        """The text that `--resume` shows first. It's saved in another file after that."""
+        window = self.window("--resume")
+        text = self.text(window)
+        end(window, signal.SIGKILL)
+        return text
+
+    def notes(self):
+        """The texts without a name that the next start in this folder shows."""
+        saved, = self.config.glob("workspace-sessions/*/latest.json")
+        return [buffer["contents"] for buffer in json.loads(saved.read_text())["buffers"] if not buffer.get("path")]
+
+
+def squeezed(shown):
+    """Without colors and blanks."""
+    if isinstance(shown, str):
+        shown = shown.encode()
+    return re.sub(rb"\x1b\[[0-9;?<>=]*[A-Za-z]|\s", b"", shown)
+
+
+def shows(window, words):
+    """Reads the screen. `Desk.text` gives the text a file and saves it, so afterwards nothing is unsaved any more."""
+    return squeezed(words) in squeezed(window.seen)
+
+
+def hints(window):
+    return squeezed(window.seen).count(HINT.encode())
+
+
+def crash_says_so(desk):
+    """Once, and again until somebody brings the text back and ends in order."""
+    end(desk.typing("CRASHED ", "a.txt"), signal.SIGKILL)
+    assert desk.says("b.txt") == 1, "the first start doesn't say once that there is unsaved text"
+    assert desk.says("b.txt") == 1, "the second start doesn't say it"
+    window = desk.window("--resume")
+    window.read(2)
+    assert not hints(window), "--resume tells of the text that it shows"
+    assert desk.text(window) == "CRASHED file a.txt\n", "--resume doesn't show the text"
+    quits(window, ":qa!\r")
+    assert not desk.says("b.txt"), "it still says so after the text was given up"
+
+
+def signals_say_so(desk):
+    for sign in (signal.SIGTERM, signal.SIGHUP):
+        end(desk.typing("CRASHED ", "a.txt"), sign)
+        assert desk.says("b.txt") == 1, f"nothing about the unsaved text after {sign.name}"
+        window = desk.window("--resume")
+        assert desk.text(window) == "CRASHED file a.txt\n", f"--resume doesn't show the text after {sign.name}"
+        quits(window, ":qa!\r")
+
+
+def quitting_says_nothing(desk):
+    for keys in (":qa!\r", ":wq\r", ":e!\r:q\r"):
+        quits(desk.typing("GIVEN UP ", "a.txt"), keys)
+        assert not desk.says("b.txt"), f"it tells of unsaved text after {keys!r}"
+
+
+def saved_text_says_nothing(desk):
+    """The last snapshot can be older than the last `:w`."""
+    window = desk.typing("SAVED ", "a.txt")
+    window.type(":w\r")
+    until(lambda: "SAVED" in (desk.folder / "a.txt").read_text(), "`:w` doesn't save", window)
+    end(window, signal.SIGKILL)
+    assert not desk.says("b.txt"), "it tells of text that is on the disk"
+
+
+def blank_text_says_nothing(desk):
+    window = desk.typing("gone")
+    window.type("dd")
+    window.read(SNAPSHOT_SECONDS)
+    end(window, signal.SIGKILL)
+    assert not desk.says("b.txt"), "it tells of an empty text without a name"
+
+
+def closing_the_window_says_nothing(desk):
+    """Whoever keeps a text without a name and only ever closes the terminal sees it again at the next start anyway."""
+    quits(desk.typing("apricot"), ":q\r")
+    for sign in (signal.SIGHUP, signal.SIGHUP, signal.SIGKILL):
+        window = desk.window()
+        window.read(SNAPSHOT_SECONDS)
+        assert shows(window, "apricot"), "the start doesn't show the text without a name"
+        end(window, sign)
+        assert not desk.says(), f"it tells of a text that the start shows, after {sign.name}"
+    window = desk.window()
+    window.type(f"A, NEWER, {ESCAPE}")
+    window.read(SNAPSHOT_SECONDS)
+    end(window, signal.SIGHUP)
+    assert desk.says() == 1, "nothing about what was typed since the last quit"
+
+
+def discarded_later(desk):
+    """The reported mistake: the discarded text is newer, and `--resume` showed it instead of the lost one."""
+    end(desk.typing("CRASHED ", "a.txt"), signal.SIGKILL)
+    quits(desk.typing("GIVEN UP ", "b.txt"), ":qa!\r")
+    text = desk.resumed()
+    assert text == "CRASHED file a.txt\n", f"--resume shows {text!r}"
+
+
+def empty_later(desk):
+    end(desk.typing("CRASHED ", "a.txt"), signal.SIGKILL)
+    window = desk.typing("gone")
+    window.type("dd")
+    window.read(SNAPSHOT_SECONDS)
+    end(window, signal.SIGKILL)
+    text = desk.resumed()
+    assert text == "CRASHED file a.txt\n", f"--resume shows {text!r}"
+
+
+def two_crashes(desk):
+    """The newer one comes first, and the older one after that."""
+    end(desk.typing("OLDER ", "a.txt"), signal.SIGKILL)
+    end(desk.typing("NEWER ", "b.txt"), signal.SIGKILL)
+    for wanted in ("NEWER file b.txt\n", "OLDER file a.txt\n"):
+        window = desk.window("--resume")
+        text = desk.text(window)
+        assert text == wanted, f"--resume shows {text!r} and not {wanted!r}"
+        quits(window, ":qa!\r")
+    assert not desk.says("b.txt"), "it still tells of text"
+
+
+def open_window_stays_quiet(desk):
+    window = desk.typing("OPEN ", "a.txt")
+    assert not desk.says("b.txt"), "it tells of a text that another window has open"
+    window.type("iSTILL ")
+    window.read(0.5)
+    window.type(f"{ESCAPE}:w\r")
+    until(lambda: "STILL" in (desk.folder / "a.txt").read_text(), "the open window doesn't save any more", window)
+    quits(window)
+
+
+def detached_session_stays_quiet(desk):
+    """Nobody is attached, but the session goes on. After a crash of its own, it's unsaved text like any other."""
+    window = desk.typing("DETACHED ", "--detach=work", "a.txt")
+    end(window, signal.SIGKILL)  # Only the window. The session goes on.
+    owners = lambda: subprocess.run(["pgrep", "-f", f"core-session.*{desk.path.name}/"], capture_output=True, text=True).stdout.split()
+    pid_file, = desk.path.rglob("work.pid")
+    owner = int(pid_file.read_text())
+    try:
+        assert not desk.says("b.txt"), "it tells of a session that still runs"
+        subprocess.run(["kill", "-9", str(owner)], check=True)
+        time.sleep(0.5)
+        assert desk.says("b.txt") == 1, "nothing about the text of a detached session that crashed"
+    finally:
+        for left in owners():
+            subprocess.run(["kill", "-9", left], capture_output=True)
+
+
+def closed_note_stays_closed(desk):
+    """A text without a name that was closed on purpose, before the crash, doesn't come back."""
+    quits(desk.typing("apricot"), ":q\r")
+    window = desk.window()
+    window.read(0.5)
+    assert shows(window, "apricot"), "the next start doesn't show the text without a name"
+    window.type(":e a.txt\r")
+    window.read(0.5)
+    window.type(":bp\r")
+    window.read(0.5)
+    window.type(":bd!\r")
+    window.read(0.5)
+    window.type(f"iCRASHED {ESCAPE}")
+    window.read(SNAPSHOT_SECONDS)
+    end(window, signal.SIGKILL)
+    window = desk.window("--resume")
+    assert desk.text(window) == "CRASHED file a.txt\n", "--resume doesn't show the text"
+    quits(window, ":wq\r")
+    assert not any("apricot" in note for note in desk.notes()), f"the closed text is back: {desk.notes()}"
+
+
+def unseen_note_stays(desk):
+    """A text without a name that a window left behind after the crash. The recovered session has never shown it."""
+    end(desk.typing("CRASHED "), signal.SIGKILL)
+    quits(desk.typing("apricot"), ":q\r")
+    window = desk.window("--resume")
+    quits(window, ":q\r")
+    assert any("apricot" in note for note in desk.notes()), f"the text is lost: {desk.notes()}"
+
+
+def without_folder(desk, *files):
+    """A crash with a text without a name and maybe one in a file, in a folder that's then gone. The next one starts in the home."""
+    end(desk.typing("CRASHED ", *files), signal.SIGKILL)
+    desk.folder.rename(desk.path / "moved")
+
+
+def folder_is_gone(desk):
+    """The text comes back in the folder of the start. What that folder keeps for its next start stays as it is."""
+    without_folder(desk)
+    quits(desk.typing("apricot"), ":q\r")
+    # After the first time the session belongs to the folder where it's open now, and nothing is missing any more.
+    for folder in (desk.folder, desk.path):
+        window = desk.window("--resume")
+        window.read(1)
+        named = squeezed(str(desk.folder)) in squeezed(window.seen)
+        assert named == (folder == desk.folder), f"the missing folder is {'named' if named else 'not named'}: {screen(window)}"
+        assert shows(window, "CRASHED"), "--resume doesn't show the text"
+        end(window, signal.SIGKILL)
+        assert json.loads(desk.latest().read_text())["cwd"] == str(desk.path), "the session doesn't belong to this folder now"
+    window = desk.window("--resume")
+    quits(window, ":q\r")
+    notes = desk.notes()
+    assert any("CRASHED" in note for note in notes), f"the text is lost after `:q`: {notes}"
+    assert any("apricot" in note for note in notes), f"the folder's own text is lost: {notes}"
+    assert not desk.folder.exists(), "red has made the folder again"
+
+
+def folder_is_gone_beside_newer(desk):
+    """The newer crash comes first, and the one without a folder doesn't block it, nor the other way around."""
+    elsewhere = desk.path / "elsewhere.txt"
+    elsewhere.write_text("elsewhere\n")
+    without_folder(desk, str(elsewhere))
+    end(desk.typing("NEWER ", str(desk.path / "moved/b.txt")), signal.SIGKILL)
+    for wanted in ("NEWER file b.txt\n", "CRASHED elsewhere\n"):
+        window = desk.window("--resume")
+        text = desk.text(window)
+        assert text == wanted, f"--resume shows {text!r} and not {wanted!r}"
+        quits(window, ":qa!\r")
+    assert not desk.says(), "it still tells of text"
+
+
+CHECKS = [crash_says_so, signals_say_so, quitting_says_nothing, saved_text_says_nothing, blank_text_says_nothing,
+          closing_the_window_says_nothing, discarded_later,
+          empty_later, two_crashes, open_window_stays_quiet, detached_session_stays_quiet, closed_note_stays_closed,
+          unseen_note_stays, folder_is_gone, folder_is_gone_beside_newer]
+
+
+def attempt(check, binary):
+    name = check.__name__.replace("_", " ")
+    try:
+        with Desk(binary) as desk:
+            check(desk)
+        return True, f"ok      {name}"
+    except AssertionError as error:
+        return False, f"failed  {name}: {error}"
+    except Exception:  # A mistake in the check itself.
+        return False, f"failed  {name}:\n{traceback.format_exc()}"
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("binary", type=Path)
+    parser.add_argument("--only", nargs="+", default=[])
+    parser.add_argument("--at-once", type=int, default=4)
+    options = parser.parse_args()
+    checks = [check for check in CHECKS if not options.only or check.__name__ in options.only]
+    passed = 0
+    with ThreadPoolExecutor(options.at_once) as pool:
+        for good, line in pool.map(lambda check: attempt(check, options.binary.resolve()), checks):
+            passed += good
+            print(line, flush=True)
+    print(f"{passed} of {len(checks)} passed")
+    return passed < len(checks) or not checks
+
+
+if __name__ == "__main__":
+    sys.exit(main())
