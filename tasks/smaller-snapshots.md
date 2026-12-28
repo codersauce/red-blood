@@ -117,7 +117,7 @@ A first series had a check of another branch running beside it. It came out near
 
 Beside 20 older sessions, all saved, whose newest snapshot has 91 MB, on the M5 Max, the ninth package reaches 3,484 MB for a moment. Together with `unsaved-after-crash` it's 192 MB, because the clean-up doesn't keep the texts any more. With 61 MB each there's no such jump (192 and 131 MB).
 
-**Still missing:** `unsaved-after-crash` goes into `main` first. After merging that, the pieces that go through the session's writer and the start run again, and the first key and the memory are measured again. A trial with both together (b0e6813c and 356da2b5) had nothing that loses text.
+**Together with `unsaved-after-crash`** (138eaa47, 2026-12-28), everything passed again: `red/session` 222 tests, `red/detach` 54, `check-older` 377 checks, `check-unsaved` 15, `check-sessions` in all pairings with the ninth package and Rust red, 36 full disks, and 400 runs of `crash-files`. In `crash-red --start`, 22 of 278 checks failed because they expected the old order of the recovered texts. With the changed check none do. Both branches are in `main` since PR 51 (3681c84f), and the user said yes to them. The numbers are in `SPEED.md`: the first key with 61 MB after 227 ms instead of 267.
 
 **A known limit,** accepted by Port core on 2026-12-27: 443a92b2 reads version 2, but writes version 1 again. So this can happen, in exactly this order:
 
