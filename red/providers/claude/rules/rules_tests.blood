@@ -1,0 +1,193 @@
+// The other tests of red's src/claude/rules_tests.rs, for whole rules, files, folders and hooks. Newer red, #650 and #653.
+namespace red.providers.claude.rules
+
+priv fn verdict(rules: Rules, line: str) -> Verdict needs { langpack.Runtime, std.sys.Fs } { rules.check(line, .None) }
+
+priv fn denies(verdict: Verdict) -> bool { verdict is .Deny(_) }
+
+priv fn repeated(part: str) -> str { part.repeat(16 * 1024 / part.len()) }
+
+test "a line built to take long is a doubt" {
+    provide { TestHost } {
+        let doubling = ""
+        for i in 1..500 { doubling.push("a$i=$$a${i - 1}$$a${i - 1};") }
+        let started = std.sys.Clock.now()
+        for line in [
+            repeated("sh -c "), repeated("sudo "), repeated("xargs "), repeated("timeout --a "), repeated("find -exec "),
+            repeated("("), repeated("$$("), repeated("\"$$("), repeated("{ "), repeated("if "),
+            "${repeated("(")}${repeated(")")}", "${repeated("$$(")}${repeated(")")}", "a0=long;$doubling $$a499",
+        ] {
+            assert verdict(test_table(), line) == .Unknown
+        }
+        assert std.sys.Clock.now() - started < 20_000_000_000
+        // The denied command is still found where Red looks.
+        assert denies(verdict(test_table(), "${"(".repeat(500)}no1 a${")".repeat(500)}"))
+    }
+}
+
+test "an ask rule is named and comes after a deny rule" {
+    provide { TestHost } {
+        for line in ["ask1 a", "echo a && ask1 b", "echo $$(ask1 a)", "sudo ask1"] {
+            assert verdict(test_table(), line) == .Ask("Bash(ask1 *)")
+        }
+        assert verdict(test_table(), "ask2") == .Ask("Bash(ask2)")
+        let both = test_rules(["Bash(git push *)"], ["Bash(git *)"])
+        assert verdict(both, "git status; git push") == .Deny("Bash(git push *)")
+    }
+}
+
+test "a rule for every command matches every command" {
+    provide { TestHost } {
+        for rule in ["Bash", "Bash(*)", "*", "B*"] {
+            assert verdict(test_rules([], [rule.clone()]), "cargo test") == .Ask(rule.clone())
+            for line in ["> file", ">> file", "X=1", "X=1 Y=2", "[[ -f a ]]", "((x=1))"] {
+                assert verdict(test_rules([rule.clone()], []), line) == .Deny(rule.clone())
+            }
+        }
+        assert others(test_rules(["Bash(ls *)"], []), ["> ls", "X=1"], "clear") == []
+        let parts = test_rules(["Bash(X=*)", "Bash(> *)"], [])
+        assert others(parts, ["X=1 Y=2", "ls; X=1", "ls; > file", "nohup X=1"], "deny") == []
+        // Neither do these concern Red's commands, nor does Claude Code apply them to its own.
+        let unrelated = ["Bash()", "Bash(run_in_background:true)", "WebFetch", "mcp__red__write_file", "Read", "Edit"]
+        assert verdict(test_rules(unrelated, unrelated), "cat .env") == .Clear
+        // Only Claude Code could say what this means.
+        assert verdict(test_rules(["Bash(ls"], []), "ok") == .Unknown
+    }
+}
+
+test "a rule about files leads to a question for lines with a file" {
+    provide { TestHost } {
+        let rules = test_rules(["Read(~/secrets/**)", "Edit(notes)"], ["Read(asked)"])
+        assert others(rules, [
+            "cat .env", "cat < a", "echo x > a", "ls secrets", "rm notes", "cat *", "grep -r x .", "cp a/b c",
+            "tool --config=a.toml", "nice cat notes", "cat n[o]tes", "X=a; cat $$X",
+        ], "unknown") == []
+        assert others(rules, [
+            "cargo test", "git status", "make install", "echo x > /dev/null", "make 2>&1", "cat asked",
+        ], "clear") == []
+
+        let all = test_rules(["Read(**)"], [])
+        assert verdict(all, "cat a") == .Unknown
+        assert verdict(all, "ls -l") == .Clear
+        for rule in ["Read(~/**)", "Read(./*)", "Read(~/*key*)", "Read(~/a/*key*)"] {
+            assert verdict(test_rules([rule.clone()], []), "cat mykey") == .Unknown
+        }
+    }
+}
+
+test "an argument that could expand to a match is a doubt" {
+    provide { TestHost } {
+        let rules = test_rules(["Bash(git push *)", "Bash(rm -rf *)"], ["Bash(* --force)"])
+        assert others(rules, [
+            "git p* origin", "git pus? origin", "git p[aou]sh", "git p[]u]sh", "* origin", "rm *", "nice git p*", "make *",
+        ], "unknown") == []
+        assert others(rules, ["git add p*.rs", "ls ?.rs", "git log a[12].rs", "rm -r *.rs"], "clear") == []
+
+        let patterns = ["", "a", "ab", "*", "a*", "*b", "a*b", "*a*", "a*b*c", "**"]
+        let texts = ["", "a", "b", "ab", "aab", "abc", "axbxc", "ba"]
+        for left in patterns {
+            for right in patterns {
+                let share = texts.any({ text => overlap(left, text) && overlap(right, text) })
+                assert !share || overlap(left, right)
+            }
+        }
+        assert !overlap("a*", "b*") && !overlap("a*c", "*b") && !overlap("ab", "a")
+    }
+}
+
+test "what xargs adds from its input is a doubt" {
+    provide { TestHost } {
+        let files = test_rules(["Bash(git push *)", "Read(.env)"], ["Bash(npm publish)"])
+        assert others(files, [
+            "echo push | xargs git", "echo push | xargs -n 1 git", "echo push | xargs nice git",
+            "echo push | xargs timeout 5 git", "echo push | xargs xargs git", "echo publish | xargs npm",
+            "echo git | xargs timeout 5", "echo .env | xargs cat",
+        ], "unknown") == []
+        assert others(files, ["echo x | xargs git push", "xargs -0 git push origin"], "deny") == []
+        let commands = test_rules(["Bash(git push *)"], ["Bash(npm publish)"])
+        assert others(commands, ["ls | xargs grep x", "ls | xargs git add", "xargs npm test"], "clear") == []
+    }
+}
+
+priv fn in_folder(rule: str, folder: str) -> Verdict needs { langpack.Runtime, std.sys.Fs } {
+    let place: Option<std.path.OsPath> = if folder.is_empty() { .None } else { .Some(std.path.OsPath.from_str(folder)) }
+    test_rules([rule.clone()], []).check("cat key", place)
+}
+
+test "a line that runs in a protected folder is a doubt" {
+    provide { TestHost } {
+        for (rule, folder) in [
+            ("Read(~/secrets/**)", "/home/me/secrets"), ("Read(~/secrets/**)", "/home/me/Secrets/deep"),
+            ("Read(~/secrets)", "/home/me/secrets"), ("Read(//srv/a/*/keys/k*)", "/srv/a/b/keys"),
+            ("Edit(config/*)", "/work/config"), ("Read(~/sec*/**)", "/home/me/secrets"),
+            ("Read(~/a/sec*/**)", "/home/me/a/Secrets/deep"), ("Read(~/a/s?crets/*)", "/home/me/a/secrets"),
+            ("Read(~/a/[rs]ecrets)", "/home/me/a/secrets"), ("Read(~/My\\ Keys/**)", "/home/me/My Keys"),
+            ("Read(~/secrets/**)", ""),
+        ] {
+            assert in_folder(rule, folder) == .Unknown
+        }
+        for (rule, folder) in [
+            ("Read(~/secrets/**)", "/home/me"), ("Read(//srv/a/keys/**)", "/srv/a/b"),
+            ("Read(~/a/sec*/**)", "/home/me/a/other"), ("Read(.env)", "/work"), ("Read(.env)", ""), ("Bash(rm *)", ""),
+        ] {
+            assert in_folder(rule, folder) == .Clear
+        }
+        let lines = ["cd - && cat key", "popd; cat key", "cd; cat key"]
+        assert others(test_rules(["Read(.env)"], []), lines, "unknown") == []
+    }
+}
+
+test "a link into a protected folder is a doubt" {
+    provide { TestHost } {
+        let root = std.r#test.TempDir.with_prefix("claude-rules")?
+        defer { let _ = try root.close() }
+        let at = root.path().clone()
+        for folder in ["work/sub", "work/plain", "secrets"] { std.sys.Fs.make_dir_all("$at/$folder")? }
+        std.sys.write_text("$at/secrets/key", "")?
+        for (to, link) in [
+            ("secrets", "work/link"), ("secrets/key", "work/one"), ("secrets", "work/sub/deep"), ("work/plain", "work/other"),
+        ] {
+            std.sys.Fs.symlink("$at/$to", "$at/$link")?
+        }
+        let rules = test_rules(["Read(~/secrets/**)"], [])
+        let work: Option<std.path.OsPath> = .Some(std.path.OsPath.from_str("$at/work"))
+        for line in [
+            "cd link && cat key", "cat one", "grep -r x link", "cd sub && cat deep", "cd sub && cd deep && cat key",
+        ] {
+            assert rules.check(line, work) == .Unknown
+        }
+        for line in ["cd plain && cat key", "cat other", "cd sub && ls", "cat deep"] {
+            assert rules.check(line, work) == .Clear
+        }
+    }
+}
+
+test "a hook of the user for Bash is a doubt" {
+    provide { TestHost } {
+        for (matcher, expected) in [
+            ("\"\"", Verdict.Unknown), ("\"*\"", .Unknown), ("\"Bash\"", .Unknown), ("\"Edit|Bash\"", .Unknown),
+            ("\"Edit, Bash\"", .Unknown), ("\"B.*\"", .Unknown), ("\"^Edit\"", .Unknown), ("null", .Unknown),
+            ("\"Edit|Write\"", .Clear), ("\"WebFetch\"", .Clear),
+        ] {
+            let hooks = "{\"PreToolUse\": [{\"matcher\": $matcher, \"hooks\": []}]}"
+            let rules = Rules.from_settings(std.json.Value.parse("{\"effective\": {\"hooks\": $hooks}}")?)
+            assert verdict(rules, "ok") == expected
+        }
+    }
+}
+
+test "an answer in an unknown form is a doubt" {
+    provide { TestHost } {
+        assert verdict(Rules.new(), "ok") == .Unknown
+        for reply in [
+            "null", "{}", "{\"effective\": []}", "{\"effective\": {\"permissions\": {\"deny\": \"Bash\"}}}",
+            "{\"effective\": {\"permissions\": {\"ask\": [{\"tool\": \"Bash\"}]}}}",
+            "{\"effective\": {\"hooks\": {\"PreToolUse\": {}}}}",
+        ] {
+            assert verdict(Rules.from_settings(std.json.Value.parse(reply)?), "ok") == .Unknown
+        }
+        for reply in ["{\"effective\": {}}", "{\"effective\": {\"permissions\": {\"allow\": [\"Bash\"]}}}"] {
+            assert verdict(Rules.from_settings(std.json.Value.parse(reply)?), "rm $$X") == .Clear
+        }
+    }
+}
