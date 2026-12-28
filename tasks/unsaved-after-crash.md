@@ -39,7 +39,7 @@ The code of the 6th, the 8th and `smaller-snapshots` that opens and checks the f
 
 After `--resume`, the window takes over the folder's saved scratchpads. The port keeps those that the recovered session doesn't have. That's safe, but it also brings back one that you had closed on purpose.
 
-Red's snapshot says which saved state the editor had opened. In #648 (`workspace_generation`) that was only its number, and **the number alone isn't enough.** If the newest saved file is damaged, red goes on from the one before it, and the same number comes round again. The same happens if somebody deletes the folder `workspace-sessions`. Then a scratchpad that the window had never shown could count as closed, and get lost. I found that by reading, and "red bug fixes" confirmed it with a test and repaired it (95c8d665e, not merged yet).
+Red's snapshot says which saved state the editor had opened. In #648 (`workspace_generation`) that was only its number, and **the number alone isn't enough.** If the newest saved file is damaged, red goes on from the one before it, and the same number comes round again. The same happens if somebody deletes the folder `workspace-sessions`. Then a scratchpad that the window had never shown could count as closed, and get lost. I found that by reading, and "red bug fixes" confirmed it with a test and repaired it (#655, 2432fabb9 on `main`).
 
 The port writes the same field as the repaired red:
 
