@@ -575,3 +575,38 @@ For the user, in one list. Smaller differences are in `PLAN.md`.
 2. After Flare's switch: the pin in one commit with the recorder, then the version, the documents and the tools in another one.
 3. Record `apart` and `together` on the second Mac, compare without the version and `calm_blood`, and look at whatever is left.
 4. The changed recordings need the user's yes, one commit for each reason. The new ones come in a commit of their own.
+
+## Red 0.18.1 so far
+
+By Port catch-up on 2026-12-27: the commits after 0.18.0 up to d9c5bcd40, read in the code. "Tried" means the finished port 77acd65e and Rust red 0.18.0, each in a home of its own. 0.18.1 isn't out, so more can come. No library changes, and vimlet stays.
+
+| Commit | What | In the port |
+|---|---|---|
+| bbf764858 (#646), c9de53dd1 (#647) | CI and packages | Nothing to do |
+| bf8d02c20 (#648) | After a crash, red says that `--resume` has text, and an empty or discarded session no longer hides it | **The same mistake,** tried. In work on `unsaved-after-crash`, see `tasks/unsaved-after-crash.md` there |
+| 9adf71fff (#649), 1st part | A folder listing stays stuck after `d` or `y` | **Repaired earlier.** Tried: 0.18.0 stays stuck, and no key got out. The port refuses the operator, and Escape always ends it. What's left: after `d`, then Enter, `-` or a click, the operator still waits and takes the next key. In red #649, too, only the refusal ends it |
+| #649, 2nd part | `provide { app.Host }` gets its color in Blood files | To take over, one rule in `blood.scm`. Colors in the recordings may change |
+| #649, 3rd part | "No definition found" also says what the language server complained about | **To port.** Small: the port already watches those lines in `red/lsp/client/stderr_watch.blood`, but only after the first edit |
+| 6979b1759 (#637) | A detached session that ends takes its window along in order | Tried: after `:q`, the port's window ends with status 0. **To compare:** the last picture |
+| 64f6b643b (#652) | `red --stop` waits until the session is really gone, and tells its windows | **The same mistake,** tried: right after `--stop`, `--detach` with the same name fails with "already running", and the window that was open ends with "Broken pipe". No text is lost by that |
+| b8c1e59f8 (#651) | A message shares only the terminals that it names itself, and only once it's sent | On `mentions-as-red`, read against red |
+| 8983d2414 (#650) | Claude Code's rules for `Bash` also hold in red's terminals | **To port,** see below |
+| d9c5bcd40 (#653) | Ctrl-w Enter in every terminal of one's own | On `mentions-as-red` |
+| #653 | A program's end is only reported after its last output | **Probably the same,** only read: `note_exit` in `red/terminal/session_output.blood` gives up after 2 s, even if the system still holds output. Red now asks the system. In the port one thread reads and also notices the end, so it takes a very busy computer |
+| #653 | Two gaps in the rules from #650 | Belongs to #650 |
+
+### How big #650 is
+
+- **Code:** `src/claude/rules.rs` has 770 lines and `rules_tests.rs` 613, both at d9c5bcd40. About 130 lines of `terminal.rs` change with it, and a few in `session.rs`. The rules read the line with the Bash grammar, which the port has for its colors.
+- **The sentence** "Your Claude Code rules for Bash do not apply there." and the need to scroll to it go away again. So does the difference in `PLAN.md`.
+- **Recordings:** at the start of each turn, red asks Claude Code for its settings. All 320 sessions in `claude_sessions.jsonl` send a message, so expect a change in all of them, and in one of the 27 in `claude_starts.jsonl`. The stand-in for Claude Code has to answer that question. `shared_terminals.jsonl` doesn't have the sentence.
+- **It decides what an agent may run.** So red's tests come first, and somebody else reviews it.
+
+### 0.18.0 or 0.18.1 as the next pin?
+
+**Advice: 0.18.1, if it's out when Flare is switched on. Otherwise 0.18.0 as decided, without waiting.** The user decides.
+
+- The recordings would only change once. With 0.18.0 first, all 320 sessions with Claude Code change again a little later.
+- 0.18.0 has mistakes that the port should never copy: the stuck listing, and text that's hidden after a crash. With 0.18.1 they aren't differences any more.
+- What's prepared for 0.18.0 stays useful: 0.18.1 changes no library. The recorder needs one more trial.
+- Against it: #650 has to be ported first, or be listed as missing.
