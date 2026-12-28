@@ -600,9 +600,9 @@ By Port catch-up on 2026-12-27 and 28: the commits after 0.18.0 up to ac77eb881,
 | 2432fabb9 (#655) | A resumed editor no longer drops scratchpads that it never had open | **Never in the port.** Only #648 brought that mistake into red, and no release had it. `unsaved-after-crash` has the repaired form |
 | 00ed41099 (#657), fefc084fe (#656) | Revide on Linux | Nothing to do |
 | b4459e206 (#658) | Tests start their stand-in programs through a shell | Nothing to do |
-| 80fc24c2a (#660) | One limit for all the work on a line with nested commands | **To port,** see "What #660 and #661 change" |
-| ac77eb881 (#661), 1st part | Claude Code's rules take `GIT` for `git`, and options before a subcommand and files inside a word lead to a question | **To port,** see there |
-| #661, 2nd part | `RM -f x` and `SUDO x` count as commands that can do harm, for Claude Code and for Codex | **The same mistake,** tried: in a terminal that the user handed over, the port asks before `rm -rf x`, but runs `RM -rf x` without a question. On a Mac both are the same program. It's in every package with terminals, and in red 0.18.0. Small: `destructive_word` in `red/terminal/approval/checks.blood`, with red's `fold_case`. It doesn't need the pin |
+| 80fc24c2a (#660) | One limit for all the work on a line with nested commands | Done on `newer-bash-rules`, see "What #660 and #661 change" |
+| ac77eb881 (#661), 1st part | Claude Code's rules take `GIT` for `git`, and options before a subcommand and files inside a word lead to a question | Done on `newer-bash-rules`, see there |
+| #661, 2nd part | `RM -f x` and `SUDO x` count as commands that can do harm, for Claude Code and for Codex | **The same mistake,** tried: in a terminal that the user handed over, the port asks before `rm -rf x`, but runs `RM -rf x` without a question. On a Mac both are the same program. It's in every package with terminals, and in red 0.18.0. Small: `destructive_word` in `red/terminal/approval/checks.blood`, with red's `fold_case`. Done on `destructive-capitals`, for the tenth package |
 
 **None of these repairs lost text or an ending red that the port has too,** except #648, which is in work.
 
@@ -647,7 +647,7 @@ Compared by Port catch-up on 2026-12-28 with red's own `rules.rs` from both comm
 - **Files inside a word:** `dd if=one`, `grep -fone x`, `--file=one`, `curl -d @one` and `HEAD:one` are "can't tell" (`values`).
 - **Still "clear" in red:** `grep -r x`, `git grep x`, `tar cf - sub`, `perl -e`, `python3 -c` and `awk` with a command inside, `PROMPT_COMMAND='git push x'` and `GIT_PAGER='git push x' git log`. Red's manual now says that a rule can't see which files a program opens that the line doesn't name. The port follows red. These verdicts belong into `recorded.jsonl`, too.
 
-**The work for it:** `patterns.blood`, `files.blood`, `rules.blood`, `line.blood` and `runs.blood` in `red/providers/claude/rules/`, red's seven new tests, and in `tools/recorder/record-claude-rules` the new commit, `fold_case` from `terminal.rs`, and a third argument for `overlap`. It can be written before the pin, because nothing calls the rules yet.
+**Done on `newer-bash-rules`** (dc03138a, on top of `destructive-capitals`), without a review so far. The recording is from ac77eb881, in a commit of its own (0d59621a) with every changed row. It also has how much work red needs for each of 6,017 lines, and the port needs exactly the same. Three more rounds with other random inputs had no difference either. When 0.18.1 is out, compare its `rules.rs` with ac77eb881 once more. If it's the same file, nothing is left to do for A to C.
 
 ### Texts of 0.18.1
 
