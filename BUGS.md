@@ -476,6 +476,11 @@ Nothing gets lost in any of these, and only the last one was tried.
 - **Where:** `has_unsaved_detached_work` in `red/session/old_sessions.blood`, from `SessionStore::for_detached_owner` in red's `src/session.rs`. It only asks whether the last snapshot of that name has unsaved text, not how the session ended.
 - **Status:** tried with the port at 1d363c8d. In Rust red up to b4459e206 only read. The port stays like red: sessions of older versions have no note about how they ended, so asking for one would hide the text of a real crash.
 
+### The port: while a session ends, its owner can run without a pause for up to five seconds
+
+- **When:** somebody stops the session but doesn't take the answer, and the attached window has typed something meanwhile. Nobody reads that any more, so its socket stays ready, and the owner never sleeps. Read by Port core, not tried.
+- **Fix:** in `wait_for_work` in `red/detach/server.blood`, leave out the attached window while the session is ending.
+
 ### The port: `red --stop` in rare cases with a damaged or blocked journal
 
 Both found by Ada in `red/editor/session/before_stop.blood` and only read, not tried.
