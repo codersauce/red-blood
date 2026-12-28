@@ -1,0 +1,64 @@
+# Unsaved text after a crash: what changes in a session's files
+
+Written before the code, by Port catch-up on 2026-12-27. It follows red #648 (bf8d02c20) and #652 (64f6b643b), which come after 0.18.0.
+
+**The mistake,** in the port and in Rust red 0.18.0. No text gets lost, but it's hidden:
+
+1. After a crash, a plain start says nothing about the unsaved text.
+2. red crashes with unsaved text. A later window has a change too, and you discard it with `:qa!`. Then `--resume` brings back the discarded text, because it's newer.
+
+## The note in `editor.lock`
+
+Each recovery session is a folder with an `editor.lock`, which the running editor holds. So far the file is empty.
+
+- **Form:** the five bytes `open` and a line feed. Only the length counts, nobody reads the words. Empty means that the editor ended in order.
+- **It's written** as soon as the session is claimed, before the first key counts. Red writes it with the first snapshot. The port also has a journal, which can hold text before that. The file gets synced once, so that the note also survives a crash of the whole computer. If writing fails, red goes on and only logs it.
+- **It's taken away** when red quits because the user asked for it, after the last snapshot and after the journal is closed. It stays after a signal, a closed terminal window, an error, and `--stop`.
+- **It's read** at two moments: at a plain start in the background, and when `--resume` chooses a session. In both, red then looks whether there's text to miss: a file whose unsaved text differs from the disk, or a scratchpad that isn't blank. In the port, edits that are only in the journal count too.
+
+| Who | Writes or removes it | What it does with a note |
+|---|---|---|
+| Rust red 0.16 and older | No | Doesn't know the file |
+| Rust red 0.17 and 0.18.0 | No | Only claims the file. Never looks inside |
+| Rust red 0.18.1, as of d9c5bcd40 | Yes | As above |
+| Port, 6th package (443a92b2) and 8th (77acd65e) | No | Only claims the file. Checks its kind, owner and links, never its length |
+| Port, `smaller-snapshots` | No | The same code as the 8th |
+| Port with this branch | Yes | As above |
+
+The code of the 6th, the 8th and `smaller-snapshots` that opens and checks the file is the same as in `main`, compared function by function. I didn't look at the 7th: the user never had it.
+
+**Tried** with the finished 8th package, two older ones and Rust red 0.18.0, with the note and the new field put in by hand: each opens the session, shows the text, protects what's typed there, and saves it. None refuses, and none changes the note.
+
+**Old and new versions together:**
+
+- An older red crashes: there's no note. Everything stays as today.
+- An older red resumes a session with a note and quits: the note stays. At worst the next start of the new red gives one hint too many.
+- The note never deletes anything and never protects from deleting. The cleanup keeps its own rules.
+
+## A scratchpad that was closed on purpose
+
+After `--resume`, the window takes over the folder's saved scratchpads. The port keeps those that the recovered session doesn't have. That's safe, but it also brings back one that you had closed on purpose.
+
+Red's snapshot now says which saved state the editor had opened: `workspace_generation`, a number. If it's still the same, a missing scratchpad was closed on purpose. Otherwise it's kept.
+
+**The number alone isn't enough.** If the newest saved file is damaged, red goes on from the one before it, and the same number comes round again. The same happens if somebody deletes the folder `workspace-sessions`. Then red #648 could take a scratchpad that it had never shown for a closed one, and drop it. It takes a crash and a damaged file together, and I only read it in the code. So the port:
+
+- writes red's field, and next to it one of its own with the number and the time of that saved state,
+- drops a scratchpad only if both fields are there, agree with each other, and fit the saved state, and if nothing was damaged,
+- keeps everything as today in any other case. At worst a closed scratchpad comes back once.
+
+Older versions: the port carries unknown fields along. Rust red 0.18.0 leaves them out once it has resumed. Both are fine: a missing field means "keep everything", and one that was carried along only counts as long as nobody has saved the folder's state since.
+
+## Which session `--resume` takes
+
+As today, a session whose text is nowhere else goes first, and one that a crash interrupted while it was being replayed. New, right after these: a session with a note and with text to miss. Only then the time decides.
+
+The hint is red's, once, in the bottom line: "`red-blood --resume` brings back unsaved text." It doesn't come after `--resume` itself. The search runs in the background, so the start doesn't wait.
+
+## Checks, before the code
+
+- Through the finished program: a plain start after a crash gives the hint. After a crash and a discarded change in a second window, `--resume` shows the crash's text. The same with an empty second window. A normal quit, also with `:qa!`, gives no hint. A signal does.
+- `tools/check-older`: a crash in the new version, with the 8th package in between, there and back.
+- `tools/crash-files`: a second window whose text gets discarded.
+- Scratchpads: closed on purpose stays closed. One from another window stays. With a damaged newest file, all stay.
+- Red's own tests of `abandoned.rs` and `workspace.rs`.
