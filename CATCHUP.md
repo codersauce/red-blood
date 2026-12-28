@@ -649,6 +649,12 @@ Compared by Port catch-up on 2026-12-28 with red's own `rules.rs` from both comm
 
 **The work for it:** `patterns.blood`, `files.blood`, `rules.blood`, `line.blood` and `runs.blood` in `red/providers/claude/rules/`, red's seven new tests, and in `tools/recorder/record-claude-rules` the new commit, `fold_case` from `terminal.rs`, and a third argument for `overlap`. It can be written before the pin, because nothing calls the rules yet.
 
+### Texts of 0.18.1
+
+- **Six bundled files change** from the pin to 0.18.1, two more than with 0.18.0: `manual/DETACH.md` (#652) and `manual/SESSION_RECOVERY.md` (#648). Copy all six from the release and run `make-embed`.
+- **"What's new" has other stories** than 0.18.0. The first five for the editor are Claude Code's rules, unsaved text after a crash, Revide on Linux, the folder listing, and when the agent sees a terminal. **There's no Mermaid story any more,** so that question to the user is gone. Instead, the port has no Revide, so the third one is a question: I'd leave it out and list it under the differences.
+- **The first story is only true with D and E.** Without them, the port must not say that Claude Code's rules apply.
+
 ### Not in 0.18.1
 
 **#662, `red --stop` with unsaved text that can't be saved,** is an open pull request (3e7c74ce3). It repairs what `stop-keeps-text` repairs in the port: `--stop` fails with the reason, and the session goes on. So with 0.18.1 this stays a difference in `PLAN.md`. To compare once it's merged:
