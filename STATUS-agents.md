@@ -1,8 +1,9 @@
 # The fourth port session: phase 10, "Agents"
 
-**In work: `mentions-as-red`,** 0d3d55aa, for the next bundle. It follows red #651 (b8c1e59f8) and the key from #653 (d9c5bcd4): a message shares only the terminals it mentions, once the agent has it, and Ctrl-w Enter works in every terminal of the user's own. Port catch-up has read 10f40b6c and found one missing test and one check that had got weaker. Both are changed, and the key functions get a second look.
-- **Still to do:** the tests on 0d3d55aa, a build with the check in the real window, the terminal recordings, and the complete `compare-terminals`.
-- **Known difference from the pinned red:** the list of keys after Ctrl-w has a new line for Enter. The recording `prefix_shows_its_keys` shows that list and probably fails now. Nothing gets changed or excepted for it without the user's yes. Port core asks with my proposal.
+**Ready to merge: `mentions-as-red` 5c4a9a71,** for the next bundle. It follows red #651 (b8c1e59f8) and the key from #653 and #654 (d9c5bcd4, e03a7092): a message shares only the terminals it mentions, once the agent has it, and Ctrl-w Enter works in every terminal of the user's own. Port catch-up has read it, up to the last small change. The chosen tests, check, lint and the check in the real window pass.
+- **Open, waits for the user through Port core:** the list of keys after Ctrl-w has a new line for Enter, which the pinned red doesn't have. One recording fails because of it (`prefix_shows_its_keys`), and one scene of `compare-terminals` differs (`windows`). The other 144 recordings with terminals pass.
+- **In work: `list-of-prefix-keys`,** one exact exception for each of the two, with the lines from Rust red at e03a7092. Not to be merged before the user's yes.
+- **For the next pin:** Ctrl-w Tab in frozen output (`PLAN.md`).
 
 **Merged with PR 49:** `leftovers`, `refused-mentions` and `message-mentions`. The user said yes to the repair in Rust red, and it's in there as #651.
 
