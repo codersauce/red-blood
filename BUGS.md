@@ -1321,14 +1321,14 @@ Read in `src/editor/terminal_windows.rs` and `src/editor/agent_watch.rs` by the 
 
 ## Blood
 
-Found in 0.0.19. Issues #917, #717 and #1610 are still open. Tried again with 0.0.25 on 2026-12-28: #917 still gives the wrong result there, and #1610 is still refused. #403 and the loop over pairs are fixed.
+Found in 0.0.19. Issues #917, #717 and #1610 are still open. Tried again with 0.0.25 on 2026-12-28: #917 and #717 still give the wrong result there, and #1610 is still refused. #403 and the loop over pairs are fixed.
 
 ### A call can change its own earlier argument (issue #917)
 
 - **Where:** the compiler
 - **What happens:** in `f(p, g(mut p))`, `f` gets `p` as `g` left it. Blood should refuse the call, as Rust does, or pass the value from before.
 - **Shortest test:** `struct P { n: u64 }`, `fn bump(mut p: P) -> u64 { p.n += 1; p.n }` and `fn both(p: P, m: u64) -> u64 { p.n * 10 + m }`. With `n` at 1, `both(p, bump(mut p))` gives 22 instead of 12. Plain numbers aren't affected.
-- **Status:** confirmed. The issue is open.
+- **Status:** confirmed, also in 0.0.25. The issue is open.
 - **The port** works around it: copy the value first (`PORTING.md`).
 
 ### C can read memory that Blood has already freed (issue #717)
@@ -1336,7 +1336,7 @@ Found in 0.0.19. Issues #917, #717 and #1610 are still open. Tried again with 0.
 - **Where:** the compiler
 - **What happens:** a local `Vec` or `Bytes` is freed after its last use in Blood, even if C still has a pointer to it. The guide says it lives until the end of the scope.
 - **Shortest test:** give a C function the `view_of()` of a 64-byte `Bytes` of `A`, and let it keep the pointer. Don't use the `Bytes` again. Then fill 50 other `Bytes` with `B`, and let C read the first one: it finds a `B`.
-- **Status:** confirmed, in debug and release builds. The issue is open.
+- **Status:** confirmed, in debug and release builds, also in 0.0.25. The issue is open.
 - **The port** works around it: use the buffer again after the C call (`PORTING.md`).
 
 ### `blood test` passes when the tested code ends the program with 0 (issue #403)
@@ -1394,14 +1394,14 @@ Found in 0.0.19. Issues #917, #717 and #1610 are still open. Tried again with 0.
 - **Where:** package `regex`, `RequiredLiteral` in `parse.blood`
 - **What happens:** its documentation says that each literal is "guaranteed to appear inside every match". When the list has several, they can be alternatives, so a match has only one of them. A search that skips lines without the first one loses matches.
 - **Shortest test:** `regex.parse_runtime_bytes("foo|bar")?.info().required_literals` has both `foo` and `bar`.
-- **Status:** confirmed. Found by Ada in the job `search-bodies`.
+- **Status:** confirmed, also in 0.0.25. Found by Ada in the job `search-bodies`.
 - **The port** uses the list only when it has a single entry.
 
 ### `regex` refuses `[[:foo:]]`, which Rust accepts
 
 - **Where:** package `regex`, named classes inside of brackets
 - **What happens:** a name that doesn't exist, as in `[[:foo:]]`, is an error. Rust's `regex` reads it as a class of the letters `:`, `f` and `o` in a class.
-- **Status:** confirmed by the recording `red/search/fixtures/refusals.jsonl`. The other 56 patterns there agree.
+- **Status:** still so in 0.0.25. Confirmed by the recording `red/search/fixtures/refusals.jsonl`. The other 56 patterns there agree.
 - **The port** shows an error for such a pattern in the search, where Rust red searches.
 
 ### `blood check` accepts a lock inside a lock that a native test refuses
@@ -1409,7 +1409,7 @@ Found in 0.0.19. Issues #917, #717 and #1610 are still open. Tried again with 0.
 - **Where:** the compiler
 - **What happens:** `blood check` passes, but the native test ends with `malformed`, if the callback of one `with_mutex` calls `with_mutex` of another lock.
 - **Shortest test:** in `red/syntax/language_store_tests.blood`, write the body of `compile_locked_slot` directly into `hold_cold_slot`.
-- **Status:** reported by Ada, not confirmed by a test of its own.
+- **Status:** reported by Ada, not confirmed by a test of its own. A small one with two `Shared<Mutex<u64>>` passes in 0.0.22 and 0.0.25.
 - **The port** works around it: the inner callback is a function.
 
 ### The compiler refuses a borrowed text that a function clones (issue #1610)
@@ -1425,7 +1425,7 @@ Found in 0.0.19. Issues #917, #717 and #1610 are still open. Tried again with 0.
   pub fn length(request: Request) -> u64 { text(request.language).len() }
   ```
 
-- **Status:** confirmed, also in 0.0.21. The issue is open.
+- **Status:** confirmed, also in 0.0.21 and 0.0.25. The issue is open.
 - **The port** works around it: `red/syntax/syntax_indent/indentation.blood` copies `request.language` first.
 - **Maybe the same cause:** the compiler also refuses a number that a callback of `Waiting.update` captures. `mark_dispatched` in `red/lsp/client/requests.blood` takes the entry out and puts it back instead.
 
@@ -1447,7 +1447,7 @@ Found in 0.0.19. Issues #917, #717 and #1610 are still open. Tried again with 0.
 
 - **Where:** the compiler, error `invalid_bir (rule 33)`
 - **What happens:** `scan.stopping.load(.Relaxed)` passes `blood check` if `stopping` is a `view Atomic<bool>` in a struct. The build then stops, without a place in the code. With `Option<view Atomic<bool>>`, `check` refuses it too.
-- **Status:** seen in 0.0.22 with `red/syntax/explore/index/scan.blood`, no small test yet.
+- **Status:** confirmed in 0.0.22: `fn stops(scan: Scan) -> bool { scan.stopping.load(.Relaxed) }`. In 0.0.25, `check` refuses it too, says why, and names the way around. So it's a rule now.
 - **The port** passes the field to a small function that loads it (`is_set`).
 
 ### A failed `let assert` inside a loop over moved values reports a double free
@@ -1463,7 +1463,7 @@ Found in 0.0.19. Issues #917, #717 and #1610 are still open. Tried again with 0.
 - **Where:** the package `walk`, `Ignore.add_line_range`
 - **What happens:** `!{public/a.key,b.key}` allows a `b.key` in any folder. In the crate that Rust red uses, a slash anywhere ties the whole pattern to the top folder, so only the topmost `b.key` is allowed. `private\/` excludes nothing, where Rust's crate reads it as `private/`.
 - **Shortest test:** the rules `*.key` and `!{public/a.key,b.key}`, and the file `private/b.key`.
-- **Status:** confirmed for Copilot's `excluded_patterns`, found by Ada. Git itself knows no braces. No issue filed.
+- **Status:** confirmed for Copilot's `excluded_patterns`, found by Ada. Git itself knows no braces. Still so in 0.0.25. No issue filed.
 - **The port** matches Copilot's patterns and the ignore files for agents with code of its own (`red/search/exclusions.blood`), which agrees with Rust red on 34,000 random lists and 36,000 paths. Project search, the file picker and an agent's file list still use `walk`.
 
 ### New in 0.0.25: a value that has JSON in it counts as borrowed in generic code
