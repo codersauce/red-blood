@@ -1,6 +1,6 @@
 # Questions for the next stop
 
-As of the morning of 2026-12-27. Five are open, and none is urgent. Everything else is below as "I'd do it like this unless you object".
+As of the morning of 2026-12-27. Six are open, and none is urgent. Everything else is below as "I'd do it like this unless you object".
 
 ## Please decide
 
@@ -8,7 +8,8 @@ As of the morning of 2026-12-27. Five are open, and none is urgent. Everything e
 2. **May two ideas make the first picture come sooner?** (`IDEAS.md`) Today it's there after 73 ms in the port and 58 in Rust red. Getting the plugins ready on several threads saves about 5 ms and touches nothing that saves your work. Syncing the session's folder beside other work saves up to 4.5 ms, touches crash safety, and only makes sense together with taking keys earlier (question 1). I recommend yes to the first one, after the terminals and Flare, and to drop the second one if you drop question 1.
 3. **Should red wait with loading a changed file as long as you can still redo something?** If you have unsaved lines, another program changes the file, and you undo the last of your lines, red loads the version from disk at once. Ctrl-r then does nothing, because your lines are on another branch of the undo history: `u`, `g-` and Ctrl-r bring them back. Rust red does the same, so nothing is lost and nothing is different. Port agents found it with random runs. I'd leave it, unless it bothers you. If it does, please change it in Rust red too.
 4. **May the crash search for red's start wait for marks too?** You said yes to that for `tools/crash-files` on 2026-12-27. `tools/crash-red --start` types "hey" while red starts, kills it half a second later, and expects "hey" after `--resume`. On a busy disk, red sometimes hasn't taken a key by then, and the check fails although nothing is lost: 1 of 278 in Flare's tests, and 12 of 400 when Port plugins repeated that case beside other programs. Alone, 200 of 200 pass. It would wait until red has really finished the last key, for at most 10 seconds, and also say how long that took, so that a slower start shows. **I recommend yes.** Until then, it runs with nothing beside it.
-5. **May Flare be switched on?** The list `BEFORE-FLARE.md` on the branch `flare-terminals` has everything to decide, to know and to try. All its checks pass with stand-ins for Claude Code and Codex, and four questions each worked with the real ones, before red's terminals were in. Your yes also covers the palette's recording, made again with Flare's command, and one exact exception in a test that ends with red 0.18.0. *Recommended:* yes, for the ninth package.
+5. **Should the next pin be red 0.18.1 instead of 0.18.0, if it's out by then?** You named 0.18.0 on 2026-12-27. Since then, red's `main` has repairs for 0.18.1 that the port has already or gets now: mentioned terminals, unsaved text after a crash, a stuck folder listing. With 0.18.1, the sessions recorded with Claude Code change once instead of twice, and 0.18.0's own mistakes don't count as differences. Against it: Claude Code's rules for Bash in terminals (#650) are about 770 lines of Rust to port first, or they're listed as missing for a while. **I recommend 0.18.1 if it's out once the ninth package is done, otherwise 0.18.0 without waiting.**
+6. **May two checks expect the new line "Enter Take or return control" in the list of keys after Ctrl-w?** Ctrl-w Enter now also takes a terminal out of a waiting message, so the list has one key more, 36 instead of 35. Red's `main` has it too since #653, the pinned red doesn't. It concerns one step of the recording `prefix_shows_its_keys` and one step in `tools/compare-terminals`. Both would expect exactly the lines that red's `main` draws there, everything else stays as strict, and both exceptions fail once the pin has the line itself. The recording doesn't change. **I recommend yes.** Without it, both keep failing until the next pin.
 
 ## I'd do it like this unless you object
 
@@ -47,9 +48,16 @@ On 2026-12-27, through your other Claude session:
 - **The two crash searches may tell "lost work" apart more exactly: yes to both** (`crash-red-differences` 52e0eaae and `finished-keys` ed383ed4). `tools/crash-red` types the same keys into the port again and only says "lost work" if the port's own texts differ. Other differences still end the run with an error unless somebody names the seed. `tools/crash-files` sees from marks in a copy of red which keys were really finished. Both still kill red at any moment. They go into `main` with the next bundle after Flare.
 - **The complete CI run uses one machine with 16 processors for the editor's tests instead of two, and builds the two players for recordings each time: yes to both parts.** It comes with Flare's pull request. An ordinary PR stays as it is.
 - **The recording `a_program_returns_other_bytes` may be made again with Rust red: yes.** Its stand-in for a formatter reads the text before it ends. What red is expected to do stays the same, in a commit of its own with the reason (b84bec4b). It comes with the next bundle after Flare. On a Linux machine under load, the old one failed 22 of 2,000 times and the new one never. On the second Mac, neither fails.
+- **Flare gets switched on: yes** (2026-12-27, about 21:30), as `BEFORE-FLARE.md` describes it. The yes covers three things:
+  - the two commits of the switch, with red's own repair #643
+  - the palette's recording, made again from Rust red with all 122 commands, in a commit of its own with the reason
+  - one exact exception in a test, for the newer sentence when Codex is missing. It ends when the port follows red 0.18.0.
+
+  Flare comes with the ninth package, together with the repairs for mentioned terminals, and the complete tests run on that one final commit.
+- **Before anybody gets a package for Linux on arm64,** a complete round has to pass there with Flare in it.
 - **Which message shares a terminal with an agent gets repaired in Rust red too: yes, for 0.18.1.** Port agents describes the mistake to the session that repairs red. Nobody here changes red. If 0.18.1 solves it differently, the port follows it later.
 - **The next pin is red 0.18.0,** once Flare is switched on: tag `v0.18.0`, commit 1e992cf47.
-- **The seventh package (0ab643f3) isn't installed.** It stays as the build that Flare's switched-off state was checked with. The eighth, with the repairs for terminals and agents, comes next, and the clipboard and the trash get tried with that one.
+- **The seventh package (0ab643f3) wasn't installed.** It stays as the build that Flare's switched-off state was checked with. The user has the eighth (77acd65e) since the evening of 2026-12-27.
 - **While you're at this Mac,** only small tests run here. Anything big (complete rounds, container runs, package builds, anything above about 10 GB) goes to the second Mac or waits until you're away.
 - **The try with the real Claude Code** may go on now, with the limits from 2026-12-26 below and the three messages that are left.
 
