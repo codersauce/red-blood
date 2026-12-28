@@ -4,6 +4,8 @@ In `~/code/red-port.plugins`. The first session owns `STATUS.md`, `main` and all
 
 **Files I'm changing:** none right now.
 
+**The second Mac's round for the next bundle is through, on 85945c8a.** Everything passed, with no new difference from Rust red. The table is in `.jobs/next-bundle-85945c8a/table.md`, and Port core has it. `red/session` needs no special number of jobs any more. Still open: the user's answer about the scene in `check-unsaved`.
+
 **The second Mac's round for the move to Blood 0.0.25 is through, on 7cea2354.** No new difference from Rust red, nothing slower when saving, no more memory worth naming. The table is in `.jobs/blood-25-pull-request/table.md`, and Port core has it. Two things stay for the bundle after the move: Port speed's split of the slow tests in `red/session` (d6347dc5, measured), and the scene in `check-unsaved` that can kill red between the new file and its record in the journal. Port core asks the user about changing that check.
 
 **The second Mac's round for the tenth package is through, on 9715a864 and a724cacf.** The table with every result is in the text of PR 51. Nothing in it is a new difference from Rust red. `crash-red --start --big` failed once, 1 of 278: 3,040 repeats of that case never missed a key that red had finished, and then the whole check passed three times. The cause is likely, not proven, because the failed run's marks are gone.
