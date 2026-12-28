@@ -1,0 +1,189 @@
+// Text of an editor that ended without the user's quit, and the note about that. The cases of red's own tests in the newer
+// src/session/abandoned.rs, and what the journal and older versions add to them.
+namespace red.session
+
+@derive(Copy, Eq, Show)
+priv enum Ended { Crashed, Quit }
+
+/// A session that has ended, with the note that its editor leaves then.
+priv fn ended_session(
+    sessions: std.path.OsPath,
+    name: str,
+    move snapshot: SessionSnapshot,
+    how: Ended,
+    typed: bool = false
+) -> SessionStore needs { red.system.file_io.TestFiles } fails { Error } {
+    let store = past_session(sessions, name, move snapshot, typed)?
+    let claim = store.for_editor()?
+    defer EditorClaim.release(move claim)?
+    claim.writer()?.mark_open()?
+    if how == .Quit { claim.mark_ended()? }
+    move store
+}
+
+priv fn says_unsaved(sessions: std.path.OsPath) -> bool needs { std.sys.Fs, std.os.Libc } fails { Error } {
+    for store in marked_sessions(sessions)? { if store.left_unsaved_text()? { return true } }
+    false
+}
+
+priv fn note_in(store: SessionStore) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text_os(store.directory.join_str(EDITOR_LOCK))?
+}
+
+/// The text that `--resume` shows. The session is open during that, so it isn't unsaved text for anybody else.
+priv fn resumed_text(
+    sessions: std.path.OsPath, how: Ended
+) -> str needs { red.system.file_io.TestFiles, std.sys.Clock } fails { Error } {
+    let (claim, work, _) = SessionStore.resume_for_editor(sessions)?
+    defer EditorClaim.release(move claim)?
+    if how == .Quit { claim.mark_ended()? }
+    work.buffers[0].contents.clone()
+}
+
+test "only an editor that has not quit leaves work, and only once it's gone" {
+    provide { red.system.file_io.TestFiles, std.sys.Clock.Fixed } {
+        let dir = session_temp()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let config = std.path.OsPath.from_str(std.sys.Fs.resolve(dir.path())?)
+        let sessions = config.join_str("sessions")
+        std.sys.Fs.create_dir_os(sessions)?
+        assert !says_unsaved(sessions)?
+        let store = ended_session(sessions, "editor-one", crashed_session(config), .Crashed)?
+        assert note_in(store)? == OPEN_NOTE
+        assert says_unsaved(sessions)?
+        {
+            // Somebody has it open.
+            let claim = test_claim(store)?
+            defer EditorClaim.release(move claim)?
+            assert !says_unsaved(sessions)?
+        }
+        // A second note changes nothing, and the next crash still says so.
+        assert resumed_text(sessions, .Crashed)? == "unsaved text of a file\n"
+        assert says_unsaved(sessions)?
+        // `:q!` also leaves a snapshot with unsaved text.
+        assert resumed_text(sessions, .Quit)? == "unsaved text of a file\n"
+        assert note_in(store)? == ""
+        assert !says_unsaved(sessions)?
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv enum Left { NothingUnsaved, SameAsDisk, OlderOnDisk, Emptied, NoFile, BlankNote, Note, TypedLater, OlderRed }
+
+test "only text that would be lost counts" {
+    provide { red.system.file_io.TestFiles, std.sys.Clock.Fixed } {
+        for left in [Left.NothingUnsaved, .SameAsDisk, .OlderOnDisk, .Emptied, .NoFile, .BlankNote, .Note, .TypedLater, .OlderRed] {
+            let dir = session_temp()?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let config = std.path.OsPath.from_str(std.sys.Fs.resolve(dir.path())?)
+            let sessions = config.join_str("sessions")
+            std.sys.Fs.create_dir_os(sessions)?
+            let snapshot = if left is .BlankNote | .Note { note_session(config, NOTE, 1) } else { crashed_session(config) }
+            let text = snapshot.buffers[0].contents.clone()
+            if left != .NoFile {
+                let on_disk = if left is .OlderOnDisk | .Emptied { "older\n" } else { text }
+                std.sys.Fs.write_os(config.join_str("a.txt"), std.bytes.of_str(on_disk))?
+            }
+            if left == .NothingUnsaved { snapshot.buffers[0].dirty = false }
+            if left == .Emptied { snapshot.buffers[0].contents = "" }
+            if left == .BlankNote { snapshot.buffers[0].contents = "\n \n" }
+            let store = ended_session(sessions, "editor-one", move snapshot, .Crashed, left == .TypedLater)?
+            // Nothing shows how an older one ended.
+            if left == .OlderRed {
+                std.sys.Fs.write_os(config.join_str("a.txt"), std.bytes.of_str("older\n"))?
+                std.sys.Fs.write_os(store.directory.join_str(EDITOR_LOCK), [])?
+            }
+            let missed = left is .OlderOnDisk | .Emptied | .NoFile | .Note | .TypedLater
+            assert (left, says_unsaved(sessions)?) == (left, missed)
+        }
+    }
+}
+
+test "text of a crash comes before what was discarded or empty later, and the newest crash comes first" {
+    provide { red.system.file_io.TestFiles, std.sys.Clock.Fixed } {
+        for (contents, how, expected) in [
+            ("discarded\n", Ended.Quit, "unsaved text of a file\n"),
+            ("", Ended.Crashed, "unsaved text of a file\n"),
+            ("newer\n", Ended.Crashed, "newer\n"),
+        ] {
+            let dir = session_temp()?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let config = std.path.OsPath.from_str(std.sys.Fs.resolve(dir.path())?)
+            let sessions = config.join_str("sessions")
+            std.sys.Fs.create_dir_os(sessions)?
+            let _ = ended_session(sessions, "editor-crashed", crashed_session(config), .Crashed)?
+            // Newer, and also unsaved.
+            let _ = ended_session(sessions, "editor-later", note_session(config, contents, 1), how)?
+            assert resumed_text(sessions, .Quit)? == expected
+            // Nothing is hidden for good.
+            if expected == "newer\n" { assert resumed_text(sessions, .Quit)? == "unsaved text of a file\n" }
+        }
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv enum Loss { Nothing, Damaged, DamagedThenAdded, Deleted }
+
+/// Saves a text without a name, as a window that shows the saved texts, or as one that only adds its own.
+priv fn save_note(
+    config: std.path.OsPath, text: str, saved_at_ms: u64, opens: bool
+) needs { red.system.file_io.TestFiles } fails { Error } {
+    let workspace = WorkspaceSession.new(config, config.clone())
+    defer WorkspaceSession.release(move workspace)?
+    if opens { let _ = workspace.claim_and_load(mut [])? }
+    let snapshot = note_session(config, text, 1)
+    snapshot.saved_at_ms = saved_at_ms
+    snapshot.journal = .None
+    workspace.save(move snapshot, { => .None })?
+}
+
+/// The number of a saved session can come round again, but its texts are others. From the test of the same name in red.
+test "a resumed editor keeps scratchpads of a session with the same number" {
+    provide { red.system.file_io.TestFiles } {
+        for loss in [Loss.Nothing, .Damaged, .DamagedThenAdded, .Deleted] {
+            let dir = session_temp()?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let config = std.path.OsPath.from_str(std.sys.Fs.resolve(dir.path())?)
+            let opens = loss != .DamagedThenAdded
+            save_note(config, "first\n", 1, true)?
+            save_note(config, "second\n", 2, opens)?
+            let recovered = crashed_session(config)
+            {
+                let workspace = WorkspaceSession.new(config, config.clone())
+                defer WorkspaceSession.release(move workspace)?
+                let _ = workspace.claim_and_load(mut [])?
+                recovered.opened_session = workspace.opened()
+            }
+            assert recovered.opened_session == .Some(SavedSessionId { generation: 2, saved_at_ms: 2 })
+            let store = SessionStore.for_owner(config.join_str(WORKSPACE_SESSIONS), owner_for(config))?
+            match loss {
+                .Nothing => {},
+                .Damaged | .DamagedThenAdded => std.sys.Fs.write_os(store.latest_path(), std.bytes.of_str("{"))?,
+                .Deleted => {
+                    for name in [LATEST, PREVIOUS] { std.sys.Fs.remove(store.directory.join_str(name).to_str_lossy())? }
+                    save_note(config, "again\n", 3, true)?
+                },
+            }
+            if loss != .Nothing {
+                save_note(config, "later\n", 4, opens)?
+                assert store.load()?.generation == 2
+            }
+            // The lost editor had it open and had closed its text. Then it stays closed.
+            let texts = texts_after_resume(config, recovered, recovered.clone())?
+            assert (loss, texts.contains("later\n"), texts.is_empty()) == (loss, loss != .Nothing, loss == .Nothing)
+        }
+    }
+}
+
+test "a snapshot says which saved session was open, and a damaged value keeps the text" {
+    let snapshot = crashed_session(std.path.OsPath.from_str("/work"))
+    snapshot.opened_session = .Some(SavedSessionId { generation: 2, saved_at_ms: 1798400000000 })
+    let json = std.text.from_utf8(encode_snapshot(snapshot)?)?
+    let field = "\"opened_session\":{\"generation\":2,\"saved_at_ms\":1798400000000}"
+    assert json.contains(field)
+    assert decode_snapshot(json)?.opened_session == snapshot.opened_session
+    let damaged = decode_snapshot(json.replace(field, "\"opened_session\":7"))?
+    assert damaged.opened_session.is_none() && damaged.buffers[0].contents == snapshot.buffers[0].contents
+    snapshot.opened_session = .None
+    assert !std.text.from_utf8(encode_snapshot(snapshot)?)?.contains("opened_session")
+}

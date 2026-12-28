@@ -1,6 +1,6 @@
 # Unsaved text after a crash: what changes in a session's files
 
-Written before the code, by Port catch-up on 2026-12-27. It follows red #648 (bf8d02c20) and #652 (64f6b643b), which come after 0.18.0.
+By Port catch-up on 2026-12-27, first written before the code. It follows red #648 (bf8d02c20) and #652 (64f6b643b), which come after 0.18.0.
 
 **The mistake,** in the port and in Rust red 0.18.0. No text gets lost, but it's hidden:
 
@@ -12,7 +12,7 @@ Written before the code, by Port catch-up on 2026-12-27. It follows red #648 (bf
 Each recovery session is a folder with an `editor.lock`, which the running editor holds. So far the file is empty.
 
 - **Form:** the five bytes `open` and a line feed. Only the length counts, nobody reads the words. Empty means that the editor ended in order.
-- **It's written** as soon as the session is claimed, before the first key counts. Red writes it with the first snapshot. The port also has a journal, which can hold text before that. The file gets synced once, so that the note also survives a crash of the whole computer. If writing fails, red goes on and only logs it.
+- **It's written** right after the first snapshot, in the writer's thread, and synced once so that it also survives a crash of the whole computer. The first key doesn't wait for it. Before the first snapshot there's nothing that could be brought back. If a crash comes in the few milliseconds between them, only the hint is missing. If writing fails, red goes on and logs it.
 - **It's taken away** when red quits because the user asked for it, after the last snapshot and after the journal is closed. It stays after a signal, a closed terminal window, an error, and `--stop`.
 - **It's read** at two moments: at a plain start in the background, and when `--resume` chooses a session. In both, red then looks whether there's text to miss: a file whose unsaved text differs from the disk, or a scratchpad that isn't blank. In the port, edits that are only in the journal count too.
 
@@ -39,13 +39,18 @@ The code of the 6th, the 8th and `smaller-snapshots` that opens and checks the f
 
 After `--resume`, the window takes over the folder's saved scratchpads. The port keeps those that the recovered session doesn't have. That's safe, but it also brings back one that you had closed on purpose.
 
-Red's snapshot now says which saved state the editor had opened: `workspace_generation`, a number. If it's still the same, a missing scratchpad was closed on purpose. Otherwise it's kept.
+Red's snapshot says which saved state the editor had opened. In #648 (`workspace_generation`) that was only its number, and **the number alone isn't enough.** If the newest saved file is damaged, red goes on from the one before it, and the same number comes round again. The same happens if somebody deletes the folder `workspace-sessions`. Then a scratchpad that the window had never shown could count as closed, and get lost. I found that by reading, and "red bug fixes" confirmed it with a test and repaired it (95c8d665e, not merged yet).
 
-**The number alone isn't enough.** If the newest saved file is damaged, red goes on from the one before it, and the same number comes round again. The same happens if somebody deletes the folder `workspace-sessions`. Then red #648 could take a scratchpad that it had never shown for a closed one, and drop it. It takes a crash and a damaged file together, and I only read it in the code. So the port:
+The port writes the same field as the repaired red:
 
-- writes red's field, and next to it one of its own with the number and the time of that saved state,
-- drops a scratchpad only if both fields are there, agree with each other, and fit the saved state, and if nothing was damaged,
-- keeps everything as today in any other case. At worst a closed scratchpad comes back once.
+    "opened_session": { "generation": 2, "saved_at_ms": 1798400000000 }
+
+Both are 0 if the folder had no saved state. The field is missing if quitting mustn't simply replace the saved state, because that still has texts this window doesn't show. After `--resume`:
+
+- If both numbers fit the saved state, a missing scratchpad was closed on purpose, and stays closed.
+- In any other case everything is kept, as today: another number or time, no field, or a damaged one. At worst a closed scratchpad comes back once.
+
+A second window that only adds its texts to the saved state now also writes a new time. It used to keep the old one, so number and time could both come round again. That's from the repair in red, too.
 
 Older versions: the port carries unknown fields along. Rust red 0.18.0 leaves them out once it has resumed. Both are fine: a missing field means "keep everything", and one that was carried along only counts as long as nobody has saved the folder's state since.
 
