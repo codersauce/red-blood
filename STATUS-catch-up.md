@@ -6,6 +6,15 @@ Port core owns `STATUS.md`, `main` and all merges. Last updated 2026-12-28. What
 
 **`macro-quit` is in `main`** (PR 38). A macro and `.` could end the port after a plugin's command or a suspend.
 
+## Next: my two branches after the move to Blood 0.0.25
+
+**The tenth package is in `main`** (3681c84f, PR 51), with `unsaved-after-crash`, `stop-waits`, `stop-keeps-text`, `claude-bash-rules` and `destructive-capitals`. Port core moves `main` to Blood 0.0.25 next, on its own. Nothing of mine gets built before that. Then, in this order:
+
+1. Merge `main` into `resume-goes-on` (f1c4b2f6). In 0.0.25, `EPERM` is `.NotPermitted` and no longer `.Denied`, and the compiler doesn't report it. So first see the test in `red/startup_resume_tests.blood` that goes through `EACCES` and `EPERM` fail, then add `.NotPermitted` to `stays_refused` in `red/session/store.blood`. It's the only such place that `blood-25-trial` (fbc0b26b) doesn't have yet, because the function is new.
+2. Put `newer-bash-rules` (a01d9639) on top. 0.0.25 also wants each package to list the packages whose methods it calls.
+
+Only read so far: both merge without conflicts, with `main` 3681c84f and with `blood-25-trial` fbc0b26b.
+
 ## Claude Code's rules for Bash (red #650), and the next pin
 
 - **Parts A to C are being reviewed:** Port core has read them, a separate Claude has, and no model outside of Claude has (OpenAI's filter refused, and it isn't sent again). All findings are handled. `claude-bash-rules` e26d4132, from 0eef93c0, all by me. It finds the commands in a line and says what the user's rules say about them. **Nothing in red calls it yet.** Checked here: Rust red's 4,943 lines, 7,380 verdicts and 3,000 patterns, red's 13 own tests, `blood check` and lint.
