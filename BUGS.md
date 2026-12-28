@@ -1223,6 +1223,13 @@ Read in `src/editor/terminal_windows.rs` and `src/editor/agent_watch.rs` by the 
 - **Status:** suspected, not tried in Rust red.
 - **The port** does the same.
 
+### `red --resume` says nothing about a session whose snapshots are both damaged
+
+- **Where:** red, `src/session.rs`, the choice of the session for `--resume`: an error while reading one is only kept as the last error, and that's shown only if no session can be opened.
+- **What happens:** if a crashed session has neither a readable `latest.json` nor a readable `previous.json`, `--resume` opens another one, even one without unsaved text, and nothing says that the crashed one is there. If no session can be opened, the error can be about another folder.
+- **How sure:** the port did the same, and a test in `red/startup_resume_tests.blood` showed it. In Rust red it's only read.
+- **In the port:** repaired in `resume-goes-on`. It opens the same session as before and names the damaged folder.
+
 ## Codex
 
 ### "collab spawn failed" in Codex's error output, seen once and not explained

@@ -250,10 +250,31 @@ priv fn load_latest_except(
 priv fn preferred_session(
     directory: std.path.OsPath,
     excluded: [std.path.OsPath]
-) -> PreferredSession needs { std.sys.Fs, std.os.Libc } fails { Error } {
+) -> PreferredSession needs { std.sys.Fs, std.os.Libc } fails { Error } { best_of(move choose_unsaved(directory, excluded)?)? }
+
+/// Every session in the folder, seen once.
+priv struct Choice {
+    priv best: Option<PreferredSession>
+    /// None of these has a snapshot that can be read, and no window has them open.
+    priv damaged: Vec<CleanupFailure>
+    /// The reason if there's nothing at all.
+    priv nothing: Error
+}
+
+priv fn best_of(move choice: Choice) -> PreferredSession fails { Error } {
+    if move choice.best is .Some(best) { return best }
+    if choice.damaged.get_view(0) is .Some(first) { fail first.error.clone() }
+    fail choice.nothing
+}
+
+/// The one that `--resume` prefers.
+priv fn choose_unsaved(
+    directory: std.path.OsPath,
+    excluded: [std.path.OsPath]
+) -> Choice needs { std.sys.Fs, std.os.Libc } fails { Error } {
     let kept = KeptTexts { folders: [] }
     // This can only lower a rank, and it reads a lot, so a session that loses anyway doesn't need it.
-    best_session(directory, excluded, { candidate =>
+    choose_session(directory, excluded, { candidate =>
         if !candidate.rank.interrupted && candidate.rank.unsaved && candidate.is_newest_snapshot
             && is_kept_in_workspace(directory, candidate.store, candidate.snapshot, mut kept)
             && has_folder(candidate.snapshot) {
@@ -270,12 +291,18 @@ priv fn has_folder(snapshot: SessionSnapshot) -> bool needs { std.sys.Fs } {
     (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(snapshot.cwd))) is .Ok(folder) && folder.kind == .Dir
 }
 
-/// `lower` may lower the rank of a session that would win.
 priv fn best_session(
     directory: std.path.OsPath,
     excluded: [std.path.OsPath],
     lower: (mut PreferredSession) -> ()
-) -> PreferredSession needs { std.sys.Fs, std.os.Libc } fails { Error } {
+) -> PreferredSession needs { std.sys.Fs, std.os.Libc } fails { Error } { best_of(move choose_session(directory, excluded, lower)?)? }
+
+/// `lower` may lower the rank of a session that would win.
+priv fn choose_session(
+    directory: std.path.OsPath,
+    excluded: [std.path.OsPath],
+    lower: (mut PreferredSession) -> ()
+) -> Choice needs { std.sys.Fs, std.os.Libc } fails { Error } {
     check_session_root(directory)?
     let root = SessionStore.new(directory.clone())
     let pinned = open_read_directory(root) catch {
@@ -293,12 +320,25 @@ priv fn best_session(
 
     let latest: Option<PreferredSession> = .None
     let newer: Vec<std.path.OsPath> = []
-    let last_error = Error.Invalid("no recoverable session snapshots found")
+    let damaged: Vec<CleanupFailure> = []
+    let nothing = Error.Invalid("no recoverable session snapshots found")
     for store in move stores {
         let skip = false
         for path in excluded { if path == store.directory { skip = true } }
         if skip { continue }
-        let candidate = rank_session(store) catch { error => { last_error = move error; continue } }
+        let ranked = rank_if_any(store, .Compare) catch {
+            Error.Io(io) if io.kind == .NotFound => { nothing = .Io(io.clone()); continue },
+            error => {
+                if !((try is_open_elsewhere(store)) is .Ok(true)) {
+                    damaged.push(CleanupFailure { path: store.directory.clone(), error: move error })
+                }
+                continue
+            },
+        }
+        let .Some(candidate) = move ranked else {
+            nothing = .Invalid("no session snapshots found")
+            continue
+        }
         // One that's open in another window isn't left over. In doubt it's named.
         if is_from_newer_red(candidate.snapshot) && !((try is_open_elsewhere(candidate.store)) is .Ok(true)) {
             newer.push(candidate.store.directory.clone())
@@ -308,9 +348,9 @@ priv fn best_session(
         if latest is .Some(current) && current.rank >= candidate.rank { continue }
         latest = .Some(move candidate)
     }
-    let .Some(best) = latest else { fail last_error }
+    let .Some(best) = move latest else { return Choice { best: .None, damaged: move damaged, nothing: move nothing } }
     if best.rank.recoverable { best.passed_over = move newer }
-    move best
+    Choice { best: .Some(move best), damaged: move damaged, nothing: move nothing }
 }
 
 /// Whether an earlier owner of the detached session `session` left unsaved work that no editor has open, for example
@@ -370,13 +410,6 @@ priv fn is_open_elsewhere(store: SessionStore) -> bool needs { std.sys.Fs, std.o
     false
 }
 
-priv fn rank_session(
-    store: SessionStore
-) -> PreferredSession needs { std.sys.Fs, std.os.Libc } fails { Error } {
-    let .Some(session) = move rank_if_any(store, .Compare)? else { fail .Invalid("no session snapshots found") }
-    session
-}
-
 priv fn rank_if_any(
     store: SessionStore,
     old_files: OldFiles
@@ -433,28 +466,6 @@ priv fn session_entries(
         entries.push(std.path.OsPath.from_bytes(name))
         continue
     }
-}
-
-// The previous owner could have saved again just before unlocking.
-priv fn recheck_session(
-    claim: EditorClaim,
-    preferred: PreferredSession,
-    directory: std.path.OsPath,
-    excluded: [std.path.OsPath]
-) -> Option<PreferredSession> needs { std.sys.Fs, std.os.Libc } fails { Error } {
-    if open_file_identity(claim.directory.directory)? != preferred.directory_id {
-        fail .Invalid("session directory was replaced")
-    }
-    let current = preferred_session(directory, excluded)?
-    verify_claim(claim)?
-    if current.store.directory != preferred.store.directory ||
-        current.directory_id != preferred.directory_id { return .None }
-    if !excluded.is_empty() && !current.rank.unsaved { fail already_open() }
-    if is_from_newer_red(current.snapshot) {
-        let folder = current.store.directory.to_str_lossy()
-        fail .Unsupported("there may be unsaved work in $folder, but it's from a newer red, and only that one can open it")
-    }
-    .Some(move current)
 }
 
 priv fn cleanup_candidate(

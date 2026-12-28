@@ -256,3 +256,10 @@ You want this one, later, as a change of its own in red.
 - **Better:** as in `finished-keys` for `tools/crash-files`: wait until the marks say that red has finished the last key, and only then kill it. Then all the text has to be there. A limit of about 10 seconds has to stay, so that a red that never goes on still fails.
 - **Could hide:** a start that got slower. So the output should say how long the slowest one took until its first key. In the 588 runs that passed, that was at most 0.3 seconds. In the 12 others, it was more than the 0.5 that they had.
 - **Effort:** small, one function and a run with a broken red, to see that the check still finds lost text.
+
+## Open a damaged session's snapshot instead of leaving it alone
+
+- **Where:** the port, `SessionStore.resume_beside` and `recover_session_journal`. Rust red has no journal.
+- **Today:** if the journal is missing or `replaying.json` is damaged, `red --resume` leaves the session alone and names its folder. `latest.json` in there often still has most of the text.
+- **Better:** open that snapshot, and say clearly that the last changes may be missing.
+- **Costs:** nobody may take the older text for the whole one, so the damaged files have to stay as they are next to it. Found by Port core in the review of `resume-goes-on`.
