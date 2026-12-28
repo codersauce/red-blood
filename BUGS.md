@@ -470,6 +470,12 @@ Nothing gets lost in any of these, and only the last one was tried.
 - **Both: a text that was discarded can come first.** The new red crashes, an older version resumes that session, discards the text with `:qa!`, and crashes later with another one. Then `--resume` first shows the discarded text, and the other one the second time.
 - **Both: another message can cover the hint,** such as "GitHub Copilot is available" at a first start. `:messages` has it, and the next start shows it again. Seen by Port speed in the port.
 
+### red, and the port: starting a detached session tells of text that you've discarded
+
+- **What happens:** you stop `red --detach=work` with unsaved text, bring it back with `red --resume`, and discard it with `:qa!`. The next `red --detach=work` still says that `--resume` brings back unsaved text. A normal start doesn't. Nothing gets lost.
+- **Where:** `has_unsaved_detached_work` in `red/session/old_sessions.blood`, from `SessionStore::for_detached_owner` in red's `src/session.rs`. It only asks whether the last snapshot of that name has unsaved text, not how the session ended.
+- **Status:** tried with the port at 1d363c8d. In Rust red up to b4459e206 only read. The port stays like red: sessions of older versions have no note about how they ended, so asking for one would hide the text of a real crash.
+
 ### The port: one session that can't be read keeps `red --resume` from the others
 
 - **Where:** `SessionStore.resume_for_editor` in `red/session/old_sessions.blood`, and `recover_startup` in `red/startup.blood`.
