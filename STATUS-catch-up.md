@@ -12,7 +12,7 @@ Branch `unsaved-after-crash`, from `next-bundle`. The code is there (55ac216e), 
 
 - **Runs now:** one release build with all session checks in the second Mac's big lane, allowed by Port core. Results: `.jobs/unsaved/*.txt` there.
 - **Still missing:** the first picture and the first key before and after, memory and time with 20 sessions of 60 MB (both with `--alone`), and a round with `smaller-snapshots` once that's in `main`.
-- **The merge waits for:** red's repair of #648 (95c8d665e, field `opened_session`), which isn't merged there yet, the review, and Port core telling the user about the note in `editor.lock`.
+- **The merge waits for:** the review, and Port core telling the user about the note in `editor.lock`. Red's repair of #648 (field `opened_session`) is on its `main` since #655 (2432fabb9), unchanged from what I ported.
 
 **Files I'm changing there:** `red/session/{abandoned,old_sessions,store,workspace_session,snapshot}.blood`, `red/session_writer.blood`, `red/session_chores.blood`, `red/editor/session/{snapshot,revisions,workspace_session}.blood`, `red/editor/state/sessions.blood`, `red/editor/notifications/publish.blood`, `red/startup.blood`, `red/program.blood`, `red/detach/server.blood`, `tools/{check-unsaved,check-older,crash-files,check-sessions}` with their parts.
 
