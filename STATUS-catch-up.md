@@ -8,9 +8,13 @@ Port core owns `STATUS.md`, `main` and all merges. Last updated 2026-12-27. What
 
 ## Now: unsaved text after a crash (red #648)
 
-Branch `unsaved-after-crash`, from `next-bundle`. The paper about the session's files is there: `tasks/unsaved-after-crash.md`. Checks come next, then the code. Somebody else reviews it, and the user hears about the note in `editor.lock` before the merge.
+Branch `unsaved-after-crash`, from `next-bundle`. The code is there (55ac216e), and the trials after it. All of it is by me, so Port speed reviews it, and Port core reads it. The paper about the session's files is `tasks/unsaved-after-crash.md`.
 
-**Files I'm changing there:** `red/session/{old_sessions,store,workspace_session,kept_texts,snapshot,snapshot_json}.blood`, `red/editor/session/snapshot.blood`, `red/editor/state/sessions.blood`, `red/editor/notifications/publish.blood`, `red/session_writer.blood`, `red/startup.blood`, `red/program{,_sessions,_signals}.blood`, `tools/{check-older,crash-files,check-sessions}` with their parts.
+- **Runs now:** one release build with all session checks in the second Mac's big lane, allowed by Port core. Results: `.jobs/unsaved/*.txt` there.
+- **Still missing:** the first picture and the first key before and after, memory and time with 20 sessions of 60 MB (both with `--alone`), and a round with `smaller-snapshots` once that's in `main`.
+- **The merge waits for:** red's repair of #648 (95c8d665e, field `opened_session`), which isn't merged there yet, the review, and Port core telling the user about the note in `editor.lock`.
+
+**Files I'm changing there:** `red/session/{abandoned,old_sessions,store,workspace_session,snapshot}.blood`, `red/session_writer.blood`, `red/session_chores.blood`, `red/editor/session/{snapshot,revisions,workspace_session}.blood`, `red/editor/state/sessions.blood`, `red/editor/notifications/publish.blood`, `red/startup.blood`, `red/program.blood`, `red/detach/server.blood`, `tools/{check-unsaved,check-older,crash-files,check-sessions}` with their parts.
 
 What red's commits for 0.18.1 mean is at the end of `CATCHUP.md` on `next-pin-018`.
 
