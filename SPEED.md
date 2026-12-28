@@ -69,7 +69,7 @@ How fast the Blood port is next to Rust red, step by step. **The goal is twice a
 - **Against the table before** (5dffc412): typing in text went from 0.94 to 1.08, long wrapped lines from 1.07 to 1.37, and typing in Rust from 1.09 to 1.19, all from the faster search for suggestions. No scenario got slower by more than the spread. Two starts are new in the table, those for the second time. Without them, the time went from 1.04 to 1.07, and the instructions from 1.49 to 1.55.
 - **Processor time** is 1.61 times less than Rust red's, instructions are 1.53 times fewer. Only the two starts with 60 MB need more instructions.
 - **Kept aside** (`--spare`, three rounds): 1.55 for instructions and 1.18 for the time. Selecting is at 1.32, typing in Lua at 1.02, and repeating a macro at 0.98, which is within what counts as "the same". Only the start with a Lua file is slower (0.70).
-- **A detached session** (`tools/time-sessions`): a letter takes 5.4 ms and 4.6 in Rust red. The wheel, a whole redraw, a paste and coming back are as fast as there, or up to 10% faster.
+- **A detached session** (`tools/time-sessions`): a letter takes 6.1 ms and 5.0 in Rust red (0.82) in the test's text, which has emoji and Chinese characters in every line. In plain ASCII text the port is faster, see "Sessions" below. The wheel is at 1.09 and a whole redraw at 1.10. A paste and coming back are the same in both (1.02 and 1.01).
 - **How exact the times are:** the same program twice came out at 0.95 to 1.01. So a time between about 0.9 and 1.1 means "the same". Instructions were at 0.99 to 1.00.
 - **What else ran there:** nothing of ours, load 2 to 4, no swap in use.
 
@@ -111,7 +111,32 @@ How fast the Blood port is next to Rust red, step by step. **The goal is twice a
 
 `start-again-empty` and `start-again-text` measure that from now on. By the last picture, they're at 0.67 and 0.64 of Rust red's speed, with 1.25 and 1.29 times fewer instructions.
 
-**Sessions** (`tools/time-sessions`, medians, the same night), Rust red → port: a letter 4.5 → 5.4 ms, the wheel 8.4 → 7.7, a whole redraw 9.6 → 9.0, a paste of 1.5 MB 187 → 183, coming back 68 → 66. An hour before, the wheel was at 1.5 → 1.6 and the redraw at 15.0 → 15.4, so only the difference between the two says something. The paste is settled: in both runs of this night the port was slightly faster.
+**Sessions** (`tools/time-sessions`, M3 Max, alone, 2026-12-28, 138eaa47 against 881ac191, the middle of four rounds in turns):
+
+| | Rust red | Port | Ratio |
+|---|---|---|---|
+| A letter | 4.96 ms | 6.05 ms | **0.82** |
+| The wheel | 9.26 ms | 8.50 ms | 1.09 |
+| A whole redraw | 10.44 ms | 9.53 ms | 1.10 |
+| A paste of 1.5 MB | 189 ms | 185 ms | 1.02 |
+| Coming back | 67.6 ms | 66.7 ms | 1.01 |
+
+- **A letter is only slower in text with characters outside ASCII.** `time-sessions` has emoji and Chinese characters in every line. Each window with each owner shows that the window and the socket cost the same in both editors, and that all of the difference is in the owner. The owner alone, without a window (middle of three rounds, M3 Max, alone, the same day):
+
+  | A letter | Rust red | Port | Ratio |
+  |---|---|---|---|
+  | Lines with emoji and Chinese characters | 4.55 ms | 5.60 ms | **0.81** |
+  | The same without suggestions | 4.75 ms | 5.31 ms | **0.89** |
+  | Plain ASCII | 3.90 ms | 3.34 ms | 1.17 |
+  | The same without suggestions | 4.11 ms | 3.15 ms | 1.30 |
+
+  It's not only detached sessions: in a normal window, a single `é` in each line already takes the port from 9.0 to 16.4 million instructions for a letter, and Rust red from 10.3 to 11.3. In a line of about 29,000 characters with many of them, moving by words takes about 40 ms for a key, and 2.5 in Rust red. **No scenario of the board has such text,** so it didn't show there.
+
+  Two ideas for it are in `IDEAS.md`: "Count characters outside ASCII in groups" and "Send a detached session's answer before the background work".
+- **Only compare numbers of the same run.** On 2026-12-26 a letter was at 4.5 → 5.4 ms, and within an hour the redraw went from 15.0 → 15.4 to 9.6 → 9.0.
+- **Rust red looks for updates** a second after a start, once a day in each home, also in a detached session. The port doesn't. Until e4d543e3 (2026-12-27), `time-sessions`, `time-letters` and `time-plugins` left that on. With it on and off in turn, only the whole redraw differs: Rust red takes 9.48 ms with it (8.59 to 9.74) and 10.44 without (10.08 to 10.59). Why it's faster with it wasn't looked into. So the ratio there was 0.99 with it, and is 1.10 without.
+- **The board isn't affected,** because `tools/time-red` has had updates off from the start. Neither are the terminals, which it measures too.
+- **Nothing else was seen running in only one of the two.** In the first four seconds after a start, the list of processes showed no other program, apart from the owner of a detached session. Something very short could be missing there. Switching the release notes off as well makes no difference.
 
 ## Terminals inside of red
 
@@ -134,6 +159,50 @@ The port gets its terminals after the beta. **A trial program of the port alread
 - **How the time is measured there:** a program that keeps printing has no last picture. So each key brings something to the screen that nothing else can show, a letter that's typed or a new line's first letter, and the clock stops at the end of the first picture with it.
 - **The program** (`tools/time_red/printer.py`) prints 3,000 colored lines a second. That's less than half of what Rust red can take in, so both editors get the same amount in the same four seconds.
 - **It works:** the same program twice came out at 0.98 to 1.03 in time. With a millisecond of work added to each write, typing fell to 0.71, scrolling to 0.82 and opening to 0.89. Printing only fell to 0.96, because it's mostly waiting. Its instructions fell to 0.62.
+
+## Blood 0.0.22 and 0.0.25
+
+The port moved to Blood 0.0.25 on 2026-12-28 (PR 52). **Nothing got slower by more than the spread.** The price is 50 MB more memory with a file of 60 MB, and more instructions in two places that don't show in the time.
+
+The tenth package (0.0.22) against 7cea2354 (0.0.25), both with `--lto thin`, in turns, on the M3 Max with nothing else running, load 2 to 4, 2026-12-28. Above 1.00, 0.0.25 is better. These are the ones that people feel most, and those with a difference:
+
+| Scenario | Instructions | Time | Most memory, MB | Rounds |
+|---|---|---|---|---|
+| Start with a text file | 1.00 (1.00 to 1.00) | 1.02 (0.95 to 1.07) | 18 → 17 | 5 |
+| Start for the second time with a text file | 1.00 (1.00 to 1.01) | 0.98 (0.87 to 1.03) | 18 → 18 | 5 |
+| Start with a Rust file | 1.00 (1.00 to 1.01) | 1.01 (0.92 to 1.11) | 19 → 19 | 5 |
+| Start with 60 MB of text | **0.97 (0.96 to 0.97)** | 1.00 (0.98 to 1.01) | **271 → 321** | 5 |
+| Quit | 1.00 (1.00 to 1.03) | 1.00 (0.96 to 1.10) | 20 → 19 | 5 |
+| Type in a text file | 1.00 (0.99 to 1.00) | 1.00 (0.90 to 1.10) | 19 → 18 | 9 |
+| Type in a Rust file | 0.99 (0.84 to 1.16) | 1.01 (0.93 to 1.22) | 25 → 25 | 9 |
+| Type whole blocks in a Rust file | 0.96 (0.91 to 1.01) | 0.98 (0.94 to 1.10) | 27 → 26 | 9 |
+| Type in a Markdown file | 1.03 (1.03 to 1.03) | 1.01 (1.00 to 1.07) | 39 → 38 | 9 |
+| Move and type in long wrapped lines | 1.00 (0.99 to 1.01) | 1.02 (0.85 to 1.17) | 21 → 21 | 9 |
+| Paste 1 MB, undo and redo it | **0.91 (0.91 to 0.91)** | 0.99 (0.91 to 1.02) | 33 → 33 | 9 |
+| Scroll a Rust file with j | 1.00 (0.99 to 1.00) | 0.98 (0.84 to 1.05) | 22 → 22 | 12 |
+| Half pages through 2 MB of Rust | 1.00 (0.99 to 1.00) | 1.00 (0.96 to 1.09) | 37 → 39 | 12 |
+| Search in 2 MB of Rust | 1.00 (0.99 to 1.00) | 1.01 (0.97 to 1.08) | 33 → 34 | 5 |
+| Jump around in 60 MB of text | 1.00 (0.99 to 1.01) | 1.01 (0.90 to 1.14) | **397 → 448** | 5 |
+| Save the session twice with 60 MB of text | 0.99 (0.99 to 1.00) | 1.00 (0.86 to 1.03) | **769 → 819** | 5 |
+
+- **The other scenarios of the board,** without the second start with 60 MB, are between 0.98 and 1.04 in time, with 1.00 inside the spread, and at 0.99 to 1.00 in instructions. The most memory is within 2 MB.
+- **50 MB more with 60 MB of text,** the same in both starts: the buffer for reading a file starts at 16 MB and grows. Since 0.0.25, what it grew out of still counts as red's memory, 16 and 32 MB. It stays in use, and saving the session adds nothing to it. `BUGS.md` has a small program for it. Files up to 16 MB aren't affected.
+- **Pasting 1 MB needs 9% more instructions.** Why isn't known yet.
+- **Indenting in Rust** (five rounds, scenarios of this comparison only): 50 lines again at 1.00 for instructions and 0.98 (0.88 to 1.07) for the time, typing nested blocks at 0.99 and 1.02 (0.96 to 1.03).
+- **Moving by words in a very long line** with plain text, one accent every 14 words or many other characters: 0.99, 1.00 and 1.00 for instructions, and 0.99 to 1.00 for the time.
+- **Typing in a Rust file varies a lot between runs,** by up to 16% in instructions, with either version. Five rounds gave 0.93 once and 0.98 once, nine gave 0.99. So a single comparison with five rounds says little there.
+
+**Detached sessions** (`tools/time-sessions`, medians of 14 rounds in turns, in milliseconds):
+
+| | 0.0.22 | 0.0.25 |
+|---|---|---|
+| A letter | 6.1 | 6.1 |
+| The wheel | 8.3 | 8.5 |
+| A whole redraw | 9.4 | 9.4 |
+| A paste of 1.5 MB | 185.7 | 185.2 |
+| Coming back | 66.2 | 66.2 |
+
+**A detached session that nobody uses** takes 2.79 ms of processor time a second (2.73 to 2.86), and 2.85 with 0.0.22 (2.83 to 2.87). It wakes up 17.8 and 18.7 times a second. That's from the system's exact counters, three times 100 seconds for each version in turns. `tools/check-sessions` had shown 4, 6 and 8 ms, but it only counts in steps of 2.
 
 ## What was tried
 
@@ -190,6 +259,23 @@ The port gets its terminals after the beta. **A trial program of the port alread
   With the old pin the port was ahead, only because Rust red waited 60 ms for the terminal. macOS alone takes 42 million instructions before the port does anything, and 59 for Rust red (measured with `--version`). An empty start takes 278 against 331 in all.
 - **Starting with 60 MB of text.** The port writes its first snapshot right after the first picture, because the crash journal builds on it, and Rust red writes its first one about five seconds later. **Until that snapshot is on the disk, the port takes no key.** The text is there sooner than in Rust red (51 against 104 ms), but a `j` pressed at that moment is answered after 126 ms, and after 7 in Rust red. So with 60 MB one can work after about 177 ms, and after 111 in Rust red. On the M3 Max it's 258 and 85. **Where that time goes** (a profile on the M3 Max, 2026-12-26): the snapshot takes 122 ms in a thread of its own. 47 are for writing the file, nearly all of it waiting until the disk really has it, 17 for bringing the text into the snapshot's format, and 58 for reading the file back and checking it, mostly SHA-256. With a small file it's 63 against 84 ms, though the `j` itself takes 29 against 5 (M5 Max, seven starts each, 2026-12-25). This page said before that nobody waits for this snapshot, which was wrong. The two scenarios that move at once show it now. A way out is in `IDEAS.md`. It touches crash safety, so it isn't built.
 - **Quitting.** The terminal is free again after about 0.5 ms, but the shell's prompt only comes once red has ended. That takes about 50 ms, in Rust red 21 to 25. On the M3 Max it's 65 and 44. Most of the time is waiting for the disk: with a 100 KB file, the port asks it 10 times to write everything down, which takes 39 to 46 ms, and Rust red twice, for 13 to 16 ms (M5 Max, 2026-12-25). Four of the ten are for the preferences, which the port saves before the plugins' last word and again after it, and Rust red doesn't sync them at all. The others are for the snapshot, the one before it, and the journal. With a 1.4 MB file it was 8 in an earlier version. After that, up to 18 ms go into freeing memory that macOS would take back anyway: the index of `:explore` and the syntax trees. Blood has no way to skip that. That's what crash safety costs, and it stays.
+
+- **With the smaller recovery copies** (improvement 35, tenth package), a 61 MB file on the M3 Max, 2026-12-28:
+
+  | | Ninth package | Tenth | Rust red |
+  |---|---|---|---|
+  | Recovery copies on the disk | 248 MB | 124 MB | 248 MB |
+  | Written for each copy | 248 MB | 124 MB | 124 MB |
+  | Start until the first key is answered | 267 ms | 227 ms | 91 ms |
+  | First picture until that key | 192 ms | 137 ms | 3 ms |
+  | Most memory | 579 MB | 273 MB | 210 MB |
+
+  A 0.3 MB file takes 106 ms until the first key in the ninth, 109 in the tenth and 60 in Rust red.
+
+  **Beside 20 old, saved sessions,** the ninth package needs a lot more for a moment, because it keeps their texts while it cleans up. The tenth needs at most 192 MB in both measurements. For the ninth there are two measurements:
+  - 3,484 MB, with sessions whose newest snapshot has 91 MB (`tasks/smaller-snapshots.md`)
+  - 2.1 GB, with 92 MB each, measured with `tools/time-unsaved NINTH 138eaa47 --mb 90 --rounds 2`. `:q` right after the start took 1.1 to 1.9 seconds there, and about 0.1 with the tenth
+  - Both on the user's Mac (M5 Max) in use, on 2026-12-28. Why the two peaks differ isn't known. Probably macOS counts freed memory differently from run to run
 
 ## Where the memory goes
 

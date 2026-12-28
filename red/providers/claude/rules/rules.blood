@@ -1,0 +1,155 @@
+// Claude Code's permission rules for `Bash`, applied to commands in Red's terminals. From src/claude/rules.rs in the newer
+// red (#650, #653).
+//
+// Claude Code compares these rules only with its own Bash tool, and it has no request that judges a command, so Red compares
+// them itself. It never allows more than Claude Code would: a doubt becomes a question. What a script, an alias or `make`
+// runs is out of sight for both.
+namespace red.providers.claude.rules
+
+/// What the rules say about a command line, mildest first.
+@derive(Eq, Ord, Show)
+pub enum Verdict {
+    Clear
+    /// Red could not tell.
+    Unknown
+    /// The rule that asks.
+    Ask(str)
+    /// The rule that denies.
+    Deny(str)
+}
+
+/// The rules that Claude Code reports, from all of its settings files.
+pub struct Rules {
+    /// Claude Code has reported its rules in a form that Red knows.
+    priv known: bool = false
+    /// Something applies to commands that Red can't compare, such as the user's own hook.
+    priv unclear: bool = false
+    priv deny: Vec<Rule> = []
+    priv ask: Vec<Rule> = []
+    /// Paths that Claude Code may not read or edit. It applies them to some commands too.
+    priv files: Vec<str> = []
+}
+
+priv struct Rule {
+    /// As in the settings.
+    priv text: str
+    priv pattern: str
+}
+
+/// Before Claude Code has answered, every command is a doubt.
+pub fn Rules.new() -> Rules { Rules {} }
+
+/// Reads the answer to `get_settings`. Allow rules don't count: that answer also holds those of a folder that the user
+/// doesn't trust.
+pub fn Rules.from_settings(reply: std.json.Value) -> Rules {
+    let rules = Rules.new()
+    let settings = member(reply, "effective")
+    rules.known = settings.is_object() && rules.add(member(settings, "permissions"))
+        && rules.add_hooks(member(member(settings, "hooks"), "PreToolUse"))
+    rules
+}
+
+/// What's missing counts as null, as in serde_json.
+priv fn member(value: std.json.Value, name: str) -> std.json.Value {
+    let .Some(found) = value.get_view(name) else { return .Null }
+    found.to_owned()
+}
+
+/// Whether this is a list. A missing one is empty, and anything else is a form that Red doesn't know.
+priv fn is_list(value: std.json.Value) -> bool { value.is_null() || value.is_array() }
+
+/// Whether Red knows the form of these.
+priv fn Rules.add(mut rules: Rules, permissions: std.json.Value) -> bool {
+    for (kind, denies) in [("deny", true), ("ask", false)] {
+        let entries = member(permissions, kind)
+        if !is_list(entries) { return false }
+        for i in 0..entries.len() {
+            let .Some(text) = member_at(entries, i).as_str_view() else { return false }
+            rules.add_rule(text, denies)
+        }
+    }
+    true
+}
+
+priv fn member_at(list: std.json.Value, index: u64) -> std.json.Value {
+    let .Some(found) = list.at_view(index) else { return .Null }
+    found.to_owned()
+}
+
+priv fn Rules.add_rule(mut rules: Rules, text: str, denies: bool) {
+    let open: Option<u64> = (try text.find("(")).ok()
+    let tool = red.text.unicode_utils.trim_text(text[..open ?? text.len()])
+    if matches(tool, "Bash") {
+        let pattern = "*"
+        if open is .Some(at) {
+            let content: view str = text[at + 1..]
+            if !content.ends_with(")") {
+                rules.unclear = true
+                return
+            }
+            content = content[..content.len() - 1]
+            pattern = if content.ends_with(":*") { "${content[..content.len() - 2]} *" } else { content.to_owned() }
+        }
+        let rule = Rule { text: red.agent.plain_label(text, 128), pattern: move pattern }
+        if denies { rules.deny.push(move rule) } else { rules.ask.push(move rule) }
+    } else if denies && tool is "Read" | "Edit" && open is .Some(at) {
+        let path: view str = text[at + 1..]
+        while path.ends_with(")") { path = path[..path.len() - 1] }
+        rules.files.push(path.to_owned())
+    }
+}
+
+/// Red doesn't run the user's hooks, so one that sees Bash commands is a doubt. Returns whether Red knows the form of these.
+priv fn Rules.add_hooks(mut rules: Rules, hooks: std.json.Value) -> bool {
+    if !is_list(hooks) { return false }
+    for i in 0..hooks.len() {
+        let matcher = member(member_at(hooks, i), "matcher").as_str() ?? ""
+        // Anything but a list of names is a regular expression.
+        let no_name = std.text.find_byte_from(matcher, 0, |c| !std.text.is_ascii_alnum(c) && !(c is '_' | '|' | ',' | ' '))
+        if matcher.is_empty() || no_name.is_some()
+            || matcher.replace(",", "|").split("|").any({ name => name.trim() == "Bash" }) { rules.unclear = true }
+    }
+    true
+}
+
+/// Whether the answer depends on the folder that a line runs in.
+pub fn Rules.protects_files(rules: Rules) -> bool { !rules.files.is_empty() }
+
+/// Compares a line that runs in `folder`, if that is known.
+pub fn Rules.check(
+    rules: Rules, script: str, folder: Option<std.path.OsPath>
+) -> Verdict needs { langpack.Runtime, std.sys.Fs } {
+    if !rules.known { return .Unknown }
+    if rules.deny.is_empty() && rules.ask.is_empty() && rules.files.is_empty() && !rules.unclear { return .Clear }
+    let line = Line.new()
+    line.read(script, 0)
+    // `((x=1))` runs no command, but `Bash(*)` is about it too.
+    if line.commands.is_empty() { line.commands.push(red.text.unicode_utils.trim_text(script).to_owned()) }
+    let verdict: Verdict = if rules.has_doubt(line, folder) { .Unknown } else { .Clear }
+    for command in line.commands {
+        if rules.deny.find_index({ rule => matches(rule.pattern, command) }) is .Some(at) {
+            return .Deny(rules.deny[at].text.clone())
+        }
+        if rules.ask.find_index({ rule => matches(rule.pattern, command) }) is .Some(at) {
+            verdict = std.num.max(move verdict, .Ask(rules.ask[at].text.clone()))
+        }
+    }
+    verdict
+}
+
+priv fn Rules.has_doubt(rules: Rules, line: Line, folder: Option<std.path.OsPath>) -> bool needs { std.sys.Fs } {
+    let disk = red.system.DiskNames.new()
+    if rules.unclear || line.is_unclear || rules.may_name_file(line) || rules.may_expand_to_match(line)
+        || rules.protects(folder, mut disk) { return true }
+    folder is .Some(place) && rules.may_follow_link(line, place)
+}
+
+priv fn Rules.may_expand_to_match(rules: Rules, line: Line) -> bool {
+    let globs = line.commands.filter { command => has_glob(command) }
+    // Comparing many or long ones takes time.
+    if globs.len() > 100 { return true }
+    globs.any { command =>
+        command.len() > 1024 || rules.deny.any({ rule => may_match(rule.pattern, command) })
+            || rules.ask.any({ rule => may_match(rule.pattern, command) })
+    }
+}

@@ -1,0 +1,168 @@
+#!/usr/bin/env python3
+"""Tries a new package together with older ones: updating with unsaved work, and going back.
+
+    tools/check-older NEW=PACKAGE [--back-to OLD=PACKAGE ...] [--refuses OLD=PACKAGE ...]
+                      [--known OLD=WORDS ...] [--only WORDS ...] [--at-once 8] [--list]
+
+PACKAGE is an archive from tools/package or a finished program, and NEW and OLD are its commit. For example:
+
+    tools/check-older 8888aa0c=red-blood-aarch64-apple-darwin.tar.gz --back-to 443a92b2=... --refuses 288d2aac=...
+
+--back-to: this version has to open whatever the new one leaves behind, and protect what is typed there. Everything runs
+in both directions: name the package that is installed now, and the oldest one that somebody may go back to.
+
+--refuses: this version can't read a form that the new one writes. Then it has to stop with a message and change no file.
+Whatever it opens, it has to protect as well. If it never refuses anything, that's a failure too, because then this
+trial shows nothing.
+
+--known: this older version has a known mistake in the trials with WORDS in their name. They're listed on their own and
+never count as passed. If such a trial passes, that's a failure, so that the list stays right.
+
+--only runs the trials that have WORDS in their name, and --list only shows the names. An option that's given twice counts
+for both. The last lines say how many trials each older version had. An older version without any trial is a failure.
+
+Each trial has an empty home of its own in the system's temporary folder, and only stops programs that it started, by their
+process IDs. All of them together run in tools/limited, with 12 GB and 20 minutes. The trials: older_snapshots.py,
+older_unsaved.py, older_windows.py and older_terminals.py, next to this file.
+"""
+import sys
+
+sys.dont_write_bytecode = True  # Before the modules next to this file.
+
+import argparse
+import dataclasses
+import filecmp
+import itertools
+import os
+import tarfile
+import tempfile
+import time
+import traceback
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+import older_snapshots
+import older_terminals
+import older_unsaved
+import older_windows
+
+LIMITED = "RED_OLDER_IS_LIMITED"
+LIMITS = ["--gb", "12", "--seconds", "1200", "--report"]
+
+
+@dataclasses.dataclass(frozen=True)
+class Program:
+    name: str
+    path: Path
+
+
+def unpacked(argument, folder):
+    """Takes the program out of the archive, so that the archive itself gets tested."""
+    name, found, path = argument.partition("=")
+    path = Path(path).expanduser().resolve()
+    if not found or not name or not path.is_file():
+        sys.exit(f"check-older: {argument} isn't COMMIT=PACKAGE with a file that exists")
+    if path.name.endswith(".tar.gz"):
+        with tarfile.open(path) as archive:
+            archive.extractall(folder / name, filter="data")
+        path, = (folder / name).glob("*/red-blood")
+    return Program(name, path)
+
+
+def all_unpacked(arguments, folder):
+    """Stops if two of them are the same, because then one version would stay untested and nobody would notice."""
+    names = [argument.partition("=")[0] for argument in arguments]
+    for name in names:
+        if names.count(name) > 1:
+            sys.exit(f"check-older: {name} is given twice")
+    programs = [unpacked(argument, folder) for argument in arguments]
+    for first, second in itertools.combinations(programs, 2):
+        if filecmp.cmp(first.path, second.path, shallow=False):
+            sys.exit(f"check-older: {first.name} and {second.name} are the same program")
+    return programs
+
+
+def takes_part(program, trial):
+    _, _, arguments = trial
+    return any(program == each or isinstance(each, tuple) and program in each for each in arguments)
+
+
+def attempt(trial):
+    """What the trial noted, what's wrong or None, and how long it took."""
+    _, run, arguments = trial
+    started, note, error = time.time(), None, None
+    try:
+        note = run(*arguments)
+    except AssertionError as failure:
+        error = str(failure)
+    except Exception:  # Every kind of failure belongs in the report.
+        error = traceback.format_exc()
+    return note, error, time.time() - started
+
+
+def is_known(name, known):
+    return any(version in name and words in name for version, _, words in (each.partition("=") for each in known))
+
+
+def run_all(trials, known, at_once):
+    """Prints one line for each trial, with details only for failures. Returns how many failed, how many are known, and the
+    names of those in which the older version refused."""
+    failed, expected, refused = 0, 0, []
+    with ThreadPoolExecutor(at_once) as pool:
+        for (name, _, _), (note, error, seconds) in zip(trials, pool.map(attempt, trials)):
+            result = "failed" if error else "ok"
+            if is_known(name, known):
+                result = "known" if error else "failed"
+                error = error or "it passes now, so it doesn't belong in --known any more"
+            print(f"{result:7} {name}{f': {note}' if note else ''} ({seconds:.0f} s)", flush=True)
+            if result == "failed":
+                failed += 1
+                print(f"        {error}", flush=True)
+            expected += result == "known"
+            if note == older_snapshots.REFUSED:
+                refused.append(name)
+    return failed, expected, refused
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("new")
+    parser.add_argument("--back-to", nargs="+", action="extend", default=[])
+    parser.add_argument("--refuses", nargs="+", action="extend", default=[])
+    parser.add_argument("--known", nargs="+", action="extend", default=[])
+    parser.add_argument("--only", nargs="+", action="extend", default=[])
+    parser.add_argument("--at-once", type=int, default=8)
+    parser.add_argument("--list", action="store_true")
+    options = parser.parse_args()
+    if not options.list and LIMITED not in os.environ:
+        limited = str(Path(__file__).resolve().parent / "limited")
+        os.environ[LIMITED] = "1"
+        os.execv(limited, [limited, *LIMITS, "--", sys.executable, *sys.argv])
+
+    with tempfile.TemporaryDirectory(prefix="older-packages-") as folder:
+        new, *older_ones = all_unpacked([options.new, *options.back_to, *options.refuses], Path(folder))
+        back_to, refusing = older_ones[:len(options.back_to)], older_ones[len(options.back_to):]
+        groups = (older_snapshots, older_unsaved, older_windows, older_terminals)
+        trials = [trial for group in groups for trial in group.trials(new, back_to, refusing)
+                  if not options.only or any(words in trial[0] for words in options.only)]
+        if options.list:
+            print("\n".join(name for name, _, _ in trials))
+            return False
+        if not trials:
+            sys.exit("check-older: no trial has this in its name")
+        started = time.time()
+        failed, known, refused = run_all(trials, options.known, options.at_once)
+    for older in refusing:
+        if not options.only and not any(older.name in name for name in refused):
+            failed += 1
+            print(f"failed  {older.name} never refused anything, so nothing shows that it stops in time")
+    for older in older_ones:
+        count = sum(takes_part(older, trial) for trial in trials)
+        failed += count == 0
+        print(f"{'ok' if count else 'failed':7} {count} trials with {older.name}")
+    print(f"{len(trials)} trials, {failed} failed, {known} with a known mistake, {time.time() - started:.0f} s")
+    return failed > 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

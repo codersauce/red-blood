@@ -1,8 +1,18 @@
 # Where the speed work stands
 
-For a session that starts fresh. The worktree is `/Users/fcoury/code/red-port.audit/.jobs/speed/probe`. `SPEED.md` has the goal, the table and what was tried. Last updated 2026-12-27, 06:35.
+For a session that starts fresh. The worktree is `/Users/fcoury/code/red-port.audit/.jobs/speed/bundle`. `SPEED.md` has the goal, the table and what was tried. Last updated 2026-12-28, 18:00.
 
-**The next pull request comes from `small-bundle`** (worktree `/Users/fcoury/code/red-port.audit/.jobs/speed/bundle`). It has `main` with the terminals (239211e3), `read-short-snapshots`, `calmer-file-watch`, `two-reds` 90ccc4d9 of Port agents with `windows-apart`, and `package-tests-limited` c54089ec of Port syntax. The complete round runs on its last commit, on the second Mac and with `tools/check-linux`. The results go into the pull request's text.
+**In `main` since PR 51** (3681c84f, 2026-12-28): `smaller-snapshots`, the second step of improvement 35. Results are in `tasks/smaller-snapshots.md`.
+
+**Done:** Blood 0.0.22 against 0.0.25, before and after PR 52. Nothing is slower by more than the spread, see `SPEED.md`, "Blood 0.0.22 and 0.0.25".
+
+**Next,** in this order, once Port syntax's package is built on the second Mac:
+
+1. `read-big-files`: a start with 60 MB, with 300 MB and with a small file, before and after, and whether unused room takes no memory on Linux either.
+2. `type-accents` and `words-accents` with Rust red (881ac191) beside them, for the table.
+3. Why pasting needs 9% more instructions since 0.0.25. It needs a build with function names (`--symbols`).
+
+**Not before the user has said yes:** the two ideas in `IDEAS.md` for text outside ASCII.
 
 **Measurements** on the second Mac only while nothing else runs in either lane.
 
@@ -10,9 +20,10 @@ For a session that starts fresh. The worktree is `/Users/fcoury/code/red-port.au
 
 | Branch | What | State |
 |---|---|---|
-| `read-short-snapshots` | The first step of improvement 35: reads snapshots that have a big unchanged file's text only once, and still writes the old form. `--resume` prefers unsaved work that it can open to a session of a newer red, and names that one. | **Ready for the next pull request.** Reviewed, and tested completely, also as a finished program with the user's package 288d2aac. The results are in `tasks/read-short-snapshots.md`. |
-| `calmer-file-watch` | The file watch looks every 250 ms instead of every 50. The numbers are in `IDEAS.md`, "Wake up less often while nobody types". | **Ready for the next pull request.** The 16 tests of the file watch pass. The editor's other tests haven't run with it. |
-| `smaller-snapshots` | The second step of improvement 35: writes the short form. On top of the first step. | Waits until nobody wants to go back to a version that can't read it. What has been tried and what's missing is in its `tasks/smaller-snapshots.md`. |
+| `split-replay-tests` | Seven slow tests of the crash safety in 46 parts, because 0.0.25 runs more of them at once. | Finished. Port core and Port plugins have read it. |
+| `speed-blood-25` | The comparison of both Blood versions, documents only. | Finished. |
+| `read-big-files` | Files up to 256 MB get all their room from the start, against the 50 MB. | Written and tested. The measurements and Linux are missing. |
+| `speed-accents` | Two scenarios with characters outside ASCII, and five that waited for a picture the port doesn't draw. | Written. The numbers for the table are missing. |
 | `speed-first-key` | Only a design, for taking keys while the first snapshot is written. | On hold until the user has decided. |
 
 **Tests and measurements:** big runs on the second Mac, one paid run on GitHub per pull request, and only Port core opens those.
@@ -64,18 +75,14 @@ Tried out for the point about linked folders: the settings folder moved while re
 
 **Which Rust red gets measured:** `tools/time-red` says which commit it's from, and `--save` only takes the pinned one. A copy needs a note beside it, such as `rust.commit` next to `rust`. The tables until now are right: my script checked the pin before it copied Rust red.
 
-**My folders on the second Mac** (2026-12-26, 09:50). Nothing is deleted, the user decides about all of them at once.
+**My folders on the second Mac** (2026-12-28). The user had `terminal-target` and 11 old builds deleted on 2026-12-27. Nothing else gets deleted without their word.
 
 | Under `~/port` | Size | |
 |---|---|---|
-| `big/.rust/red-plain/target` | 2.0 GB | Not needed. It's the build of the old pin (a9af0d1f). Ask the others first, because it lies where tools look for Rust red. |
-| `big/.blood/speed`: `old`, `main`, `words`, `letter`, `bind`, `base`, `select-base`, `words2`, `words2.dSYM` and the `.commit` files | 0.3 GB | Not needed. Old builds of the port. |
-| `big/.blood/speed-rust` | 98 MB | Not needed, the same file as `speed/rust`. |
-| `big/.rust/red-source` | 17 MB | Not needed. The Git objects that `red-plain` came from. |
-| `big/.jobs/plugin-tests.log`, `words.log`, `words.new` | 16 KB | Not needed. |
-| `big/.blood/speed`: `rust`, `rust-terminal`, `table`, their `.commit` files, `search`, `select`, `symbols`, `symbols.dSYM` | 0.4 GB | **Needed.** Rust red at the new pin, without and with terminals, and the port to compare it with. |
-| `big/.blood/speed`: `terminal-symbols`, `terminal-symbols.dSYM` | 0.1 GB | Not needed any more, the port's terminals with function names. |
-| `big/.blood/speed/terminal-target` | 2.2 GB | Not needed any more, from building `rust-terminal`. |
+| `big/.blood/speed`: `rust`, `rust-terminal`, `round`, `today`, `short4`, `table`, `search`, `select`, `symbols`, `symbols.dSYM` and their `.commit` files | 0.5 GB | **Needed.** Rust red at the pin, without and with terminals, and the builds to compare with. |
+| `big/.blood/speed`: `trial` | 45 MB | Needed until `smaller-snapshots` is in `main`: both branches together. |
+| `big/.blood/speed`: `connect*`, `flare-*`, `player-*`, `terminal-trial` | 0.8 GB | Look first whose they are, and whether anybody still compares with them. |
+| `big/.rust/red-plain/target` | 2.1 GB | The build of the old pin (a9af0d1f). Ask the others first, because it lies where tools look for Rust red. |
 | `big/.rust/red-plain` without `target` | 0.1 GB | **Needed.** The files that both editors open in every measurement. |
 
 **Where to go on** (big runs only on the second Mac, `ssh m3pro port/run BRANCH COMMAND`, and measurements there with `--alone`):

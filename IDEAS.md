@@ -182,13 +182,46 @@ You want this one, later, as a change of its own in red.
 - **Effort:** small to medium, but it touches crash safety: a review by Ada and Port core, and `crash-red`.
 - **My advice:** only together with "Take keys while the first snapshot is written", because both change the same order of steps. By itself, 4.5 ms aren't worth it.
 
+## Count characters outside ASCII in groups
+
+- **Where:** the port, `scan` in `pkg/rope/scan.blood`. Rust red's `ropey` doesn't have this problem.
+- **Today:** to find a place in the text, the port counts characters, 64 or 16 bytes at a time while they're plain ASCII. A group with an emoji, a Chinese character or an `é` is counted one character at a time, at least up to that character. After each key, several steps do that for the visible lines.
+- **What it costs:** a single `é` in each line nearly doubles the work for a letter. Millions of instructions for each key, Rust red (881ac191) → port (the tenth package), M5 Max in use, two rounds that agree within 5%:
+
+  | | Plain text | One `é` in each line | Many such characters |
+  |---|---|---|---|
+  | Type, lines of about 90 characters | 10.3 → 9.0 | 11.3 → **16.4** | 16.1 → **66.0** |
+  | Move by words, the same lines | 2.9 → 1.8 | 3.0 → **3.4** | 4.9 → **11.9** |
+  | Move by words in a line of about 20,000 characters | 8.3 → 5.6 | 24.6 → **77.1**, with an `é` every 14 words | 62.9 → **1,917**, about 29,000 characters |
+
+  In everyday lines nobody feels that yet: a letter in text with one `é` in each line takes a millisecond or two in both. In the long line with many such characters, a key takes about 40 ms, and 2.5 in Rust red. Minified files and long paragraphs without line breaks come close to that.
+- **Better:** count such groups at once too. Every byte that isn't in the middle of a character begins one, and `scalar_byte` in the same file already counts that way.
+- **Saves:** not measured, but the profile shows what's at stake (a build of 2026-12-26). In the long line, 88% of the work is this counting. While typing in lines with many such characters it's 29%.
+- **Could break:** every place in every text goes through this function, so a mistake would put the cursor, an edit or a restored text in the wrong place. It's easy to test, though: `block scans agree with scalar counts` compares it with the simple way, and needs random texts with characters of every length, cut at every byte. `crash-files` and `compare-keys` come on top.
+- **Effort:** small, one function, plus a review by another model.
+- **My advice:** yes, first of all speed ideas, right after the move to Blood 0.0.25. A trial first, which measures how much it really saves.
+- **Not covered by it:** the search for suggestions looks up in a table whether each such character belongs to a word. That's another 27% while typing in lines with many of them, nearly all of it at the first letter of a word. A second small step could check the common ranges first.
+- **In the long line, there's more to it:** after each key, `clamp_cursor_to_line` asks for the length of the whole line again (81% of the work there). The counting makes that slow, but asking less often would help too.
+
+## Send a detached session's answer before the background work
+
+- **Where:** the port, `drive_owner` in `red/detach/server.blood`. Rust red sends it at once.
+- **Today:** the owner puts the answer to a key in the queue, then does a round of background work, and sends the answer after that.
+- **Better:** try to send it right away. If the window doesn't take all of it, the rest goes out as today.
+- **Saves:** at most 7 to 11% of the owner's time for a letter, about 0.2 to 0.3 ms, in every kind of text. That's the background work's share in the profile, not a measured gain.
+- **Could break:** the owner tells the editor that a picture was seen once it's sent. That would come before the background work instead of after it, so messages that disappear by themselves could count from a moment earlier. When a key quits red, or another client stops the session, the last answers have to go out in the same order as today. `check-sessions` and the recordings of `red/detach` cover both.
+- **Effort:** small.
+- **My advice:** yes, together with the idea above, and measured in pairs.
+
 ## Write an unchanged file's text only once in a snapshot
+
+Built, and in `main` with the tenth package. The measured numbers are in `SPEED.md`.
 
 - **Where:** the port. Rust red's snapshots also have the text twice.
 - **Today:** a snapshot has each buffer's text as `contents` and once more as `saved_contents`, even if both are the same. With a text of 61 MB, the snapshot has 124 MB. (The third copy, `disk_contents`, is only there for files up to 8 MB.)
 - **Better:** leave `saved_contents` out if it's the same text. All syncs, the reading back and every check stay.
-- **Saves at the start:** with 60 MB, about 45 of the 175 ms that pass before the first key, and next to nothing with small files. This is an estimate: a script that writes, syncs, reads and hashes the same bytes outside of red takes 131 ms for the whole snapshot and 86 for half of it (M3 Max, alone, medians of 15 rounds, 2026-12-26). The spread is wide, 46 to 59 ms for writing the whole one.
-- **Saves later:** every later snapshot of a big unchanged file gets smaller too. This comes from the size above and from reading the code, not from a measurement:
+- **Saves at the start:** with 60 MB, about 45 of the 175 ms that pass before the first key, and next to nothing with small files. This is an estimate: a script that writes, syncs, reads and hashes the same bytes outside of red takes 131 ms for the whole snapshot and 86 for half of it (M3 Max, alone, medians of 15 rounds, 2026-12-26). The spread is wide, 46 to 59 ms for writing the whole one. **Measured in red** on 2026-12-27 (M3 Pro, branch `smaller-snapshots`): 52 ms sooner, and 138 instead of 184 ms from the first picture to the first answered key. With small files there's no difference.
+- **Saves later:** every later snapshot of a big unchanged file gets smaller too. Space and wear are now measured, and as expected (`tasks/smaller-snapshots.md`):
   - **Space:** a session keeps two snapshots, so about 124 instead of 248 MB.
   - **Wear:** each later snapshot writes both files in full, the new one and the copy of the last one. That's also about 124 instead of 248 MB each time. Moving the cursor is enough for a new one, at most every five seconds, so up to 1.5 instead of 3 GB a minute.
   - **Nothing** while the file has unsaved changes. Then both texts are needed.
@@ -247,3 +280,23 @@ You want this one, later, as a change of its own in red.
 - **Doesn't help:** if the other program writes after the comparison. The watch for changed files has to notice that, as for any later change.
 - **Could break:** a drive that changes texts while it stores them, such as line endings, would never count as saved.
 - **Effort:** small, but it touches crash safety: a review by Ada, and a test in which another program writes into the file at each step of a save.
+
+## Let the start's crash checks wait for marks instead of half a second
+
+You said yes on 2026-12-28. It comes after the tenth package, in a commit of its own.
+
+- **Where:** only `tools/crash-red --start`, not red.
+- **Today:** some checks hold red up at a step, type "hey", let red go on, and kill it 0.5 seconds later. Then `--resume` has to show "hey". Red takes no key before its journal is open. If the disk is busy, the kill can come before that, and the check fails although red has lost nothing. In Flare's round on 2026-12-27 that was 1 of 278 checks.
+- **Measured:** the same case 600 times on the second Mac. Alone, 200 of 200 pass. Beside two `tools/crash-files`, 388 of 400 do. In the other 12, red hadn't finished a single key.
+- **Measured again on 2026-12-28,** after 1 of 278 checks had failed with `--big` in the round for the tenth package, with nothing beside it: 3,040 runs of that case with the marks of every key. No finished key was ever missing. The half second was too short in 12 of them, also with the ninth package's program:
+
+  | Program | Runs | Not finished after 0.5 seconds |
+  |---|---|---|
+  | ninth package (33da323d) | 1,120 | 1 |
+  | the note about unsaved text, without the smaller copies (eb78262b) | 800 | 5 |
+  | candidate for the tenth (a724cacf) | 1,120 | 6 |
+
+  The usual time until the last key was the same: 115, 124 and 119 ms in the larger comparison. The slow runs came in short moments in which every step on the disk took longer. Five of the candidate's six have no times of their own, so that isn't shown for them. The failed check's own marks were gone, so its cause is likely, not proven. With this change, the check would have waited and passed, or shown a real loss.
+- **Better:** as in `finished-keys` for `tools/crash-files`: wait until the marks say that red has finished the last key, and only then kill it. Then all the text has to be there. A limit of about 10 seconds has to stay, so that a red that never goes on still fails.
+- **Could hide:** a start that got slower. So the output should say how long the slowest one took until its first key. In the 588 runs that passed, that was at most 0.3 seconds. In the 12 others, it was more than the 0.5 that they had.
+- **Effort:** small, one function and a run with a broken red, to see that the check still finds lost text.

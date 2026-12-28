@@ -89,11 +89,16 @@ pub fn BoundSession.paths(session: BoundSession) -> view SessionPaths {
     session.paths
 }
 
-/// Remove socket, token and pid while still holding the lock. Never unlink the lock.
-pub fn BoundSession.close(move session: BoundSession) needs { std.sys.Fs } fails { std.sys.IoError } {
+/// Takes the session out of reach once it begins to end. The name stays claimed until `close`. From the newer red (#652).
+pub fn BoundSession.withdraw(session: BoundSession) needs { std.sys.Fs } {
     discard_endpoint_file(session.paths.socket)
     discard_endpoint_file(session.paths.token)
     discard_endpoint_file(session.paths.pid)
+}
+
+/// Remove socket, token and pid while still holding the lock. Never unlink the lock.
+pub fn BoundSession.close(move session: BoundSession) needs { std.sys.Fs } fails { std.sys.IoError } {
+    session.withdraw()
     let BoundSession { listener, owner, .. } = move session
     defer red.system.private_storage.WorkspaceLock.release(move owner)?
     std.sys.Fs.close(move listener)?
@@ -111,7 +116,7 @@ pub fn bind_session(
     prepare_endpoint_directory(directory)?
     let paths = SessionPaths.new(directory, name)?
     // Liveness cannot protect the interval between binding and publishing the PID.
-    let claim = red.system.private_storage.WorkspaceLock.try_acquire(directory.join_str("$name.lock")) catch {
+    let claim = red.system.private_storage.WorkspaceLock.try_acquire(owner_lock_path(directory, name)) catch {
         error => fail endpoint_io(error)
     }
     let .Some(owner) = claim else { fail already_running(name) }
@@ -137,6 +142,30 @@ pub fn session_is_active(
     name: str
 ) -> bool needs { Endpoint } fails { Error } {
     endpoint_active(SessionPaths.new(directory, name)?)
+}
+
+priv fn owner_lock_path(directory: std.path.OsPath, name: str) -> std.path.OsPath { directory.join_str("$name.lock") }
+
+/// Whether an owner holds this name, also one that is just starting or ending. From the newer red (#652).
+pub fn owner_is_present(directory: std.path.OsPath, name: str) -> bool needs { Endpoint } fails { Error } {
+    let _ = SessionPaths.new(directory, name)?
+    let path = owner_lock_path(directory, name)
+    // Looking must not create the file.
+    let _ = std.sys.Fs.stat_os(path) catch {
+        error => {
+            if error.kind == .NotFound { return false }
+            fail endpoint_io(error)
+        }
+    }
+    let claim = red.system.private_storage.WorkspaceLock.try_acquire(path) catch { error => fail endpoint_io(error) }
+    let .Some(free) = move claim else { return true }
+    red.system.private_storage.WorkspaceLock.release(move free) catch { error => fail endpoint_io(error) }
+    false
+}
+
+/// The PID that the owner of this name has written down, if there is one.
+pub fn owner_pid(directory: std.path.OsPath, name: str) -> Option<i32> needs { Endpoint } fails { Error } {
+    read_owner_pid(SessionPaths.new(directory, name)?.pid)
 }
 
 /// Whether the process with this PID has put all three files of its session in place.
@@ -406,6 +435,7 @@ priv fn endpoint_io(error: std.sys.IoError) -> Error {
     let code = match error.kind {
         .NotFound => std.os.ENOENT
         .Denied => std.os.EACCES
+        .NotPermitted => std.os.EPERM
         .Exists => std.os.EEXIST
         .NotDir => std.os.ENOTDIR
         .IsDir => std.os.EISDIR

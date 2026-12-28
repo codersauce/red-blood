@@ -238,12 +238,13 @@ You approved these two from `IDEAS.md`. Their line numbers start at red's root f
 ### 35. A snapshot has an unchanged file's text only once
 
 - **Today:** A snapshot has each buffer's text as `contents` and once more as `saved_contents`, even if both are the same. A text of 61 MB makes a snapshot of 124 MB. Rust red does it too.
-- **In the port:** `saved_contents` stays out if both texts were compared and are the same, and the buffer counts as unchanged. Every sync, the reading back and all checks stay. Not built yet. It goes into `main` after the beta, when it fits between Flare and the terminals.
+- **In the port:** `saved_contents` stays out if both texts were compared and are the same, and the buffer counts as unchanged. Every sync, the reading back and all checks stay. Built, and in `main` with the tenth package (your yes of 2026-12-28).
 - **Keep:** What comes back after a crash, and what counts as saved. Your conditions before it goes in:
   - Restoring after a crash understands the shorter copy, also when it repeats the journal.
   - Rust red can really open it, tried and not only read in the code.
-  - Going back to an older version of the port after a crash has a test.
+  - Going back to an older version of the port after a crash has a test. A version from before 443a92b2 stops with a message. Once a session had a shorter copy, that stays so until the session ends, also when the file has changes.
   - Another model or session reviews it. The time (175 ms with 60 MB) and the disk space get measured again.
+- **The limit:** a snapshot can have 256 MB. Restoring writes a short one in its whole form again, so the text may only stay out if that form also stays below the limit. What's left out counts toward it, and a snapshot that would be too large gets refused as before.
 - **More:** the numbers, the risks and the ways that aren't safe are in `IDEAS.md`, under "Write an unchanged file's text only once in a snapshot".
 
 ## Small ones

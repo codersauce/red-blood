@@ -1,0 +1,666 @@
+#!/usr/bin/env python3
+"""Uses Flare in the finished editor, with real shells in red's terminals and a stand-in for the model.
+
+    tools/check-flare [--codex] BINARY [first_use ...]
+
+Each check has an empty home. red/providers/fixtures/stand_in_flare.py answers in place of Claude Code, or of Codex with
+--codex, so nobody's account is used. It works for Rust red too, if that's built with terminals.
+"""
+import fcntl
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import shutil
+import signal
+import struct
+import sys
+import termios
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.dont_write_bytecode = True
+
+
+def load(name):
+    loader = importlib.machinery.SourceFileLoader(name.replace("-", "_"), str(ROOT / "tools" / name))
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+    loader.exec_module(module)
+    return module
+
+
+checks, terminals = load("check-editor"), load("compare-terminals")
+crash_red = checks.crash_red
+WORK = checks.WORK = ROOT / ".blood/check-flare"
+STAND_IN = ROOT / "red/providers/fixtures/stand_in_flare.py"
+FLARE, ESCAPE, UP, DOWN = "\x1bg", crash_red.SENT["Escape"], "\x17k", "\x17j"
+LINES = "one\ntwo\nthree\nfour\nfive\n"
+# The end of a sequence or of a character that hasn't arrived completely.
+UNFINISHED = re.compile(rb"(?:\x1b(?:\[[0-9;:?<>= ]*|\][^\x07\x1b]*\x1b?)?|[\xc0-\xdf]|[\xe0-\xef][\x80-\xbf]?|[\xf0-\xf7][\x80-\xbf]{0,2})\Z")
+SHELLS = [path for path in ("/bin/sh", "/bin/zsh", shutil.which("fish")) if path and os.path.exists(path)]
+PROMPT = r"[$%>#] *$"
+BINARY, CODEX, LAST = [], [], []
+plain_home = crash_red.empty_home
+
+
+def home_with_flare(home, completion=True):
+    """The usual empty home, whose agent is the stand-in."""
+    config, file = plain_home(home, completion)
+    settings = (config / "config.toml").read_text()
+    settings = re.sub(r'(?m)^(command|claude_command) = .*$', lambda found: f"{found[1]} = {json.dumps(str(STAND_IN))}", settings)
+    settings = settings.replace("[agent]\n", f'[agent]\nbackend = "{"codex" if CODEX else "claude"}"\nreduced_motion = {MOTION[0]}\n')
+    assert settings.count(str(STAND_IN)) == 2, "red could start the real Claude Code or Codex"
+    (config / "config.toml").write_text(settings)
+    (home / "tmp").mkdir()
+    return config, file
+
+
+MOTION = ["true"]
+crash_red.empty_home = home_with_flare
+
+
+class Editor(checks.Editor):
+    """Red with a screen that can be read."""
+
+    def __init__(self, name, answers=(), text=LINES, shell="/bin/sh", size=(24, 160), words=None):
+        self.screen, self.drawn, self.size = terminals.Screen(), 0, (24, 160)
+        LAST[:] = [self]
+        os.environ.update(TMPDIR=str(WORK / name / "tmp"), SHELL=shell)
+        super().__init__(BINARY[0], name, text, f'\n[terminal]\nshell = "{shell}"\n', words)
+        self.answers(*answers)
+        if size != self.size:
+            self.resize(*size)
+
+    def answers(self, *answers):
+        """What the stand-in says from now on: a text, or its whole plan."""
+        plans = [answer if isinstance(answer, dict) else {"says": [answer]} for answer in answers]
+        done = len(self.heard("asks"))
+        (self.home / "answers.json").write_text(json.dumps([{"says": ["Yes."]}] * done + plans))
+
+    def heard(self, word):
+        log = self.home / "flare.log"
+        lines = log.read_text().split("\n")[:-1] if log.exists() else []
+        return [entry for entry in map(json.loads, lines) if word in entry]
+
+    def rows(self):
+        data = self.seen[self.drawn:]
+        if rest := UNFINISHED.search(data):
+            data = data[:rest.start()]
+        self.screen.draw(data)
+        self.drawn += len(data)
+        height, width = self.size
+        return ["".join(self.screen.cells.get((row, column), " ")[0] for column in range(1, width + 1)).rstrip()
+                for row in range(1, height + 1)]
+
+    def shows(self, words):
+        # Text in Flare's layer can break anywhere between two words.
+        text = re.sub(r"[\s│┃║▏▕|]+", " ", " ".join(self.rows()))
+        return re.sub(r"\s+", " ", words) in text
+
+    def windows(self, first="one"):
+        """How many windows show the first line of the file."""
+        return sum(len(re.findall(rf" 1 +{first}", row)) for row in self.rows())
+
+    def until_shown(self, words, seconds=10):
+        self.until(lambda: self.shows(words), f"{words!r} shows", seconds)
+
+    def until_gone(self, words, seconds=5):
+        self.until(lambda: not self.shows(words), f"{words!r} is gone", seconds)
+
+    def resize(self, height, width):
+        self.rows()
+        self.size, self.screen.cells = (height, width), {}
+        fcntl.ioctl(self.terminal, termios.TIOCSWINSZ, struct.pack("HHHH", height, width, 0, 0))
+        assert self.read(0.7), "red ended with the change of its size"
+
+    def opens(self):
+        self.type(FLARE)
+        self.until(self.is_open, "Flare opens")
+        self.read(0.2)
+
+    def is_open(self):
+        return "✦" in "".join(self.rows()) and self.shows("Esc")
+
+    def closes(self):
+        self.type(ESCAPE)
+        self.until(lambda: not self.is_open(), "Escape closes Flare")
+        self.read(0.2)
+
+    def asks(self, question, opens=True):
+        """Asks, and waits until the stand-in has the question. What was typed before stays in Flare, so it goes first."""
+        if opens:
+            self.opens()
+        self.type("\x05\x15")
+        before = len(self.heard("asks"))
+        self.type(question)
+        self.read(0.1)
+        self.type("\r")
+        self.until(lambda: len(self.heard("asks")) > before, f"the model hears {question!r}")
+        heard = self.heard("asks")[-1]["asks"]
+        assert heard.endswith(f"<user>{question}</user>"), f"the model hears {heard!r}"
+        return heard
+
+    def saved(self, text, name="saved"):
+        """What's in the current file, by saving a copy of it."""
+        copy = self.home / name
+        copy.unlink(missing_ok=True)
+        self.command(f"w! {copy}")
+        self.until(copy.exists, "a copy is saved")
+        self.read(0.2)
+        assert copy.read_text() == text, f"the text is {copy.read_text()[:300]!r} and not {text[:300]!r}"
+
+    def shell(self, command="", waits=None):
+        """Opens a terminal, and runs a command in it."""
+        self.type(":terminal\r")
+        self.until(lambda: any(re.search(PROMPT, row) for row in self.rows()[10:]), "the shell shows its prompt", 20)
+        self.read(0.3)
+        if command:
+            self.type(f"{command}\r")
+        if waits:
+            self.until(lambda: checks.processes(waits), f"{waits} runs")
+            self.read(0.8)  # Red looks from time to time whether a terminal is busy.
+
+    def shells(self):
+        return [pid for pid in checks.children(self.pid) if checks.running(pid) and str(STAND_IN) not in command_of(pid)]
+
+    def quits(self):
+        if self.is_open():
+            self.closes()
+        models = {entry["pid"] for entry in self.heard("starts")}
+        in_a_file = any(re.match(r" *(NORMAL|INSERT) ", row) for row in self.rows())
+        self.type(f"{ESCAPE}:qa!\r" if in_a_file else "\x17:qa!\r")  # In a terminal, only Ctrl-w is red's.
+        status = self.end(None)
+        assert status == 0, f"ended with status {status}"
+        checks.gone(lambda: any(map(checks.running, models)), "the model's program")
+        left = list((self.home / "tmp").glob("red-flare-*"))
+        assert not left, f"the model's folder is still there: {left}"
+
+
+def command_of(pid):
+    return checks.subprocess.run(["ps", "-o", "command=", "-p", str(pid)], capture_output=True, text=True).stdout
+
+
+def first_use():
+    """The start says nothing about Flare. Its first deed gets noted, and the next start looks like the first one."""
+    MOTION[0] = "false"
+    try:
+        editor = Editor("first_use", [">do window.split_vertical\nSide by side now."])
+        greeted = lambda: json.loads((editor.config.parent / "preferences.json").read_text()).get("guide_greeted")
+        editor.read(1)
+        first = editor.rows()
+        assert not editor.shows("Not ported yet"), "the start says that something is missing"
+        assert not editor.heard("starts"), "the model's program starts before anybody opens Flare"
+        editor.opens()
+        editor.until(lambda: editor.heard("starts"), "opening it starts the model's program")
+        assert not greeted(), "Flare is noted before it did anything"
+        editor.asks("split", opens=False)
+        editor.until_shown("Side by side now.")
+        editor.until(greeted, "the first deed is noted")
+        editor.read(3)  # The light of the greeting.
+        editor.quits()
+        again = crash_red.Window(BINARY[0], editor.home, str(editor.file))
+        assert again.wait_for(rb"NORMAL"), "red doesn't start again"
+        again.read(1.3)
+        screen = terminals.Screen()
+        screen.draw(again.seen)
+        rows = ["".join(screen.cells.get((row, column), " ")[0] for column in range(1, 161)).rstrip() for row in range(1, 25)]
+        again.type(":qa!\r")
+        assert again.end(None) == 0 and greeted(), "the second red doesn't end, or forgets the greeting"
+        assert rows == first, "the second start looks different:\n" + "\n".join(rows)
+    finally:
+        MOTION[0] = "true"
+
+
+def over_a_file():
+    """Alt-g and Escape, with Flare in each state. Nothing that's typed into it gets into the file, and a step that comes
+    after the stop doesn't happen."""
+    slow = {"says": [">do window.split_vertical\nThis is\n", ">do edit.join 2\n", "the end."], "pause": 1.2}
+    editor = Editor("over_a_file", [slow, slow, slow, ">do edit.join 2\nJoined."])
+    editor.opens()
+    editor.closes()
+    editor.opens()
+    editor.type(FLARE)
+    editor.until(lambda: not editor.is_open(), "its own key closes it too")
+    editor.opens()
+    editor.type("ddx words")
+    editor.until_shown("ddx words")
+    editor.closes()
+    editor.saved(LINES)
+
+    editor.asks("one")  # Escape before the first word.
+    editor.read(0.3)
+    editor.closes()
+    editor.until(lambda: len(editor.heard("stops")) == 1, "the model is told to stop")
+    editor.read(3)
+    assert editor.windows() == 1, "a step of the stopped answer happens"
+    editor.saved(LINES)
+
+    editor.asks("two")  # And in the middle, after the first step.
+    editor.until_shown("This is")
+    editor.closes()
+    editor.until(lambda: len(editor.heard("stops")) == 2, "the model is told to stop again")
+    editor.read(2)
+    editor.saved(LINES)
+
+    editor.asks("three")
+    editor.until_shown("This is")
+    editor.type("\x03")
+    editor.until(lambda: len(editor.heard("stops")) == 3, "Ctrl-C stops it")
+    assert editor.is_open(), "Ctrl-C closes Flare in the middle of an answer"
+    editor.read(2)
+    editor.asks("join them", opens=False)
+    editor.until_shown("Joined.")
+    editor.closes()
+    editor.saved(LINES.replace("one\ntwo", "one two"))
+    editor.quits()
+
+    late = {"says": ["Well,\n", ">do edit.join 2\n>do window.split_vertical\n", "too late."], "pause": 1.2, "then": "deaf"}
+    for name, key in (("escape", ESCAPE), ("ctrl_c", "\x03")):
+        editor = Editor(f"over_a_file_late_{name}", [late])
+        editor.asks("something")
+        editor.until_shown("Well,")
+        editor.type(key)
+        editor.until(lambda: editor.heard("stops"), f"{name}: the model is told to stop")
+        assert not editor.heard("says"), f"{name}: the steps came before the stop, so this checks nothing"
+        editor.until(lambda: editor.heard("says"), f"{name}: the model goes on all the same")
+        editor.read(1)
+        assert editor.windows() == 1 and not editor.shows("too late"), f"{name}: red still follows the stopped answer"
+        if editor.is_open():
+            editor.closes()
+        editor.saved(LINES)
+        editor.quits()
+
+
+def over_a_terminal():
+    """From a real shell and back. The keys go to Flare while it's open, and to the shell again after it."""
+    beside = lambda: max((row.find("terminal: ") for row in editor.rows()[:-2]), default=-1)  # Not the status line.
+    for number, shell in enumerate(SHELLS):
+        editor = Editor(f"over_a_terminal_{number}", [">do window.move_to_right {@shell}\nBeside your file."], shell=shell)
+        editor.shell()
+        editor.opens()
+        editor.type("exit")
+        editor.closes()
+        editor.type("echo priv''ate-42; echo $HOME > back\r")
+        back = editor.folder / "back"
+        editor.until(lambda: back.exists() and back.read_text() == f"{editor.home}\n", f"{shell}: the shell gets the keys again", 10)
+        editor.until_shown("private-42")
+        told = editor.asks("put @shell on the right")
+        for words in ['terminal "@shell"', "HAS THE FOCUS", "Mode: Terminal", f"terminals is {Path(shell).name}."]:
+            assert words in told, f"{shell}: the model doesn't hear {words!r}: {told}"
+        assert "private-42" not in told and "> back" not in told, f"{shell}: the model hears what the terminal shows: {told}"
+        editor.until_shown("Beside your file.")
+        editor.until(lambda: beside() > 60, f"{shell}: the terminal is on the right")
+        editor.type("u")
+        editor.until(lambda: 0 <= beside() < 20, f"{shell}: `u` puts the terminal back")
+        editor.closes()
+        editor.type("stty size > size\r")
+        size = editor.folder / "size"
+        editor.until(lambda: size.exists() and size.read_text().strip(), f"{shell}: the shell goes on")
+        assert size.read_text().split()[1] == "159", f"{shell}: after `u` the terminal is still {size.read_text()} wide"
+        editor.quits()
+
+
+def both_keys_in_a_terminal():
+    """Alt-g and Ctrl-w Enter work in a terminal of the user's that isn't shared, also in its frozen output. The pinned Rust red
+    does nothing on Ctrl-w Enter there (its #651 and #653 are newer)."""
+    is_live = lambda: any(re.match(r" *TERMINAL ", row) for row in editor.rows())
+    for place in ("live", "frozen"):
+        editor = Editor(f"both_keys_in_a_terminal_{place}")
+        editor.shell()
+        editor.type("echo wa''it-7\r")
+        editor.until_shown("wait-7")
+        if place == "frozen":
+            editor.type("\x17[")
+            editor.until(lambda: not is_live(), "the output is frozen")
+        editor.opens()
+        editor.type("exit")
+        editor.closes()
+        editor.type("\x17\r")
+        editor.until_shown("This terminal is yours")
+        editor.opens()
+        editor.closes()
+        if place == "frozen":
+            assert not is_live(), "Flare ends the frozen output"
+            editor.type("i")
+            editor.until(is_live, "`i` goes back to the shell")
+        editor.type("echo back > back\r")
+        back = editor.folder / "back"
+        editor.until(lambda: back.exists() and back.read_text() == "back\n", f"{place}: the shell gets the keys again", 10)
+        editor.quits()
+
+
+def in_a_small_window():
+    """Too small a screen says so. One that gets too small closes Flare, and Alt-g brings it back with its answer."""
+    editor = Editor("in_a_small_window", ["words " * 60 + "end."], size=(6, 20))
+    editor.type(FLARE)
+    editor.read(0.7)
+    assert "✦" not in "".join(editor.rows()), "Flare opens on 20 by 6 cells"
+    assert editor.shows("Flare needs a"), "red doesn't say why Flare doesn't open"
+    editor.resize(12, 40)
+    assert not editor.is_open(), "Flare opens by itself"
+    editor.opens()
+    editor.asks("a question that needs more than one row here", opens=False)
+    editor.until_shown("end.")
+    editor.resize(6, 20)
+    assert not editor.is_open(), "Flare stays open on 20 by 6 cells"
+    editor.resize(24, 160)
+    assert not editor.is_open(), "Flare comes back by itself, and takes the keys"
+    editor.opens()
+    editor.until_shown("end.")
+    editor.closes()
+    editor.saved(LINES)
+    editor.quits()
+
+
+def asks_before_saving():
+    """The file on the disk only changes after a yes. `u` takes back an edit after a no, and nothing after a yes."""
+    joined, plan = LINES.replace("one\ntwo", "one two"), ">do edit.join 2\n>do file.save\nJoined and saved."
+    for answer, key in (("no", "n"), ("Escape", ESCAPE), ("yes", "y")):
+        editor = Editor(f"asks_before_saving_{answer}", [plan])
+        editor.asks("join and save")
+        editor.until_shown("Not now")
+        assert editor.file.read_text() == LINES, f"{answer}: saved before the answer"
+        editor.read(0.6)
+        editor.type(key)
+        if answer == "yes":
+            editor.until(lambda: editor.file.read_text() == joined, "the yes saves the file")
+            editor.read(0.6)
+            editor.type("u")  # Only a letter now.
+            editor.read(0.8)
+            editor.closes()
+            editor.saved(joined)
+            editor.type("u")  # Red's own undo.
+            editor.saved(LINES)
+        else:
+            editor.until_gone("Not now")
+            editor.read(0.6)
+            assert editor.file.read_text() == LINES, f"{answer}: saved all the same"
+            editor.until_shown("Not done:")
+            editor.type("u")
+            editor.read(0.8)
+            editor.closes()
+            editor.saved(LINES)
+            assert editor.file.read_text() == LINES, f"{answer}: saved by `u`"
+        editor.quits()
+
+
+def takes_back_terminals():
+    """`u` closes a terminal that the request opened and brings back one that it covered. One with a running program stays."""
+    editor = Editor("takes_back_terminals_opened", [">do terminal.new\nHere it is."])
+    editor.asks("open a terminal")
+    editor.until_shown("Here it is.")
+    editor.until(editor.shells, "a shell runs")
+    editor.read(1)
+    editor.type("u")
+    editor.until(lambda: not editor.shells(), "`u` ends the shell")
+    editor.closes()
+    editor.saved(LINES)
+    editor.quits()
+
+    word = f"sleep 71.{os.getpid()}"
+    editor = Editor("takes_back_terminals_busy", [">do terminal.new\nHere it is."])
+    editor.asks("open a terminal")
+    editor.until_shown("Here it is.")
+    editor.until(editor.shells, "a shell runs")
+    editor.read(1)
+    editor.closes()
+    editor.type(f"{word}\r")
+    editor.until(lambda: checks.processes(word), "the user starts something in it")
+    editor.read(1)
+    editor.opens()
+    editor.type("u")
+    editor.until_shown("terminal keeps running")
+    editor.read(1)
+    assert checks.processes(word), "`u` ends what the user started"
+    editor.closes()
+    editor.quits()
+    checks.gone(lambda: checks.processes(word), "the user's program")
+
+    word = f"sleep 72.{os.getpid()}"
+    editor = Editor("takes_back_terminals_covered", [">do terminal.new\nHere it is."], size=(24, 100))
+    editor.shell(f"echo first-$((40 + 2)); {word}", word)
+    before = editor.shells()
+    editor.asks("another one")
+    editor.until_shown("Here it is.")
+    editor.until(lambda: len(editor.shells()) == 2, "a second shell runs")
+    editor.until_gone("first-42")
+    editor.read(1)
+    editor.type("u")
+    editor.until(lambda: editor.shells() == before, "`u` ends the second shell only")
+    editor.until_shown("first-42")
+    assert checks.processes(word), "the covered terminal lost its program"
+    editor.quits()
+
+
+def closing_a_busy_terminal():
+    """Red asks first. After a no the program and its window are still there, and after a yes the program goes on hidden."""
+    word = f"sleep 73.{os.getpid()}"
+    plan = ">do window.close {@shell}\nClosed it."
+    editor = Editor("closing_a_busy_terminal", [plan, plan, plan])
+    editor.shell(f"echo here-$((40 + 2)); {word}", word)
+    editor.type(UP)
+    for answer, key in (("no", "n"), ("Escape", ESCAPE)):
+        editor.asks("close the terminal", opens=answer == "no")
+        editor.until_shown("Still running:")
+        editor.read(0.6)
+        editor.type(key)
+        editor.until_gone("Still running:")
+        editor.read(0.6)
+        assert checks.processes(word), f"{answer}: the program is gone"
+        assert editor.shows("here-42"), f"{answer}: the window is gone"
+        if not editor.is_open():
+            editor.opens()
+    editor.asks("close it, really", opens=False)
+    editor.until_shown("Still running:")
+    editor.read(0.6)
+    editor.type("y")
+    editor.until_gone("here-42")
+    assert checks.processes(word), "yes: the program doesn't go on in the background"
+    editor.read(0.6)
+    editor.closes()
+    editor.type("\x17t")
+    editor.until_shown("here-42")
+    assert checks.processes(word), "the program is gone when its window is back"
+    editor.quits()
+    checks.gone(lambda: checks.processes(word), "the program")
+
+
+def mentions_in_a_draft():
+    """What Flare or the user said before gives the agent no terminal, however many signs are in front of its name."""
+    was, CODEX[:] = list(CODEX), [True]  # The stand-in's agent speaks as Codex.
+    try:
+        said = "@@shell, @@@shell and @@@@shell show nothing of interest."
+        editor = Editor("mentions_in_a_draft", [said, said, ">agent | run the tests\nTab hands it to the agent."])
+        (editor.home / "reads.json").write_text(json.dumps(["@shell", "@cat"]))
+        editor.shell("echo private-$((40 + 2))")
+        editor.until_shown("private-42")
+        editor.type(UP)
+        editor.type(":terminal cat\r")
+        editor.read(1)
+        editor.type("for the agent\r")
+        editor.read(0.5)
+        editor.type(UP)
+        editor.asks("what is in @@shell?")
+        editor.until_shown("nothing of interest.")
+        editor.asks("and in @@@shell?", opens=False)
+        editor.read(1)
+        editor.asks("run the tests in @cat", opens=False)
+        editor.until_shown("Tab hands it to the agent.")
+        editor.type("\t")
+        editor.until_shown("Please take it from here.")
+        editor.read(0.5)
+        rows = editor.rows()
+        pane = "".join(row[:rows[0].index("×")] for row in rows)  # The terminal's own title names it too.
+        assert "Me: run the tests in @cat" in pane and "@shell" not in pane, "the draft names @shell"
+        editor.type("\r")
+        editor.until_shown("Trust workspace")
+        editor.read(0.6)
+        editor.type("\t\r")
+        editor.until(lambda: len(editor.heard("agent_read")) == 2, "the agent tries to read both")
+        told, reads = editor.heard("agent_told")[0]["agent_told"], {each["agent_read"]: each["answer"] for each in editor.heard("agent_read")}
+        assert "shell show nothing of interest" in told, f"the draft doesn't quote what Flare said: {told!r}"
+        assert "The user mentioned @cat" in told and "mentioned @shell" not in told, f"the agent hears {told!r}"
+        assert "for the agent" in reads["@cat"], f"the agent can't read what the user named: {reads}"
+        assert "private-42" not in reads["@shell"] and "has not agreed" in reads["@shell"], f"the agent reads @shell: {reads}"
+        editor.quits()
+    finally:
+        CODEX[:] = was
+
+
+def models_that_fail():
+    """The program ends in the middle, talks nonsense, or names steps that don't exist. Unsaved text stays, and the next
+    question works."""
+    ways = {
+        "ends": {"says": [">do window.split_vertical\n", "Half an ans"], "then": "ends"},
+        "nonsense": {"says": ["Some words. "], "then": "nonsense"},
+        "unknown steps": {"says": [">do file.delete_everything\n>do window.close w99\n>do edit.join -5\n>point nowhere\n>\nAll done."]},
+        "a long answer": {"says": ["word " * 40_000]},
+        "strange letters": {"says": ["\x1b[2J\x1b]0;title\x07\x00\u202e abc \U0001f600" * 20 + "\nfine."]},
+    }
+    told = {"ends": ["Codex stopped" if CODEX else "Claude Code stopped"], "a long answer": ["word word word"],
+            "unknown steps": ["Red has no command for that", "That window is not open any more"]}
+    for way, plan in ways.items():
+        editor = Editor(f"models_that_fail_{way.replace(' ', '_')}", [plan, plan, ">do edit.join 2\nJoined."])
+        editor.type(f"iunsaved {ESCAPE}")
+        editor.asks("something")
+        editor.read(2.5)
+        assert checks.running(editor.pid), f"{way}: red is gone"
+        assert b"\x1b]0;title" not in editor.seen, f"{way}: the answer can speak to the user's terminal"
+        for words in told.get(way, []):
+            assert editor.shows(words), f"{way}: Flare doesn't say {words!r}"
+        editor.closes()
+        editor.type(f"ggOmore{ESCAPE}")
+        editor.saved("more\nunsaved " + LINES)
+        assert editor.file.read_text() == LINES, f"{way}: something saved the file"
+        while len(editor.heard("asks")) < 2:  # Red may have asked once more by itself.
+            editor.asks("again")
+            editor.read(2)
+            editor.closes()
+        editor.asks("join")
+        editor.until_shown("Joined.")
+        editor.closes()
+        editor.saved("more unsaved " + LINES)
+        editor.quits()
+
+
+def models_that_never_answer():
+    """Red stays usable, gives up after 40 seconds and says so. A Claude Code that doesn't even stop is replaced after 10."""
+    for way in ("silent", "deaf"):
+        editor = Editor(f"models_that_never_answer_{way}", [{"says": ["Well, "], "then": way}, ">do edit.join 2\nJoined."])
+        editor.type(f"iunsaved {ESCAPE}")
+        editor.asks("something")
+        editor.until_shown("Well,")
+        started = time.time()
+        if way == "silent":
+            editor.until_shown("did not answer", 50)
+            assert time.time() - started > 30, f"gives up after {time.time() - started:.0f} seconds"
+            editor.closes()
+        else:
+            editor.closes()
+            editor.type(f"ggOmore{ESCAPE}")
+            editor.saved("more\nunsaved " + LINES)
+            editor.type("u")
+            editor.read(42 if CODEX else 11)
+        editor.saved("unsaved " + LINES)
+        editor.asks("join")
+        editor.until_shown("Joined.")
+        assert len({entry["pid"] for entry in editor.heard("starts")}) == 2, f"{way}: the model's program isn't replaced"
+        editor.closes()
+        editor.saved("unsaved " + LINES.replace("one\ntwo", "one two"))
+        editor.quits()
+
+
+def typing_meanwhile():
+    """The user clicks into the file and types while Flare answers. Its steps wait until they're back. Then it doesn't touch
+    the text that they've changed, and says so."""
+    plan = {"says": ["Just a moment.\n", ">do window.split_vertical\n>do edit.join 2\n", "Joined."], "pause": 0.8}
+    editor = Editor("typing_meanwhile", [plan])
+    windows = lambda: sum(row.count(" 1 mine") for row in editor.rows())
+    editor.asks("join")
+    editor.type("\x1b[<0;40;3M\x1b[<0;40;3m")
+    editor.read(0.2)
+    editor.type(f"ggOmine{ESCAPE}")
+    editor.read(3)
+    editor.saved("mine\n" + LINES)
+    assert windows() == 1, "Flare splits the window while the user types"
+    editor.type(FLARE)
+    editor.until(lambda: windows() == 2, "Flare goes on when the user is back")
+    editor.until_shown("changed in the meantime")
+    editor.closes()
+    editor.saved("mine\n" + LINES)
+    editor.quits()
+
+
+def killed_with_flare():
+    """`kill -9` in the middle of an answer. The text comes back with --resume, and so does Flare's key. The port writes down
+    each edit, and the pinned Rust red only makes a snapshot now and then, so there this can fail."""
+    word = f"sleep 74.{os.getpid()}"
+    editor = Editor("killed_with_flare", [{"says": [">do window.split_vertical\nHalf"], "then": "silent"}, ">do edit.join 2\nJoined."])
+    editor.shell(word, word)
+    editor.type(UP)
+    editor.until(lambda: [*editor.config.parent.rglob("latest.json")], "the first snapshot", 30)
+    editor.type(f"iunsaved {ESCAPE}")
+    editor.asks("split")
+    editor.until_shown("Half")
+    editor.type("typed into Flare")
+    editor.read(2.5)
+    model = editor.heard("starts")[-1]["pid"]
+    editor.end()
+    checks.gone(lambda: checks.running(model), "the model's program")
+    checks.gone(lambda: checks.processes(word), "the program in the terminal")
+    assert editor.file.read_text() == LINES, "the file changed"
+    old, back = editor, Editor.__new__(Editor)
+    LAST[:] = [back]
+    back.screen, back.drawn, back.size = terminals.Screen(), 0, (24, 160)
+    back.home, back.binary, back.file, back.config, back.folder = old.home, old.binary, old.file, old.config, old.folder
+    crash_red.Window.__init__(back, BINARY[0], old.home, "--resume")
+    assert back.wait_for(rb"NORMAL"), "red --resume doesn't start"
+    back.read(0.7)
+    assert not back.is_open() and back.shows("unsaved one"), "the text isn't back"
+    back.saved("unsaved " + LINES)
+    back.asks("join")
+    back.until_shown("Joined.")
+    back.closes()
+    back.saved("unsaved " + LINES.replace("one\ntwo", "one two"))
+    back.type(f"{ESCAPE}:qa!\r")
+    assert back.end(None) == 0, "the resumed red doesn't quit"
+
+
+CHECKS = [
+    first_use, over_a_file, over_a_terminal, both_keys_in_a_terminal, in_a_small_window, asks_before_saving, takes_back_terminals,
+    closing_a_busy_terminal, mentions_in_a_draft, models_that_fail, models_that_never_answer, typing_meanwhile, killed_with_flare
+]
+
+
+def main(words):
+    if "--codex" in words:
+        words.remove("--codex")
+        CODEX.append(True)
+    BINARY.append(str(Path(words[0]).resolve()))
+    failed = 0
+    if unknown := set(words[1:]) - {check.__name__ for check in CHECKS}:
+        sys.exit(f"There's no check called {', '.join(sorted(unknown))}")
+    if len(SHELLS) < 3:
+        print(f"note    only with {', '.join(SHELLS)}, because the other shells aren't installed", flush=True)
+    for check in [each for each in CHECKS if not words[1:] or each.__name__ in words[1:]]:
+        try:
+            check()
+            print(f"ok      {check.__name__.replace('_', ' ')}", flush=True)
+        except AssertionError as error:
+            failed += 1
+            print(f"failed  {check.__name__.replace('_', ' ')}: {error}\nThe last screen, in {LAST[0].home}:", flush=True)
+            print("\n".join(f"    {row}" for row in LAST[0].rows()), flush=True)
+    return failed > 0
+
+
+if __name__ == "__main__":
+    if len(sys.argv) < 2:
+        sys.exit(__doc__)
+    if "CHECK_LIMITED" in os.environ:
+        sys.exit(main(sys.argv[1:]))
+    # Start again under limits, which also end every program of a check that fails.
+    limited = [ROOT / "tools/limited", "--gb", "8", "--seconds", "1800", "--", sys.executable, *sys.argv]
+    os.environ["CHECK_LIMITED"] = "yes"
+    os.execv(limited[0], [str(part) for part in limited])

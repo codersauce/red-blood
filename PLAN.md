@@ -63,10 +63,10 @@ These came up while planning. You accepted 1, 2 and 4 as they were, and 5 with a
 - I run Codex jobs in the jail on your account, repeat its setup when a pin moves, and commit to this repo as described here.
 - I push `main` to your private repo, `codersauce/red-blood`, after each merge and at the end of each step. Since 2026-12-24 every session may also push its branches there and open PRs. `tools/push [BRANCH]` first checks the new commits for credentials with `gitleaks`. Nobody forces a push, changes the repo's settings or makes anything public. It used to be `fcoury/red-port`, which redirects. A new repo with that name would end the redirect, so nobody creates one.
 - **A paid CI run only starts once everything has passed locally** (your rule of 2026-12-26, evening). WarpBuild had become much too expensive, so this replaces "about 15 complete runs a day".
-  - **First the second Mac and the Linux container on this Mac.** Both are free. All tests, with the editor's, have to pass on the second Mac and with `tools/check-linux`, on the state that's meant for `main`. `tools/check-editor`, `tools/check-sessions`, `tools/crash-red` and the build stay local too, within the limits for each Mac.
+  - **First the second Mac and Linux: a Linux machine of the user's with x86-64, or the container on this Mac.** All are free. All tests, with the editor's, have to pass on the second Mac and with `tools/check-linux`, on the state that's meant for `main`. The usual way is `tools/check-linux --machine` (the user's yes of 2026-12-27), which leaves this Mac alone. A complete round took about 70 minutes with one run at a time. Since then, two of the editor's runs go side by side, and its tests take 26 minutes instead of 36. The container on this Mac is arm64. Only it shows what depends on that processor: Ghostty's library and the compiled code for arm64, and `red/update` without updates for its platform. So it has to run before a package for Linux arm64, and after a new version of Blood or of a C library. `tools/check-editor`, `tools/check-sessions`, `tools/crash-red` and the build stay local too, within the limits for each Mac.
   - **The PR's text says which complete tests ran locally, on which commit, and with what result.** Without that, nobody merges it.
   - **An ordinary PR pays only for the small job,** "Check, lint and all packages but the editor" (your yes of 2026-12-26). It runs once per PR. The first session bundles finished repairs, opens the PR, reviews and merges it. Unfinished work stays on its branch or in a draft. No run to measure or try something, no repeated run in the hope that it passes, and no Linux packages without your yes.
-  - **The complete run has the editor's tests too, on one machine with 16 processors, and builds the two players of recordings** (your yes of 2026-12-27). Before, it took two machines. I estimate about $0.55 instead of $0.93 for each complete run, by WarpBuild's list prices. It's the only check of the editor on x86-64, because the container is arm64. It has to be green before each beta or release, for exactly the commit that gets packaged: `gh workflow run checks.yml -R codersauce/red-blood --ref BRANCH`. Compare the run's `headSha` with that commit afterwards, because `--ref` takes the newest one. A PR's own run doesn't count for a release: it tests GitHub's merge commit. A PR that could behave differently on x86-64, such as one with a new version of Blood, gets the label `complete run` while it's still a draft, and then `gh pr ready`.
+  - **The complete run has the editor's tests too, on one machine with 16 processors, and builds the two players of recordings** (your yes of 2026-12-27). Before, it took two machines. The first one, for Flare, cost about $0.60 instead of $0.93, by WarpBuild's list prices: 13 minutes on 16 processors and 11 on 8. It has to be green before each beta or release, for exactly the commit that gets packaged: `gh workflow run checks.yml -R codersauce/red-blood --ref BRANCH`. Compare the run's `headSha` with that commit afterwards, because `--ref` takes the newest one. A PR's own run doesn't count for a release: it tests GitHub's merge commit. A PR that could behave differently on x86-64, such as one with a new version of Blood, gets the label `complete run` while it's still a draft, and then `gh pr ready`.
   - **What starts a run:** a push to an open PR that's no draft, marking a draft as ready, a push to `main` without `[skip ci]`, and any push to `terminals-linux` or `terminals-library`. Pushing other branches and changing only documents costs nothing.
   - **After a merge,** the commit says `[skip ci]` if `main` then has exactly what the green run tested, apart from documents.
   - **A failure that `main` has too doesn't block a hand-over.** Name it.
@@ -91,7 +91,7 @@ These came up while planning. You accepted 1, 2 and 4 as they were, and 5 with a
 |---|---|
 | red | `881ac1915ccca24c3d02033f17e9506962513d3b`, close to 0.18, since 2026-12-26. Recorded without its Cargo feature `terminal`, because agent terminals come after the beta. Until then the pin was `a9af0d1f`, v0.17.0 plus one change (#563) |
 | vimlet | v0.2.2, `4a021dc7f567e0c8c394154ba66008f018302647`, the version red builds with |
-| Blood | 0.0.22, since 2026-12-24. Phases 0 to 2 were built with 0.0.19, and 0.0.20 came after that. |
+| Blood | 0.0.25, since 2026-12-28 (the user's yes of that day). Phases 0 to 2 were built with 0.0.19, then came 0.0.20, and 0.0.22 on 2026-12-24. |
 | Neovim | 0.12.1, for vimlet's test cases. This Mac has 0.12.2. |
 | C code we keep | Lua 5.5.1, tree-sitter 0.25.10 and red's bundled grammars, at the versions in red's `Cargo.lock` |
 
@@ -144,7 +144,7 @@ The port covers 201,625 lines of red and 6,688 of vimlet. Left out:
 
 **Fixed problems.** `probes/redproblems/run.py` shows eight problems in Rust red (checked). Each phase runs it on the port for the features it has, and none may show up.
 
-**Linux.** Every phase ends with these checks on macOS and on Linux arm64, which runs in a container on this Mac. From the end of phase 2 on, GitHub Actions runs them on Linux x86-64 too. The machines there can change from run to run, so speed only gets compared with Rust red in the same run.
+**Linux.** Every phase ends with these checks on macOS and on Linux, with x86-64 on a machine of the user's and arm64 in a container on this Mac. From the end of phase 2 on, GitHub Actions runs them on Linux x86-64 too. The machines there can change from run to run, so speed only gets compared with Rust red in the same run.
 
 **Locked checks.** Recordings sit in folders named `fixtures`, which workers can't change. Changing one takes your approval and a commit of its own.
 
@@ -162,7 +162,7 @@ The port covers 201,625 lines of red and 6,688 of vimlet. Left out:
 
 - **Small helpers are ported early,** into the file the map gives them.
 - **Features stay out.** The code keeps its question, such as "is a panel open?", and calls `todo.port` behind it.
-- **Features that would start by themselves are switched off** in one list, `red/config/later.blood`, which the editor shows at startup. When a feature's phase begins, its entry gets deleted, and the compiler points to every place that has to change.
+- **Features that would start by themselves were switched off** in one list, `red/config/later.blood`, which the editor showed at startup. It went away with Flare, its last entry.
 
 An area is done when its recordings pass in both versions, its improvements pass their own checks, `blood test`, `blood check` and `blood lint` pass, it meets the speed limits, and any remaining difference is listed at the end of this plan. `rg 'todo\.port'` shows what's still missing.
 
@@ -706,9 +706,9 @@ Codex and Claude Code, the agent pane, inline assist, comments, history, reviews
 
 Updates, welcome, tutorial, lessons, what's new, self-check and the commands for red's built-in files. Then we catch up with red a second time, package the three platforms, and take over red's name and folder.
 
-- **The beta comes first,** see "The finish line". For it, `later.blood` may still have the terminals and Flare, and red gets built on your Mac instead of being packaged.
-- **Before every package, `tools/check-loops`,** for each platform and on exactly the commit that gets packaged, as long as the port is on Blood 0.0.21 or 0.0.22. Those can compile one kind of loop wrongly (`BUGS.md`, "Blood"). A Mac checks the Linux packages too. If it finds a loop, there's no package until that one is looked at or rewritten.
-- **Done when** `later.blood` is empty and nothing calls `todo.port` any more, all recordings, tests and speed limits pass on all three platforms, sessions from Rust red open, and you've used it for your own work long enough to trust it.
+- **The beta comes first,** see "The finish line". It may still lack the terminals and Flare, and red gets built on your Mac instead of being packaged.
+- **Before every package, `tools/check-loops`,** for each platform and on exactly the commit that gets packaged, as long as the port was on Blood 0.0.21 or 0.0.22. Since 0.0.25 it's no longer needed. Those two can compile one kind of loop wrongly (`BUGS.md`, "Blood"). A Mac checks the Linux packages too. If it finds a loop, there's no package until that one is looked at or rewritten.
+- **Done when** nothing calls `todo.port` any more, all recordings, tests and speed limits pass on all three platforms, sessions from Rust red open, and you've used it for your own work long enough to trust it.
 
 ## Astra and Ada
 
@@ -791,6 +791,7 @@ Each phase adds what it finds.
 - If red's private folder can't be read by its owner, because its permissions were changed by hand, the port reports an error. Rust red resets the permissions.
 - `red --resume` brings back edits made after the last snapshot. Rust red loses those.
 - `red --resume` first offers sessions with unsaved work that's nowhere else. In Rust red, a text without a name that `:q` kept for the next start can hide a crashed file for good (`BUGS.md`). An older version of a kept text counts as kept, too, if undo in the newer one leads back to exactly that step. Each text needs a kept one of its own. This only changes which session comes first, and clean-ups don't look at it.
+- The hint about unsaved text after a crash doesn't come for a text without a name that the next start in its folder shows anyway. Rust red gives it there, too, once for each closed window (`BUGS.md`). The search goes by the journal and never touches the files of old sessions, which could be on a drive that doesn't answer.
 - When a window from `red --resume` quits, the folder's saved workspace keeps its texts without a name, unless the window has the same text or went on with it. Rust red overwrites them (`BUGS.md`). If the workspace can't be read, red says so and doesn't write to it.
 - If the newest file of a folder's saved workspace is damaged, the port keeps it as `damaged.json` in the same folder, only the last one, and says so at the start. If it only gets damaged while red runs, the copy is made when red quits, without a message. If the version before it is damaged too, nothing is moved, and red can't save the workspace. Rust red deletes it without a word (`BUGS.md`).
 - **Saving over a file** does three things that Rust red doesn't:
@@ -839,7 +840,8 @@ From steps 3c and 3d:
 - Editing actions from the palette, a plugin or your own key bindings do what the same keys do (improvement 9). They also fill the registers `-` and `1`, and end Visual mode. After `gJ` over a selection, `gv` selects it again, as after `J`. Rust red forgets it there (`BUGS.md`). `:join` over an empty line leaves no space at the end or the start, as with `J` and in Neovim. If a mapping of several actions first shortens the rows of a block and then pastes over it, the port goes by what is left at the block's corners and by columns on the screen. Rust red takes the same characters in every row. `ToggleCommentSelection` and `FormatSelection` stay in Visual mode as in Rust red, because their default keys leave it with an action of their own. `ToggleCommentLines` stays there too. With a count before a key that only has `ToggleCommentSelection` or `FormatSelection`, the port comments or formats once, like `2gc`. Rust red does it that many times, so that `2` comments and uncomments. If a line is too short for `ReplaceCharsAtCursor`, nothing happens and nothing is said, as after `9rx`.
 - Dot after joining a selection works. In Rust red, it ends the editor (`BUGS.md`, top).
 - If a disk is full, a save keeps the old file whole and says so. Rust red can cut the file off (`BUGS.md`, top). You approved this.
-- A `--resume` that ends with an ordinary error, such as a missing folder, can be repeated without losing anything.
+- A `--resume` that ends with an ordinary error, such as a current folder that was deleted, can be repeated without losing anything.
+- If the folder of a crashed session is gone, `red --resume` opens it in the current folder and says which one is missing. Rust red ends with an error, and always chooses that session again (`BUGS.md`). The current folder keeps its own saved session, and `:q` adds the texts without a name to it.
 - After `G` onto a last line that wraps, plugins get the view's final first line. Rust red tells them the one from before its last scroll.
 - With hidden markup and a very low window, the port and Rust red can remember a different `skipcol` after `}`. The screen is the same.
 - A save that can't create its file names that file. Rust red names a temporary one, or none after `:w!`.
@@ -884,6 +886,7 @@ From phase 6:
 - The log names the server in each line about language servers, and says how each one ended. `:di` writes the problems as JSON, sorted by file, where Rust red prints its own data types in any order.
 - **Copilot:** its program starts a moment after the first request, because the loop starts all programs. When `config.toml` has a syntax error, the message about `:Copilot enable` can name other tokens than Rust red's. To offer Copilot, red looks for its program at most once a second. Rust red looks after every key, which takes most of a millisecond.
 - `ClearDiagnostics`, `BufferText`, `ShowProgress` and `DoPing` answer "not ported yet". Nothing in Rust red uses the first three. `DoPing` asks the servers for all symbols of the project, only to see whether they answer.
+- `ToggleMarkdownMermaid` and `:markdown-mermaid` answer the same until Mermaid diagrams are ported. `red/editor/actions/every_action_tests.blood` has the whole list. It runs every action once and fails if another one says so.
 
 From phase 7:
 
@@ -902,6 +905,42 @@ From phase 7:
 - **Commands in messages** start with `red-blood` until the release, for example `red-blood --resume` after a crash. `red` starts Rust red, which looks in its own folder and doesn't find the unsaved work.
 - **Blood mode is newer than the pin** (red #630, #635 and #636, up to 519f91520): deleted text, new errors and saved files bleed while it's on, `calm_blood = true` makes all of it calmer, and the first `.blood` file bleeds once by itself. The pinned red only has the spill and the way back, and no setting `calm_blood`.
 
+From phase 10, the user's terminals and agents:
+
+- **Mentioning a terminal is newer than the pin** (red #643, 56f619ef7): a message that the agent's queue refuses shares no terminal. In the pinned red, the next message shares it (`BUGS.md`). The port has the part of #643 for Flare too: what its draft for the agent quotes names no terminal, however many `@` are in front.
+- **Flare without Codex is newer than the pin** (red #632, f55a71a0a): it says how to go on with Claude Code, with `red-blood -c agent.backend=claude` until the release. The pinned red only says that Codex wasn't found.
+- **The question before a terminal is handed over is newer than the pin** (red #634, 57c9d644f): with Claude Code it says "Your Claude Code rules for Bash do not apply there.", and "Hand over" only works once that was in sight. The pinned red doesn't say it. "Let it read" waits for that too, if the agent asked to run commands. Nothing changes for Codex, whose rules red checks, or if the agent only asks to read. The manual (`AGENT_WORKFLOW.md`) gets its sentence about this with the pin.
+- **`red --stop` waits until the session is gone:** newer than the pin (red #652, 64f6b643b). It comes back once the owner has saved its work and given up the name, or fails after 10 seconds. `--detach` waits as long for an owner of the same name that is just ending. An attached window hears that the session is over and ends without an error. In the pinned red, `--detach` right after `--stop` can fail with "already running", and the window ends with "Broken pipe". The manual (`DETACH.md`) gets its sentences about this with the pin.
+- **`red --stop` refuses if unsaved text would be lost:** if neither the journal nor a last snapshot can be written, for example on a full disk, the session goes on, and `--stop` names the texts and the reason and fails. Whoever wants to give the text up attaches and quits with `:qa!`. Rust red ends with status 0 there, and the text is gone (`BUGS.md`).
+- **Red also asks before `RM -rf` and `SUDO`** in a terminal that was handed over: newer than the pin (red #661, ac77eb881). The pinned red only knows them in small letters, and on a Mac both start the same program (`BUGS.md`). None of the recorded command lines gets another answer.
+- **Each message to the agent shares only the terminals that it mentions itself,** and only once the agent has it. That's newer than the pin too (red #651, b8c1e59f8). In the pinned red, all waiting messages have one list, so an earlier one shares the terminals of a later one, even if that gets discarded (`BUGS.md`). What follows from that:
+  - After "Decline", the agent may ask again once it has your next message. In the pinned red, sending that to the queue is enough.
+  - If sending fails, nothing is shared, and "Decline" still counts. The message then shares its terminal in the new conversation. So does "Retry". In the pinned red, the agent has to ask.
+  - Taking a terminal back with Ctrl-w Enter counts for every message from before it, whether that waits, gets sent again, or may not have arrived. The message goes out unchanged, but doesn't share the terminal. If the agent couldn't see the terminal yet, red says "Your earlier message no longer shares @shell". In the pinned red, a waiting message shares it again.
+  - **Ctrl-w Enter works in every terminal of the user's own,** also in frozen output. If no agent can use the terminal and no waiting message names it, red says "This terminal is yours · mention @shell to share it with the agent". In the pinned red, the key does nothing there, so nobody ever saw that sentence (`BUGS.md`). It stays that way with `disable_ai`. The list of keys after Ctrl-w has a line for it, which the pinned red doesn't have. So one step of the recording `prefix_shows_its_keys` and one of `tools/compare-terminals` are compared with the list as red e03a7092 draws it (`red/fixtures/next/prefix_keys*`). Both fail once the pinned red draws another list, and then the exceptions have to go. All of that is as in red #653 (d9c5bcd4) and #654 (e03a7092). **For the next pin:** since #653, Ctrl-w Tab also shows the next terminal in the frozen output of a terminal of the user's own. The port doesn't do that yet, because the recordings `random_14` and `random_69` show the pinned red, where the key does nothing there. Then the condition for Tab in `add_control_keys` can go (`red/editor/terminals/keys.blood`). What the user has assigned stays: their own Ctrl-w Enter and Ctrl-w Tab in a terminal that isn't shared, and in its frozen output also a prefix that means something else in Normal mode, such as Ctrl-b. So whoever has a Ctrl-w Enter of their own can only discard a waiting message, not take the terminal out of it.
+  - A prompt that a plugin sends by itself shares nothing. In the pinned red, it takes the mentions of the messages that wait.
+  - Waiting messages aren't saved in a session, so `red --resume` brings back neither them nor their mentions, as in Rust red.
+  - The manual (`AGENT_WORKFLOW.md`) gets its sentences about this with the pin.
+
+From phase 10, Flare:
+
+- **A search that Flare no longer needs** doesn't hang: newer than the pin (red #640).
+- **"Code actions" without a language server:** Flare's window stays at the bottom. In Rust red it jumps to the top.
+- **A terminal whose program doesn't start within two seconds** is closed again. Rust red would wait for it. Until then, red waits too.
+- **One more `u` in a rare case:** a macro agrees to a step that changes another file (W34d in `CATCHUP.md`).
+- **Very large files:** before each step, Flare copies the text of all open files, and before the first step of a request that of each window's file once more. Rust red shares it instead. How long the next key waits, as the middle of three runs on the second Mac (`tools/time-flare`, at 75008070):
+
+  | Open files | Step | Port | Rust red |
+  |---|---|---|---|
+  | one of 10 MB | split the window | 8 ms | 9 ms |
+  | one of 10 MB | join two lines | 60 ms | 71 ms |
+  | one of 60 MB | split the window | 32 ms | 10 ms |
+  | one of 60 MB | join two lines | 219 ms | 215 ms |
+  | four of 60 MB | split the window | 54 ms | 13 ms |
+  | four of 60 MB | join two lines | 262 ms | 204 ms |
+
+  Without Flare, the same join with `J` takes 15 ms in the port with 60 MB files, and 28 to 31 ms in Rust red. The port needs less memory, with the four files at most 1.7 GB against 2.5 GB.
+
 From phase 10, language servers for agents:
 
 - **Finding a server:** a worker looks for the servers of a file, so the first question about a file waits for that, at most 20 seconds. Rust red looks while the editor stands still. If red has several files open, their servers can hear of them in another order.
@@ -910,7 +949,6 @@ From phase 10, language servers for agents:
 - **Two names for one file:** if a file is open under one name and the agent uses the other one of a hard link, the server hears the name of the open file. Rust red asks it about a file that it doesn't know, and then refuses the rename.
 - If red can't tell a server about several files that a rename has changed, the agent hears of the first one only. Rust red lists all.
 - When an agent's question gets cancelled before red has written it to the server, the server never hears of it.
-- **Still to port, together with the history of inline requests:** `check_inline_agent_receipts_capacity`, `record_inline_agent_edit` and `sync_inline_change_summaries` in `apply_rename`.
 
 From the pictures of 0.18:
 
