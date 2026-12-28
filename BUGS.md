@@ -454,6 +454,30 @@ On a drive that doesn't number its files, red asks before it repairs a file that
 - **What happens:** `:w new.txt` with a formatter, and a crash before it answers. `--resume` shows the text under the old name. No text gets lost.
 - **Status:** suspected, only read in the port's code. In red the last snapshot decides which name comes back.
 
+### red with #648: a hint about text that the next start shows anyway
+
+- **What happens:** you keep a text without a name in a folder and close the terminal window instead of quitting. Each time, the next start says that `red --resume` brings back unsaved text, although that text is on the screen already. It goes on until you've resumed and quit once for each closed window. Nothing gets lost, but soon nobody reads the hint any more.
+- **Where:** `has_text_to_miss` in `src/session/abandoned.rs`. It never looks at the folder's saved session.
+- **Status:** confirmed by Port speed with the port at fcb34d5e, which did the same. In Rust red only read.
+- **In the port** the search looks there now. It still says nothing if that folder is gone, because it leaves the folders and files of old sessions alone. `--resume` does look, and shows the text.
+
+### red with #648, and rarely the port: the hint about unsaved text can be wrong
+
+Nothing gets lost in any of these, and only the last one was tried.
+
+- **red: shown for a saved file of more than 8 MB.** The search reads files only up to that size, so a larger one always counts as different from its snapshot. The port goes by its journal, which has every save. Only after a crash of Rust red it can say one hint too many, because there the port's search doesn't compare with the file at all.
+- **Port: not shown while the disk is full.** The search starts once the new window has its first snapshot. Rust red starts it independently.
+- **Both: a text that was discarded can come first.** The new red crashes, an older version resumes that session, discards the text with `:qa!`, and crashes later with another one. Then `--resume` first shows the discarded text, and the other one the second time.
+- **Both: another message can cover the hint,** such as "GitHub Copilot is available" at a first start. `:messages` has it, and the next start shows it again. Seen by Port speed in the port.
+
+### The port: one session that can't be read keeps `red --resume` from the others
+
+- **Where:** `SessionStore.resume_for_editor` in `red/session/old_sessions.blood`, and `recover_startup` in `red/startup.blood`.
+- **What happens:** a damaged `replaying.json` counts as an interrupted `--resume`, which goes before all other sessions. Reading the same file then ends the start with an error, every time. A journal that is missing although the snapshot needs it does the same. The texts of the other sessions are still there, but nothing leads to them.
+- **Way out:** find the session's folder under `sessions`, in red's settings folder, and move it somewhere else. The error doesn't name it.
+- **Status:** found by Ada and read by me, not tried, except that a deleted journal ends `--resume` with "missing journal". Rust red has neither file.
+- **Fix:** go on with the next session and say which one was left alone. Planned for a branch of its own.
+
 ## red and vimlet
 
 - **The other seven of the 12 problems** are in the same table.

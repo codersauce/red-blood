@@ -1,0 +1,143 @@
+#!/usr/bin/env python3
+"""Measures the search for unsaved text after a start, beside many big sessions. See tasks/unsaved-after-crash.md.
+
+    tools/time-unsaved BINARY [BINARY ...] [--sessions 20] [--mb 60] [--rounds 3]
+
+It makes one session by really crashing the first BINARY, and copies that. Each session has the note of a red that hasn't
+quit, but red had saved all its texts before. So nothing is found, and red has to read all of them, which is the worst case.
+Then each BINARY starts with a small file, and this prints how long the first picture takes, how long red works after its
+start, the most memory it had, and how long `:q` takes in the middle of that work. Times only count on a quiet Mac.
+"""
+import sys
+
+sys.dont_write_bytecode = True  # keeps __pycache__ folders out of the project
+
+import argparse
+import os
+import shutil
+import signal
+import statistics
+import subprocess
+import tempfile
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from time_red.terminal import Editor  # noqa: E402
+
+LINE = "one line of a big text that somebody has changed and saved\n"
+MOST_IN_A_FILE = 7_000_000  # Rust red, and the port up to fcb34d5e, count every text above 8 MiB as missing.
+QUIT_AFTER = [0, 0.1, 0.2, 0.4, 0.8]
+HINT = b"brings back unsaved text"
+
+
+def crash(binary, folder, home, megabytes):
+    """Leaves one crashed session in `home`, with everything saved. A snapshot has each text up to three times."""
+    size = megabytes * 1_000_000 // 3
+    files = [folder / f"big-{number}.txt" for number in range(-(-size // MOST_IN_A_FILE))]
+    for file in files:
+        file.write_text(LINE * (size // len(files) // len(LINE)))
+    editor = Editor(binary, folder)
+    shutil.rmtree(editor.home)
+    editor.home = home
+    editor.environment["HOME"] = str(home)
+    editor.open(*files, plugins=False)
+    for file in files:
+        editor.press(f":e {file}\r", quiet=0.3)
+        editor.press("iX\x1b", quiet=0.3)
+        editor.press(":w\r", quiet=0.3)
+    latest = lambda: list(home.glob(".config/red/sessions/*/latest.json"))
+    began = time.time()
+    while not any(has_saved_texts(path.read_bytes(), len(files)) for path in latest()):
+        assert time.time() < began + 60, "no snapshot with the saved texts"
+        editor.rest(0.5)
+    editor.settle()
+    os.kill(editor.process, signal.SIGKILL)
+    os.close(editor.terminal)
+    os.waitpid(editor.process, 0)
+    session, = latest()
+    return session.parent
+
+
+def has_saved_texts(snapshot, count):
+    return b'"dirty":true' not in snapshot and snapshot.count(b"X" + LINE.strip().encode()) >= count
+
+
+def copies(session, count):
+    # An older red leaves no note.
+    (session / "editor.lock").write_text("open\n")
+    for number in range(1, count):
+        target = session.with_name(f"{session.name[:-4]}{number:04}")
+        subprocess.run(["cp", "-R", str(session), str(target)], check=True)
+
+
+def start(binary, folder, home, wait):
+    editor = Editor(binary, folder)
+    shutil.rmtree(editor.home)
+    subprocess.run(["/bin/cp", "-cR", str(home), str(editor.home)], check=True)  # A clone, which takes no room.
+    editor.shown, read = [], editor.read
+    editor.read = lambda: editor.shown.append(data := read()) or data
+    editor.measure()
+    editor.open("small.txt", plugins=False, wait=wait)
+    return editor
+
+
+def measure(binary, folder, home):
+    """The first picture, until when red works after its start, its processor time, and the most memory it had."""
+    editor = start(binary, folder, home, 0.01)
+    try:
+        began, busy, before = editor.began, 0, editor.count().processor_ms
+        while (now := time.perf_counter() - began) < max(2, busy + 1):
+            editor.rest(0.02)
+            used = editor.count().processor_ms
+            if used - before > 2:
+                busy = now
+            before = used
+        assert HINT not in b"".join(editor.shown), "red finds a text to miss, and then it stops searching"
+        return editor.first[0], busy, before / 1000, editor.memory
+    finally:
+        editor.close()
+
+
+def quitting(binary, folder, home, after):
+    editor = start(binary, folder, home, 0.01)
+    try:
+        editor.rest(after)
+        editor.measure()
+        editor.quit(":q\r")
+        return editor.done[0]
+    finally:
+        editor.close()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("binaries", type=lambda path: Path(path).resolve(strict=True), nargs="+")
+    parser.add_argument("--sessions", type=int, default=20)
+    parser.add_argument("--mb", type=int, default=60)
+    parser.add_argument("--rounds", type=int, default=3)
+    options = parser.parse_args()
+    folder = Path(tempfile.mkdtemp(prefix="time-unsaved-")).resolve()
+    try:
+        (folder / "small.txt").write_text("small\n")
+        home = folder / "h"
+        home.mkdir()
+        session = crash(options.binaries[0], folder, home, options.mb)
+        copies(session, options.sessions)
+        size = sum(path.stat().st_size for path in session.iterdir()) / 1e6
+        newest = (session / "latest.json").stat().st_size / 1e6
+        print(f"{options.sessions} sessions with {size:.0f} MB each, of which the newest snapshot has {newest:.0f} MB")
+        for binary in options.binaries:
+            rounds = [measure(binary, folder, home) for _ in range(options.rounds)]
+            first, took, processor, memory = (statistics.median(values) for values in zip(*rounds))
+            print(f"{binary}: first picture {first:.0f} ms, works until {took:.2f} s after its start, {processor:.2f} s of processor time, "
+                  f"at most {memory:.0f} MB")
+            for after in QUIT_AFTER:
+                times = [quitting(binary, folder, home, after) for _ in range(options.rounds)]
+                print(f"    `:q` {after} s after the first picture: {', '.join(f'{each:.0f}' for each in times)} ms")
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    main()
