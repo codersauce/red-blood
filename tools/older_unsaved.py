@@ -36,8 +36,9 @@ def discarded_there(new, older):
     with Home() as home:
         crash_with_text(home, new)
         window = typing(home, older, "MORE ", "--resume")
-        text = home.text(window)
-        assert text == "MORE CRASHED a file\n", f"{older.name} doesn't go on with the crashed session: {text!r}"
+        # Home.text would save the text under another name, and then nobody misses it.
+        texts = [buffer["contents"] for buffer in json.loads(home.latest().read_text())["buffers"]]
+        assert texts == ["MORE CRASHED a file\n"], f"{older.name} doesn't go on with the crashed session: {texts}"
         end(window, signal.SIGKILL)
         other = home.path / "other"
         other.write_text("another file\n")
