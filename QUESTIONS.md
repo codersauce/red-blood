@@ -1,6 +1,6 @@
 # Questions for the next stop
 
-As of the morning of 2026-12-27. Four are open, and none is urgent. Everything else is below as "I'd do it like this unless you object".
+As of the night to 2026-12-28. Four are open, and none is urgent. Everything else is below as "I'd do it like this unless you object".
 
 ## Please decide
 
@@ -45,6 +45,7 @@ On 2026-12-28, just after midnight, through your other Claude session:
 
 - **The next pin may be red 0.18.1 instead of 0.18.0: yes,** if it's out by the time the ninth package is done. It's planned for Tuesday, 2026-12-29, and all its pull requests are merged (red's `main` is at b4459e206). If the ninth package is done first, it doesn't wait for 0.18.1.
 - **Two checks may expect the new line "Enter  Take or return control" in the list of keys after Ctrl-w: yes.** They are step 4 of the recording `prefix_shows_its_keys` and one step in `tools/compare-terminals`. Both expect exactly the lines that red's `main` draws there, and both have to fail once the pin has the line itself. The branch is `list-of-prefix-keys`. It gets merged after a review and doesn't restart the ninth package's complete round.
+- **Mistakes that Rust red has too** went to the session that repairs red, through your other Claude session and without mentioning the port. Before 0.18.1 it repairs two in the check of Claude Code's `Bash` rules: nested commands that keep it busy practically forever, and commands written with capital letters. Red that goes on without its terminal comes after 0.18.1. For options before `push`, files attached to options and `grep -r`, it first looks at what Claude Code's documentation says. **The next pin is then the 0.18.1 with these repairs.** Nobody here writes to that session.
 
 On 2026-12-27, through your other Claude session:
 
