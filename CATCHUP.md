@@ -620,7 +620,13 @@ By Port catch-up on 2026-12-27 and 28: the commits after 0.18.0 up to b4459e206,
 | D. Refuse, ask each time or run in a terminal, and look at the folder of a terminal that was handed over | `terminal.rs` | red's tests there, new sessions | No, it needs E |
 | E. Ask Claude Code for its settings at each turn | `session.rs` | `claude_sessions.jsonl` and `claude_starts.jsonl` | No, all 320 sessions change |
 
-A to C are on `claude-bash-rules` (c7968ba4), written by Port catch-up, in `red/providers/claude/rules/`. **Nobody has reviewed them yet, and nothing in red calls them.** `tools/recorder/record-claude-rules` makes the recording from b4459e206 and has a pin of its own. The 13 lines that are built to take long need 0.4 s together, as in Rust.
+A to C are on `claude-bash-rules` (3ba382ab), written by Port catch-up, in `red/providers/claude/rules/`. **Nothing in red calls them yet.** Port core compared them with `rules.rs` function by function, and its two findings are handled. A separate Claude is reading c7968ba4 as well.
+
+**No model outside of Claude has read this part.** OpenAI's filter refused the job for Ada as a possible security risk on 2026-12-28, and it isn't sent again. **The user should know that before D and E connect it to anything,** because it decides what an agent may run.
+
+**In one place the port is stricter than red:** a path that is there but can't be followed is a doubt, so red asks. Its test needs Linux and hasn't run yet. It goes with the next Linux run that takes place anyway.
+
+ `tools/recorder/record-claude-rules` makes the recording from b4459e206 and has a pin of its own. The 13 lines that are built to take long need 0.4 s together, as in Rust.
 
 With D and E, the sentence "Your Claude Code rules for Bash do not apply there." goes, and so does the difference in `PLAN.md`.
 
@@ -642,7 +648,7 @@ As of b4459e206, compared with 0eef93c0. The list for 0.18.0 above still holds, 
 
 - **Claude Code's rules for Bash in red's terminals** (#650). Until D and E are there, the port asks before every new command, as 0.18.0 does, and says that the rules don't apply.
 - **The hint about unsaved text after a crash** (#648). It comes with `unsaved-after-crash`.
-- **An orderly end after `red --stop`** (#652). It comes next, on a branch of its own.
+- **An orderly end after `red --stop`** (#652). It's written on `stop-waits`, and still needs a build and a review.
 - **The reason after "No definition found"** (#649).
 - **The color of `provide { app.Host }`** in Blood files (#649).
 - **Ctrl-w Tab in the frozen output** of a terminal of one's own (#653). It comes with the pin.
