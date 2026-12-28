@@ -1471,14 +1471,14 @@ Read in `src/editor/terminal_windows.rs` and `src/editor/agent_watch.rs` by the 
 
 ## Blood
 
-Found in 0.0.19. Issues #917, #717 and #1610 are still open in 0.0.22, and #917 still gives the wrong result there. #403 is fixed after 0.0.22, so the next version brings that.
+Found in 0.0.19. Issues #917, #717 and #1610 are still open. Tried again with 0.0.25 on 2026-12-28: #917 and #717 still give the wrong result there, and #1610 is still refused. #403 and the loop over pairs are fixed.
 
 ### A call can change its own earlier argument (issue #917)
 
 - **Where:** the compiler
 - **What happens:** in `f(p, g(mut p))`, `f` gets `p` as `g` left it. Blood should refuse the call, as Rust does, or pass the value from before.
 - **Shortest test:** `struct P { n: u64 }`, `fn bump(mut p: P) -> u64 { p.n += 1; p.n }` and `fn both(p: P, m: u64) -> u64 { p.n * 10 + m }`. With `n` at 1, `both(p, bump(mut p))` gives 22 instead of 12. Plain numbers aren't affected.
-- **Status:** confirmed. The issue is open.
+- **Status:** confirmed, also in 0.0.25. The issue is open.
 - **The port** works around it: copy the value first (`PORTING.md`).
 
 ### C can read memory that Blood has already freed (issue #717)
@@ -1486,7 +1486,7 @@ Found in 0.0.19. Issues #917, #717 and #1610 are still open in 0.0.22, and #917 
 - **Where:** the compiler
 - **What happens:** a local `Vec` or `Bytes` is freed after its last use in Blood, even if C still has a pointer to it. The guide says it lives until the end of the scope.
 - **Shortest test:** give a C function the `view_of()` of a 64-byte `Bytes` of `A`, and let it keep the pointer. Don't use the `Bytes` again. Then fill 50 other `Bytes` with `B`, and let C read the first one: it finds a `B`.
-- **Status:** confirmed, in debug and release builds. The issue is open.
+- **Status:** confirmed, in debug and release builds, also in 0.0.25. The issue is open.
 - **The port** works around it: use the buffer again after the C call (`PORTING.md`).
 
 ### `blood test` passes when the tested code ends the program with 0 (issue #403)
@@ -1494,7 +1494,7 @@ Found in 0.0.19. Issues #917, #717 and #1610 are still open in 0.0.22, and #917 
 - **Where:** the test runner
 - **What happens:** the checks after `exit(0)` never run, and the test counts as passed.
 - **Shortest test:** a test that calls a function with `std.os.exit(0)` in it and then says `assert false`. It passes.
-- **Status:** confirmed. The issue is closed, and the version after 0.0.22 brings the fix.
+- **Status:** fixed. It passes in 0.0.22, and 0.0.25 says "test process exited with status 0 before returning".
 - **The port** works around it: the check also compares how many tests ran (`PLAN.md`, "Risks").
 
 ### `blood test` also builds tests that nobody chose, and can need three times the memory
@@ -1511,7 +1511,7 @@ Found in 0.0.19. Issues #917, #717 and #1610 are still open in 0.0.22, and #917 
 - **Where:** the compiler of 0.0.21 and 0.0.22, in debug and release builds
 - **What happens:** in `while i < n { let j = i + 1; while j < n { … } }`, `i` carries on while a third loop around both raises `n`. The compiler ends the loop over `i` one step early, so the last index runs again in the next round. Nothing says so.
 - **Shortest test:** `EXAMPLE` in `tools/check-loops`. `s[0]` is 10 in 0.0.20 and 30 in 0.0.22.
-- **Status:** confirmed, and fixed in 0.0.23. There's nothing to report.
+- **Status:** fixed in 0.0.23. The shortest test fails with 0.0.22 and passes with 0.0.25, in a release build. There's nothing to report.
 - **The port** isn't affected: `tools/check-loops` found no such loop in `main` de4e223b, on macOS arm64. It runs before every package until the port is on 0.0.23 or newer.
 
 ### Programs for Intel Macs don't build, and neither do Linux programs on a Mac
@@ -1544,14 +1544,14 @@ Found in 0.0.19. Issues #917, #717 and #1610 are still open in 0.0.22, and #917 
 - **Where:** package `regex`, `RequiredLiteral` in `parse.blood`
 - **What happens:** its documentation says that each literal is "guaranteed to appear inside every match". When the list has several, they can be alternatives, so a match has only one of them. A search that skips lines without the first one loses matches.
 - **Shortest test:** `regex.parse_runtime_bytes("foo|bar")?.info().required_literals` has both `foo` and `bar`.
-- **Status:** confirmed. Found by Ada in the job `search-bodies`.
+- **Status:** confirmed, also in 0.0.25. Found by Ada in the job `search-bodies`.
 - **The port** uses the list only when it has a single entry.
 
 ### `regex` refuses `[[:foo:]]`, which Rust accepts
 
 - **Where:** package `regex`, named classes inside of brackets
 - **What happens:** a name that doesn't exist, as in `[[:foo:]]`, is an error. Rust's `regex` reads it as a class of the letters `:`, `f` and `o` in a class.
-- **Status:** confirmed by the recording `red/search/fixtures/refusals.jsonl`. The other 56 patterns there agree.
+- **Status:** still so in 0.0.25. Confirmed by the recording `red/search/fixtures/refusals.jsonl`. The other 56 patterns there agree.
 - **The port** shows an error for such a pattern in the search, where Rust red searches.
 
 ### `blood check` accepts a lock inside a lock that a native test refuses
@@ -1559,7 +1559,7 @@ Found in 0.0.19. Issues #917, #717 and #1610 are still open in 0.0.22, and #917 
 - **Where:** the compiler
 - **What happens:** `blood check` passes, but the native test ends with `malformed`, if the callback of one `with_mutex` calls `with_mutex` of another lock.
 - **Shortest test:** in `red/syntax/language_store_tests.blood`, write the body of `compile_locked_slot` directly into `hold_cold_slot`.
-- **Status:** reported by Ada, not confirmed by a test of its own.
+- **Status:** reported by Ada, not confirmed by a test of its own. A small one with two `Shared<Mutex<u64>>` passes in 0.0.22 and 0.0.25.
 - **The port** works around it: the inner callback is a function.
 
 ### The compiler refuses a borrowed text that a function clones (issue #1610)
@@ -1575,7 +1575,7 @@ Found in 0.0.19. Issues #917, #717 and #1610 are still open in 0.0.22, and #917 
   pub fn length(request: Request) -> u64 { text(request.language).len() }
   ```
 
-- **Status:** confirmed, also in 0.0.21. The issue is open.
+- **Status:** confirmed, also in 0.0.21 and 0.0.25. The issue is open.
 - **The port** works around it: `red/syntax/syntax_indent/indentation.blood` copies `request.language` first.
 - **Maybe the same cause:** the compiler also refuses a number that a callback of `Waiting.update` captures. `mark_dispatched` in `red/lsp/client/requests.blood` takes the entry out and puts it back instead.
 
@@ -1597,7 +1597,7 @@ Found in 0.0.19. Issues #917, #717 and #1610 are still open in 0.0.22, and #917 
 
 - **Where:** the compiler, error `invalid_bir (rule 33)`
 - **What happens:** `scan.stopping.load(.Relaxed)` passes `blood check` if `stopping` is a `view Atomic<bool>` in a struct. The build then stops, without a place in the code. With `Option<view Atomic<bool>>`, `check` refuses it too.
-- **Status:** seen in 0.0.22 with `red/syntax/explore/index/scan.blood`, no small test yet.
+- **Status:** confirmed in 0.0.22: `fn stops(scan: Scan) -> bool { scan.stopping.load(.Relaxed) }`. In 0.0.25, `check` refuses it too, says why, and names the way around. So it's a rule now.
 - **The port** passes the field to a small function that loads it (`is_set`).
 
 ### A failed `let assert` inside a loop over moved values reports a double free
@@ -1613,8 +1613,105 @@ Found in 0.0.19. Issues #917, #717 and #1610 are still open in 0.0.22, and #917 
 - **Where:** the package `walk`, `Ignore.add_line_range`
 - **What happens:** `!{public/a.key,b.key}` allows a `b.key` in any folder. In the crate that Rust red uses, a slash anywhere ties the whole pattern to the top folder, so only the topmost `b.key` is allowed. `private\/` excludes nothing, where Rust's crate reads it as `private/`.
 - **Shortest test:** the rules `*.key` and `!{public/a.key,b.key}`, and the file `private/b.key`.
-- **Status:** confirmed for Copilot's `excluded_patterns`, found by Ada. Git itself knows no braces. No issue filed.
+- **Status:** confirmed for Copilot's `excluded_patterns`, found by Ada. Git itself knows no braces. Still so in 0.0.25. No issue filed.
 - **The port** matches Copilot's patterns and the ignore files for agents with code of its own (`red/search/exclusions.blood`), which agrees with Rust red on 34,000 random lists and 36,000 paths. Project search, the file picker and an agent's file list still use `walk`.
+
+### New in 0.0.25: a value that has JSON in it counts as borrowed in generic code
+
+- **Where:** the compiler, error `live_view`
+- **What happens:** in code with a type parameter `T`, a struct that has both a `T` and a recursive type in it (JSON, or any tree) counts as borrowed from the table it was removed from. So the table can't be changed any more. It even happens if the function only gives back a `bool`.
+- **Shortest test:** 0.0.22 accepts it. Without `tree`, or with a normal type instead of `T`, 0.0.25 does too.
+
+  ```blood
+  pub enum Tree { Leaf, Node(Vec<Tree>) }
+  pub struct Running<T> { origin: T, tree: Tree }
+  pub fn put_back<T>(mut table: std.BTreeMap<u64, Running<T>>, id: u64) {
+      let .Some(running) = table.remove(id) else { return }
+      table.insert(id, move running)
+  }
+  ```
+
+- **Status:** confirmed in 0.0.25. No issue filed.
+- **The port** works around it: `T: Storable` says that `T` borrows nothing (`red/lsp`, `red/providers/shared/tools.blood`).
+
+### New in 0.0.25: a map inside a map can't be changed through `values_view_mut`
+
+- **Where:** the compiler, error `live_view`
+- **What happens:** `insert` into a `Map` that `values_view_mut` lent for writing is refused. `push` into a `Vec` is fine there, and so is passing the inner map to a function with `mut`.
+- **Shortest test:** `fn put(mut outer: Map<u64, Map<u64, u64>>, key: u64) { let slot = outer.ensure_default(key); let values = outer.values_view_mut(); values[slot].insert(1, 2) }`
+- **Status:** confirmed in 0.0.25, and accepted by 0.0.22. No issue filed.
+- **The port** works around it with a small function (`set_mark` in `red/editor/marks.blood`, `set_layout` in `red/onboarding/preferences/store.blood`).
+
+### New in 0.0.25: a cursor can't move its own borrowed text, in a trait's function or a closure
+
+- **Where:** the compiler, error `view_escapes`
+- **What happens:** a struct with two borrowed texts can set one from the other in a plain function. In a trait's function, such as `next` of `std.Iter`, that's refused with "keeps a borrow in param 0". The same goes for a closure that hands such a struct from outside to a plain function with `mut`. Nothing gets out in either case.
+- **Shortest test:**
+
+  ```blood
+  pub struct Walk { text: view str, chunk: view str }
+  impl std.Iter<u64> for Walk {
+      fn next(mut walk: Walk) -> Option<u64> { walk.chunk = walk.text
+          .None }
+  }
+  ```
+
+- **Status:** confirmed in 0.0.25, and accepted by 0.0.22. No issue filed. The closure is a case of its own, but probably has the same cause.
+- **The port** works around it: `rope.Chars` has a plain `next`, so a loop is `while chars.next() is .Some(c)` instead of `for c in chars`. `red/syntax/syntax_indent/events.blood` makes its `KeySource` inside the closure.
+
+### New in 0.0.25: `blood check` accepts a loop that `blood build` refuses with `LenderKilled`
+
+- **Where:** the compiler, error `unsupported ownership: BIR ownership rule LenderKilled`
+- **What happens:** `rule` in `red/filetype/config.blood` used one `scratch` for two searches in a loop. `blood check` passes, and then the build refuses the second search.
+- **Status:** seen in 0.0.25 with the commit before the workaround, no small test yet. 0.0.22 builds it.
+- **The port** works around it: the second search has a function with a scratch of its own (`matched_groups`).
+
+### Not a bug: since 0.0.23, an error that leaves `main` is printed without its values
+
+- **What happens:** `fail std.sys.io(.UnexpectedEof, "terminal closed")` in `main` prints `blood failure: std.sys.IoError`. In 0.0.22 it was `blood failure: { kind: UnexpectedEof, path: terminal closed }`. An enum of ours only shows its type too, not which of its cases it was. Debug and release builds do the same, on macOS and Linux.
+- **Status:** meant that way. Blood's release notes for 0.0.23 say it. Tried with 0.0.22 and 0.0.25.
+- **Crashes stay as they were:** a failed `assert`, an index out of range and an overflow still print their kind, the file, the line and a backtrace, also in release builds.
+- **The port:** `red` lets no error out of `main`. The probe in `pkg/tty_check` now prints the text itself, because `tools/check-tty` looks for it. `red/play_recordings.blood`, `pkg/embed_check`, `pkg/rope_time`, `pkg/vimlet_host/time.blood` and the old `probes` still let errors out. No check needs their text, but a missing file is only an `IoError` there, without its name.
+
+### From 0.0.22 to 0.0.25: what changes without a word from the compiler
+
+Release notes and `UPGRADE.md` of 0.0.23, 0.0.24 and 0.0.25, and the source of std and of the nine packages of Blood that we use, compared definition by definition. Small programs then ran with both versions. Code that uses one of these still compiles, and does something else.
+
+**These touch us:**
+
+- **JSON that is cut off inside a string, word or number fails with `found: .End`.** It was `.Other`. The place, which is where the string or word begins, and `expected` stay the same. `check_oversized` in `red/session/store.blood` took a damaged file above 256 MB that begins like that for one with only spaces so far, read on, and could then refuse to replace it. Five functions chose another message: `author_json_error`, `author_worker_json`, `installer_json_error`, `store_json_message` and the `syntax_error` of themes. All six now ask for the place too, which is right in both versions, and have tests that fail without that. `red/lsp/grammar.blood` prints the name of the token, so a damaged list of trusted grammars now says "found Token.End" there. That stays.
+  - Older than this move, and left as it is: for a string that is cut off, Rust red says "EOF while parsing a string" and points to the end. Only `author_json_error` does that too. The other four say "expected value" and point to where the string starts, or say something else that doesn't mention the end.
+- **`EPERM` is `IoKind.NotPermitted`.** It was `.Denied`, which now only means `EACCES`. Its text is "Operation not permitted". The two conditions that need both have both: `pkg/trash/folders.blood` and `red/text/buffer/disk.blood`.
+- **An error that leaves `main` is printed without its values:** the entry above.
+- **JPEGs are written with other rounding,** so the files differ by a few bytes. Only `red/images/upload.blood` writes any, for a picture that is too big as a PNG. It needs no change.
+- **`sin`, `cos` and `sin_cos` of `f32` can differ in the last digit.** Only the effects of `red/blood_mode` and `red/ui/guide` use them. Their tests pass.
+- **`remove_tree` names the file that it couldn't remove,** and no longer the folder. We only pass that on in messages.
+
+**These don't:**
+
+- The order of `Map` and `OrderedMap`, numbers as text and back, JSON that gets written, hashes, sorting, searching and replacing in texts, percent and base64 encoding: 130,300 lines of results, all the same.
+- Regular expressions: 12,681 patterns, half of them strings from our own code, each with up to six texts. Matches, groups and refusals are the same. The new limits only choose between ways to search.
+- Reading images: 351 PNG, JPEG, GIF and WebP files, most of them damaged. Pixels, refusals and the PNGs written from them are the same.
+- `jsonrpc`, `walk` and `semver` are only written differently, except that `walk` also skips an ignore file that gives `EPERM`. `tar`, `toml`, `watch` and `zip` have no change.
+- Five vowel signs of Kirat Rai (U+16D63 and U+16D67 to U+16D6A) are one column wide in std, not zero. We have our own table of widths, in `pkg/unicode`.
+- Child processes: std ignores `SIGPIPE` while it writes to one that was started with `spawn_stdin`. We only use `spawn_io`, which did that before.
+- On macOS, threads wait with `os_sync_wait_on_address` only, which needs macOS 14.4. On an older one the program shouldn't start at all, because the system's loader wouldn't find these functions (not tried). The installer asks for 15, and so did the program built with 0.0.22.
+
+Read, but not run: signals, suspending with Ctrl-Z, and the waiting of threads. For those there are `tools/check-tty`, the checks for sessions and crashes, and the tests of the editor.
+
+### `blood test` can repeat the whole check at each run
+
+- **Where:** the compiler, its store. The profile of `blood test --self-profile` then names a stage `fallback_full_stage`, and `check` is `0/1`.
+- **What happens:** after some edits Blood checks everything again at each test run and doesn't save the result. The tests are right, only slower: with `red/detach`, 54 s instead of 30 s in 0.0.25, and 75 s instead of 28 s in 0.0.22.
+- **Shortest way there:** run the tests twice, remove one test file, and run them twice again. A new function in `red/text` costs only about 1.4 s for each run, a new comment nothing.
+- **Status:** confirmed in 0.0.22 and 0.0.25, on 2026-12-28. No issue filed.
+- **Way around:** run `blood check` once. The next test run still checks everything, and the ones after it are quick.
+
+### Since 0.0.23 or later: `blood test` keeps no results for packages that link C
+
+- **Where:** the compiler. It says `test verdict cache disabled for red/detach: native link inputs could not be proved`.
+- **What happens:** it runs all tests each time. 0.0.22 takes 10 of the 51 results of `red/detach` from its cache. That made no difference in time that I could measure.
+- **Status:** seen in 0.0.25 with eight packages, not tried in 0.0.23 and 0.0.24. It stays the same with the C files of the grammars inside their package. No issue filed.
 
 ### Looking at a big struct copies it several times
 
