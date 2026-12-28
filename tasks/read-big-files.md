@@ -2,6 +2,22 @@
 
 `read_to_end` in `red/system/file_io.blood` gives files up to 256 MB all their room at once (`FIRST_ROOM`), because since Blood 0.0.25 a buffer that grows keeps the memory that it grew out of. The entry in `BUGS.md` has the reason and the numbers.
 
+## Measured
+
+M3 Max, alone, five rounds in turns, 2026-12-28: 7cea2354 against c904247b, both with Blood 0.0.25. Above 1.00, the bigger room is better.
+
+| | Instructions | Time | Most memory, MB | With 0.0.22 |
+|---|---|---|---|---|
+| Start with a text file | 1.00 (1.00 to 1.01) | 0.95 (0.86 to 1.06) | 18 → 18 | 18 |
+| Start with 60 MB of text | 1.03 (1.03 to 1.03) | 1.02 (1.00 to 1.03) | **321 → 271** | 271 |
+| Start with 300 MB of text | 1.07 (1.06 to 1.08) | 1.07 (1.04 to 1.16) | **1,792 → 1,570** | not measured |
+| Jump around in 60 MB of text | 1.00 (1.00 to 1.00) | 0.99 (0.81 to 1.08) | **448 → 397** | 397 |
+| Save the session twice with 60 MB of text | 1.00 (1.00 to 1.00) | 0.99 (0.84 to 1.11) | **819 → 769** | 769 |
+
+- **Up to 256 MB,** the memory is the same as with 0.0.22 again.
+- **300 MB still grow once,** from 256 to 512 MB, so some of the additional memory stays there.
+- **The start with a text file** was measured first, right after the build, at a load of 14 to 16. Its time says little, but its instructions are the same.
+
 ## Still to check: Linux
 
 On macOS, unused room takes no memory: with 256 MB of room, a tiny file leaves the program at 1.5 MB. Linux should do the same, because it only hands out memory that gets written to. This program shows it. It goes into the container of the next complete round.

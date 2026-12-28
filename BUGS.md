@@ -1687,7 +1687,7 @@ Found in 0.0.19. Issues #917, #717 and #1610 are still open. Tried again with 0.
   The difference is 48 MB, the two sizes that it grew out of: 16 and 32 MB.
 - **In red:** starting with 60 MB of text took 271 MB at most with 0.0.22 and 321 with 0.0.25, and 3.4% more instructions, in the same time (M3 Max, 5 rounds in turns).
 - **Status:** confirmed in 0.0.25 on 2026-12-28. No issue filed.
-- **The port** works around it where it reads files: `FIRST_ROOM` in `red/system/file_io.blood` gives files up to 256 MB all their room from the start. Unused room takes no memory. Bigger files still grow.
+- **The port** works around it where it reads files: `FIRST_ROOM` in `red/system/file_io.blood` gives files up to 256 MB all their room from the start. Unused room takes no memory. With that, the start with 60 MB is at 271 MB again. Bigger files still grow.
 
 ### Not a bug: since 0.0.23, an error that leaves `main` is printed without its values
 

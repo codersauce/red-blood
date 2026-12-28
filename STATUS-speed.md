@@ -1,16 +1,16 @@
 # Where the speed work stands
 
-For a session that starts fresh. The worktree is `/Users/fcoury/code/red-port.audit/.jobs/speed/bundle`. `SPEED.md` has the goal, the table and what was tried. Last updated 2026-12-28, 18:00.
+For a session that starts fresh. The worktree is `/Users/fcoury/code/red-port.audit/.jobs/speed/bundle`. `SPEED.md` has the goal, the table and what was tried. Last updated 2026-12-28, 17:55.
 
 **In `main` since PR 51** (3681c84f, 2026-12-28): `smaller-snapshots`, the second step of improvement 35. Results are in `tasks/smaller-snapshots.md`.
 
 **Done:** Blood 0.0.22 against 0.0.25, before and after PR 52. Nothing is slower by more than the spread, see `SPEED.md`, "Blood 0.0.22 and 0.0.25".
 
-**Next,** in this order, once Port syntax's package is built on the second Mac:
+**Next,** in this order:
 
-1. `read-big-files`: a start with 60 MB, with 300 MB and with a small file, before and after, and whether unused room takes no memory on Linux either.
-2. `type-accents` and `words-accents` with Rust red (881ac191) beside them, for the table.
-3. Why pasting needs 9% more instructions since 0.0.25. It needs a build with function names (`--symbols`).
+1. `type-accents` and `words-accents` with Rust red (881ac191) beside them, for the table.
+2. Why pasting needs 9% more instructions since 0.0.25. It needs a build with function names (`--symbols`). Reading and measuring only.
+3. Linux for `read-big-files`: the program in `tasks/read-big-files.md` runs in the container of the next complete round, which Port core starts.
 
 **Not before the user has said yes:** the two ideas in `IDEAS.md` for text outside ASCII.
 
@@ -20,9 +20,7 @@ For a session that starts fresh. The worktree is `/Users/fcoury/code/red-port.au
 
 | Branch | What | State |
 |---|---|---|
-| `split-replay-tests` | Seven slow tests of the crash safety in 46 parts, because 0.0.25 runs more of them at once. | Finished. Port core and Port plugins have read it. |
-| `speed-blood-25` | The comparison of both Blood versions, documents only. | Finished. |
-| `read-big-files` | Files up to 256 MB get all their room from the start, against the 50 MB. | Written and tested. The measurements and Linux are missing. |
+| `read-big-files` | Files up to 256 MB get all their room from the start, against the 50 MB. | Finished and measured. Only the memory on Linux is still to be checked. |
 | `speed-accents` | Two scenarios with characters outside ASCII, and five that waited for a picture the port doesn't draw. | Written. The numbers for the table are missing. |
 | `speed-first-key` | Only a design, for taking keys while the first snapshot is written. | On hold until the user has decided. |
 
