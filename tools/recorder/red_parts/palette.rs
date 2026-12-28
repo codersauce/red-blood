@@ -32,18 +32,6 @@ pub fn run(root: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Red's command that the port doesn't have yet: Flare (W34 in CATCHUP.md). The palette is asked without it and its keys,
-/// and the test compares everything else.
-const LATER: [&str; 1] = ["editor.guide"];
-
-fn here(keys: &Keys, plugins: &[RegisteredPluginCommand]) -> Vec<CommandPaletteEntry> {
-    let mut found = entries(keys, plugins);
-    let all = found.len();
-    found.retain(|entry| !LATER.contains(&entry.id.as_str()));
-    assert_eq!(all, found.len() + LATER.len());
-    found
-}
-
 fn some<T>(random: &mut Random, one_in: usize, value: impl FnOnce(&mut Random) -> T) -> Option<T> {
     (random.below(one_in) == 0).then(|| value(random))
 }
@@ -88,9 +76,9 @@ fn action(action: &Action) -> Value {
 
 /// Settings with a few key bindings on top of red's own, as text, so that the port reads them itself.
 fn settings(random: &mut Random, plugins: &[RegisteredPluginCommand]) -> String {
-    // Without the commands of terminals, which came later. They would move all the other choices.
-    let mut actions: Vec<Action> = here(&Keys::default(), plugins).into_iter()
-        .filter(|entry| !entry.id.starts_with("terminal.")).map(|entry| entry.action).collect();
+    // Without the commands of terminals and Flare, which came later. They would move all the other choices.
+    let mut actions: Vec<Action> = entries(&Keys::default(), plugins).into_iter()
+        .filter(|entry| !entry.id.starts_with("terminal.") && entry.id != "editor.guide").map(|entry| entry.action).collect();
     actions.extend([Action::MoveDown, Action::Undo, Action::EnterMode(Mode::Normal), Action::MoveToTop]);
     let one = |random: &mut Random| loop {
         let value = action(&actions[random.below(actions.len())]);
@@ -153,13 +141,11 @@ const QUERIES: [&str; 20] = [
 fn palette(seed: u64) -> Value {
     let random = &mut Random(seed * 7919 + 1);
     let (plugins, text) = if seed == 0 { (Vec::new(), String::new()) } else { let plugins = plugins(random); let text = settings(random, &plugins); (plugins, text) };
-    let mut config = match Config::from_user_toml_with_overrides(&text, &[]) {
+    let config = match Config::from_user_toml_with_overrides(&text, &[]) {
         Ok(config) => config,
         Err(error) => return json!({"settings": text, "error": error.to_string()}),
     };
-    let normal = &mut config.keys.normal;
-    assert_eq!(normal.remove("Alt-g"), Some(KeyAction::Single(Action::Guide)));
-    let found = here(&config.keys, &plugins);
+    let found = entries(&config.keys, &plugins);
     let items = picker_items(&found);
     let scores: Vec<Value> = QUERIES.iter().map(|query| {
         let hits: Vec<Value> = items.iter().enumerate().filter_map(|(at, item)| filter_score(item, query).map(|score| json!([at, score]))).collect();

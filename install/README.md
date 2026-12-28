@@ -1,6 +1,6 @@
 # red-blood, beta 1
 
-This is red, ported from Rust to Blood. It does what Rust red does, except for Flare, which isn't ported yet. Red says so when it starts.
+This is red, ported from Rust to Blood. It does what Rust red does, except for what's still missing: Helix mode, plugins written in Husk, Mermaid diagrams and updates.
 
 It runs on macOS 15 or newer with an Apple processor, and on Linux with glibc 2.34 or newer, on x86-64 (with AVX2, so from about 2013 on) and on arm64.
 

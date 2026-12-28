@@ -71,8 +71,6 @@ defer manager.adjust_views(mut buffer, move views)
 
 **`&mut self` on the editor.** `Editor` is split into groups such as `Documents`, `Screen` and `Layout`. A function takes the groups it needs, with `mut` only for those it changes. Then text can be read while the screen changes, and nobody copies a buffer to please the compiler. Only what can run any other action takes the whole `Editor`. Pass a group's own field, `mut editor.screen`, not a copy.
 
-**A feature of a later phase** is asked about in one place. The function that owns the question says `if red.config.disabled(.Plugins) { return false }`, with `todo.port` behind it. Callers never check the list themselves.
-
 **Where Rust draws, it also settles the view:** `render` fixes the scroll position before it paints. The port paints once per round, so a place where Rust draws between two keys needs `settle_editor_view`, or the next key starts from an old view. The order matters too: a bounds check before or after the cursor fix can give different views.
 
 **A test double for a trait object** is a service with two layers, one for the program and one for tests.
@@ -132,6 +130,7 @@ These compile, but behave differently from the Rust they resemble.
 - **A `fork` takes along every service that its function `needs`,** also those that it never uses there. If one of them can't go to a worker, only `blood build red.main` says so, as `worker_violation`. Give the worker a function of its own that needs less.
 - **A binding with several actions** can also end what the user was typing. Before you treat a change as one of a kind, look at the mode in which it started, as `record_semantic_change_event` does.
 - **One build per folder.** A second `blood build` or `blood test` there, or an edit to a `.blood` file, cancels the first one ("superseded").
+- **A test run that needs far too much memory** may be building tests that you didn't choose: with 8 or more from one folder of a package, Blood often builds the whole folder. Add a small test file from another folder (`BUGS.md`).
 - **A method for another file is `pub fn Type.name`.** With `priv` the type seems to have no such method, also in the same package. For the element of a `for x in mut list`, use a plain function instead: `advance(mut x)`.
 - **A `fork` only reads what it captures.** Pass state that both sides change in a `Mutex`, and hand over a linear value in a `Mutex<Option<T>>`.
 - **A method on a type is only visible in other files if both are `pub`.** `priv fn Type.name` and `priv layer Type.Name` stay in their file. Free functions, plain layer names and fields can be `priv` and are still visible in the whole package.
