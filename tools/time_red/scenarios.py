@@ -227,7 +227,7 @@ SCENARIOS = {
     "type-rust": Scenario("Type in a Rust file", keys(RUST, ["100G", "o"], TYPED * 2)),
     "type-block": Scenario("Type whole blocks in a Rust file", keys(RUST, ["100G", "o"], BLOCK * 3)),
     "type-markdown": Scenario("Type in a Markdown file", keys(MARKDOWN, ["100G", "o"], TYPED * 2)),
-    "wrapped": Scenario("Move and type in long wrapped lines", keys(LONG_LINES, ["1000G", "zz"], [*"jkwwwwbb" * 8, "o", *TYPED])),
+    "wrapped": Scenario("Move and type in long wrapped lines", keys(LONG_LINES, ["1000Gzz"], [*"jkwwwwbb" * 8, "o", *TYPED])),
     "type-accents": Scenario("Type in a text file with an é in each line", keys(ACCENTS, ["100G", "o"], TYPED * 2)),
     "words-accents": Scenario("Move by words in a very long line with é, 漢 and 👋", keys(LONG_ACCENTS, ["5G"], [*"wwwwwwwweeeebbbbbb" * 2, "$", "b", "b", "0", "50w", "20b"])),
     "search-rust": Scenario("Search in a Rust file", keys(RUST, ["gg"], search("window", 3))),
