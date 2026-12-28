@@ -14,7 +14,7 @@ Each recovery session is a folder with an `editor.lock`, which the running edito
 - **Form:** the five bytes `open` and a line feed. Only the length counts, nobody reads the words. Empty means that the editor ended in order.
 - **It's written** right before the first snapshot, in the writer's thread, and only with the light sync that keeps the order. The full sync of the snapshot then also covers the note, so it survives a crash of the whole computer without a sync of its own. The first key does wait for it, because red answers that key only once the first snapshot is there (found by Port speed). How long that takes still has to be measured, and on Linux also what the light sync costs. A crash between the two does no harm, because without a snapshot there's nothing to bring back. If writing fails, the snapshot still comes, the next one tries again, and red logs it.
 - **It's taken away** when red quits because the user asked for it, after the last snapshot and after the journal is closed. It stays after a signal, a closed terminal window, an error, and `--stop`.
-- **It's read** at two moments: at a plain start in the background, and when `--resume` chooses a session. In both, red then looks whether there's text to miss: a file whose unsaved text differs from the disk, or a scratchpad that isn't blank. In the port, edits that are only in the journal count too.
+- **It's read** at two moments: at a plain start in the background, and when `--resume` chooses a session. Both then ask whether there's text to miss: unsaved text of a file, or a text without a name that isn't blank. With a journal, that and the snapshot say so. A session of Rust red has none, so `--resume` compares its files with the disk, as Rust red does. The search in the background never touches the files and folders of old sessions, because a network drive that doesn't answer would hold up the snapshots and the end of red. There it rather says too much. It says nothing about a text without a name that the saved session of its folder has, because the next start there shows it.
 
 | Who | Writes or removes it | What it does with a note |
 |---|---|---|
@@ -32,7 +32,7 @@ The code of the 6th, the 8th and `smaller-snapshots` that opens and checks the f
 **Old and new versions together:**
 
 - An older red crashes: there's no note. Everything stays as today.
-- An older red resumes a session with a note and quits: the note stays. At worst the next start of the new red gives one hint too many.
+- An older red resumes a session with a note and quits: the note stays. At worst the next start of the new red gives one hint too many. If that older red crashes later with another text, the first `--resume` shows the text that was discarded, and the second one the other text.
 - The note never deletes anything and never protects from deleting. The cleanup keeps its own rules.
 
 ## A scratchpad that was closed on purpose
