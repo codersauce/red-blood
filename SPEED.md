@@ -69,7 +69,7 @@ How fast the Blood port is next to Rust red, step by step. **The goal is twice a
 - **Against the table before** (5dffc412): typing in text went from 0.94 to 1.08, long wrapped lines from 1.07 to 1.37, and typing in Rust from 1.09 to 1.19, all from the faster search for suggestions. No scenario got slower by more than the spread. Two starts are new in the table, those for the second time. Without them, the time went from 1.04 to 1.07, and the instructions from 1.49 to 1.55.
 - **Processor time** is 1.61 times less than Rust red's, instructions are 1.53 times fewer. Only the two starts with 60 MB need more instructions.
 - **Kept aside** (`--spare`, three rounds): 1.55 for instructions and 1.18 for the time. Selecting is at 1.32, typing in Lua at 1.02, and repeating a macro at 0.98, which is within what counts as "the same". Only the start with a Lua file is slower (0.70).
-- **A detached session** (`tools/time-sessions`): a letter takes 6.1 ms and 5.0 in Rust red (0.82). The wheel is at 1.09 and a whole redraw at 1.10. A paste and coming back are the same in both (1.02 and 1.01).
+- **A detached session** (`tools/time-sessions`): a letter takes 6.1 ms and 5.0 in Rust red (0.82) in the test's text, which has emoji and Chinese characters in every line. In plain ASCII text the port is faster, see "Sessions" below. The wheel is at 1.09 and a whole redraw at 1.10. A paste and coming back are the same in both (1.02 and 1.01).
 - **How exact the times are:** the same program twice came out at 0.95 to 1.01. So a time between about 0.9 and 1.1 means "the same". Instructions were at 0.99 to 1.00.
 - **What else ran there:** nothing of ours, load 2 to 4, no swap in use.
 
@@ -121,6 +121,16 @@ How fast the Blood port is next to Rust red, step by step. **The goal is twice a
 | A paste of 1.5 MB | 189 ms | 185 ms | 1.02 |
 | Coming back | 67.6 ms | 66.7 ms | 1.01 |
 
+- **A letter is only slower in text with characters outside ASCII.** `time-sessions` has emoji and Chinese characters in every line. Each window with each owner shows that the window and the socket cost the same in both editors, and that all of the difference is in the owner. The owner alone, without a window (middle of three rounds, M3 Max, alone, the same day):
+
+  | A letter | Rust red | Port | Ratio |
+  |---|---|---|---|
+  | Lines with emoji and Chinese characters | 4.55 ms | 5.60 ms | **0.81** |
+  | The same without suggestions | 4.75 ms | 5.31 ms | **0.89** |
+  | Plain ASCII | 3.90 ms | 3.34 ms | 1.17 |
+  | The same without suggestions | 4.11 ms | 3.15 ms | 1.30 |
+
+  Two ideas for it are in `IDEAS.md`: "Count characters outside ASCII in groups" and "Send a detached session's answer before the background work".
 - **Only compare numbers of the same run.** On 2026-12-26 a letter was at 4.5 → 5.4 ms, and within an hour the redraw went from 15.0 → 15.4 to 9.6 → 9.0.
 - **Rust red looks for updates** a second after a start, once a day in each home, also in a detached session. The port doesn't. Until e4d543e3 (2026-12-27), `time-sessions`, `time-letters` and `time-plugins` left that on. With it on and off in turn, only the whole redraw differs: Rust red takes 9.48 ms with it (8.59 to 9.74) and 10.44 without (10.08 to 10.59). Why it's faster with it wasn't looked into. So the ratio there was 0.99 with it, and is 1.10 without.
 - **The board isn't affected,** because `tools/time-red` has had updates off from the start. Neither are the terminals, which it measures too.
