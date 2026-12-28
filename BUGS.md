@@ -1666,6 +1666,39 @@ Found in 0.0.19. Issues #917, #717 and #1610 are still open. Tried again with 0.
 - **Status:** seen in 0.0.25 with the commit before the workaround, no small test yet. 0.0.22 builds it.
 - **The port** works around it: the second search has a function with a scratch of its own (`matched_groups`).
 
+### Not a bug: since 0.0.23, an error that leaves `main` is printed without its values
+
+- **What happens:** `fail std.sys.io(.UnexpectedEof, "terminal closed")` in `main` prints `blood failure: std.sys.IoError`. In 0.0.22 it was `blood failure: { kind: UnexpectedEof, path: terminal closed }`. An enum of ours only shows its type too, not which of its cases it was. Debug and release builds do the same, on macOS and Linux.
+- **Status:** meant that way. Blood's release notes for 0.0.23 say it. Tried with 0.0.22 and 0.0.25.
+- **Crashes stay as they were:** a failed `assert`, an index out of range and an overflow still print their kind, the file, the line and a backtrace, also in release builds.
+- **The port:** `red` lets no error out of `main`. The probe in `pkg/tty_check` now prints the text itself, because `tools/check-tty` looks for it. `red/play_recordings.blood`, `pkg/embed_check`, `pkg/rope_time`, `pkg/vimlet_host/time.blood` and the old `probes` still let errors out. No check needs their text, but a missing file is only an `IoError` there, without its name.
+
+### From 0.0.22 to 0.0.25: what changes without a word from the compiler
+
+Release notes and `UPGRADE.md` of 0.0.23, 0.0.24 and 0.0.25, and the source of std and of the nine packages of Blood that we use, compared definition by definition. Small programs then ran with both versions. Code that uses one of these still compiles, and does something else.
+
+**These touch us:**
+
+- **JSON that is cut off inside a string, word or number fails with `found: .End`.** It was `.Other`. The place, which is where the string or word begins, and `expected` stay the same. `check_oversized` in `red/session/store.blood` took a damaged file above 256 MB that begins like that for one with only spaces so far, read on, and could then refuse to replace it. Five functions chose another message: `author_json_error`, `author_worker_json`, `installer_json_error`, `store_json_message` and the `syntax_error` of themes. All six now ask for the place too, which is right in both versions, and have tests that fail without that. `red/lsp/grammar.blood` prints the name of the token, so a damaged list of trusted grammars now says "found Token.End" there. That stays.
+  - Older than this move, and left as it is: for a string that is cut off, Rust red says "EOF while parsing a string" and points to the end. Only `author_json_error` does that too. The other four say "expected value" and point to where the string starts, or say something else that doesn't mention the end.
+- **`EPERM` is `IoKind.NotPermitted`.** It was `.Denied`, which now only means `EACCES`. Its text is "Operation not permitted". The two conditions that need both have both: `pkg/trash/folders.blood` and `red/text/buffer/disk.blood`.
+- **An error that leaves `main` is printed without its values:** the entry above.
+- **JPEGs are written with other rounding,** so the files differ by a few bytes. Only `red/images/upload.blood` writes any, for a picture that is too big as a PNG. It needs no change.
+- **`sin`, `cos` and `sin_cos` of `f32` can differ in the last digit.** Only the effects of `red/blood_mode` and `red/ui/guide` use them. Their tests pass.
+- **`remove_tree` names the file that it couldn't remove,** and no longer the folder. We only pass that on in messages.
+
+**These don't:**
+
+- The order of `Map` and `OrderedMap`, numbers as text and back, JSON that gets written, hashes, sorting, searching and replacing in texts, percent and base64 encoding: 130,300 lines of results, all the same.
+- Regular expressions: 12,681 patterns, half of them strings from our own code, each with up to six texts. Matches, groups and refusals are the same. The new limits only choose between ways to search.
+- Reading images: 351 PNG, JPEG, GIF and WebP files, most of them damaged. Pixels, refusals and the PNGs written from them are the same.
+- `jsonrpc`, `walk` and `semver` are only written differently, except that `walk` also skips an ignore file that gives `EPERM`. `tar`, `toml`, `watch` and `zip` have no change.
+- Five vowel signs of Kirat Rai (U+16D63 and U+16D67 to U+16D6A) are one column wide in std, not zero. We have our own table of widths, in `pkg/unicode`.
+- Child processes: std ignores `SIGPIPE` while it writes to one that was started with `spawn_stdin`. We only use `spawn_io`, which did that before.
+- On macOS, threads wait with `os_sync_wait_on_address` only, which needs macOS 14.4. On an older one the program shouldn't start at all, because the system's loader wouldn't find these functions (not tried). The installer asks for 15, and so did the program built with 0.0.22.
+
+Read, but not run: signals, suspending with Ctrl-Z, and the waiting of threads. For those there are `tools/check-tty`, the checks for sessions and crashes, and the tests of the editor.
+
 ### `blood test` can repeat the whole check at each run
 
 - **Where:** the compiler, its store. The profile of `blood test --self-profile` then names a stage `fallback_full_stage`, and `check` is `0/1`.

@@ -91,7 +91,7 @@ These came up while planning. You accepted 1, 2 and 4 as they were, and 5 with a
 |---|---|
 | red | `881ac1915ccca24c3d02033f17e9506962513d3b`, close to 0.18, since 2026-12-26. Recorded without its Cargo feature `terminal`, because agent terminals come after the beta. Until then the pin was `a9af0d1f`, v0.17.0 plus one change (#563) |
 | vimlet | v0.2.2, `4a021dc7f567e0c8c394154ba66008f018302647`, the version red builds with |
-| Blood | 0.0.22, since 2026-12-24. Phases 0 to 2 were built with 0.0.19, and 0.0.20 came after that. |
+| Blood | 0.0.25, since 2026-12-28 (the user's yes of that day). Phases 0 to 2 were built with 0.0.19, then came 0.0.20, and 0.0.22 on 2026-12-24. |
 | Neovim | 0.12.1, for vimlet's test cases. This Mac has 0.12.2. |
 | C code we keep | Lua 5.5.1, tree-sitter 0.25.10 and red's bundled grammars, at the versions in red's `Cargo.lock` |
 
@@ -707,7 +707,7 @@ Codex and Claude Code, the agent pane, inline assist, comments, history, reviews
 Updates, welcome, tutorial, lessons, what's new, self-check and the commands for red's built-in files. Then we catch up with red a second time, package the three platforms, and take over red's name and folder.
 
 - **The beta comes first,** see "The finish line". It may still lack the terminals and Flare, and red gets built on your Mac instead of being packaged.
-- **Before every package, `tools/check-loops`,** for each platform and on exactly the commit that gets packaged, as long as the port is on Blood 0.0.21 or 0.0.22. Those can compile one kind of loop wrongly (`BUGS.md`, "Blood"). A Mac checks the Linux packages too. If it finds a loop, there's no package until that one is looked at or rewritten.
+- **Before every package, `tools/check-loops`,** for each platform and on exactly the commit that gets packaged, as long as the port was on Blood 0.0.21 or 0.0.22. Since 0.0.25 it's no longer needed. Those two can compile one kind of loop wrongly (`BUGS.md`, "Blood"). A Mac checks the Linux packages too. If it finds a loop, there's no package until that one is looked at or rewritten.
 - **Done when** nothing calls `todo.port` any more, all recordings, tests and speed limits pass on all three platforms, sessions from Rust red open, and you've used it for your own work long enough to trust it.
 
 ## Astra and Ada

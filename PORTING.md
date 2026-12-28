@@ -19,7 +19,7 @@ Splitting red's big files and functions is expected, as long as the behavior sta
 
 ## How Rust patterns look in Blood
 
-The examples compile with Blood 0.0.22. Add a pattern when it comes up a second time.
+The examples compile with Blood 0.0.25. Add a pattern when it comes up a second time.
 
 **Code that isn't ported yet** calls `todo.port` with its place in the Rust. It ends the program, so nothing pretends to work. The signature is already final:
 
@@ -98,6 +98,11 @@ These compile, but behave differently from the Rust they resemble.
 - **Printing an `Option`** with `$x` gives `Some { value: 1 }`. Take it apart first where the text matters.
 - **A tuple of borrowed texts** as a return value, `(view str, view str) from { x }`, could pass `blood check` in Blood 0.0.20 and then fail to build. The small test of that bug passes in 0.0.22, so new code may use one.
 - **`priv` holds between packages.** Since 0.0.22, one package can't read another one's `priv` fields, not even in tests. Within a package it still can. Where the owner has a rule to protect, give it a small function that answers the question (`Buffer.holds_changes`, `UndoHistory.replay_target`). Make the field `pub` only where it's plain data. The compiler names only the first such field of an expression, so check again after each round.
+- **Calling another package's methods:** since 0.0.23, a package lists every package whose methods it calls in its `package.blood`, with what that one may use (`caps`), also if it gets the value from a third one. `blood check` names what's missing.
+- **Going through characters:** `rope.Chars` isn't a `std.Iter` any more, because Blood 0.0.25 refuses that (`BUGS.md`). Write `while chars.next() is .Some(c)`. For a `str`, `for c in text.chars()` still works.
+- **Generic code that keeps a `T` beside JSON** in a table needs `T: Storable`, or 0.0.25 takes the value for borrowed (`BUGS.md`).
+- **Errors of files:** EPERM is `.NotPermitted` since 0.0.24, and only EACCES is `.Denied`. A `match` without it doesn't compile, but a condition such as `kind is .Denied` changes silently, so ask for both.
+- **`blood check` can accept what the build refuses** (`LenderKilled` in `BUGS.md`). After a bigger change, build the program too.
 - **Failing inside a lock:** `Mutex.with` takes closures that can fail. `with_try` is gone since 0.0.22.
 - **Clean-up after a crash:** Blood skips `defer`, while Rust runs `Drop` during a panic.
 - **Program arguments:** `std.os.args()[0]` is the first argument, not the program's name.
