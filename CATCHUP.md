@@ -631,6 +631,10 @@ A to C are on `claude-bash-rules` (e26d4132), written by Port catch-up, in `red/
 
  `tools/recorder/record-claude-rules` makes the recording from b4459e206 and has a pin of its own. The 13 lines that are built to take long need 0.4 s together, as in Rust.
 
+**For D and E, from Port core's review:** `check` asks the disk for up to 1,000 words in up to nine folders, and lists folders. In a folder with 100,000 files or on a network drive that can take noticeably long. So it must not run in the editor's main loop, but where the agent's request is handled, and the user can cancel meanwhile (improvement 3). It needs a test that keys still work during a slow check.
+
+**A to C can go into `main` after the ninth package,** once their Linux test has run. They don't have to wait for the pin, because nothing calls them.
+
 With D and E, the sentence "Your Claude Code rules for Bash do not apply there." goes, and so does the difference in `PLAN.md`.
 
 ### The recorder with b4459e206
