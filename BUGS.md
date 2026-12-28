@@ -57,6 +57,14 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **Fix:** end after several empty reads right after each other. A single one can be a Ctrl-D in line mode.
 - **The port** had this too, up to the eighth package. Its check only asked `poll`, which says nothing about it on macOS, so red ended only when it had something to draw. A Ctrl-D in line mode also left it without a keyboard for good. Both are repaired since `closed-terminal`, with tests in `tools/check-tty` and `tools/check-editor`.
 
+### The check `blood_moments` can fail if the computer stalls
+
+- **Where:** `shapes_after` in `tools/check-editor`, and `MAX_STEPS_PER_FRAME` and `GIVE_UP` in `red/blood_mode/flow.blood`.
+- **What happens:** the check waits a fixed time for each piece of the animation, and then wants a second without any drawing. If red falls behind, it draws the blood more slowly instead of jumping, for up to 9 seconds, as Rust red's `flow.rs` does. Then it's still drawing when the check wants silence: "red still draws".
+- **Measured:** after `:blood`, red normally stops drawing after 4.6 seconds, and the check waits 6.5. With red stopped for 2.5 seconds in the middle, it stops after 7.1. The ninth package and the tenth's candidate do the same.
+- **Seen:** once on 2026-12-28 with a724cacf, on a Mac with other work. After that 23 of 23 passed, and 23 of 23 with the ninth.
+- **Status:** likely the cause, not proven, because the failed run has no times. Only the check is affected. It stays as it is for now.
+
 ### The check `one_last_snapshot` can fail on a loaded computer
 
 - **Where:** `one_last_snapshot` in `tools/check-editor`, and `save_last_values` in `red/editor/prompt/saves.blood`.
