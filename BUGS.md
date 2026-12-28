@@ -573,6 +573,13 @@ Nothing gets lost in any of these, and only the last one was tried.
 - **Where:** `has_unsaved_detached_work` in `red/session/old_sessions.blood`, from `SessionStore::for_detached_owner` in red's `src/session.rs`. It only asks whether the last snapshot of that name has unsaved text, not how the session ended.
 - **Status:** tried with the port at 1d363c8d. In Rust red up to b4459e206 only read. The port stays like red: sessions of older versions have no note about how they ended, so asking for one would hide the text of a real crash.
 
+### The port: two errors in a row during `red --resume` can leave typed text only in the archive
+
+- **When:** red has written `replaying.json`, then a check right after that fails, and removing the file fails, too. The next `--resume` takes it for a crash during the last one. It puts the journal away and opens the older snapshot.
+- **What's lost:** nothing on the disk, the journal is in `failed-journals`. But red doesn't bring back what was typed after the snapshot, although the journal is fine.
+- **Where:** the two `errdefer` lines with `clear_marker` in `begin_replay`, `red/session/journal/set_aside.blood`. They drop the second error. `recover_session_journal` already tells of it for the time after that.
+- **Status:** found by Ada in the review of `resume-goes-on`, only read, not tried. It was there before that branch. Rust red has no journal.
+
 ### The port: while a session ends, its owner can run without a pause for up to five seconds
 
 - **When:** somebody stops the session but doesn't take the answer, and the attached window has typed something meanwhile. Nobody reads that any more, so its socket stays ready, and the owner never sleeps. Read by Port core, not tried.
@@ -584,14 +591,6 @@ Both found by Ada in `red/editor/session/before_stop.blood` and only read, not t
 
 - **It can say yes too early:** if the journal on the disk was damaged without changing its length, red doesn't notice, because it only looks at the file's identity and length. If the last snapshot then fails, too, `--resume` loses the edits since the snapshot before it. Reading and checking everything before each stop would take too long for that.
 - **It can refuse although there's room:** if only the journal can't be written, red doesn't get as far as a new snapshot, because it syncs the journal first. The session goes on, and `:w` or `:qa!` helps. That's the safe side.
-
-### The port: one session that can't be read keeps `red --resume` from the others
-
-- **Where:** `SessionStore.resume_for_editor` in `red/session/old_sessions.blood`, and `recover_startup` in `red/startup.blood`.
-- **What happens:** a damaged `replaying.json` counts as an interrupted `--resume`, which goes before all other sessions. Reading the same file then ends the start with an error, every time. A journal that is missing although the snapshot needs it does the same. The texts of the other sessions are still there, but nothing leads to them.
-- **Way out:** find the session's folder under `sessions`, in red's settings folder, and move it somewhere else. The error doesn't name it.
-- **Status:** found by Ada and read by me, not tried, except that a deleted journal ends `--resume` with "missing journal". Rust red has neither file.
-- **Fix:** go on with the next session and say which one was left alone. Planned for a branch of its own.
 
 ## red and vimlet
 
@@ -1340,6 +1339,13 @@ Read in `src/editor/terminal_windows.rs` and `src/editor/agent_watch.rs` by the 
 - **Status:** suspected, not tried in Rust red.
 - **The port** does the same.
 
+### `red --resume` says nothing about a session whose snapshots are both damaged
+
+- **Where:** red, `src/session.rs`, the choice of the session for `--resume`: an error while reading one is only kept as the last error, and that's shown only if no session can be opened.
+- **What happens:** if a crashed session has neither a readable `latest.json` nor a readable `previous.json`, `--resume` opens another one, even one without unsaved text, and nothing says that the crashed one is there. If no session can be opened, the error can be about another folder.
+- **How sure:** the port did the same, and a test in `red/startup_resume_tests.blood` showed it. In Rust red it's only read.
+- **In the port:** repaired in `resume-goes-on`. It opens the same session as before and names the damaged folder.
+
 ## Codex
 
 ### "collab spawn failed" in Codex's error output, seen once and not explained
@@ -1680,7 +1686,7 @@ Release notes and `UPGRADE.md` of 0.0.23, 0.0.24 and 0.0.25, and the source of s
 
 - **JSON that is cut off inside a string, word or number fails with `found: .End`.** It was `.Other`. The place, which is where the string or word begins, and `expected` stay the same. `check_oversized` in `red/session/store.blood` took a damaged file above 256 MB that begins like that for one with only spaces so far, read on, and could then refuse to replace it. Five functions chose another message: `author_json_error`, `author_worker_json`, `installer_json_error`, `store_json_message` and the `syntax_error` of themes. All six now ask for the place too, which is right in both versions, and have tests that fail without that. `red/lsp/grammar.blood` prints the name of the token, so a damaged list of trusted grammars now says "found Token.End" there. That stays.
   - Older than this move, and left as it is: for a string that is cut off, Rust red says "EOF while parsing a string" and points to the end. Only `author_json_error` does that too. The other four say "expected value" and point to where the string starts, or say something else that doesn't mention the end.
-- **`EPERM` is `IoKind.NotPermitted`.** It was `.Denied`, which now only means `EACCES`. Its text is "Operation not permitted". The two conditions that need both have both: `pkg/trash/folders.blood` and `red/text/buffer/disk.blood`.
+- **`EPERM` is `IoKind.NotPermitted`.** It was `.Denied`, which now only means `EACCES`. Its text is "Operation not permitted". The three conditions that need both have both: `pkg/trash/folders.blood`, `red/text/buffer/disk.blood` and `stays_refused` in `red/session/store.blood`.
 - **An error that leaves `main` is printed without its values:** the entry above.
 - **JPEGs are written with other rounding,** so the files differ by a few bytes. Only `red/images/upload.blood` writes any, for a picture that is too big as a PNG. It needs no change.
 - **`sin`, `cos` and `sin_cos` of `f32` can differ in the last digit.** Only the effects of `red/blood_mode` and `red/ui/guide` use them. Their tests pass.

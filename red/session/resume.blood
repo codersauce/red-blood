@@ -1,0 +1,142 @@
+// Which session `--resume` opens, from SessionStore::resume_for_editor in src/session.rs. Rust red ends at the first
+// problem. Here a session that can't be opened doesn't keep the others out of reach (PLAN.md).
+namespace red.session
+
+// How long --resume waits for a session that somebody still holds.
+priv const RESUME_TRIES: u64 = 10
+priv const RESUME_PAUSE_MS: i64 = 10
+
+/// The sessions that `--resume` doesn't open, for the user to know about.
+pub struct LeftAlone {
+    /// Chosen, and then something in it was damaged. Beside such a one, only text that would be lost otherwise is offered.
+    pub unreadable: Vec<CleanupFailure> = []
+    /// Neither of its snapshots can be read, so nobody knows if there's unsaved text. As in Rust red, that changes
+    /// nothing about which one opens.
+    pub damaged: Vec<CleanupFailure> = []
+    /// Only a newer red can open these.
+    pub newer: Vec<std.path.OsPath> = []
+}
+
+/// Why `--resume` can't open anything, and the session that it's about if the error itself doesn't say so.
+pub struct ResumeFailure {
+    pub error: Error
+    pub folder: Option<std.path.OsPath>
+}
+
+/// Claim and reload the preferred snapshot under lock. If it stays busy, only
+/// offer other unsaved work. Recheck the ranking and directory identity after
+/// claiming. Never recreate a directory that disappeared during selection.
+///
+/// Goes on with the next session only if the chosen one can never be opened. Anything else can work the next time, and
+/// then an older text in front would be the wrong one.
+pub fn SessionStore.resume_beside(
+    directory: std.path.OsPath,
+    mut left: LeftAlone
+) -> (EditorClaim, SessionSnapshot) needs { std.sys.Fs, std.os.Libc, std.sys.Clock } fails { ResumeFailure } {
+    let open: Vec<std.path.OsPath> = []
+    loop {
+        let excluded = open.clone()
+        for failure in left.unreadable { excluded.push(failure.path.clone()) }
+        let choice = choose_unsaved(directory, excluded) catch { error => fail ResumeFailure { error, folder: .None } }
+        left.damaged = move choice.damaged
+        let .Some(preferred) = move choice.best else { fail nothing_to_open(left, open, choice.nothing) }
+        if !is_offered(preferred, left, open) { fail nothing_to_open(left, open, choice.nothing) }
+
+        let folder = preferred.store.directory.clone()
+        let held = claim_when_free(preferred.store) catch {
+            error => {
+                if !error.is_about_session() { fail ResumeFailure { error, folder: .Some(move folder) } }
+                left.unreadable.push(CleanupFailure { path: move folder, error: move error })
+                continue
+            }
+        }
+        let .Some(claim) = move held else {
+            open.push(move folder)
+            continue
+        }
+        let current = recheck_session(claim, preferred, directory, excluded, mut left) catch {
+            failure => { release_unopened(move claim)?; fail failure }
+        }
+        if move current is .Some(session) && is_offered(session, left, open) {
+            left.newer = move session.passed_over
+            return (move claim, move session.snapshot)
+        }
+        // Its owner has saved or kept the text in the meantime, so another one can come first now.
+        release_unopened(move claim)?
+    }
+}
+
+/// Whoever wants one text back doesn't expect a session without any. One of a newer red has an error of its own.
+priv fn is_offered(session: PreferredSession, left: LeftAlone, open: [std.path.OsPath]) -> bool {
+    if !left.unreadable.is_empty() && !session.rank.recoverable && !is_from_newer_red(session.snapshot) { return false }
+    open.is_empty() || session.rank.unsaved
+}
+
+priv fn nothing_to_open(left: LeftAlone, open: [std.path.OsPath], nothing: Error) -> ResumeFailure {
+    if left.unreadable.get_view(0) is .Some(first) { return about_session(first) }
+    if !open.is_empty() { return ResumeFailure { error: already_open(), folder: .None } }
+    if left.damaged.get_view(0) is .Some(first) { return about_session(first) }
+    ResumeFailure { error: nothing.clone(), folder: .None }
+}
+
+priv fn about_session(failure: CleanupFailure) -> ResumeFailure {
+    ResumeFailure { error: failure.error.clone(), folder: .Some(failure.path.clone()) }
+}
+
+/// If red ends while it's starting a program, macOS keeps its lock until that program really runs, a few milliseconds
+/// later. So a held lock gets another chance, and only that. Only its owner can free it, so this never takes a session
+/// from a red that's still running.
+priv fn claim_when_free(
+    store: SessionStore
+) -> Option<EditorClaim> needs { std.sys.Fs, std.os.Libc, std.sys.Clock } fails { Error } {
+    for _ in 0..RESUME_TRIES {
+        if claim_for_editor(store, .Resume)? is .Some(claim) { return .Some(move claim) }
+        std.sys.Clock.sleep(std.time.millis(RESUME_PAUSE_MS))
+    }
+    claim_for_editor(store, .Resume)?
+}
+
+/// The previous owner could have saved again just before unlocking. None if another session comes first now. Others can
+/// have changed too while red waited, so `left` gets the damaged ones as they are now.
+priv fn recheck_session(
+    claim: EditorClaim,
+    preferred: PreferredSession,
+    directory: std.path.OsPath,
+    excluded: [std.path.OsPath],
+    mut left: LeftAlone
+) -> Option<PreferredSession> needs { std.sys.Fs, std.os.Libc } fails { ResumeFailure } {
+    let folder = preferred.store.directory
+    let identity = open_file_identity(claim.directory.directory) catch {
+        error => fail ResumeFailure { error, folder: .Some(folder.clone()) }
+    }
+    if identity != preferred.directory_id {
+        fail ResumeFailure { error: .Invalid("session directory was replaced"), folder: .Some(folder.clone()) }
+    }
+    let choice = choose_unsaved(directory, excluded) catch { error => fail ResumeFailure { error, folder: .None } }
+    verify_claim(claim) catch { error => fail ResumeFailure { error, folder: .Some(folder.clone()) } }
+    left.damaged = move choice.damaged
+    let is_same = choice.best is .Some(best) && best.store.directory == folder && best.directory_id == preferred.directory_id
+    let .Some(current) = move choice.best else { return check_still_readable(preferred.store)? }
+    if !is_same { return check_still_readable(preferred.store)? }
+    if is_from_newer_red(current.snapshot) {
+        let reason = "there may be unsaved work in ${folder.to_str_lossy()}, but it's from a newer red, and only that one can open it"
+        fail ResumeFailure { error: .Unsupported(move reason), folder: .None }
+    }
+    .Some(move current)
+}
+
+/// The search passes over a session that it can't read. If only the disk is in the way, the next search could choose this
+/// one again, and so on without an end.
+priv fn check_still_readable(
+    store: SessionStore
+) -> Option<PreferredSession> needs { std.sys.Fs, std.os.Libc } fails { ResumeFailure } {
+    if (try rank_if_any(store, .LeaveAlone)) is .Err(error) && !error.is_about_session() {
+        fail ResumeFailure { error: error.clone(), folder: .Some(store.directory.clone()) }
+    }
+    .None
+}
+
+priv fn release_unopened(move claim: EditorClaim) needs { std.sys.Fs } fails { ResumeFailure } {
+    let folder = claim.store.directory.clone()
+    EditorClaim.release(move claim) catch { error => fail ResumeFailure { error, folder: .Some(move folder) } }
+}
