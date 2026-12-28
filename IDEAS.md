@@ -184,15 +184,24 @@ You want this one, later, as a change of its own in red.
 
 ## Count characters outside ASCII in groups
 
-- **Where:** the port, `scan` in `pkg/rope/scan.blood`. Not looked at in Rust red.
-- **Today:** to find a place in the text, the port counts characters, 64 or 16 bytes at a time while they're plain ASCII. A group with an emoji, a Chinese character or an `é` is counted one character at a time. After each key, several steps do that for the visible lines.
-- **What it costs:** a letter takes 5.6 ms in lines with emoji and Chinese characters, and 4.6 in Rust red. In plain ASCII text it's 3.3 and 3.9, so there the port is faster. Measured in the owner of a detached session, where the window and the socket cost the same in both editors (M3 Max, alone, 2026-12-28). A normal window goes through the same steps, but wasn't measured.
+- **Where:** the port, `scan` in `pkg/rope/scan.blood`. Rust red's `ropey` doesn't have this problem.
+- **Today:** to find a place in the text, the port counts characters, 64 or 16 bytes at a time while they're plain ASCII. A group with an emoji, a Chinese character or an `é` is counted one character at a time, at least up to that character. After each key, several steps do that for the visible lines.
+- **What it costs:** a single `é` in each line nearly doubles the work for a letter. Millions of instructions for each key, Rust red (881ac191) → port (the tenth package), M5 Max in use, two rounds that agree within 5%:
+
+  | | Plain text | One `é` in each line | Many such characters |
+  |---|---|---|---|
+  | Type, lines of about 90 characters | 10.3 → 9.0 | 11.3 → **16.4** | 16.1 → **66.0** |
+  | Move by words, the same lines | 2.9 → 1.8 | 3.0 → **3.4** | 4.9 → **11.9** |
+  | Move by words in a line of about 20,000 characters | 8.3 → 5.6 | 24.6 → **77.1**, with an `é` every 14 words | 62.9 → **1,917** |
+
+  In everyday lines nobody feels that yet: a letter in text with one `é` in each line takes a millisecond or two in both. In the long line with many such characters, a key takes about 40 ms, and 2.5 in Rust red. Minified files and long paragraphs without line breaks come close to that.
 - **Better:** count such groups at once too. Every byte that isn't in the middle of a character begins one, and `scalar_byte` in the same file already counts that way.
-- **Saves:** part of the 1 ms, not measured. In a profile (a build of 2026-12-26), two of the steps that look up many places take 21% of the owner's time in such lines, and 3% in ASCII: the lines handed to the plugins, and the cursor's distance to the window's edges. How much of that is the counting isn't known.
+- **Saves:** not measured, but the profile shows what's at stake (a build of 2026-12-26). In the long line, 88% of the work is this counting. While typing in lines with many such characters it's 29%.
 - **Could break:** every place in every text goes through this function, so a mistake would put the cursor, an edit or a restored text in the wrong place. It's easy to test, though: `block scans agree with scalar counts` compares it with the simple way, and needs random texts with characters of every length, cut at every byte. `crash-files` and `compare-keys` come on top.
 - **Effort:** small, one function, plus a review by another model.
-- **My advice:** yes, after the move to Blood 0.0.25. First a trial that measures how much it really saves.
-- **Not covered by it:** the search for suggestions looks up in a table whether each such character belongs to a word. That's 12% of the profile, nearly all of it at the first letter of a word. Rust red is slow there too (12.5 ms, the port 13.5).
+- **My advice:** yes, first of all speed ideas, right after the move to Blood 0.0.25. A trial first, which measures how much it really saves.
+- **Not covered by it:** the search for suggestions looks up in a table whether each such character belongs to a word. That's another 27% while typing in lines with many of them, nearly all of it at the first letter of a word. A second small step could check the common ranges first.
+- **In the long line, there's more to it:** after each key, `clamp_cursor_to_line` asks for the length of the whole line again (81% of the work there). The counting makes that slow, but asking less often would help too.
 
 ## Send a detached session's answer before the background work
 
