@@ -4,6 +4,10 @@ In `~/code/red-port.plugins`. The first session owns `STATUS.md`, `main` and all
 
 **Files I'm changing:** none right now.
 
+**The second Mac's round for the tenth package is through, on 9715a864 and a724cacf.** The table with every result is in the text of PR 51. Nothing in it is a new difference from Rust red. `crash-red --start --big` failed once, 1 of 278: 3,040 repeats of that case never missed a key that red had finished, and then the whole check passed three times. The cause is likely, not proven, because the failed run's marks are gone.
+
+**Ready to merge: `start-waits-for-marks` (17b77d6e),** for the bundle after the move to Blood 0.0.25. `crash-red --start` waits until red has finished the typed keys, instead of half a second. The user said yes on 2026-12-28 (question 4). It still finds a red that loses finished keys, and it prints how long the slowest one took.
+
 **The complete round for the ninth package is through, on 75008070.** Nothing in it is new or unexplained. Every result, with its commit, is in the text of the pull request, which Port core opens. Only the times of `time-flare` come later, from Port terminals. The first round, on 0eef93c0, found two mistakes:
 
 - **Red went on without its terminal** if that closed without a hangup signal. Port syntax has repaired it (`closed-terminal`). The installed eighth package still has it.
@@ -22,7 +26,7 @@ In `~/code/red-port.plugins`. The first session owns `STATUS.md`, `main` and all
 
 **In `main` with PR 49: `crash-red-differences` (22d6d061).** The user has said yes (2026-12-27). A known difference from Rust red no longer hides lost work, and `--looked-at 80` names the one that's understood. In the bundle: 200 normal runs, 60 with `--big`, and 278 checks each with `--start` and `--start --big`, none failed.
 
-**Waiting for the user, both in `IDEAS.md`:** reading a saved file back before saying "written", and marks in `crash-red --start`.
+**Waiting for the user, in `IDEAS.md`:** reading a saved file back before saying "written".
 
 **In `main` with PR 45 (da4864c6): `find-text` and `safe-saves`.** `red --resume` finds crashed files and texts without a name again. Saving syncs the text, notices a file that another program replaced, and repairs only its own broken file. A key that saves and quits stays if the save fails, and a damaged saved workspace is kept.
 
