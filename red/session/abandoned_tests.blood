@@ -73,28 +73,121 @@ priv enum Left { NothingUnsaved, SameAsDisk, OlderOnDisk, Emptied, NoFile, Blank
 test "only text that would be lost counts" {
     provide { red.system.file_io.TestFiles, std.sys.Clock.Fixed } {
         for left in [Left.NothingUnsaved, .SameAsDisk, .OlderOnDisk, .Emptied, .NoFile, .BlankNote, .Note, .TypedLater, .OlderRed] {
+            for has_journal in [true, false] {
+                if left == .TypedLater && !has_journal { continue }
+                let dir = session_temp()?
+                defer std.r#test.TempDir.close_quiet(move dir)
+                let config = std.path.OsPath.from_str(std.sys.Fs.resolve(dir.path())?)
+                let sessions = config.join_str("sessions")
+                std.sys.Fs.create_dir_os(sessions)?
+                let store = leave_text(config, left, has_journal)?
+                let missed = left is .OlderOnDisk | .Emptied | .NoFile | .Note | .TypedLater
+                // The journal has every save. If it says that this text wasn't saved, somebody else wrote the same.
+                let is_ranked = missed || left == .SameAsDisk && has_journal
+                assert (left, has_journal, is_ranked_as_missed(store)?) == (left, has_journal, is_ranked)
+                // The search doesn't look at the file, and then it's better to say something.
+                assert (left, has_journal, says_unsaved(sessions)?) == (left, has_journal, missed || left == .SameAsDisk)
+            }
+        }
+    }
+}
+
+priv fn leave_text(
+    config: std.path.OsPath,
+    left: Left,
+    has_journal: bool
+) -> SessionStore needs { red.system.file_io.TestFiles } fails { Error, std.sys.IoError } {
+    let snapshot = if left is .BlankNote | .Note { note_session(config, NOTE, 1) } else { crashed_session(config) }
+    let text = snapshot.buffers[0].contents.clone()
+    if left != .NoFile {
+        let on_disk = if left is .OlderOnDisk | .Emptied { "older\n" } else { text }
+        std.sys.Fs.write_os(config.join_str("a.txt"), std.bytes.of_str(on_disk))?
+    }
+    if left == .NothingUnsaved { snapshot.buffers[0].dirty = false }
+    if left == .Emptied { snapshot.buffers[0].contents = "" }
+    if left == .BlankNote { snapshot.buffers[0].contents = "\n \u{a0}\u{3000}\n" }
+    let store = if has_journal {
+        ended_session(config.join_str("sessions"), "editor-one", move snapshot, .Crashed, left == .TypedLater)?
+    } else { plain_session(config.join_str("sessions"), move snapshot)? }
+    // Nothing shows how an older one ended.
+    if left == .OlderRed {
+        std.sys.Fs.write_os(config.join_str("a.txt"), std.bytes.of_str("older\n"))?
+        std.sys.Fs.write_os(store.directory.join_str(EDITOR_LOCK), [])?
+    }
+    move store
+}
+
+/// A crash of Rust red, which has no journal.
+priv fn plain_session(
+    sessions: std.path.OsPath,
+    move snapshot: SessionSnapshot
+) -> SessionStore needs { red.system.file_io.TestFiles } fails { Error } {
+    let store = SessionStore.for_owner(sessions, "editor-one")?
+    snapshot.journal = .None
+    store.write(mut snapshot)?
+    let claim = store.for_editor()?
+    defer EditorClaim.release(move claim)?
+    claim.writer()?.mark_open()?
+    move store
+}
+
+priv fn is_ranked_as_missed(store: SessionStore) -> bool needs { std.sys.Fs, std.os.Libc } fails { Error } {
+    rank_session(store)?.rank.missed
+}
+
+/// Counts whenever somebody asks for one of these folders or files. On a drive that doesn't answer, that never comes back.
+priv layer WatchedDrive(folder: std.sys.FileId, file: std.sys.FileId, touched: Atomic<u64>): std.sys.Fs needs { std.sys.Fs } {
+    fn stat_fd(fd: std.os.Fd) -> std.sys.Stat fails { std.sys.IoError } {
+        let found = std.sys.Fs.stat_fd(fd)?
+        if found.file_id() == .Some(folder) || found.file_id() == .Some(file) { touched.fetch_add(1, .Relaxed) }
+        found
+    }
+    fn stat_follow_os(path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError } {
+        let found = std.sys.Fs.stat_follow_os(path)?
+        if found.file_id() == .Some(folder) || found.file_id() == .Some(file) { touched.fetch_add(1, .Relaxed) }
+        found
+    }
+    ..
+}
+
+/// How often the search touches the drive, and how often `--resume` does.
+priv fn touches(
+    sessions: std.path.OsPath,
+    folder: std.sys.FileId,
+    file: std.sys.FileId,
+    count: Atomic<u64>
+) -> (bool, u64, u64) needs { red.system.file_io.TestFiles } fails { Error } {
+    provide { WatchedDrive(folder, file, count) } {
+        let says = says_unsaved(sessions)?
+        let searching = count.load(.Relaxed)
+        let _ = preferred_session(sessions, [])?
+        (says, searching, count.load(.Relaxed) - searching)
+    }
+}
+
+test "the search for unsaved text never touches the files and folders of an old session, but --resume does" {
+    provide { red.system.file_io.TestFiles, std.sys.Clock.Fixed } {
+        for is_note in [false, true] {
             let dir = session_temp()?
             defer std.r#test.TempDir.close_quiet(move dir)
             let config = std.path.OsPath.from_str(std.sys.Fs.resolve(dir.path())?)
             let sessions = config.join_str("sessions")
+            let drive = config.join_str("drive")
             std.sys.Fs.create_dir_os(sessions)?
-            let snapshot = if left is .BlankNote | .Note { note_session(config, NOTE, 1) } else { crashed_session(config) }
-            let text = snapshot.buffers[0].contents.clone()
-            if left != .NoFile {
-                let on_disk = if left is .OlderOnDisk | .Emptied { "older\n" } else { text }
-                std.sys.Fs.write_os(config.join_str("a.txt"), std.bytes.of_str(on_disk))?
-            }
-            if left == .NothingUnsaved { snapshot.buffers[0].dirty = false }
-            if left == .Emptied { snapshot.buffers[0].contents = "" }
-            if left == .BlankNote { snapshot.buffers[0].contents = "\n \n" }
-            let store = ended_session(sessions, "editor-one", move snapshot, .Crashed, left == .TypedLater)?
-            // Nothing shows how an older one ended.
-            if left == .OlderRed {
-                std.sys.Fs.write_os(config.join_str("a.txt"), std.bytes.of_str("older\n"))?
-                std.sys.Fs.write_os(store.directory.join_str(EDITOR_LOCK), [])?
-            }
-            let missed = left is .OlderOnDisk | .Emptied | .NoFile | .Note | .TypedLater
-            assert (left, says_unsaved(sessions)?) == (left, missed)
+            std.sys.Fs.create_dir_os(drive)?
+            let file = drive.join_str("a.txt")
+            std.sys.Fs.write_os(file, std.bytes.of_str("older\n"))?
+            let snapshot = if is_note { note_session(drive, NOTE, 1) } else { crashed_session(drive) }
+            if is_note {
+                keep_in_workspace(config, snapshot.clone())?
+                let _ = ended_session(sessions, "editor-one", move snapshot, .Crashed)?
+            } else { let _ = plain_session(sessions, move snapshot)? }
+            let folder_id = std.sys.Fs.stat_os(drive)?.file_id().get()?
+            let file_id = std.sys.Fs.stat_os(file)?.file_id().get()?
+            let (says, searching, resuming) = touches(sessions, folder_id, file_id, Atomic.new(0u64))?
+            // The next start in that folder shows the note anyway.
+            assert says != is_note
+            assert searching == 0 && resuming > 0
         }
     }
 }
