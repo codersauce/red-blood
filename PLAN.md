@@ -91,7 +91,7 @@ These came up while planning. You accepted 1, 2 and 4 as they were, and 5 with a
 |---|---|
 | red | `881ac1915ccca24c3d02033f17e9506962513d3b`, close to 0.18, since 2026-12-26. Recorded without its Cargo feature `terminal`, because agent terminals come after the beta. Until then the pin was `a9af0d1f`, v0.17.0 plus one change (#563) |
 | vimlet | v0.2.2, `4a021dc7f567e0c8c394154ba66008f018302647`, the version red builds with |
-| Blood | 0.0.22, since 2026-12-24. Phases 0 to 2 were built with 0.0.19, and 0.0.20 came after that. |
+| Blood | 0.0.25, since 2026-12-28 (the user's yes of that day). Phases 0 to 2 were built with 0.0.19, then came 0.0.20, and 0.0.22 on 2026-12-24. |
 | Neovim | 0.12.1, for vimlet's test cases. This Mac has 0.12.2. |
 | C code we keep | Lua 5.5.1, tree-sitter 0.25.10 and red's bundled grammars, at the versions in red's `Cargo.lock` |
 
@@ -707,7 +707,7 @@ Codex and Claude Code, the agent pane, inline assist, comments, history, reviews
 Updates, welcome, tutorial, lessons, what's new, self-check and the commands for red's built-in files. Then we catch up with red a second time, package the three platforms, and take over red's name and folder.
 
 - **The beta comes first,** see "The finish line". It may still lack the terminals and Flare, and red gets built on your Mac instead of being packaged.
-- **Before every package, `tools/check-loops`,** for each platform and on exactly the commit that gets packaged, as long as the port is on Blood 0.0.21 or 0.0.22. Those can compile one kind of loop wrongly (`BUGS.md`, "Blood"). A Mac checks the Linux packages too. If it finds a loop, there's no package until that one is looked at or rewritten.
+- **Before every package, `tools/check-loops`,** for each platform and on exactly the commit that gets packaged, as long as the port was on Blood 0.0.21 or 0.0.22. Since 0.0.25 it's no longer needed. Those two can compile one kind of loop wrongly (`BUGS.md`, "Blood"). A Mac checks the Linux packages too. If it finds a loop, there's no package until that one is looked at or rewritten.
 - **Done when** nothing calls `todo.port` any more, all recordings, tests and speed limits pass on all three platforms, sessions from Rust red open, and you've used it for your own work long enough to trust it.
 
 ## Astra and Ada
@@ -912,6 +912,7 @@ From phase 10, the user's terminals and agents:
 - **The question before a terminal is handed over is newer than the pin** (red #634, 57c9d644f): with Claude Code it says "Your Claude Code rules for Bash do not apply there.", and "Hand over" only works once that was in sight. The pinned red doesn't say it. "Let it read" waits for that too, if the agent asked to run commands. Nothing changes for Codex, whose rules red checks, or if the agent only asks to read. The manual (`AGENT_WORKFLOW.md`) gets its sentence about this with the pin.
 - **`red --stop` waits until the session is gone:** newer than the pin (red #652, 64f6b643b). It comes back once the owner has saved its work and given up the name, or fails after 10 seconds. `--detach` waits as long for an owner of the same name that is just ending. An attached window hears that the session is over and ends without an error. In the pinned red, `--detach` right after `--stop` can fail with "already running", and the window ends with "Broken pipe". The manual (`DETACH.md`) gets its sentences about this with the pin.
 - **`red --stop` refuses if unsaved text would be lost:** if neither the journal nor a last snapshot can be written, for example on a full disk, the session goes on, and `--stop` names the texts and the reason and fails. Whoever wants to give the text up attaches and quits with `:qa!`. Rust red ends with status 0 there, and the text is gone (`BUGS.md`).
+- **Red also asks before `RM -rf` and `SUDO`** in a terminal that was handed over: newer than the pin (red #661, ac77eb881). The pinned red only knows them in small letters, and on a Mac both start the same program (`BUGS.md`). None of the recorded command lines gets another answer.
 - **Each message to the agent shares only the terminals that it mentions itself,** and only once the agent has it. That's newer than the pin too (red #651, b8c1e59f8). In the pinned red, all waiting messages have one list, so an earlier one shares the terminals of a later one, even if that gets discarded (`BUGS.md`). What follows from that:
   - After "Decline", the agent may ask again once it has your next message. In the pinned red, sending that to the queue is enough.
   - If sending fails, nothing is shared, and "Decline" still counts. The message then shares its terminal in the new conversation. So does "Retry". In the pinned red, the agent has to ask.
@@ -923,7 +924,6 @@ From phase 10, the user's terminals and agents:
 
 From phase 10, Flare:
 
-- **Red also asks before `RM -rf` and `SUDO`** in a terminal that was handed over: newer than the pin (red #661, ac77eb881). The pinned red only knows them in small letters, and on a Mac both start the same program (`BUGS.md`). None of the recorded command lines gets another answer.
 - **A search that Flare no longer needs** doesn't hang: newer than the pin (red #640).
 - **"Code actions" without a language server:** Flare's window stays at the bottom. In Rust red it jumps to the top.
 - **A terminal whose program doesn't start within two seconds** is closed again. Rust red would wait for it. Until then, red waits too.
