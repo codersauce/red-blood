@@ -6,14 +6,15 @@ Port core owns `STATUS.md`, `main` and all merges. Last updated 2026-12-28. What
 
 **`macro-quit` is in `main`** (PR 38). A macro and `.` could end the port after a plugin's command or a suspend.
 
-## Next: my two branches after the move to Blood 0.0.25
+## Now: both branches are in the next bundle, on Blood 0.0.25
 
-**The tenth package is in `main`** (3681c84f, PR 51), with `unsaved-after-crash`, `stop-waits`, `stop-keeps-text`, `claude-bash-rules` and `destructive-capitals`. Port core moves `main` to Blood 0.0.25 next, on its own. Nothing of mine gets built before that. Then, in this order:
+**The tenth package is in `main`** (PR 51), with `unsaved-after-crash`, `stop-waits`, `stop-keeps-text`, `claude-bash-rules` and `destructive-capitals`. `main` is on Blood 0.0.25 since e703b840.
 
-1. Merge `main` into `resume-goes-on` (f1c4b2f6). In 0.0.25, `EPERM` is `.NotPermitted` and no longer `.Denied`, and the compiler doesn't report it. So first see the test in `red/startup_resume_tests.blood` that goes through `EACCES` and `EPERM` fail, then add `.NotPermitted` to `stays_refused` in `red/session/store.blood`. It's the only such place that `blood-25-trial` (fbc0b26b) doesn't have yet, because the function is new.
-2. Put `newer-bash-rules` (a01d9639) on top. 0.0.25 also wants each package to list the packages whose methods it calls.
+**`resume-goes-on` 483b7919 and `newer-bash-rules` c12ead13** (on top of it) are in `next-bundle`. `EPERM` is `.NotPermitted` in 0.0.25, so `stays_refused` has both now. Its test failed before that.
 
-Only read so far: both merge without conflicts, with `main` 3681c84f and with `blood-25-trial` fbc0b26b.
+**Tried at `next-bundle` 2b950731 on the second Mac:** 422 of 422 tests of the sessions, the start and the rules, a release build, and `check-unsaved` 16 of 16. Not yet: `check-sessions`, the crash checks, `check-older` and Linux. They come with the complete round.
+
+**Red #662 is merged and will be in 0.18.1.** The comparison with `stop-keeps-text` is in `CATCHUP.md` on `next-pin-018` (15755dd0), with two small points for the pin.
 
 ## Claude Code's rules for Bash (red #650), and the next pin
 
