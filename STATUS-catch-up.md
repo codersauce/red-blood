@@ -16,13 +16,15 @@ Port core owns `STATUS.md`, `main` and all merges. Last updated 2026-12-28. What
 
 ## Now: three branches, in the order in which they're to be merged
 
-**1. `unsaved-after-crash`** (red #648), 969b5c48. Port core and Ada have read it, Port speed's review is still to come. All measurements and trials with it passed (Port core has the numbers). What the two reviews asked for lies uncommitted in `.jobs/unsaved` until Port speed has answered:
+**1. `unsaved-after-crash`** (red #648), 75028f1c. Port core, Ada and Port speed have read 969b5c48. None found a way to lose text, and what they asked for is in since then:
 - `--resume` starts in the current folder if the session's own is gone, and says so.
+- The hint doesn't come for a text without a name that the next start in its folder shows anyway.
+- The search never touches the files and folders of old sessions, which could be on a drive that doesn't answer.
 - `missed` is cleared for a text that the workspace keeps, `trim_text`, and the queue is asked once more when it closes.
-- Two existing checks change with that, each in a commit of its own. **They wait for the user's yes** (Port core asks): one test in `red/startup_tests.blood`, and how `tools/crash-red` causes its ordinary error.
-- Then: a build, `check-unsaved` with its two new checks, and a few seeds of `crash-red`.
+- Two existing checks change, each in a commit of its own (fccf8271, 75028f1c). **They wait for the user's yes** (Port core asks): one test in `red/startup_tests.blood`, and how `tools/crash-red` causes its ordinary error.
+- **Queued for the big lane:** tests, a build, and all trials with it. After that Port core reads the difference from 969b5c48.
 
-**2. `stop-waits`** (red #652), 5f7a284d. Port core has read it and has nothing left to change. Waits for: the owner's tests, a build and `check-sessions` in the big lane (queued), Linux with the next bundle, and the user's yes to the new expectation of `taken_over`. After the merge of the first branch I resolve `red/detach/server.blood` there: `note_quit` stays before the shutdown, and a `--stop` doesn't count as a quit. A new check: `--stop` with unsaved text, then a normal start mentions it.
+**2. `stop-waits`** (red #652), 5f7a284d. Port core has read it and has nothing left to change. Waits for: the owner's tests, a build and `check-sessions` in the big lane (after the first branch), Linux with the next bundle, and the user's yes to the new expectation of `taken_over`. After the merge of the first branch I resolve `red/detach/server.blood` there: `note_quit` stays before the shutdown, and a `--stop` doesn't count as a quit. A new check: `--stop` with unsaved text, then a normal start mentions it.
 
 **3. `stop-keeps-text`,** 71bb3997, on top of `stop-waits`. **`red --stop` on a full disk ended the session and lost unsaved text, in Rust red 0.18.0 and in the port** (tried with both finished programs, top of `BUGS.md` in `main`). Now it refuses and says why, unless the journal has everything. Its test passes, and the new check in `check-sessions` fails with the eighth package, as it should. No program has been built with it yet. Ada reads it, because it changes the order of saving.
 
