@@ -157,6 +157,29 @@ The first three were found by Ada in the review `safe-saves-review`, by reading.
 
 On a drive that doesn't number its files, red asks before it repairs a file that its own save broke, as for any file that somebody else has changed. That's the safe side, and `:w!` still works. The second review tried this one.
 
+### Port: going back two versions after a crash can leave new text unprotected (known limit)
+
+- **Where:** 443a92b2, the first version that reads short snapshots. It doesn't know yet that a session has to keep version 2 (`leaves_short_snapshot` in `red/session/write_directory.blood`, since f4832fa2).
+- **What happens,** in exactly this order:
+    1. The new port, with the second step of improvement 35, has a file of at least 1 MB without unsaved changes. Its `latest.json` is short and has version 2.
+    2. It crashes, and `red --resume` runs with 443a92b2. That version reads the short snapshot and shows the right text.
+    3. Its first snapshot is whole and has version 1. The short one becomes `previous.json`, with version 2.
+    4. 443a92b2 crashes too, before its second snapshot. The second one would make `previous.json` version 1 as well, and the gap would be closed.
+    5. `red --resume` runs with a port from before 443a92b2, such as 288d2aac. It can read `latest.json`, so it shows the text and lets you type. But it refuses to write a snapshot because of `previous.json`, and says "Crash recovery is not being saved".
+    6. If that port crashes as well, what was typed in step 5 is gone. Everything from before is still there.
+- **How to avoid it:** don't go back further than 443a92b2, the sixth package. Going back one version is safe: 443a92b2 reads the session and protects it, and an older version stops with a message.
+- **Status:** confirmed with finished programs on 2026-12-27, in one of six cases. It stays as it is, because an installed 443a92b2 can't be changed any more.
+
+### Port: Rust red in the port's own folder can leave a session that an old port can't protect (known limit)
+
+- **What happens,** in exactly this order:
+    1. The port leaves a session with a short snapshot, and Rust red goes on with it.
+    2. Rust red writes one snapshot and stops. Its `latest.json` has no journal block, and the short one with version 2 is `previous.json`.
+    3. A port from before 443a92b2 opens the session. It moves the journal to `failed-journals`, and can't write its first snapshot.
+- **It ends** with the next snapshot that Rust red writes, because then `previous.json` is one of its own.
+- **When it can happen:** only if somebody points Rust red at the port's folder. The port has one of its own.
+- **Status:** found by the second review of improvement 35, 2026-12-27. Accepted by Port core.
+
 ### Port and red: another program that writes into the same file during a save can spoil it, and red says "written"
 
 - **Where:** `write_buffer_contents` and `ensure_still_there` in `red/text/buffer`, and `write_buffer_contents` in Rust red's `src/buffer.rs`.
