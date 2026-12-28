@@ -578,7 +578,9 @@ For the user, in one list. Smaller differences are in `PLAN.md`.
 
 ## Red 0.18.1 so far
 
-By Port catch-up on 2026-12-27: the commits after 0.18.0 up to d9c5bcd40, read in the code. "Tried" means the finished port 77acd65e and Rust red 0.18.0, each in a home of its own. 0.18.1 isn't out, so more can come. No library changes, and vimlet stays.
+**The next pin is 0.18.1 if it's out when the ninth package is done, otherwise 0.18.0.** The user said yes to that on 2026-12-28.
+
+By Port catch-up on 2026-12-27 and 28: the commits after 0.18.0 up to b4459e206, read in the code. "Tried" means the finished port 77acd65e and Rust red 0.18.0, each in a home of its own. 0.18.1 isn't out, so more can come. No library changes, and vimlet stays.
 
 | Commit | What | In the port |
 |---|---|---|
@@ -593,7 +595,13 @@ By Port catch-up on 2026-12-27: the commits after 0.18.0 up to d9c5bcd40, read i
 | 8983d2414 (#650) | Claude Code's rules for `Bash` also hold in red's terminals | **To port,** see below |
 | d9c5bcd40 (#653) | Ctrl-w Enter in every terminal of one's own | On `mentions-as-red` |
 | #653 | A program's end is only reported after its last output | **Probably the same,** only read: `note_exit` in `red/terminal/session_output.blood` gives up after 2 s, even if the system still holds output. Red now asks the system. In the port one thread reads and also notices the end, so it takes a very busy computer |
-| #653 | Two gaps in the rules from #650 | Belongs to #650 |
+| #653 | Two gaps in the rules from #650 | Ported together with #650 |
+| e03a7092 (#654) | The user's own Ctrl-w Enter and Ctrl-w Tab stay theirs in a terminal that isn't shared, and so does a prefix that means something else in Normal mode | In the ninth package (0eef93c0) |
+| 2432fabb9 (#655) | A resumed editor no longer drops scratchpads that it never had open | **Never in the port.** Only #648 brought that mistake into red, and no release had it. `unsaved-after-crash` has the repaired form |
+| 00ed41099 (#657), fefc084fe (#656) | Revide on Linux | Nothing to do |
+| b4459e206 (#658) | Tests start their stand-in programs through a shell | Nothing to do |
+
+**None of these repairs lost text or an ending red that the port has too,** except #648, which is in work.
 
 ### How big #650 is
 
@@ -602,11 +610,48 @@ By Port catch-up on 2026-12-27: the commits after 0.18.0 up to d9c5bcd40, read i
 - **Recordings:** at the start of each turn, red asks Claude Code for its settings. All 320 sessions in `claude_sessions.jsonl` send a message, so expect a change in all of them, and in one of the 27 in `claude_starts.jsonl`. The stand-in for Claude Code has to answer that question. `shared_terminals.jsonl` doesn't have the sentence.
 - **It decides what an agent may run.** So red's tests come first, and somebody else reviews it.
 
+### #650 in parts
+
+| Part | Rust | Check | Before the pin? |
+|---|---|---|---|
+| A. Compare a pattern with a command, and read the rules and hooks from Claude Code's answer | `matches` to `overlap`, `from_settings` | 3,000 pairs of a pattern and a text, and the settings of C | **Yes, done** |
+| B. Find every command in a line, also behind `sudo`, in `$(…)` or `sh -c` | `Line` | 4,943 lines with their commands, words, folders and variables | **Yes, done** |
+| C. The verdict, with files, folders and links | `check` | 7,380 verdicts under 82 settings, and all 13 tests of `rules_tests.rs` | **Yes, done** |
+| D. Refuse, ask each time or run in a terminal, and look at the folder of a terminal that was handed over | `terminal.rs` | red's tests there, new sessions | No, it needs E |
+| E. Ask Claude Code for its settings at each turn | `session.rs` | `claude_sessions.jsonl` and `claude_starts.jsonl` | No, all 320 sessions change |
+
+A to C are on `claude-bash-rules` (c7968ba4), written by Port catch-up, in `red/providers/claude/rules/`. **Nobody has reviewed them yet, and nothing in red calls them.** `tools/recorder/record-claude-rules` makes the recording from b4459e206 and has a pin of its own. The 13 lines that are built to take long need 0.4 s together, as in Rust.
+
+With D and E, the sentence "Your Claude Code rules for Bash do not apply there." goes, and so does the difference in `PLAN.md`.
+
+### The recorder with b4459e206
+
+**It builds,** with and without `terminal`, with at most 6.5 GB, in a folder of its own (`.jobs/pin-018/.rust/at-654`). On top of the three changes for 0.18.0, `tools/recorder/copy-terminals` needs other counts for `session.rs`: `now=7, elapsed=3` instead of 8 and 4, because #653 reads the clock once and passes it on. At e03a7092 it recorded all 145 sessions of the terminals twice, the same both times. Nothing has been recorded at b4459e206 yet.
+
+### Also for the pin's branch
+
+Sent by Port agents on 2026-12-28:
+
+- **`empty_home` in `tools/crash-red`** writes `last_seen_version` 0.17.0 into `preferences.json`. With a newer red the release notes then cover the screen. All nine scenes of `compare-terminals` differed because of that. It belongs to the tools that read the version from one place.
+- **Two exceptions go,** and both fail by themselves with the new pin: `red/editor/recordings/newer_rows.blood` with its test, its call in `suite.blood` and `red/fixtures/next/prefix_keys.jsonl`, and in `tools/compare-terminals` `with_newer_list`, `row_of` and `LIST_OF_KEYS` with `red/fixtures/next/prefix_keys_screen.json`. They're on `list-of-prefix-keys-2` (ceca6f5f). The recording `prefix_shows_its_keys` has to be made again then.
+- **Ctrl-w Tab in frozen output:** the condition for Tab in `add_control_keys` goes, see "For the next pin" in `PLAN.md`.
+
+### What a user of 0.18.1 has and the port doesn't
+
+As of b4459e206, compared with 0eef93c0. The list for 0.18.0 above still holds, except for Flare and the two sentences: 0eef93c0 has all three. New since then:
+
+- **Claude Code's rules for Bash in red's terminals** (#650). Until D and E are there, the port asks before every new command, as 0.18.0 does, and says that the rules don't apply.
+- **The hint about unsaved text after a crash** (#648). It comes with `unsaved-after-crash`.
+- **An orderly end after `red --stop`** (#652). It comes next, on a branch of its own.
+- **The reason after "No definition found"** (#649).
+- **The color of `provide { app.Host }`** in Blood files (#649).
+- **Ctrl-w Tab in the frozen output** of a terminal of one's own (#653). It comes with the pin.
+
 ### 0.18.0 or 0.18.1 as the next pin?
 
-**Advice: 0.18.1, if it's out when Flare is switched on. Otherwise 0.18.0 as decided, without waiting.** The user decides.
+**Decided by the user on 2026-12-28: 0.18.1, if it's out by the time the ninth package is done. Otherwise 0.18.0, without waiting.** The reasons:
 
 - The recordings would only change once. With 0.18.0 first, all 320 sessions with Claude Code change again a little later.
 - 0.18.0 has mistakes that the port should never copy: the stuck listing, and text that's hidden after a crash. With 0.18.1 they aren't differences any more.
 - What's prepared for 0.18.0 stays useful: 0.18.1 changes no library. The recorder needs one more trial.
-- Against it: #650 has to be ported first, or be listed as missing.
+- Against it: the rest of #650 has to be ported first, or be listed as missing.
