@@ -620,11 +620,14 @@ By Port catch-up on 2026-12-27 and 28: the commits after 0.18.0 up to b4459e206,
 | D. Refuse, ask each time or run in a terminal, and look at the folder of a terminal that was handed over | `terminal.rs` | red's tests there, new sessions | No, it needs E |
 | E. Ask Claude Code for its settings at each turn | `session.rs` | `claude_sessions.jsonl` and `claude_starts.jsonl` | No, all 320 sessions change |
 
-A to C are on `claude-bash-rules` (3ba382ab), written by Port catch-up, in `red/providers/claude/rules/`. **Nothing in red calls them yet.** Port core compared them with `rules.rs` function by function, and its two findings are handled. A separate Claude is reading c7968ba4 as well.
+A to C are on `claude-bash-rules` (e26d4132), written by Port catch-up, in `red/providers/claude/rules/`. **Nothing in red calls them yet.** Port core compared them with `rules.rs` function by function, and a separate Claude compared about 126,500 results with red's own code. Their five findings are handled in e26d4132. Run again after that, 117,267 of these results had no wrong one.
 
 **No model outside of Claude has read this part.** OpenAI's filter refused the job for Ada as a possible security risk on 2026-12-28, and it isn't sent again. **The user should know that before D and E connect it to anything,** because it decides what an agent may run.
 
-**In one place the port is stricter than red:** a path that is there but can't be followed is a doubt, so red asks. Its test needs Linux and hasn't run yet. It goes with the next Linux run that takes place anyway.
+**In two places the port is stricter than red, on purpose,** and asks:
+
+- A path that is there but can't be followed or looked up, such as a chain of links that is too long. The test for a name that isn't valid UTF-8 needs Linux and hasn't run yet. It goes with the next Linux run that takes place anyway.
+- A line that reads itself again and again. In red's `main` that takes exponential time (`BUGS.md` on `claude-bash-rules`).
 
  `tools/recorder/record-claude-rules` makes the recording from b4459e206 and has a pin of its own. The 13 lines that are built to take long need 0.4 s together, as in Rust.
 
