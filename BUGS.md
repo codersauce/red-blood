@@ -586,6 +586,14 @@ Both found by Ada in `red/editor/session/before_stop.blood` and only read, not t
 - **It can say yes too early:** if the journal on the disk was damaged without changing its length, red doesn't notice, because it only looks at the file's identity and length. If the last snapshot then fails, too, `--resume` loses the edits since the snapshot before it. Reading and checking everything before each stop would take too long for that.
 - **It can refuse although there's room:** if only the journal can't be written, red doesn't get as far as a new snapshot, because it syncs the journal first. The session goes on, and `:w` or `:qa!` helps. That's the safe side.
 
+### The port: a snapshot of a newer red isn't recognized while the session is open
+
+- **Where:** `read_slot` in `red/session/checked_generation.blood`. Seen by reading (2026-12-28, Ada's review of 3c8103c7), not tried.
+- **What happens:** once red has written a snapshot, it only trusts its own ones. If somebody puts a newer red's `latest.json` into the folder of the open session, red takes it for a damaged file and replaces it with its next snapshot. Rust red looks at the version first and refuses.
+- **How likely:** somebody has to copy the file in by hand, because the open session's lock keeps a second red out. At the start, both editors refuse a newer snapshot.
+- **Fix:** ask an unknown file for its version (`check_prefix`) before it counts as damaged. That only costs something for a file that isn't ours.
+- **Beside it, only at exactly 256 MB:** `check_oversized` and `check_prefix` ask whether a token begins on the last byte that may be read, and Rust asks whether that byte was used. If a word such as `true` is cut off there, Rust refuses to replace the file, and the port probably does. It has no practical effect.
+
 ### The port: one session that can't be read keeps `red --resume` from the others
 
 - **Where:** `SessionStore.resume_for_editor` in `red/session/old_sessions.blood`, and `recover_startup` in `red/startup.blood`.
