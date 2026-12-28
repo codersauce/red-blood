@@ -633,6 +633,8 @@ A to C are on `claude-bash-rules` (e26d4132), written by Port catch-up, in `red/
 
 **For D and E, from Port core's review:** `check` asks the disk for up to 1,000 words in up to nine folders, and lists folders. In a folder with 100,000 files or on a network drive that can take noticeably long. So it must not run in the editor's main loop, but where the agent's request is handled, and the user can cancel meanwhile (improvement 3). It needs a test that keys still work during a slow check.
 
+**When red's `main` has its repair for nested commands** (planned before 0.18.1): compare its limit with the port's, 256 KB of text plus 64 bytes per read. If red says "can't tell" from another point on, red's limit counts, and `recorded.jsonl` gets new rows for it. The same goes for the commands in `BUGS.md` that get past the rules, if red repairs them.
+
 **A to C can go into `main` after the ninth package,** once their Linux test has run. They don't have to wait for the pin, because nothing calls them.
 
 With D and E, the sentence "Your Claude Code rules for Bash do not apply there." goes, and so does the difference in `PLAN.md`.
