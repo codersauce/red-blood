@@ -6,6 +6,16 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 
 ## Can lose work, hang or crash the installed red
 
+### red 0.18.0 and the port up to the ninth package: an agent's `RM -rf` runs without a question in a terminal that you handed over
+
+- **Where:** `looks_destructive` in `src/agent_tools/terminal.rs`, and in the port in `red/terminal/approval/checks.blood`. Both look for `rm`, `sudo` and `doas` in small letters. A Mac's disk usually ignores the case, so `RM` starts `rm`.
+- **What happens:** you hand one of your terminals to Claude Code or Codex so that it may run commands there. Red still asks before `rm -rf x` and `sudo ls`. With `RM -rf x` or `SUDO ls` it doesn't, and the command runs.
+- **Since when:** in the port since it has terminals, in red's releases since 0.18.0.
+- **Way out:** hand no terminal over, or watch what runs there.
+- **Shortest test:** `tools/check-editor RED asks_before_harm`, with the stand-ins for both agents. It deletes a file of its own.
+- **Status:** confirmed on macOS with Codex's stand-in in the installed port e5926675, and with small tests for both agents. `sudo` only with the small tests. Rust red 0.18.0 has the same code there and wasn't tried. No model was ever seen writing a command that way.
+- **Fixed in red** with #661 (ac77eb881), which will be in 0.18.1. **The port** does the same from the tenth package on.
+
 ### red 0.18.0 and the port up to the ninth package: `red --resume` refuses if the crashed session's folder is gone
 
 - **Where:** `src/startup.rs:61`, and in the port `prepare_session_editor` in `red/startup.blood`. Both change into the session's folder first, and end if that fails.
