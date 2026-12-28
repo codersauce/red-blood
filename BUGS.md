@@ -1321,7 +1321,7 @@ Read in `src/editor/terminal_windows.rs` and `src/editor/agent_watch.rs` by the 
 
 ## Blood
 
-Found in 0.0.19. Issues #917, #717 and #1610 are still open in 0.0.22, and #917 still gives the wrong result there. #403 is fixed after 0.0.22, so the next version brings that.
+Found in 0.0.19. Issues #917, #717 and #1610 are still open. Tried again with 0.0.25 on 2026-12-28: #917 still gives the wrong result there, and #1610 is still refused. #403 and the loop over pairs are fixed.
 
 ### A call can change its own earlier argument (issue #917)
 
@@ -1344,7 +1344,7 @@ Found in 0.0.19. Issues #917, #717 and #1610 are still open in 0.0.22, and #917 
 - **Where:** the test runner
 - **What happens:** the checks after `exit(0)` never run, and the test counts as passed.
 - **Shortest test:** a test that calls a function with `std.os.exit(0)` in it and then says `assert false`. It passes.
-- **Status:** confirmed. The issue is closed, and the version after 0.0.22 brings the fix.
+- **Status:** fixed. It passes in 0.0.22, and 0.0.25 says "test process exited with status 0 before returning".
 - **The port** works around it: the check also compares how many tests ran (`PLAN.md`, "Risks").
 
 ### `blood test` also builds tests that nobody chose, and can need three times the memory
@@ -1361,7 +1361,7 @@ Found in 0.0.19. Issues #917, #717 and #1610 are still open in 0.0.22, and #917 
 - **Where:** the compiler of 0.0.21 and 0.0.22, in debug and release builds
 - **What happens:** in `while i < n { let j = i + 1; while j < n { … } }`, `i` carries on while a third loop around both raises `n`. The compiler ends the loop over `i` one step early, so the last index runs again in the next round. Nothing says so.
 - **Shortest test:** `EXAMPLE` in `tools/check-loops`. `s[0]` is 10 in 0.0.20 and 30 in 0.0.22.
-- **Status:** confirmed, and fixed in 0.0.23. There's nothing to report.
+- **Status:** fixed in 0.0.23. The shortest test fails with 0.0.22 and passes with 0.0.25, in a release build. There's nothing to report.
 - **The port** isn't affected: `tools/check-loops` found no such loop in `main` de4e223b, on macOS arm64. It runs before every package until the port is on 0.0.23 or newer.
 
 ### Programs for Intel Macs don't build, and neither do Linux programs on a Mac
@@ -1465,6 +1465,56 @@ Found in 0.0.19. Issues #917, #717 and #1610 are still open in 0.0.22, and #917 
 - **Shortest test:** the rules `*.key` and `!{public/a.key,b.key}`, and the file `private/b.key`.
 - **Status:** confirmed for Copilot's `excluded_patterns`, found by Ada. Git itself knows no braces. No issue filed.
 - **The port** matches Copilot's patterns and the ignore files for agents with code of its own (`red/search/exclusions.blood`), which agrees with Rust red on 34,000 random lists and 36,000 paths. Project search, the file picker and an agent's file list still use `walk`.
+
+### New in 0.0.25: a value that has JSON in it counts as borrowed in generic code
+
+- **Where:** the compiler, error `live_view`
+- **What happens:** in code with a type parameter `T`, a struct that has both a `T` and a recursive type in it (JSON, or any tree) counts as borrowed from the table it was removed from. So the table can't be changed any more. It even happens if the function only gives back a `bool`.
+- **Shortest test:** 0.0.22 accepts it. Without `tree`, or with a normal type instead of `T`, 0.0.25 does too.
+
+  ```blood
+  pub enum Tree { Leaf, Node(Vec<Tree>) }
+  pub struct Running<T> { origin: T, tree: Tree }
+  pub fn put_back<T>(mut table: std.BTreeMap<u64, Running<T>>, id: u64) {
+      let .Some(running) = table.remove(id) else { return }
+      table.insert(id, move running)
+  }
+  ```
+
+- **Status:** confirmed in 0.0.25. No issue filed.
+- **The port** works around it: `T: Storable` says that `T` borrows nothing (`red/lsp`, `red/providers/shared/tools.blood`).
+
+### New in 0.0.25: a map inside a map can't be changed through `values_view_mut`
+
+- **Where:** the compiler, error `live_view`
+- **What happens:** `insert` into a `Map` that `values_view_mut` lent for writing is refused. `push` into a `Vec` is fine there, and so is passing the inner map to a function with `mut`.
+- **Shortest test:** `fn put(mut outer: Map<u64, Map<u64, u64>>, key: u64) { let slot = outer.ensure_default(key); let values = outer.values_view_mut(); values[slot].insert(1, 2) }`
+- **Status:** confirmed in 0.0.25, and accepted by 0.0.22. No issue filed.
+- **The port** works around it with a small function (`set_mark` in `red/editor/marks.blood`, `set_layout` in `red/onboarding/preferences/store.blood`).
+
+### New in 0.0.25: a cursor can't move its own borrowed text, in a trait's function or a closure
+
+- **Where:** the compiler, error `view_escapes`
+- **What happens:** a struct with two borrowed texts can set one from the other in a plain function. In a trait's function, such as `next` of `std.Iter`, that's refused with "keeps a borrow in param 0". The same goes for a closure that hands such a struct from outside to a plain function with `mut`. Nothing gets out in either case.
+- **Shortest test:**
+
+  ```blood
+  pub struct Walk { text: view str, chunk: view str }
+  impl std.Iter<u64> for Walk {
+      fn next(mut walk: Walk) -> Option<u64> { walk.chunk = walk.text
+          .None }
+  }
+  ```
+
+- **Status:** confirmed in 0.0.25, and accepted by 0.0.22. No issue filed. The closure is a case of its own, but probably has the same cause.
+- **The port** works around it: `rope.Chars` has a plain `next`, so a loop is `while chars.next() is .Some(c)` instead of `for c in chars`. `red/syntax/syntax_indent/events.blood` makes its `KeySource` inside the closure.
+
+### New in 0.0.25: `blood check` accepts a loop that `blood build` refuses with `LenderKilled`
+
+- **Where:** the compiler, error `unsupported ownership: BIR ownership rule LenderKilled`
+- **What happens:** `rule` in `red/filetype/config.blood` used one `scratch` for two searches in a loop. `blood check` passes, and then the build refuses the second search.
+- **Status:** seen in 0.0.25 with the commit before the workaround, no small test yet. 0.0.22 builds it.
+- **The port** works around it: the second search has a function with a scratch of its own (`matched_groups`).
 
 ### Looking at a big struct copies it several times
 
