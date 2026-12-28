@@ -12,7 +12,7 @@ By Port catch-up on 2026-12-27, first written before the code. It follows red #6
 Each recovery session is a folder with an `editor.lock`, which the running editor holds. So far the file is empty.
 
 - **Form:** the five bytes `open` and a line feed. Only the length counts, nobody reads the words. Empty means that the editor ended in order.
-- **It's written** right after the first snapshot, in the writer's thread, and synced once so that it also survives a crash of the whole computer. The first key doesn't wait for it. Before the first snapshot there's nothing that could be brought back. If a crash comes in the few milliseconds between them, only the hint is missing. If writing fails, red goes on and logs it.
+- **It's written** right before the first snapshot, in the writer's thread, and only with the light sync that keeps the order. The full sync of the snapshot then also covers the note, so it survives a crash of the whole computer without a sync of its own. The first key doesn't wait for it. A crash between the two does no harm, because without a snapshot there's nothing to bring back. If writing fails, the snapshot still comes, the next one tries again, and red logs it.
 - **It's taken away** when red quits because the user asked for it, after the last snapshot and after the journal is closed. It stays after a signal, a closed terminal window, an error, and `--stop`.
 - **It's read** at two moments: at a plain start in the background, and when `--resume` chooses a session. In both, red then looks whether there's text to miss: a file whose unsaved text differs from the disk, or a scratchpad that isn't blank. In the port, edits that are only in the journal count too.
 
