@@ -10,21 +10,25 @@ Port core owns `STATUS.md`, `main` and all merges. Last updated 2026-12-28. What
 
 - **Parts A to C are being reviewed:** Port core has read them, a separate Claude has, and no model outside of Claude has (OpenAI's filter refused, and it isn't sent again). All findings are handled. `claude-bash-rules` e26d4132, from 0eef93c0, all by me. It finds the commands in a line and says what the user's rules say about them. **Nothing in red calls it yet.** Checked here: Rust red's 4,943 lines, 7,380 verdicts and 3,000 patterns, red's 13 own tests, `blood check` and lint.
 - **Asking and refusing in terminals (D and E) come with the pin,** because all recordings with Claude Code change.
-- **`red --stop` (#652)** is on `stop-waits`, from 0eef93c0. Passed here: the tests of the socket and of waiting for the name. **The owner's tests haven't run yet:** they need more than the side lane's 12 GB, so they come in the big lane together with the build and `check-sessions`, in the same gap as `unsaved-after-crash`. Port core writes when.
 - **The next pin is 0.18.1 if it's out when the ninth package is done** (the user, 2026-12-28), otherwise 0.18.0. `CATCHUP.md` on `next-pin-018` (72083af1) has every commit up to b4459e206, the recorder's trial, and what a user of 0.18.1 has that the port doesn't.
 - **Blood on this Mac:** somebody made 0.0.25 the default on 2026-12-28 at 00:00:59. My commands set `BLOOD_TOOLCHAIN=0.0.22`.
 - **Files I'm changing there:** only new ones, `red/providers/claude/rules/` and `tools/recorder/{claude_rules,record-claude-rules}`, and two lines in `red/providers/package.blood`.
 
-## Now: unsaved text after a crash (red #648)
+## Now: three branches, in the order in which they're to be merged
 
-Branch `unsaved-after-crash`, from `next-bundle`. The code is there (55ac216e), and the trials after it. All of it is by me, so Port speed reviews it, and Port core reads it. The paper about the session's files is `tasks/unsaved-after-crash.md`.
+**1. `unsaved-after-crash`** (red #648), 969b5c48. Port core and Ada have read it, Port speed's review is still to come. All measurements and trials with it passed (Port core has the numbers). What the two reviews asked for lies uncommitted in `.jobs/unsaved` until Port speed has answered:
+- `--resume` starts in the current folder if the session's own is gone, and says so.
+- `missed` is cleared for a text that the workspace keeps, `trim_text`, and the queue is asked once more when it closes.
+- Two existing checks change with that, each in a commit of its own. **They wait for the user's yes** (Port core asks): one test in `red/startup_tests.blood`, and how `tools/crash-red` causes its ordinary error.
+- Then: a build, `check-unsaved` with its two new checks, and a few seeds of `crash-red`.
 
-- **Checked at 66af6781 on the second Mac:** `check-unsaved` 12 of 12, `check-sessions`, `check-editor`, and `crash-files` in four kinds. No text was missing. 3 of 60 `--nameless` runs stopped at a quit that probably took over 1.5 s.
-- **Slow quits:** 99% of them stayed below 0.51 s, and below 0.22 s in the eighth package. The likely cause, an extra full sync for the note, is gone since a8be1b07. Not proven yet: that needs a build, which waits for the ninth package's round (Port core writes). Then the eighth package, 66af6781 and the new state are compared in turns.
-- **Still missing:** the first picture and the first key before and after, memory and time with 20 sessions of 60 MB (both with `--alone`), and a round with `smaller-snapshots` once that's in `main`.
-- **The merge waits for:** the review, and Port core telling the user about the note in `editor.lock`. Red's repair of #648 (field `opened_session`) is on its `main` since #655 (2432fabb9), unchanged from what I ported.
+**2. `stop-waits`** (red #652), 5f7a284d. Port core has read it and has nothing left to change. Waits for: the owner's tests, a build and `check-sessions` in the big lane (queued), Linux with the next bundle, and the user's yes to the new expectation of `taken_over`. After the merge of the first branch I resolve `red/detach/server.blood` there: `note_quit` stays before the shutdown, and a `--stop` doesn't count as a quit. A new check: `--stop` with unsaved text, then a normal start mentions it.
 
-**Files I'm changing there:** `red/session/{abandoned,old_sessions,store,workspace_session,snapshot}.blood`, `red/session_writer.blood`, `red/session_chores.blood`, `red/editor/session/{snapshot,revisions,workspace_session}.blood`, `red/editor/state/sessions.blood`, `red/editor/notifications/publish.blood`, `red/startup.blood`, `red/program.blood`, `red/detach/server.blood`, `tools/{check-unsaved,check-older,crash-files,check-sessions}` with their parts.
+**3. `stop-keeps-text`,** 71bb3997, on top of `stop-waits`. **`red --stop` on a full disk ended the session and lost unsaved text, in Rust red 0.18.0 and in the port** (tried with both finished programs, top of `BUGS.md` in `main`). Now it refuses and says why, unless the journal has everything. Its test passes, and the new check in `check-sessions` fails with the eighth package, as it should. No program has been built with it yet. Ada reads it, because it changes the order of saving.
+
+**After that:** a branch in which `--resume` goes on with the next session if one can't be read (damaged `replaying.json`, missing journal).
+
+**Files I'm changing there:** `red/session/{abandoned,kept_texts,old_sessions,store,workspace_session,snapshot}.blood`, `red/session_{writer,chores}.blood`, `red/editor/session/{snapshot,revisions,workspace_session,before_stop}.blood`, `red/editor/state/sessions.blood`, `red/editor/notifications/publish.blood`, `red/editor/detached/core.blood`, `red/{startup,program,program_sessions}.blood`, `red/detach/{server,client,connection,ending,owner}.blood`, `red/session/session_ipc/endpoint.blood`, `tools/{check-unsaved,check-older,crash-files,crash-red,check-sessions}` with their parts.
 
 What red's commits for 0.18.1 mean is at the end of `CATCHUP.md` on `next-pin-018`.
 
