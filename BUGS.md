@@ -28,6 +28,13 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **Fix:** end after several empty reads right after each other. A single one can be a Ctrl-D in line mode.
 - **The port** had this too, up to the eighth package. Its check only asked `poll`, which says nothing about it on macOS, so red ended only when it had something to draw. A Ctrl-D in line mode also left it without a keyboard for good. Both are repaired since `closed-terminal`, with tests in `tools/check-tty` and `tools/check-editor`.
 
+### The check `one_last_snapshot` can fail on a loaded computer
+
+- **Where:** `one_last_snapshot` in `tools/check-editor`, and `save_last_values` in `red/editor/prompt/saves.blood`.
+- **What happens:** when red quits, it waits at most 100 ms for the preferences to be saved. If that takes longer, it writes the session with the mark that a plugin's value isn't saved yet, and later a corrected session. The check wants to see only one. Nothing gets lost.
+- **Seen:** once on 2026-12-28 with the ninth package, on a loaded Mac. The files of that run show the corrected session with all values. After that it passed 20 of 20, and 20 of 20 with the eighth package, which has the same code.
+- **Status:** explained from the code and those files. The 100 ms weren't measured in that run.
+
 ### The port up to the ninth package: letters typed within milliseconds before the window closes are lost
 
 - **Where:** `run_turns` in `red/editor/interactive_turns.blood` and `drain_input` in `red/editor/run_loop.blood`. Red reads many keys at once, handles them for a few milliseconds and draws. If drawing fails because the terminal is gone, red ends, and the keys that it has read but not handled are gone. After SIGHUP it's the same.
