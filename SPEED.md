@@ -200,7 +200,7 @@ The tenth package (0.0.22) against 7cea2354 (0.0.25), both with `--lto thin`, in
 
 - **The other scenarios of the board,** without the second start with 60 MB, are between 0.98 and 1.04 in time, with 1.00 inside the spread, and at 0.99 to 1.00 in instructions. The most memory is within 2 MB.
 - **50 MB more with 60 MB of text,** the same in both starts: the buffer for reading a file starts at 16 MB and grows. Since 0.0.25, what it grew out of still counts as red's memory, 16 and 32 MB. It stays in use, and saving the session adds nothing to it. `BUGS.md` has a small program for it. Files up to 16 MB aren't affected. **Repaired:** files up to 256 MB now get all their room from the start, and with 60 MB the memory is at 271, 397 and 769 MB again (`tasks/read-big-files.md`).
-- **Pasting 1 MB needs 9% more instructions.** Why isn't known yet.
+- **Pasting 1 MB needs 9% more instructions,** all of them where the terminal's input is read. For each pasted byte, `pkg/tty` compares with the two marks around a paste. 0.0.22 built `std.bytes.starts_with` and `ends_with` into that loop, and 0.0.25 calls them. A small program with only this parser needs 267 instead of 221 million instructions for 1 MB, so 46 million more, and red needs 45 million more. The time is the same, about 18 ms (M5 Max in use). An idea that avoids most of this work is in `IDEAS.md`, "Look only for the end of a paste".
 - **Indenting in Rust** (five rounds, scenarios of this comparison only): 50 lines again at 1.00 for instructions and 0.98 (0.88 to 1.07) for the time, typing nested blocks at 0.99 and 1.02 (0.96 to 1.03).
 - **Moving by words in a very long line** with plain text, one accent every 14 words or many other characters: 0.99, 1.00 and 1.00 for instructions, and 0.99 to 1.00 for the time.
 - **Typing in a Rust file varies a lot between runs,** by up to 16% in instructions, with either version. Five rounds gave 0.93 once and 0.98 once, nine gave 0.99. So a single comparison with five rounds says little there.
@@ -312,6 +312,7 @@ The highest amount in each scenario, in MB, medians of three runs each on 2026-1
 
 ## Not tried yet
 
+- **Pasting: look only for the end of the paste,** instead of checking all of it again as keys for each byte. See `IDEAS.md`. Up to 18 ms for 1 MB, not measured.
 - **Starting: take keys while the first snapshot is written.** See `IDEAS.md`.
 - **Quitting: save the preferences and the last snapshot at the same time.** See `IDEAS.md`.
 - **No SHA-256 for snapshots that the writer still has.** It could compare the file with the bytes it holds. A quarter of the time of a start with 60 MB is hashing, all of it in the background.
@@ -322,6 +323,7 @@ The highest amount in each scenario, in MB, medians of three runs each on 2026-1
 
 From profiles of Rust red at the old pin, a9af0d1f. None of them has been tried there.
 
+- **Pasting: each byte is checked as a key.** The modified crossterm adds a byte and then calls `parse_event` for everything so far (`vendor/crossterm/src/event/source/parser.rs`), also in the middle of a paste, where only the closing mark matters. The port has the same loop, and there it's most of the time for reading a paste. From reading the code, not measured in Rust red.
 - **Typing: the state for plugins** is put together again after each key, for 15% of the time, also if no plugin asks for it.
 - **Typing: the current folder** is asked from macOS on every key (`getcwd`, 6%), and the project folder is looked at for Git's branch. Both could be remembered for a moment.
 - **Typing: splitting lines into characters as people see them** takes 11%. Lines that are plain ASCII don't need it.

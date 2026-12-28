@@ -203,6 +203,16 @@ You want this one, later, as a change of its own in red.
 - **Not covered by it:** the search for suggestions looks up in a table whether each such character belongs to a word. That's another 27% while typing in lines with many of them, nearly all of it at the first letter of a word. A second small step could check the common ranges first.
 - **In the long line, there's more to it:** after each key, `clamp_cursor_to_line` asks for the length of the whole line again (81% of the work there). The counting makes that slow, but asking less often would help too.
 
+## Look only for the end of a paste
+
+- **Where:** the port, `Parser.advance` in `pkg/tty/input.blood`. Rust red's modified crossterm has the same loop.
+- **Today:** a terminal sends a paste between two marks. The port takes each byte by itself, adds it to what it has, and asks each time whether that's a complete key or report. In a paste the answer is no until the closing mark arrives.
+- **What it costs:** about 18 ms and 221 million instructions for 1 MB, 267 since Blood 0.0.25 (a small program with only this parser, M5 Max in use). The whole answer to such a paste takes about 28 ms in both editors (M3 Max).
+- **Better:** once the opening mark is there, take over the bytes in one piece and only look for the closing one. The mark can be split between two reads, so the last five bytes have to be looked at again.
+- **Saves:** not measured. At most the 18 ms for each MB, and nothing for a paste of a few lines, which takes less than a tenth of a millisecond.
+- **Risk:** small. The same bytes have to give the same events, also if a read ends in the middle of a mark or the paste contains control characters. The recordings of crossterm in `pkg/tty` cover the parser, and splits at every place of a mark would need tests of their own.
+- **My advice:** yes, but later. It's small and safe, and only people who paste very much notice it.
+
 ## Send a detached session's answer before the background work
 
 - **Where:** the port, `drive_owner` in `red/detach/server.blood`. Rust red sends it at once.
