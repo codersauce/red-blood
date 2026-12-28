@@ -1,9 +1,10 @@
 # The fourth port session: phase 10, "Agents"
 
-**Ready to merge: `leftovers` 0bb9d27e,** which contains `agent-handoff` dc9bcf99. The agent hears what the user answers about their own terminal, `:dt` works, and a test runs every action once. The new tests pass, and without the two repairs the test names exactly `AgentTerminalAccess` and `DumpTimers`. `asked_for_a_terminal` and `agent_questions` passed 3 of 3 times in a finished program with the same editor code. Lint: only the two known advices in other files. The complete tests didn't run.
-**Ready to merge: `refused-mentions` bb6032c3.** A message that the agent's queue refuses shares no terminal, as in red #643. The new test fails with the old code and passes with the repair, all 12 tests of the file passed on the second Mac with three trial tests among them, and check and lint ran on the commit itself.
-**Ready to merge: `message-mentions` 5d6b6b64,** on top of it. Each message shares only the terminals it mentions, when it goes out. `calls_tests` 15 of 15, and 4 of them fail with the code before the repair. `tools/check-editor waiting_mention` passes in the finished program and fails with the package from before. The agent pane, conversations and shared terminals match their recordings. The three trial tests are on `mentions-taken`, 4aba2341.
-**Waits for the user, through Port core:** whether Rust red gets that repair too. Nothing is changed there.
+**In work: `mentions-as-red`,** 0d3d55aa, for the next bundle. It follows red #651 (b8c1e59f8) and the key from #653 (d9c5bcd4): a message shares only the terminals it mentions, once the agent has it, and Ctrl-w Enter works in every terminal of the user's own. Port catch-up has read 10f40b6c and found one missing test and one check that had got weaker. Both are changed, and the key functions get a second look.
+- **Still to do:** the tests on 0d3d55aa, a build with the check in the real window, the terminal recordings, and the complete `compare-terminals`.
+- **Known difference from the pinned red:** the list of keys after Ctrl-w has a new line for Enter. The recording `prefix_shows_its_keys` shows that list and probably fails now. Nothing gets changed or excepted for it without the user's yes. Port core asks with my proposal.
+
+**Merged with PR 49:** `leftovers`, `refused-mentions` and `message-mentions`. The user said yes to the repair in Rust red, and it's in there as #651.
 
 | Decided on the way | Why | Commit |
 |---|---|---|
