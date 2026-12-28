@@ -1,6 +1,6 @@
 # Where the work stands
 
-For a session that starts fresh. Last updated 2026-12-27, in the morning. Update it at every stop and before the context runs out. `PLAN.md` holds the plan, this file only what's in progress.
+For a session that starts fresh. Last updated on 2026-12-28, in the afternoon. Update it at every stop and before the context runs out. `PLAN.md` holds the plan, this file only what's in progress.
 
 ## The finish line, and who does what
 
@@ -10,7 +10,7 @@ The user decided on 2026-12-25 how the port gets finished: first a beta without 
 |---|---|---|
 | Merges, pin, beta | Port core | The merge queue, the new pin, and the beta |
 | Terminals, after the beta | Port terminals | #587 and what followed (W26, W36, W37). The user said yes to Ghostty's library, see below |
-| Flare, after the beta | Port catch-up, on `flare` | #599 (W34). It stays switched off until all of it is there |
+| Flare, after the beta | Port catch-up, on `flare` | #599 (W34). Done and switched on with PR 50 |
 | Finishing | Port agents, Port plugins and Port syntax | See "What the beta still needs" |
 
 - **Port speed** finishes `speed-typing`, and then only runs the comparisons on the second Mac.
@@ -40,10 +40,13 @@ The user decided on 2026-12-25 how the port gets finished: first a beta without 
 | One complete run on Linux arm64. The 45 checks of `tools/check-editor` passed there with a trial package, all but the window's title | Port core | – |
 | Where the releases come from, who signs them, and the second push to the public repository | the user | only once somebody else gets the beta |
 
-**Before every package:** check that Blood 0.0.22 compiled no loop wrongly (its PR #4872, fixed in 0.0.23). Done for 4f1e8cae on all three platforms, with none found. The script is `tools/check-loops` (PR 38).
+**`tools/check-loops` isn't needed any more** since the port is on Blood 0.0.25. It looked for loops that 0.0.21 and 0.0.22 can compile wrongly, and never found one in a package.
 
 **The version to try is 4f1e8cae,** with PR 38: keys that quit red from a macro, and faster typing in text. Its macOS package is in `~/code/red-port.syntax/.jobs/packages/.jobs/release-4f1e8cae`. `tools/check-loops` found nothing on all three platforms, and `tools/check-editor`, `tools/check-sessions` and the 18 recorded situations with splits pass with that package. The package of de4e223b stays beside it. `main` has moved on since, with PR 39: faster selecting, and nothing else that one notices. PR 40 brought the terminals' code (2026-12-26, 13:55), not connected yet: `:terminal` says that this version doesn't have them. Since then, also on 2026-12-26:
 
+- **PR 51, the tenth package:** red says at the start that there's unsaved text after a crash, `red --resume` shows it first, `red --stop` waits and refuses if text would be lost, smaller recovery copies (improvement 35), and the question before `RM -rf`. The complete tests ran on a724cacf, whose program is the same, and what the `RM` question can't change on 9715a864. **Next, each step on its own:** Blood 0.0.25 (`blood-25-trial`, one complete round), then `resume-goes-on` with `newer-bash-rules` and the start check that waits for marks, then the pin to red 0.18.1. After the move to 0.0.25, `stays_refused` in `resume-goes-on` needs `.NotPermitted`, because EPERM is no longer `.Denied` there.
+- **PR 50:** Flare is switched on (the user's yes of 2026-12-27), Ctrl-w Enter takes back every mentioned terminal, and red ends when its terminal is gone, also without a signal. The small job 52231997645 tested 75008070, and all complete tests ran on it or on 33da323d, which has the same program: both Macs and Linux x86-64. Next, each with its own tests: `unsaved-after-crash`, `stop-waits`, `smaller-snapshots`, `claude-bash-rules` (nothing calls it yet, and no model outside of Claude has read it), then the pin to red 0.18.1.
+- **The port is on Blood 0.0.25** (the user's yes of 2026-12-28). It's this Mac's default too, so no `BLOOD_TOOLCHAIN` is needed. On the second Mac it's in our own folder, so put `tools/own-blood $HOME/port` in front of each command. **Set `BLOOD_PKG_CACHE` to `$(tools/blood-packages)`,** never to `third_party/blood-packages`: the new Blood refuses a cache inside of the checkout. **The jail still has 0.0.22,** so Codex jobs that compile have to wait until the user has said yes to 0.0.25 there. Reviews that only read work.
 - **PR 49:** each message to the agent shares only its own terminals, the user's answers about their terminal reach the agent, discussions get into the agent's window, and two crash searches are more exact. The small job 52174913410 tested 65561d98, and all complete tests ran on 0446e582. Next, in one bundle: `mentions-as-red`, `compare-without-updates`, `check-older` and `linux-machine`, and Flare, switched on (the user's yes of 2026-12-27). Then `smaller-snapshots`, which the user hears about before the merge.
 - **PR 48:** Flare, switched off in a normal build, and the complete CI run on one machine with 16 processors. The complete run 52144627242 tested 04cf8ff5: 1,570 of 1,570 editor tests in 617 s, at most 18.9 GB. Next: `next-bundle`, with repairs for agents and terminals, two more exact crash searches and `tools/check-older`. Then the smaller recovery copies. Flare gets switched on (`flare-terminals`) after the user has read `BEFORE-FLARE.md` on that branch and said yes.
 - **PR 47:** reads the smaller recovery copies (it still writes the old form), wakes up less often while nobody types, and searches for lost text with several reds in one folder. The small job 52108711815 tested 913f5af6, and the complete local tests ran on e814df57. 
@@ -58,7 +61,7 @@ The user decided on 2026-12-25 how the port gets finished: first a beta without 
 
 - **Off limits for every session:** `~/.local/bin`, `~/.config/red` and `~/.config/red-blood`. Every run needs a home of its own. The user's windows are processes called `red`, so stop only programs you started, by id.
 - **What loses text, damages a file or ends red comes first,** before the terminals and Flare.
-- **Packages:** Port syntax builds a Mac package after each merge that changes the program, and tries the update with unsaved text from the versions before, there and back. The user has the eighth (77acd65e, SHA-256 438e5ac0…) since the evening of 2026-12-27. Before that they had the sixth (443a92b2).
+- **Packages:** Port syntax builds a Mac package after each merge that changes the program, and tries the update with unsaved text from the versions before, there and back. **The tenth (3681c84f, SHA-256 fac4b683…) is the user's red since 2026-12-28, 13:46.** It's the tested program byte for byte, and its folder is `release-3681c84f`. Before the ninth, the user had the eighth (77acd65e, SHA-256 438e5ac0…) and the sixth (443a92b2). The user said yes to the smaller recovery copies on 2026-12-28. The ninth (9b97e342, SHA-256 e5926675…) was it from 03:01 on that day and is still there as "previous": Flare is switched on, and it's the tested program byte for byte. Its folder is `release-9b97e342`.
 - **A change to the format of sessions or settings:** the user hears of it before the merge. The one that's known is improvement 35, smaller snapshots.
 
 **The next ones, in this order:**
@@ -77,7 +80,7 @@ Smaller snapshots (improvement 35, Port speed) go in between when they're ready 
 **Trying the beta on a Blood project, such as this one:** `blood lsp` needs the project's Blood packages, or every lookup says "No definition found". Without them it can't load the project ("discover failed: package.lock: …"). It's the same in Rust red, and red 0.18.1 gets a clearer message. Two ways, both in the project's folder:
 
 - **Once and for all:** `blood pkg fetch`. It downloads 25 MB into `~/.cache/blood/pkgs`, where Blood looks by itself, and takes about 20 seconds. After that it works without a variable, in Rust red too. Run it again when `package.lock` changes. Tried with an empty home on 2026-12-26: the first lookup worked after 8 seconds, and `package.lock` stayed as it was. With a test home of its own, red looks for the packages there, so it has to be fetched with the same `HOME`.
-- **Without touching the home:** start red with `env BLOOD_PKG_CACHE=$PWD/third_party/blood-packages` in front. That uses the copy in this repository, so it only works for this project.
+- **Without touching the home:** start red with `env BLOOD_PKG_CACHE=$(tools/blood-packages)` in front. That uses a copy of the packages in this repository, so it only works for this project.
 
 Paths in `provide` aren't highlighted yet, in both editors. The rule comes with red 0.18.1 and a later pin.
 
@@ -117,7 +120,7 @@ Current at every start of an area. The other sessions read this first, and I rea
 - `red/assets/bundled/release/` (new) with its lines in `bundled.blood` and `files.c`, one field in `red/system/download.blood`
 - `tools/recorder/`: `whats_new.rs` and `red_parts/onboarding.rs` (new), and their lines in `red_parts/mod.rs`, `setup` and `record-parts`
 
-**For everybody: `main` is on Blood 0.0.22** since the afternoon of 2026-12-24. The jail has 0.0.22 next to 0.0.20, and `blood` there follows `workspace.blood`. **The jail is ready too:** it has the packages of both versions, and a small job passed `blood check` and the tests of `red/text` on each. So Codex jobs can start from a branch on either version.
+**Earlier: `main` was on Blood 0.0.22** from 2026-12-24 to 2026-12-28. The jail has 0.0.22 next to 0.0.20, and `blood` there follows `workspace.blood`. **The jail is ready too:** it has the packages of both versions, and a small job passed `blood check` and the tests of `red/text` on each. So Codex jobs can start from a branch on either version.
 
 - **Merge `main` at your next good point.** Your first build takes longer, because Blood's caches start over.
 - **Install it next to 0.0.20:** `blood toolchain install 0.0.22`, on this Mac that's done. Blood picks the version from `workspace.blood` by itself. **Leave the default at 0.0.20,** because the user's editors have a language server running that a switch would break.
