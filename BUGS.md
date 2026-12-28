@@ -28,6 +28,13 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **Fix:** end after several empty reads right after each other. A single one can be a Ctrl-D in line mode.
 - **The port** had this too, up to the eighth package. Its check only asked `poll`, which says nothing about it on macOS, so red ended only when it had something to draw. A Ctrl-D in line mode also left it without a keyboard for good. Both are repaired since `closed-terminal`, with tests in `tools/check-tty` and `tools/check-editor`.
 
+### The port up to the ninth package: letters typed within milliseconds before the window closes are lost
+
+- **Where:** `run_turns` in `red/editor/run_loop.blood`. Red reads many keys at once, handles them for a few milliseconds and draws. If drawing fails because the terminal is gone, red ends, and the keys that it has read but not handled are gone. After SIGHUP it's the same.
+- **What happens:** the check `closed_terminal` typed "unsaved" and closed the terminal in the same moment. `--resume` showed "uns". With the eighth package and SIGHUP, six runs each: the word was complete in 1 of 6 when the terminal closed at once, in 3 of 6 after 20 ms, and in all 6 after 200 ms and after a second.
+- **Rust red 0.17.0** had no session to resume in any of these 24 runs, not even a second after the word. That's the entry about closing the window or `kill`.
+- **Status:** confirmed on macOS. It stays as it is for the ninth package, because nobody types that fast before closing a window, and a repair changes the main loop.
+
 ### red with Flare (881ac1915, 519f91520 and 23ff7163f): the editor hangs when a finished search isn't needed any more
 
 - **Where:** `carry_out` in `src/editor/guide/requests.rs:512`, and the same check in `consent.rs:492`. While `guide.search` is there, the command goes back to the front of the queue. Only `search_project` takes a finished search away. If the command ends before it gets there, the search stays, and `carry_out_steps` runs the same command again and again without ever waiting.
