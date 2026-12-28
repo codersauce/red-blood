@@ -841,6 +841,7 @@ From steps 3c and 3d:
 - Dot after joining a selection works. In Rust red, it ends the editor (`BUGS.md`, top).
 - If a disk is full, a save keeps the old file whole and says so. Rust red can cut the file off (`BUGS.md`, top). You approved this.
 - A `--resume` that ends with an ordinary error, such as a current folder that was deleted, can be repeated without losing anything.
+- If `red --resume` can't read a session, for example because its journal is missing, it goes on with the next one that has unsaved work, and a message names the folder of the first. If there's no other, it ends with the error and that folder. Rust red has no journal, so it can't happen there.
 - If the folder of a crashed session is gone, `red --resume` opens it in the current folder and says which one is missing. Rust red ends with an error, and always chooses that session again (`BUGS.md`). The current folder keeps its own saved session, and `:q` adds the texts without a name to it.
 - After `G` onto a last line that wraps, plugins get the view's final first line. Rust red tells them the one from before its last scroll.
 - With hidden markup and a very low window, the port and Rust red can remember a different `skipcol` after `}`. The screen is the same.

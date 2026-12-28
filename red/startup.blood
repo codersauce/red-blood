@@ -313,9 +313,11 @@ priv fn prepare_session_editor(
     let root = directory.join_str("sessions")
     let left_unsaved_work = find_unsaved_work(root, args.core_session, config.log_file)
     let newer_sessions: Vec<std.path.OsPath> = []
-    let (claim, unclaimed, base) = claim_session(root, args, mut newer_sessions)?
+    let unreadable: Vec<red.session.CleanupFailure> = []
+    let StartupSession { claim, unclaimed, recovered, first } = open_startup_session(
+        root, directory, args, services.buffer_ids, mut newer_sessions, mut unreadable
+    )?
     defer release_startup_claim(move claim)
-    let (recovered, first) = recover_startup(claim, directory, services.buffer_ids, move base)?
     let replaying = red.editor.replay_marker(first)
     errdefer abandon_startup_replay(claim, replaying)
     let missing_folder = enter_session_folder(startup_view(recovered))
@@ -357,6 +359,7 @@ priv fn prepare_session_editor(
     if left_unsaved_work { editor.report_unsaved_text(services.now) }
     else if !args.resume { editor.look_for_unsaved_text() }
     editor.report_newer_sessions(newer_sessions, services.now)
+    editor.report_unreadable_sessions(unreadable, services.now)
     if missing_folder is .Some(problem) { editor.report_missing_folder(problem, services.now) }
     move editor
 }
@@ -413,16 +416,51 @@ priv fn recover_startup(
     config_dir: std.path.OsPath,
     ids: red.text.buffer.BufferIds,
     move base: Option<red.session.SessionSnapshot>
-) -> (Option<red.session.SessionSnapshot>, red.editor.FirstSnapshot) needs { ConfiguredStartup } fails { red.editor.Error } {
+) -> (Option<red.session.SessionSnapshot>, red.editor.FirstSnapshot) needs { ConfiguredStartup } fails { red.session.Error } {
     let .Some(snapshot) = move base else { return (.None, .Initial) }
     let .Some(held) = claim else { assert false }
-    let (recovered, first) = red.editor.recover_session_journal(
-        held, config_dir, ids, move snapshot, { _ => () }
-    ) catch { error => fail red.editor.session_error(error) }
-    if recovered.buffers.is_empty() {
-        fail red.editor.Error { message: "session snapshot contains no buffers" }
-    }
+    let (recovered, first) = red.editor.recover_session_journal(held, config_dir, ids, move snapshot, { _ => () })?
+    if recovered.buffers.is_empty() { fail .Invalid("session snapshot contains no buffers") }
     (.Some(move recovered), move first)
+}
+
+/// Where this editor keeps its session, and what it goes on with.
+priv linear struct StartupSession {
+    priv claim: Option<red.session.EditorClaim>
+    /// Without a claim, red tries again later.
+    priv unclaimed: Option<red.session.SessionStore>
+    priv recovered: Option<red.session.SessionSnapshot>
+    priv first: red.editor.FirstSnapshot
+}
+
+/// If `--resume` can't read a session, it goes on with the next one that has unsaved work, and `unreadable` gets the first.
+priv fn open_startup_session(
+    root: std.path.OsPath,
+    config_dir: std.path.OsPath,
+    args: red.cli.Args,
+    ids: red.text.buffer.BufferIds,
+    mut newer_sessions: Vec<std.path.OsPath>,
+    mut unreadable: Vec<red.session.CleanupFailure>
+) -> StartupSession needs { ConfiguredStartup } fails { red.editor.Error } {
+    loop {
+        let (claim, unclaimed, base) = claim_session(root, args, mut newer_sessions, mut unreadable)?
+        match move (try recover_startup(claim, config_dir, ids, move base)) {
+            .Ok(opened) => {
+                let (recovered, first) = move opened
+                return StartupSession { claim: move claim, unclaimed: move unclaimed, recovered: move recovered, first: move first }
+            },
+            .Err(error) => {
+                if error is .Unsupported(_) {
+                    release_startup_claim(move claim)
+                    fail red.editor.session_error(error)
+                }
+                if claim is .Some(held) {
+                    unreadable.push(red.session.CleanupFailure { path: held.store().directory().to_owned(), error: move error })
+                }
+                release_startup_claim(move claim)
+            },
+        }
+    }
 }
 
 priv fn session_buffers(
@@ -493,11 +531,16 @@ priv fn resolved_config_dir(config_dir: std.path.OsPath) -> std.path.OsPath need
 priv fn claim_session(
     sessions_root: std.path.OsPath,
     args: red.cli.Args,
-    mut newer_sessions: Vec<std.path.OsPath>
+    mut newer_sessions: Vec<std.path.OsPath>,
+    mut unreadable: Vec<red.session.CleanupFailure>
 ) -> (Option<red.session.EditorClaim>, Option<red.session.SessionStore>, Option<red.session.SessionSnapshot>) needs { std.sys.Fs, std.os.Libc, std.sys.Random, std.sys.Clock } fails { red.editor.Error } {
     if args.resume {
-        let (claim, snapshot, newer) = red.session.SessionStore.resume_for_editor(sessions_root) catch {
-            error => fail red.editor.session_error(error)
+        let (claim, snapshot, newer) = red.session.SessionStore.resume_beside(sessions_root, mut unreadable) catch {
+            error => {
+                let problem = red.editor.session_error(error).message
+                if unreadable.get_view(0) is .Some(first) { problem.push(" (in ${first.path.to_str_lossy()})") }
+                fail red.editor.Error { message: move problem }
+            }
         }
         newer_sessions = move newer
         return (.Some(move claim), .None, .Some(move snapshot))

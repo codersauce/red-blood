@@ -476,14 +476,6 @@ Nothing gets lost in any of these, and only the last one was tried.
 - **Where:** `has_unsaved_detached_work` in `red/session/old_sessions.blood`, from `SessionStore::for_detached_owner` in red's `src/session.rs`. It only asks whether the last snapshot of that name has unsaved text, not how the session ended.
 - **Status:** tried with the port at 1d363c8d. In Rust red up to b4459e206 only read. The port stays like red: sessions of older versions have no note about how they ended, so asking for one would hide the text of a real crash.
 
-### The port: one session that can't be read keeps `red --resume` from the others
-
-- **Where:** `SessionStore.resume_for_editor` in `red/session/old_sessions.blood`, and `recover_startup` in `red/startup.blood`.
-- **What happens:** a damaged `replaying.json` counts as an interrupted `--resume`, which goes before all other sessions. Reading the same file then ends the start with an error, every time. A journal that is missing although the snapshot needs it does the same. The texts of the other sessions are still there, but nothing leads to them.
-- **Way out:** find the session's folder under `sessions`, in red's settings folder, and move it somewhere else. The error doesn't name it.
-- **Status:** found by Ada and read by me, not tried, except that a deleted journal ends `--resume` with "missing journal". Rust red has neither file.
-- **Fix:** go on with the next session and say which one was left alone. Planned for a branch of its own.
-
 ## red and vimlet
 
 - **The other seven of the 12 problems** are in the same table.
