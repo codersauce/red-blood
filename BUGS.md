@@ -6,6 +6,15 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 
 ## Can lose work, hang or crash the installed red
 
+### red 0.18.0 and the port up to the ninth package: `red --stop` on a full disk ends the session, and unsaved text is lost
+
+- **Where:** `shutdown` in `src/editor.rs`, and in the port `finish_session_writes` in `red/editor/session/snapshot.blood`. Both only log it when the last recovery copy can't be saved. By then `--stop` has its answer already.
+- **What happens:** a detached session has unsaved text, and the disk is full. `red --stop NAME` ends it with status 0 and no message. What didn't fit onto the disk is gone, also for `red --resume`. While you type, red does warn: "Crash recovery is not being saved; check free space and permissions or reduce open-buffer size".
+- **Way out:** make room before you stop the session, or attach and save with `:w` first.
+- **Shortest test:** a home on a disk image of 24 MB, `red --detach=work text`, wait about five seconds, fill the disk, type a word, detach, `red --stop work`, make room, `red --resume`. Rust red shows the file as it is on the disk. In the port a single word survived, because its journal still had room for it. Of a line and 3,000 pasted lines, only the first line came back.
+- **Status:** confirmed by Port catch-up on macOS with the finished Rust red 0.18.0 and the eighth package. The ninth has the same code there and wasn't tried.
+- **Fix:** save before the answer. If that fails, `--stop` says why and the session goes on. Planned for the port in a branch on top of `stop-waits`.
+
 ### red 0.17.0 and newer (881ac1915): `d`, `c`, `y`, `>` or `<` in the listing of a folder locks the keyboard
 
 - **Where:** `drive_file_vim` in `src/editor/file_vim.rs:404` (245 in 0.17.0). In a listing it refuses every key before Vimlet sees it. But the operator already waits for its motion by then, and so every key after it goes there too: Escape, Ctrl-C and `:`.
