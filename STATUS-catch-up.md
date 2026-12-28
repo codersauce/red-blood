@@ -10,7 +10,8 @@ Port core owns `STATUS.md`, `main` and all merges. Last updated 2026-12-27. What
 
 Branch `unsaved-after-crash`, from `next-bundle`. The code is there (55ac216e), and the trials after it. All of it is by me, so Port speed reviews it, and Port core reads it. The paper about the session's files is `tasks/unsaved-after-crash.md`.
 
-- **Runs now:** one release build with all session checks in the second Mac's big lane, allowed by Port core. Results: `.jobs/unsaved/*.txt` there.
+- **Checked at 66af6781 on the second Mac:** `check-unsaved` 12 of 12, `check-sessions`, `check-editor`, and `crash-files` in four kinds. No text was missing. 3 of 60 `--nameless` runs stopped at a quit that probably took over 1.5 s.
+- **Slow quits:** 99% of them stayed below 0.51 s, and below 0.22 s in the eighth package. The likely cause, an extra full sync for the note, is gone since a8be1b07. Not proven yet: that needs a build, which waits for the ninth package's round (Port core writes). Then the eighth package, 66af6781 and the new state are compared in turns.
 - **Still missing:** the first picture and the first key before and after, memory and time with 20 sessions of 60 MB (both with `--alone`), and a round with `smaller-snapshots` once that's in `main`.
 - **The merge waits for:** the review, and Port core telling the user about the note in `editor.lock`. Red's repair of #648 (field `opened_session`) is on its `main` since #655 (2432fabb9), unchanged from what I ported.
 
