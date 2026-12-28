@@ -253,6 +253,15 @@ You want this one, later, as a change of its own in red.
 - **Where:** only `tools/crash-red --start`, not red.
 - **Today:** some checks hold red up at a step, type "hey", let red go on, and kill it 0.5 seconds later. Then `--resume` has to show "hey". Red takes no key before its journal is open. If the disk is busy, the kill can come before that, and the check fails although red has lost nothing. In Flare's round on 2026-12-27 that was 1 of 278 checks.
 - **Measured:** the same case 600 times on the second Mac. Alone, 200 of 200 pass. Beside two `tools/crash-files`, 388 of 400 do. In the other 12, red hadn't finished a single key.
+- **Measured again on 2026-12-28,** after 1 of 278 checks had failed with `--big` in the round for the tenth package, with nothing beside it: 3,040 runs of that case with the marks of every key. No finished key was ever missing. The half second was too short in 12 of them, also with the ninth package's program:
+
+  | Program | Runs | Not finished after 0.5 seconds |
+  |---|---|---|
+  | ninth package (33da323d) | 1,120 | 1 |
+  | the note about unsaved text, without the smaller copies (eb78262b) | 800 | 5 |
+  | candidate for the tenth (a724cacf) | 1,120 | 6 |
+
+  The usual time until the last key was the same: 115, 124 and 119 ms in the larger comparison. The slow runs came in short moments in which every step on the disk took longer. Five of the candidate's six have no times of their own, so that isn't shown for them. The failed check's own marks were gone, so its cause is likely, not proven. With this change, the check would have waited and passed, or shown a real loss.
 - **Better:** as in `finished-keys` for `tools/crash-files`: wait until the marks say that red has finished the last key, and only then kill it. Then all the text has to be there. A limit of about 10 seconds has to stay, so that a red that never goes on still fails.
 - **Could hide:** a start that got slower. So the output should say how long the slowest one took until its first key. In the 588 runs that passed, that was at most 0.3 seconds. In the 12 others, it was more than the 0.5 that they had.
 - **Effort:** small, one function and a run with a broken red, to see that the check still finds lost text.
