@@ -1,20 +1,29 @@
 // A disk that refuses snapshots while somebody wants to stop the session.
 namespace red.editor
 
-/// Refuses the snapshots whose turn is true, and hands all others on.
+@derive(Copy, Eq)
+priv enum Answer {
+    Accept
+    Refuse
+    /// It fails too, but the good one before it is gone.
+    Replace
+}
+
+/// Gives the first snapshots these answers, and hands all others on.
 priv fn refuse_some(
     requests: std.sync.Channel<WriterRequest>,
     accepted: std.sync.Channel<WriterRequest>,
     replies: std.sync.Sink<WriterReply>,
-    refused: [bool]
+    answers: [Answer]
 ) {
     let full = red.session.Error.Io(std.sys.IoError { path: "latest.json", kind: .Other(std.os.ENOSPC) })
     let turn: u64 = 0
     while (try requests.recv()) is .Ok(request) {
         if request is .Snapshot(job) {
             turn += 1
-            if turn <= refused.len() && refused[turn - 1] {
-                let reply = SnapshotReply { ticket: job.ticket, outcome: .Failed(full.clone()) }
+            if turn <= answers.len() && answers[turn - 1] != .Accept {
+                let outcome: SnapshotOutcome = if answers[turn - 1] == .Refuse { .Failed(full.clone()) } else { .Replaced(full.clone()) }
+                let reply = SnapshotReply { ticket: job.ticket, outcome: move outcome }
                 if replies.send(.Snapshot(move reply)).is_err() { return }
                 continue
             }
@@ -31,6 +40,16 @@ priv enum Trouble {
     JournalBlocked
     /// Only the snapshots fail.
     JournalWorks
+    /// The journal works, but the snapshot before it gets replaced by one that fails, and nobody has heard of that yet.
+    StillWriting
+}
+
+priv fn answers_of(trouble: Trouble) -> Vec<Answer> {
+    match trouble {
+        .NoStart => [.Refuse, .Refuse, .Refuse],
+        .JournalBlocked | .JournalWorks => [.Accept, .Refuse, .Refuse],
+        .StillWriting => [.Accept, .Replace, .Refuse, .Refuse],
+    }
 }
 
 priv fn play_refused_stop(
@@ -50,7 +69,7 @@ priv fn play_refused_stop(
     defer std.sync.Sink.release(move writing)
     host.start_writer()?
     scope {
-        let gate = fork { refuse_some(requests, accepted, refusing, [trouble == .NoStart, true, true]) }
+        let gate = fork { refuse_some(requests, accepted, refusing, answers_of(trouble)) }
         defer std.tasks.Task.join_ok(move gate)
         let writer = fork { write_whole_snapshots(accepted, writing) }
         defer std.tasks.Task.join_ok(move writer)
@@ -64,6 +83,11 @@ priv fn play_refused_stop(
             editor.documents.journal = .Some(move journal)
         }
         insert_as_action(mut editor, services, "one ")
+        if trouble == .StillWriting {
+            services.now.monotonic += DEFAULT_SESSION_SNAPSHOT_INTERVAL
+            persist_session_snapshot(mut editor, services, .Periodic)?
+            assert editor.sessions is .Some(manager) && manager.in_flight.is_some()
+        }
         if trouble != .JournalWorks {
             for _ in 0..2 {
                 let assert .Err(error) = try secure_unsaved_text(mut editor, services)
@@ -74,6 +98,8 @@ priv fn play_refused_stop(
             insert_as_action(mut editor, services, "two ")
         }
         secure_unsaved_text(mut editor, services)?
+        // From here on the journal is enough again.
+        assert editor.sessions is .Some(manager) && !manager.replaced
     }
 }
 
@@ -81,7 +107,8 @@ test "session unsaved text is on the disk before anybody hears that the session 
     provide { RestartHost } {
         std.sys.Env.Test.set("HOME", "/home/user")
         for (trouble, text) in [
-            (Trouble.NoStart, "two one value\n"), (.JournalBlocked, "two one value\n"), (.JournalWorks, "one value\n")
+            (Trouble.NoStart, "two one value\n"), (.JournalBlocked, "two one value\n"), (.JournalWorks, "one value\n"),
+            (.StillWriting, "two one value\n")
         ] {
             let dir = std.r#test.TempDir.new()?
             defer std.r#test.TempDir.close_quiet(move dir)

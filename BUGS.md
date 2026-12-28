@@ -476,6 +476,13 @@ Nothing gets lost in any of these, and only the last one was tried.
 - **Where:** `has_unsaved_detached_work` in `red/session/old_sessions.blood`, from `SessionStore::for_detached_owner` in red's `src/session.rs`. It only asks whether the last snapshot of that name has unsaved text, not how the session ended.
 - **Status:** tried with the port at 1d363c8d. In Rust red up to b4459e206 only read. The port stays like red: sessions of older versions have no note about how they ended, so asking for one would hide the text of a real crash.
 
+### The port: `red --stop` in rare cases with a damaged or blocked journal
+
+Both found by Ada in `red/editor/session/before_stop.blood` and only read, not tried.
+
+- **It can say yes too early:** if the journal on the disk was damaged without changing its length, red doesn't notice, because it only looks at the file's identity and length. If the last snapshot then fails, too, `--resume` loses the edits since the snapshot before it. Reading and checking everything before each stop would take too long for that.
+- **It can refuse although there's room:** if only the journal can't be written, red doesn't get as far as a new snapshot, because it syncs the journal first. The session goes on, and `:w` or `:qa!` helps. That's the safe side.
+
 ### The port: one session that can't be read keeps `red --resume` from the others
 
 - **Where:** `SessionStore.resume_for_editor` in `red/session/old_sessions.blood`, and `recover_startup` in `red/startup.blood`.
