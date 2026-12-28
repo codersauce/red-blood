@@ -6,6 +6,14 @@ Port core owns `STATUS.md`, `main` and all merges. Last updated 2026-12-27. What
 
 **`macro-quit` is in `main`** (PR 38). A macro and `.` could end the port after a plugin's command or a suspend.
 
+## Now: unsaved text after a crash (red #648)
+
+Branch `unsaved-after-crash`, from `next-bundle`. The paper about the session's files is there: `tasks/unsaved-after-crash.md`. Checks come next, then the code. Somebody else reviews it, and the user hears about the note in `editor.lock` before the merge.
+
+**Files I'm changing there:** `red/session/{old_sessions,store,workspace_session,kept_texts,snapshot,snapshot_json}.blood`, `red/editor/session/snapshot.blood`, `red/editor/state/sessions.blood`, `red/editor/notifications/publish.blood`, `red/session_writer.blood`, `red/startup.blood`, `red/program{,_sessions,_signals}.blood`, `tools/{check-older,crash-files,check-sessions}` with their parts.
+
+What red's commits for 0.18.1 mean is at the end of `CATCHUP.md` on `next-pin-018`.
+
 ## The next pin: red 0.18.0 (2026-12-27)
 
 `next-pin-018` (`CATCHUP.md`, and `edit-red` sorts the keys of one test). The recorder compiles with 0.18.0 in `.jobs/pin-018`. The port plays 92 of the 93 new sessions with `J`, `gJ` and `.` without a difference (`joins-trial`, never to be merged). The last one is still missing a recording. M8 is on `flare-terminals`, and M9 (`handed-over-rules`) is in `next-bundle`.
