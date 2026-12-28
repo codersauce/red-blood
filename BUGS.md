@@ -580,6 +580,19 @@ Nothing gets lost in any of these, and only the last one was tried.
 - **Where:** the two `errdefer` lines with `clear_marker` in `begin_replay`, `red/session/journal/set_aside.blood`. They drop the second error. `recover_session_journal` already tells of it for the time after that.
 - **Status:** found by Ada in the review of `resume-goes-on`, only read, not tried. It was there before that branch. Rust red has no journal.
 
+### The port: `red --resume` can name a session that it can't read only once
+
+- **When:** several crashed sessions have unsaved text, and the journal of the newest one is missing although its snapshot needs it. `--resume` opens the next text and names the folder that it left alone. If that red ends without saving, for example in another crash, the next `--resume` opens the same text again and says nothing about the folder.
+- **What's lost:** nothing on the disk, the folder stays as it was. But somebody who missed the first message can forget that there's more unsaved text.
+- **Why:** `SessionStore.resume_beside` in `red/session/resume.blood` only puts sessions into `left.unreadable` that it has chosen itself. After the first `--resume`, the text that was brought back is the newest and comes first, so the unreadable one isn't tried any more. Sessions without a readable snapshot (`left.damaged`) are named every time, and so is one with a damaged `replaying.json`, because that one is always chosen first.
+- **It's named again** once the brought-back text is saved and red has quit in order. If no other unsaved text is left, `--resume` ends with "missing journal" and the folder.
+- **Shortest test:** with `Desk` from `tools/check-unsaved`:
+  1. Type "OLDER" in `a.txt` and end red with SIGKILL, then the same with "NEWER" in `b.txt`.
+  2. Delete `journal` in the folder of the newest session.
+  3. Start `red --resume`: it shows "OLDER", and `:messages` names the folder. End it with SIGKILL.
+  4. Start `red --resume` again: it shows "OLDER", and `:messages` doesn't name the folder.
+- **Status:** seen with the finished program of cf555e51 on 2026-12-28, not repaired yet. The eleventh package opened nothing at all in this case. Rust red has no journal.
+
 ### The port: while a session ends, its owner can run without a pause for up to five seconds
 
 - **When:** somebody stops the session but doesn't take the answer, and the attached window has typed something meanwhile. Nobody reads that any more, so its socket stays ready, and the owner never sleeps. Read by Port core, not tried.
