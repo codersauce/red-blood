@@ -21,7 +21,7 @@ def trials(new, back_to, refusing):
 def typing(home, program, words, *args):
     """A window with this text in front, which is also in a snapshot."""
     window = home.start(program.path, *args)
-    window.type(f"i{words}{ESCAPE}")
+    window.type(f"gg0i{words}{ESCAPE}")  # A resumed session also has its cursor back.
     window.read(SNAPSHOT_SECONDS)
     return window
 
