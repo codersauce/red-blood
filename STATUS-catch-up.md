@@ -1,10 +1,18 @@
 # The fifth port session: catching up with red
 
-Port core owns `STATUS.md`, `main` and all merges. Last updated 2026-12-27. What each change of red means for the port is in `CATCHUP.md`. Older notes are in this file's history.
+Port core owns `STATUS.md`, `main` and all merges. Last updated 2026-12-28. What each change of red means for the port is in `CATCHUP.md`. Older notes are in this file's history.
 
 **The pin is in `main`** (62c2b3f3, PR 34): red 881ac1915 and vimlet 0.2.2, with all recordings. 
 
 **`macro-quit` is in `main`** (PR 38). A macro and `.` could end the port after a plugin's command or a suspend.
+
+## Claude Code's rules for Bash (red #650), and the next pin
+
+- **Parts A to C are ready for a review:** `claude-bash-rules` c7968ba4, from 0eef93c0, all by me. It finds the commands in a line and says what the user's rules say about them. **Nothing in red calls it yet.** Checked here: Rust red's 4,943 lines, 7,380 verdicts and 3,000 patterns, red's 13 own tests, `blood check` and lint.
+- **Asking and refusing in terminals (D and E) come with the pin,** because all recordings with Claude Code change.
+- **The next pin is 0.18.1 if it's out when the ninth package is done** (the user, 2026-12-28), otherwise 0.18.0. `CATCHUP.md` on `next-pin-018` (72083af1) has every commit up to b4459e206, the recorder's trial, and what a user of 0.18.1 has that the port doesn't.
+- **Blood on this Mac:** somebody made 0.0.25 the default on 2026-12-28 at 00:00:59. My commands set `BLOOD_TOOLCHAIN=0.0.22`.
+- **Files I'm changing there:** only new ones, `red/providers/claude/rules/` and `tools/recorder/{claude_rules,record-claude-rules}`, and two lines in `red/providers/package.blood`.
 
 ## Now: unsaved text after a crash (red #648)
 
@@ -19,7 +27,7 @@ Branch `unsaved-after-crash`, from `next-bundle`. The code is there (55ac216e), 
 
 What red's commits for 0.18.1 mean is at the end of `CATCHUP.md` on `next-pin-018`.
 
-## The next pin: red 0.18.0 (2026-12-27)
+## The next pin: what was tried with 0.18.0 (2026-12-27)
 
 `next-pin-018` (`CATCHUP.md`, and `edit-red` sorts the keys of one test). The recorder compiles with 0.18.0 in `.jobs/pin-018`. The port plays 92 of the 93 new sessions with `J`, `gJ` and `.` without a difference (`joins-trial`, never to be merged). The last one is still missing a recording. M8 is on `flare-terminals`, and M9 (`handed-over-rules`) is in `next-bundle`.
 
