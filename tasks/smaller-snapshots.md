@@ -115,7 +115,7 @@ A first series had a check of another branch running beside it. It came out near
 | a session on the disk | 248 MB | 124 MB | 248 MB |
 | most memory during the timed starts | 579 MB | 273 MB | 210 MB |
 
-Beside 20 older sessions, all saved, whose newest snapshot has 91 MB, the ninth package reaches 3,484 MB for a moment. Together with `unsaved-after-crash` it's 192 MB, because the clean-up doesn't keep the texts any more. With 61 MB each there's no such jump (192 and 131 MB).
+Beside 20 older sessions, all saved, whose newest snapshot has 91 MB, on the M5 Max, the ninth package reaches 3,484 MB for a moment. Together with `unsaved-after-crash` it's 192 MB, because the clean-up doesn't keep the texts any more. With 61 MB each there's no such jump (192 and 131 MB).
 
 **Still missing:** `unsaved-after-crash` goes into `main` first. After merging that, the pieces that go through the session's writer and the start run again, and the first key and the memory are measured again. A trial with both together (b0e6813c and 356da2b5) had nothing that loses text.
 

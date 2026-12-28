@@ -203,9 +203,10 @@ The port gets its terminals after the beta. **A trial program of the port alread
 
   A 0.3 MB file takes 106 ms until the first key in the ninth, 109 in the tenth and 60 in Rust red.
 
-  **Beside 20 old, saved sessions,** the ninth package needs a lot more for a moment, because it keeps their texts while it cleans up. The tenth needs at most 192 MB in both measurements. How much the ninth takes depends on how it's measured:
-  - 3,484 MB on the M3 Max, with sessions whose newest snapshot has 91 MB (`tasks/smaller-snapshots.md`)
-  - 2.1 GB on the user's Mac (M5 Max), with 92 MB each, where `:q` right after the start took 1.1 to 1.9 seconds, and about 0.1 with the tenth
+  **Beside 20 old, saved sessions,** the ninth package needs a lot more for a moment, because it keeps their texts while it cleans up. The tenth needs at most 192 MB in both measurements. For the ninth there are two measurements:
+  - 3,484 MB, with sessions whose newest snapshot has 91 MB (`tasks/smaller-snapshots.md`)
+  - 2.1 GB, with 92 MB each, measured with `tools/time-unsaved NINTH 138eaa47 --mb 90 --rounds 2`. `:q` right after the start took 1.1 to 1.9 seconds there, and about 0.1 with the tenth
+  - Both on the user's Mac (M5 Max) in use, on 2026-12-28. Why the two peaks differ isn't known. Probably macOS counts freed memory differently from run to run
 
 ## Where the memory goes
 
