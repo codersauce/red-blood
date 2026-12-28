@@ -6,13 +6,18 @@ namespace tty
 priv struct UnixSource {
     priv tty_fd: i32
     priv owns_tty_fd: bool
-    priv input_ended: bool = false
+    /// Reads without anything, one right after the other.
+    priv empty_reads: u64 = 0
     priv wake_handle: std.os.TermWakeHandle
     priv wake_pending: bool = false
     priv parser: Parser
     // Its length is crossterm's read boundary for a possibly split Escape sequence.
     priv tty_buffer: [u8; 1024]
 }
+
+/// A closed terminal is always ready and has nothing to read. A Ctrl-D in line mode, which a shell or another program can
+/// leave behind, gives a single empty read, and after that the wait finds nothing. So only this many in a row are the end.
+priv const EMPTY_READS_AT_THE_END: u64 = 32
 
 /// Acquire the exclusive wake pipe before installing the resize watch.
 priv fn open_source() -> UnixSource needs { SourceServices } fails { std.sys.IoError } {
@@ -46,11 +51,12 @@ priv fn try_read(
     loop {
         let left = remaining(timeout_ns, start)
         let wait = source.parser.poll_timeout(left, std.sys.Clock.now())
-        let fd = if source.input_ended { -1 } else { source.tty_fd }
         let polling = timeout_ns.is_some()
-        let bits = if polling && source.wake_pending { WAKE_BIT } else { wait_terminal(fd, wait) }
+        let looks = !(polling && source.wake_pending)
+        let bits = if looks { wait_terminal(source.tty_fd, wait) } else { WAKE_BIT }
         if bits == -std.os.EINTR { continue }
         if bits < 0 { fail std.sys.io_of(-bits, "wait for terminal") }
+        if looks && bits & INPUT_BIT == 0 { source.empty_reads = 0 }
         if bits == 0 { return source.parser.next_after_timeout(std.sys.Clock.now()) }
         let ready = take_ready(mut source.wake_pending, bits, polling)
         if ready == WAKE_BIT { fail std.sys.io_of(std.os.EINTR, "wake") }
@@ -91,7 +97,7 @@ priv fn close_descriptor(raw: i32) needs { std.os.Libc } fails { std.sys.IoError
     }
 }
 
-/// Retire EOF from future waits while keeping both notification pipes live.
+/// Fails once the terminal is closed. All keys from before that have been returned by then.
 priv fn read_ready(mut source: UnixSource) needs { InputServices } fails { std.sys.IoError } {
     let count = std.os.Libc.read(source.tty_fd, mut source.tty_buffer) catch {
         std.os.Errno { code } => {
@@ -102,19 +108,20 @@ priv fn read_ready(mut source: UnixSource) needs { InputServices } fails { std.s
             let _ = std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(1), 0) catch {
                 std.os.Errno { code: reason } => fail std.sys.io_of(reason, "check terminal hangup"),
             }
-            if batch.items[0].revents & std.os.POLLHUP != 0 {
-                source.input_ended = true
-                return
-            }
+            if batch.items[0].revents & std.os.POLLHUP != 0 { fail terminal_closed() }
             if code == std.os.EAGAIN { return }
             fail std.sys.io_of(code, "read terminal")
         },
     }
     if count == 0 {
-        source.input_ended = true
+        source.empty_reads += 1
+        if source.empty_reads >= EMPTY_READS_AT_THE_END { fail terminal_closed() }
         return
     }
+    source.empty_reads = 0
     let n = count.to_u64()
     let more = n == source.tty_buffer.len()
     source.parser.advance(source.tty_buffer[..n], more, std.sys.Clock.now())
 }
+
+priv fn terminal_closed() -> std.sys.IoError { std.sys.io(.UnexpectedEof, "terminal closed") }

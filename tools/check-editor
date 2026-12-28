@@ -23,6 +23,7 @@ import sys
 import tempfile
 import termios
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -1471,6 +1472,111 @@ def agent_questions():
         talk.editor.quits()
 
 
+def quiet(window, seconds=3, limit=40):
+    """Reads until red hasn't sent anything for a while. Then no message is left that has to disappear."""
+    end = time.time() + limit
+    while time.time() < end:
+        before = len(window.seen)
+        assert window.read(seconds), "red ended"
+        if len(window.seen) == before:
+            return
+    raise AssertionError(f"red never stops drawing within {limit} seconds")
+
+
+def processor_time(pid):
+    used = subprocess.run(["ps", "-o", "time=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
+    parts = [float(part) for part in used.replace("-", ":").split(":")]
+    return sum(part * 60 ** at for at, part in enumerate(reversed(parts)))
+
+
+def closed_terminal():
+    """The terminal closes, and red doesn't get the signal for that. It still has to end, also if it has nothing to draw, and
+    --resume brings the text back. A Ctrl-D that another program's line mode turns into an empty read closes nothing."""
+    escape = crash_red.SENT["Escape"]
+    red = shlex.quote(str(BINARY[0]))
+
+    def starts(name, start):
+        home = WORK / f"closed_terminal_{name}"
+        file = crash_red.empty_home(home)[1]
+        file.write_text("one\n")
+        words = start.format(red=red, file=shlex.quote(str(file)))
+        window = crash_red.Window("/bin/bash", home, "-c", f"trap '' HUP; {words}; exit $?")
+        assert window.wait_for(rb"NORMAL"), f"{name}: red shows no text: {window.seen[-300:]!r}"
+        window.read(0.3)
+        return home, window, next(pid for pid in children(window.pid) if running(pid))
+
+    def ends(name, window, pid):
+        os.close(window.terminal)
+        end = time.time() + 5
+        while running(pid) and time.time() < end:
+            time.sleep(0.02)
+        left = running(pid)
+        if left:
+            os.kill(pid, signal.SIGKILL)
+        os.waitpid(window.pid, 0)
+        assert not left, f"{name}: red goes on without its terminal"
+
+    def comes_back(name, home, text):
+        window = crash_red.Window(str(BINARY[0]), home, "--resume")
+        assert window.wait_for(rb"NORMAL"), f"{name}: red --resume doesn't start: {window.seen[-300:]!r}"
+        window.read(0.5)
+        shown = crash_red.written(window, home / "saved", escape)
+        window.type(f"{escape}:qa!\r")
+        window.end(None)
+        assert shown == text, f"{name}: --resume shows {shown!r}"
+
+    def one(case):
+        name, start, waits, keys, text = case
+        home, window, pid = starts(name, start)
+        window.type(keys)
+        if waits:
+            quiet(window)
+        ends(name, window, pid)
+        comes_back(name, home, text)
+
+    def line_mode():
+        """What a shell or a program that had the terminal can leave behind, until red takes it again."""
+        home, window, pid = starts("line_mode", "{red} {file}")
+        raw = termios.tcgetattr(window.terminal)
+        lines = [*raw[:3], raw[3] | termios.ICANON, *raw[4:]]
+        quiet(window, 1)
+        for count in (1, 5):
+            termios.tcsetattr(window.terminal, termios.TCSANOW, lines)
+            for _ in range(count):
+                window.type("\x04")
+                window.read(0.1)
+            before = processor_time(pid)
+            assert window.read(2) and running(pid), f"red ends after {count} times Ctrl-D"
+            used = processor_time(pid) - before
+            assert used < 0.5, f"red works for {used:.2f} of 2 seconds after {count} times Ctrl-D"
+            termios.tcsetattr(window.terminal, termios.TCSANOW, raw)
+        window.type(f"iunsaved {escape}")
+        assert crash_red.written(window, home / "saved", escape) == "unsaved one\n", "red doesn't take keys after a Ctrl-D"
+        quiet(window)  # Without the word above in a message.
+        ends("line_mode", window, pid)
+
+    def beside():
+        """Another red can't take the session of one that still runs. After `kill -9`, it can."""
+        for name, words, text in (("beside", "{red} {file}", "unsaved one\n"), ("beside_nameless", "{red}", "unsaved \n")):
+            home, window, pid = starts(name, words)
+            window.type(f"iunsaved {escape}")
+            window.read(1)
+            second = crash_red.Window(str(BINARY[0]), home, "--resume")
+            assert second.wait_for(rb"already open in another Red window", 10), f"{name}: --resume beside it: {second.seen[-300:]!r}"
+            assert second.end(None), f"{name}: --resume beside it ends without an error"
+            os.kill(pid, signal.SIGKILL)
+            window.end(None)
+            comes_back(name, home, text)
+
+    typed, pipe = f"iunsaved {escape}", "printf 'one\\n' | {red} /dev/stdin"
+    cases = [("terminal", "{red} {file}", False, typed, "unsaved one\n"), ("terminal_later", "{red} {file}", True, typed, "unsaved one\n"),
+             ("pipe", pipe, False, typed, "unsaved one\n"), ("pipe_later", pipe, True, typed, "unsaved one\n"),
+             ("nameless_later", "{red}", True, typed, "unsaved \n")]
+    with ThreadPoolExecutor(len(cases) + 2) as pool:
+        for done in [pool.submit(one, case) for case in cases] + [pool.submit(line_mode), pool.submit(beside)]:
+            done.result()
+
+
 def texts_beside_terminals():
     """Texts outlive red while a program or an agent's command still runs in a terminal: one without a name in the
     workspace, and a crashed file with --resume, also if a later red has left a text without a name."""
@@ -2368,7 +2474,7 @@ CHECKS = [
     interrupted_resume, stuck_save, stuck_plugin, one_last_snapshot, quits_by_key, quits_after_a_suspend, failed_start, plugin_programs,
     killed_red, typed_at_start, no_terminal, damaged_package, deleted_values, kept_notes, damaged_workspace,
     second_window, agent_check,
-    text_from_the_shell, other_stdin,
+    text_from_the_shell, other_stdin, closed_terminal,
     git_message, claude_setup, blood_mode, blood_moments,
     terminal, ends_terminals, failed_terminals, agent_terminals, waiting_mention, taken_from_a_waiting_message,
     asked_for_a_terminal, handed_to_claude, agent_questions,
@@ -2397,7 +2503,7 @@ def main():
                          killed_red, typed_at_start, no_terminal, damaged_package, deleted_values, kept_notes, damaged_workspace,
                          second_window, agent_check,
                          text_from_the_shell,
-                         other_stdin, git_message, claude_setup, ends_terminals, failed_terminals, agent_terminals,
+                         other_stdin, closed_terminal, git_message, claude_setup, ends_terminals, failed_terminals, agent_terminals,
                          waiting_mention, taken_from_a_waiting_message, texts_beside_terminals, asked_for_a_terminal, handed_to_claude, agent_questions,
                          inline_discussions):
                 check()

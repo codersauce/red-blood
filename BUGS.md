@@ -18,6 +18,16 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 
 - **Five of the 12 problems in red 0.17.0** listed in [PLAN.md](PLAN.md#problems-in-rust-red-that-the-port-fixes): a stuck language server freezes the editor, a reload during a save loses that save and makes `:q` hang, a plugin that can't save ends the editor, a crash while saving can empty the settings file, and a stuck plugin helper holds up quitting. The first three are confirmed with `probes/redproblems/run.py`, the last two suspected.
 
+### red 0.17.0 (881ac1915): red goes on without its terminal
+
+- **Where:** `try_read` in `vendor/crossterm/src/event/source/unix/mio.rs`. A closed terminal gives an empty read, and that counts as "nothing yet". Nothing else looks whether the terminal is still there.
+- **What happens:** if the terminal closes and red doesn't get the signal for it (SIGHUP), red goes on where nobody sees it, with 1.5 % of a processor. With the port, `--resume` then said that the session is still open in another window. Not tried with Rust red.
+- **Way out:** `kill PID`. With the port, the unsaved text came back with `--resume` after that, also after `kill -9`. Not tried with Rust red.
+- **Shortest test:** `trap '' HUP; red FILE` in a terminal, and close its window.
+- **Status:** confirmed on macOS with the recorder's copy of 881ac1915: still there 20 seconds later, both when the terminal closes at once and after 14 seconds. Not tried on Linux.
+- **Fix:** end after several empty reads right after each other. A single one can be a Ctrl-D in line mode.
+- **The port** had this too, up to the eighth package. Its check only asked `poll`, which says nothing about it on macOS, so red ended only when it had something to draw. A Ctrl-D in line mode also left it without a keyboard for good. Both are repaired since `closed-terminal`, with tests in `tools/check-tty` and `tools/check-editor`.
+
 ### red with Flare (881ac1915, 519f91520 and 23ff7163f): the editor hangs when a finished search isn't needed any more
 
 - **Where:** `carry_out` in `src/editor/guide/requests.rs:512`, and the same check in `consent.rs:492`. While `guide.search` is there, the command goes back to the front of the queue. Only `search_project` takes a finished search away. If the command ends before it gets there, the search stays, and `carry_out_steps` runs the same command again and again without ever waiting.
