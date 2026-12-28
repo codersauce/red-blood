@@ -26,6 +26,8 @@ pub layer OwnerWait.Live(sleeper: view tty.Sleeper): OwnerWait needs { tty.Sourc
 priv const SHORT_WAIT: u64 = 10_000_000
 /// Rust red has no limit. Any more clients stay in the socket's queue until one of these has gone.
 priv const MAX_CONNECTIONS: u64 = 32
+/// How long an attached client may take to hear that another one has stopped the session.
+priv const STOPPED_CLIENT_LIMIT: u64 = 1_000_000_000
 /// Room for the frame of a big window, so that the owner needn't wait for its client. macOS starts with 8 KiB.
 priv const SEND_BUFFER: i32 = 256 * 1024
 
@@ -45,6 +47,7 @@ pub fn serve_editor_session(
     }
     // `--stop` ends an editor that nobody has quit.
     if core.stopped() && services.session is .Some(host) { host.note_quit() }
+    session.withdraw()
     red.editor.DetachedEditorCore.shutdown(move core, services)
     let _ = (move result)?
 }
@@ -73,10 +76,12 @@ priv fn drive_owner(
     if move initial_peer is .Some(stream) {
         peers.push_linear(ClientLink.new(move stream, false, std.sys.Clock.now()))
     }
+    // Set once a client has stopped the session: until when the others may take their goodbye.
+    let goodbyes_until: Option<u64> = .None
     loop {
         services.now = red.config.NotificationTime { monotonic: std.sys.Clock.now(), wall: std.sys.Clock.wall() }
         // An editor that has quit only finishes the answers that are on their way.
-        let quitting = core.stopped()
+        let quitting = core.stopped() || goodbyes_until.is_some()
         let accepting = !quitting && listener.is_some()
         if !quitting {
             if listener is .Some(socket) { accepting = accept_clients(socket, mut peers) }
@@ -89,18 +94,19 @@ priv fn drive_owner(
             if advance_connection(mut peer, expected_token, mut core, mut services) { progress = true }
         }
         let stopped = close_finished(mut core, mut peers)
-        if stopped { return true }
+        if stopped && goodbyes_until.is_none() { goodbyes_until = .Some(std.sys.Clock.now() + STOPPED_CLIENT_LIMIT) }
 
-        if !core.stopped() {
+        if !core.stopped() && goodbyes_until.is_none() {
             let _ = core.tick(mut services) catch { error => fail editor_error(error) }
         }
-        if core.stopped() {
-            // It can also quit by itself, for example once a save is done. Its client hears about it first.
-            for peer in mut peers { say_goodbye(mut peer) }
-            if !writing(peers) { return true }
+        // It can also quit by itself, for example once a save is done. Its client hears about it first.
+        if core.stopped() || goodbyes_until.is_some() {
+            if have_left(mut peers, goodbyes_until) { return true }
         }
         if listener.is_none() && peers.len_linear() == 0 { return false }
-        if !progress { wait_for_work(if accepting { listener } else { .None }, accepting, peers, core)? }
+        if progress { continue }
+        let wake_at = editor_deadline(core, goodbyes_until, std.sys.Clock.now())
+        wait_for_work(if accepting { listener } else { .None }, accepting, peers, wake_at)?
     }
 }
 
@@ -151,8 +157,19 @@ priv fn close_peer(mut core: red.editor.DetachedEditorCore, move peer: ClientLin
     ClientLink.close(move peer)
 }
 
-priv fn writing(peers: [ClientLink]) -> bool {
-    peers.any { peer => peer.phase == .Writing }
+/// Tells everybody that the session is over. True once nobody has to hear it any more, or the time for that is up. A client
+/// that is frozen or slow can't hold up the end.
+priv fn have_left(mut peers: Vec<ClientLink>, limit: Option<u64>) -> bool needs { std.sys.Clock } {
+    for peer in mut peers { say_goodbye(mut peer) }
+    if !peers.any({ peer => peer.phase == .Writing }) { return true }
+    limit is .Some(end) && std.sys.Clock.now() >= end
+}
+
+/// When the editor has something to do again. Nobody calls `tick` any more once the session ends. A deadline would then
+/// stay overdue, and the owner would run without a pause until its clients have left.
+priv fn editor_deadline(core: red.editor.DetachedEditorCore, goodbyes_until: Option<u64>, now: u64) -> Option<u64> {
+    if core.stopped() || goodbyes_until.is_some() { return .None }
+    core.next_deadline(now)
 }
 
 /// Sleep until a client writes, a worker wakes the owner, or the next deadline of a client or the editor.
@@ -160,11 +177,10 @@ priv fn wait_for_work(
     listener: Option<view std.os.Fd>,
     accepting: bool,
     peers: [ClientLink],
-    core: red.editor.DetachedEditorCore
+    wake_at: Option<u64>
 ) needs { OwnerWait, std.sys.Clock } fails { Error } {
     let now = std.sys.Clock.now()
-    // A stopped editor has nothing left to do. Its clients have deadlines of their own.
-    let deadline: Option<u64> = if core.stopped() { .None } else { core.next_deadline(now) }
+    let deadline = wake_at
     let client: Option<i32> = .None
     if !accepting { deadline = .Some(std.num.min(deadline ?? std.u64.MAX, now + SHORT_WAIT)) }
     for peer in peers {

@@ -1,0 +1,107 @@
+// The end of a detached session, from the newer src/main.rs and src/headless/mod.rs (#652).
+namespace red.program
+
+priv bundle SessionEnd = {
+    std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, std.os.Libc,
+    red.editor.RenameHost, red.syntax.highlighter.Queries, red.lsp.grammar.ApprovalStorage, red.filetype.Callback.Disabled,
+    red.startup.WorkingDirectory, NoTerminal, std.sys.Unix.Live, red.session.ipc.EndpointNative
+}
+
+/// Counts the locks that are given back, and those that come too late, when nobody holds the session's name any more.
+priv layer WatchedLocks(name: str, released: Atomic<u64>, late: Atomic<u64>): std.sys.Fs needs { std.sys.Fs, std.os.Libc } {
+    fn lock(fd: std.os.Fd, how: std.os.FlockMode) fails { std.sys.IoError } {
+        if how is .Unlock {
+            released.fetch_add(1, .Relaxed)
+            let claim = red.system.private_storage.WorkspaceLock.try_acquire(std.path.OsPath.from_str(name))?
+            if move claim is .Some(free) {
+                late.fetch_add(1, .Relaxed)
+                red.system.private_storage.WorkspaceLock.release(move free)?
+            }
+        }
+        std.sys.Fs.lock(fd, how)?
+    }
+    ..
+}
+
+priv fn end_watched(
+    move host: red.editor.SessionHost,
+    move bound: red.session.ipc.BoundSession,
+    name: str,
+    released: Atomic<u64>,
+    late: Atomic<u64>
+) needs { std.sys.Fs, std.os.Libc, std.sys.Stdio, std.sys.Env } {
+    provide { WatchedLocks(name, released, late) } { end_session(move host, .Some(move bound)) }
+}
+
+/// The claims of an editor that has just started.
+priv fn claim_files(host: red.editor.SessionHost) needs { red.startup.ConfiguredStartup, red.editor.InputSource } fails { red.editor.Error } {
+    let services = red.editor.Services {
+        session: .Some(host), buffer_ids: red.text.buffer.BufferIds.new(), window_ids: red.editing.window.WindowIds.new(),
+        now: red.editor.InputSource.now()
+    }
+    let (_editor, logger) = red.startup.prepare_editor(red.cli.Args.default(), services, .None)?
+    red.startup.close_logger(move logger)
+}
+
+test "the name of a session gets free only after everything else" {
+    provide { SessionEnd } {
+        // Socket paths are limited to about 100 bytes.
+        let home = std.r#test.TempDir.new_in(std.sys.Fs.resolve("/tmp")?, "red")?
+        defer std.r#test.TempDir.close_quiet(move home)
+        std.sys.Env.Test.set("HOME", home.path())
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", home.path())
+        let run = std.path.OsPath.from_str("${home.path()}/run")
+        let bound = red.session.ipc.bind_session(run, "work")?
+        let host = red.editor.SessionHost.new()
+        let claimed = try claim_files(host)
+        let released: Atomic<u64> = Atomic.new(0)
+        let late: Atomic<u64> = Atomic.new(0)
+        end_watched(move host, move bound, "${home.path()}/run/work.lock", released, late)
+        claimed?
+        // At least the claims of the editor and of the workspace, and the name itself.
+        assert released.load(.Relaxed) >= 3
+        assert late.load(.Relaxed) == 0
+        assert !red.session.ipc.owner_is_present(run, "work")?
+    }
+}
+
+/// Like `owner_is_present`, but for a while.
+priv fn look_slowly(lock: str) needs { std.sys.Fs, std.os.Libc, std.tasks.Tasks } fails { std.sys.IoError } {
+    let claim = red.system.private_storage.WorkspaceLock.try_acquire(std.path.OsPath.from_str(lock))?
+    if move claim is .Some(held) {
+        let _ = try std.tasks.sleep(std.time.nanos(LOOKING_LIMIT / 4))
+        red.system.private_storage.WorkspaceLock.release(move held)?
+    }
+}
+
+priv fn wait_until_taken(
+    run: std.path.OsPath
+) needs { red.session.ipc.Endpoint, std.tasks.Tasks } fails { red.session.ipc.Error } {
+    while !red.session.ipc.owner_is_present(run, "work")? { let _ = try std.tasks.sleep(std.time.nanos(LOOKING_PAUSE)) }
+}
+
+test "a new owner gets its name although somebody looks at it, but not from a running owner" {
+    provide { SessionEnd, std.tasks.PoolTasks } {
+        let home = std.r#test.TempDir.new_in(std.sys.Fs.resolve("/tmp")?, "red")?
+        defer std.r#test.TempDir.close_quiet(move home)
+        let run = std.path.OsPath.from_str("${home.path()}/run")
+        red.session.ipc.BoundSession.close(move red.session.ipc.bind_session(run, "work")?)?
+        let lock = "${home.path()}/run/work.lock"
+        scope {
+            let looking = fork { let _ = try look_slowly(lock) }
+            defer std.tasks.Task.join_ok(move looking)
+            wait_until_taken(run)?
+            let bound = bind_free_name(run, "work")?
+            defer red.session.ipc.BoundSession.close(move bound)?
+            let started = std.sys.Clock.now()
+            match move (try bind_free_name(run, "work")) {
+                .Ok(second) => {
+                    red.session.ipc.BoundSession.close(move second)?
+                    assert false
+                },
+                .Err(refused) => assert refused.message.contains("is already running"),
+            }
+            assert std.sys.Clock.now() - started < LOOKING_LIMIT
+        }
+    }
+}
