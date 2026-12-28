@@ -1,6 +1,6 @@
 # Where the work stands
 
-For a session that starts fresh. Last updated 2026-12-27, in the morning. Update it at every stop and before the context runs out. `PLAN.md` holds the plan, this file only what's in progress.
+For a session that starts fresh. Last updated in the night to 2026-12-28. Update it at every stop and before the context runs out. `PLAN.md` holds the plan, this file only what's in progress.
 
 ## The finish line, and who does what
 
@@ -10,7 +10,7 @@ The user decided on 2026-12-25 how the port gets finished: first a beta without 
 |---|---|---|
 | Merges, pin, beta | Port core | The merge queue, the new pin, and the beta |
 | Terminals, after the beta | Port terminals | #587 and what followed (W26, W36, W37). The user said yes to Ghostty's library, see below |
-| Flare, after the beta | Port catch-up, on `flare` | #599 (W34). It stays switched off until all of it is there |
+| Flare, after the beta | Port catch-up, on `flare` | #599 (W34). Done and switched on with PR 50 |
 | Finishing | Port agents, Port plugins and Port syntax | See "What the beta still needs" |
 
 - **Port speed** finishes `speed-typing`, and then only runs the comparisons on the second Mac.
@@ -44,7 +44,9 @@ The user decided on 2026-12-25 how the port gets finished: first a beta without 
 
 **The version to try is 4f1e8cae,** with PR 38: keys that quit red from a macro, and faster typing in text. Its macOS package is in `~/code/red-port.syntax/.jobs/packages/.jobs/release-4f1e8cae`. `tools/check-loops` found nothing on all three platforms, and `tools/check-editor`, `tools/check-sessions` and the 18 recorded situations with splits pass with that package. The package of de4e223b stays beside it. `main` has moved on since, with PR 39: faster selecting, and nothing else that one notices. PR 40 brought the terminals' code (2026-12-26, 13:55), not connected yet: `:terminal` says that this version doesn't have them. Since then, also on 2026-12-26:
 
-- **PR 49:** each message to the agent shares only its own terminals, the user's answers about their terminal reach the agent, discussions get into the agent's window, and two crash searches are more exact. The small job 52174913410 tested 65561d98, and all complete tests ran on 0446e582. Next, in one bundle: `mentions-as-red`, `compare-without-updates`, `check-older` and `linux-machine`, and Flare once the user has said yes (`QUESTIONS.md`, 5). Then `smaller-snapshots`, which the user hears about before the merge.
+- **PR 50:** Flare is switched on (the user's yes of 2026-12-27), Ctrl-w Enter takes back every mentioned terminal, and red ends when its terminal is gone, also without a signal. The small job 52231997645 tested 75008070, and all complete tests ran on it or on 33da323d, which has the same program: both Macs and Linux x86-64. Next, each with its own tests: `unsaved-after-crash`, `stop-waits`, `smaller-snapshots`, `claude-bash-rules` (nothing calls it yet, and no model outside of Claude has read it), then the pin to red 0.18.1.
+- **This Mac's default is Blood 0.0.25 since 2026-12-28.** The port stays on 0.0.22, so set `BLOOD_TOOLCHAIN=0.0.22` in commands here. The second Mac only has 0.0.22. A session of its own tries 0.0.25 on `blood-25-trial`, and nothing of that goes into `main`.
+- **PR 49:** each message to the agent shares only its own terminals, the user's answers about their terminal reach the agent, discussions get into the agent's window, and two crash searches are more exact. The small job 52174913410 tested 65561d98, and all complete tests ran on 0446e582. Next, in one bundle: `mentions-as-red`, `compare-without-updates`, `check-older` and `linux-machine`, and Flare, switched on (the user's yes of 2026-12-27). Then `smaller-snapshots`, which the user hears about before the merge.
 - **PR 48:** Flare, switched off in a normal build, and the complete CI run on one machine with 16 processors. The complete run 52144627242 tested 04cf8ff5: 1,570 of 1,570 editor tests in 617 s, at most 18.9 GB. Next: `next-bundle`, with repairs for agents and terminals, two more exact crash searches and `tools/check-older`. Then the smaller recovery copies. Flare gets switched on (`flare-terminals`) after the user has read `BEFORE-FLARE.md` on that branch and said yes.
 - **PR 47:** reads the smaller recovery copies (it still writes the old form), wakes up less often while nobody types, and searches for lost text with several reds in one folder. The small job 52108711815 tested 913f5af6, and the complete local tests ran on e814df57. 
 - **PR 46:** red's terminals can be opened, also by agents, in detached sessions and beside unsaved texts. The complete run 52086597778 tested b3abcd10, and the complete local tests ran on 85e7c094. Only Flare is still missing. Next: the small bundle (reading smaller recovery copies, fewer wake-ups, lighter tests), then Flare.
@@ -58,7 +60,7 @@ The user decided on 2026-12-25 how the port gets finished: first a beta without 
 
 - **Off limits for every session:** `~/.local/bin`, `~/.config/red` and `~/.config/red-blood`. Every run needs a home of its own. The user's windows are processes called `red`, so stop only programs you started, by id.
 - **What loses text, damages a file or ends red comes first,** before the terminals and Flare.
-- **Packages:** Port syntax builds a Mac package after each merge that changes the program, and tries the update with unsaved text from the versions before, there and back. The user has the sixth (443a92b2) and skipped the seventh (0ab643f3). The eighth comes from 77acd65e.
+- **Packages:** Port syntax builds a Mac package after each merge that changes the program, and tries the update with unsaved text from the versions before, there and back. The user has the eighth (77acd65e, SHA-256 438e5ac0…) since the evening of 2026-12-27. Before that they had the sixth (443a92b2).
 - **A change to the format of sessions or settings:** the user hears of it before the merge. The one that's known is improvement 35, smaller snapshots.
 
 **The next ones, in this order:**

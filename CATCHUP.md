@@ -87,8 +87,10 @@ Found by reading both sides, nothing is played yet. "Missing" means that I saw t
   - 9 in `servers` wait for W4, one each in `bundled` and `surfaces` for N15.
   - **Not compared yet,** because my recorder can't play them: 106 in `pictures`, all of which first differ at the notice, 7 in `copilot`, and 15 in `programs`, `rare`, `status`, `twins` and `waits`. They have to be compared when the pin moves.
 - **W10, repaired** on 2026-12-26, on `macro-quit`. Since 9b566ea9 (W10), what follows a command in a mapping also waits if an earlier command of the same plugin could still stop it. A quit that had waited like that went wrong in three ways: a macro and `.` could end red, which Rust red answers with an error, and a key with `Quit = true` did nothing if text was unsaved. Now the rest knows whether a macro or `.` still plays it, and a key's late quit counts like any other. `red/fixtures/plugins/quits.jsonl` has 31 sessions of the pin with 1,238 steps, and 10 of them fail before the repair. Port plugins read it, and found that a macro could also quit after a suspend (`[Suspend, Quit]`, older than W10). That's repaired too. The main loop goes another way than the recordings, so `quits_by_key` and `quits_after_a_suspend` in `tools/check-editor` try it in a terminal. Two rare leftovers after a suspend in a macro, found by reading and not tried: with two plugin commands before the suspend, a Ctrl-C after it doesn't stop what follows the macro (`cancel_macro_keys` would have to clear `after_macro`). And while such a macro waits for a program, a typed key that drops it can leave the macro in what `.` repeats (`resume_after_suspend` would have to call `finish_semantic_change_event`).
-    - **Corrected on 2026-12-26:** in the real editor, a missing program or one that isn't executable does the same as in Rust red. What follows was only seen in the player, whose stand-in never fails to start, and otherwise only holds for rare cases such as a program for another processor.
-    - **Still open, and older than W10:** a plugin's program that can't be started. Rust red knows at once, opens the notice and goes on with the rest of the mapping. The port starts programs beside the editor, so it first says "is starting", later that the plugin was stopped, and drops the rest. Nothing quits or gets lost. Tried with the player of the recordings: `[Ask, InsertString "t"]` types the `t` only in Rust red.
+    - **Still open, and older than W10: rare cases of a plugin's program that can't be started.** Port plugins tried `[Ask, InsertString "TTT"]` in both real editors on macOS, on 2026-12-26.
+        - **The same in both:** a program that's missing in the package, not in PATH or not executable, or a `#!` line that names a missing program. The notice opens at once, and the rest of the mapping runs. If a program starts and ends at once, both drop the rest.
+        - **Different:** a program for another processor (error 86), and a `#!` line with a relative path, a path over 255 bytes, a folder, or a file that isn't executable. Rust red knows at once and runs the rest. The port says "is starting", then stops the plugin and drops the rest. Nothing quits or gets lost.
+        - My first note said this of every such program. That came from the player of the recordings, whose stand-in reports every program as started.
 - **W7 and W15** by Port plugins, in 203bb763 on `phase-7-patterns`, handed to Port core. Its extra recording (`record-author --newer`) is gone with the pin, because `author.jsonl` has all of its answers.
 - **By Port syntax:** W1 (PR 26), and on `syntax-after-pin` (b8b1c0c6), for the pin: W2, W3, W4 and N15. On 2026-12-25 I merged that branch at 163696a7 with this one for a trial and played the shared recordings. W4 and N15 agree with red 9ca8e4c1d in all sessions that my recorder can play.
 - **W9** by Port plugins: the first part is 6b12a78b (PR 28), the second 179a881b on `symbols-after-pin`, which starts from `pin-config` and waits for the pin.
@@ -387,6 +389,22 @@ What Rust red does at 881ac1915, by place. Files are below `src/editor/`. The po
 6. **Keys and drawing** (`guide/keys.rs:74`, 247 to 250, `terminal_windows.rs:410`, `rendering.rs:4345`). While Flare has the keyboard, the terminal doesn't, but the status line still says TERMINAL. With `disable_ai`, Alt-g goes to the program in the terminal while the layer is closed. In the port `active_window_has_keyboard` doesn't ask Flare yet.
 7. **What counts as a change** (`guide/commands.rs:63` to 95, 112, 182, `guide/motion.rs:195`, `guide/places.rs:245`). A program's output is no change, and a terminal's cursor is no place. A new terminal belongs to the buffers that a request opened. The port has to be compared here, nothing in it is marked.
 
+**Written on `flare-terminals` on 2026-12-26,** all seven, and all 113 sessions in `flare_terminals.jsonl` pass (`red/terminal_recordings/flare_tests.blood`). Four things that weren't in the list above:
+
+- Between Flare's steps Rust red draws, and in that frame the layer can move out of the way. The port now draws that frame in memory.
+- In that same frame terminals get their new size, so their programs hear of it between two steps.
+- `guide_file_windows` and "save all" leave out terminals (`guide/sight.rs:184`, `guide/commands.rs:484`), found by Port plugins. No recording shows them.
+- Rust red looks through the project in a thread of its own. `record-flare-terminals` waits for that after each step, or the result comes by chance.
+
+Still to do: a review, and checks with a real shell.
+
+**Who does what,** agreed with Port terminals: Port catch-up takes all of it, on `flare-terminals`, also the line in `active_window_has_keyboard`, once `terminals-connect` is in `main`. In `red/editor/terminals/` there's already:
+
+- the user's own terminals: `editor.terminals.panes.list`, those without `agent` and `exit`, the last used at the end. `Pane.name()`, and it's a shell if `command` is `None`.
+- `busy_terminal_name` and `terminal_is_busy`, `show_in_window`, `close_terminal`, `editor.terminals.return_to`, `editor.terminals.panes.replaced`
+
+**Was missing:** opening beside a window (`Place::Beside`, `terminal_windows.rs:1087`). It belongs in `show_new_terminal` (`open.blood`): `panes.replaced` becomes `None`, then a split, and for left and up a swap with the neighbour.
+
 **How to check it:** `tools/recorder/record-terminal-windows` already records the pinned red with the option `terminal` and stand-in programs, and `record-flare` the model's words. A recorder for both needs the two kinds of input in one session, which the player reads since the merge. New files only, the existing recordings stay.
 
 ## The second move: red 881ac1915 to 519f91520
@@ -402,7 +420,7 @@ What Rust red does at 881ac1915, by place. Files are below `src/editor/`. The po
 | M5 | 21177f2ad (#630) | **While blood mode is on, a few moments bleed:** deleted text turns red and falls off the page, a new error drips and closes again when it's fixed, and saving makes the cursor beat twice. Not over SSH, not for single letters in Insert mode, and with a pause of ten seconds if the terminal is slow. The fluid is split into `flow` (how it moves) and the painting. | **Yes, and before M10 and M11,** which build on it. | about 950 | Port plugins | `red/blood_mode/fixtures/spills.jsonl`, all of it, and new ones for moments |
 | M6 | 73ff1788a (#631) | A line for a shared terminal is refused as soon as a Codex rule forbids one of its commands, even if another command can't be checked. 10 seconds for each command, 30 for the line. | **Yes, with the terminals** (W26). The port has no check of these rules yet. | 60 | Port terminals | none |
 | M7 | f55a71a0a (#632), first part | Inside tmux, red doesn't ask the terminal its questions about pictures, because tmux takes one of them for a new title of the pane. | **Yes, and it doesn't need to wait.** The port asks there too: `Detection.can_be_asked` in `red/editor/markdown/images/detection.blood` only looks at the terminal around tmux. | 10 | Port core, or Port plugins | none, but `typed_at_start` in `tools/check-editor` should get a case in tmux |
-| M8 | f55a71a0a (#632), second part | Without Codex, Flare says how to go on with Claude Code. | **Yes, with Flare** (W34). | 13 | Port catch-up | none |
+| M8 | f55a71a0a (#632), second part | Without Codex, Flare says how to go on with Claude Code. | **Done on `flare-terminals`,** ahead of the pin, with `red-blood` in the command until the release. | 13 | Port terminals | `guide_voices.jsonl`, `codex_is_not_there`: the test names it as an exception until the pin moves |
 | M9 | 57c9d644f (#634) | Before you hand over a terminal, red says that Claude Code's rules for Bash don't apply there, and the question has to be read to its end. | **Done,** ahead of the pin: `access_question` in `red/shared_terminals/mentions.blood` and `own_terminal_question`. Checked with red's own test (`red/editor/agent/shared_terminals/requests_tests.blood`) and in the window with a stand-in for Claude Code (`handed_to_claude` in `tools/check-editor`). |
 | – | 5ab34c53f (#633) | Revide paints blood mode as a liquid. | **No.** The part in `src/editor` only tells a window what bleeds (`native_window`, `passed_on`, `bleeds_in`). In a terminal nothing changes. | 0 for the port | – | none |
 | M10 | 2e5f74f36 (#635) | **`calm_blood = true`** gives slow trails and fewer drops. By default, `:blood` flashes red over large parts of the window, which can be dangerous for people with photosensitive epilepsy. The default stays, but `default_config.toml` now says so. | **Yes.** I'd want it in the port before many people try `:blood`. | about 310, and 190 for a test that counts flashes | Port plugins | the ones of M5, and everything that holds a complete configuration, see below |
@@ -444,7 +462,7 @@ By Port plugins, on 2026-12-26, for red up to bbf225723 (#639). That's three com
 
 **Already in the port:** M5, M7, M10 and M11, with PR 35. When the pin moves, `NEWER_SETTINGS` in `red/config/recordings_tests.blood` has to go, and so does the entry "Blood mode is newer than the pin" in `PLAN.md`.
 
-**The three newest commits**
+**The newest commits**
 
 | | Commit | What it changes | Does the port need it? | Who |
 |---|---|---|---|---|
@@ -452,5 +470,6 @@ By Port plugins, on 2026-12-26, for red up to bbf225723 (#639). That's three com
 | M13 | 70695f2d3 (#640) | Red no longer hangs when Flare doesn't need its search any more. | **Done** in 69acc688, after red's own fix. The four known cases were right already. A fifth wasn't: an offer chosen while another one was still searching ran twice. `guide_search_tests.blood` has all five. | – |
 | M14 | bbf225723 (#639) | `.` after `J` on a selection joins as many lines again, and a count before it doesn't matter. Before, it ended red. | **No.** Tried with `VjJ.`, `VjJ3.` and Ctrl-v `jJ.`: the pin ends each time, the port joins the lines that the new red should. The port also gets `VjjJ.` and `VjjJ2.` right. | – |
 | M15 | 7d8321b76 (#642) | The text of a deleted file that's still open counts as unsaved. | **Done,** ahead of the pin: `detach_backing_file`. The recorder's copy of red has it too (`red-removed.patch`), which goes away with the next pin. | – |
+| M16 | 56f619ef7 (#643) | The agent may only read the terminals that the user names. What Flare's draft quotes keeps no `@name`, however many `@` are in front, and a message that the full queue refuses shares nothing. | **Yes, ahead of the pin.** Flare's half is on `flare-terminals`, with red's test (`handover_tests.blood`). The queue's half goes into `main` by itself. | Port terminals, Port agents |
 
 **Recordings:** the pin can't record M12 and M14, because it ends there. The next pin can, so a few sessions with `J`, `gJ`, `.` and a key for `JoinLines` belong into the new recordings.

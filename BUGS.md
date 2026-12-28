@@ -18,6 +18,30 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 
 - **Five of the 12 problems in red 0.17.0** listed in [PLAN.md](PLAN.md#problems-in-rust-red-that-the-port-fixes): a stuck language server freezes the editor, a reload during a save loses that save and makes `:q` hang, a plugin that can't save ends the editor, a crash while saving can empty the settings file, and a stuck plugin helper holds up quitting. The first three are confirmed with `probes/redproblems/run.py`, the last two suspected.
 
+### red 0.17.0 (881ac1915): red goes on without its terminal
+
+- **Where:** `try_read` in `vendor/crossterm/src/event/source/unix/mio.rs`. A closed terminal gives an empty read, and that counts as "nothing yet". Nothing else looks whether the terminal is still there.
+- **What happens:** if the terminal closes and red doesn't get the signal for it (SIGHUP), red goes on where nobody sees it, with 1.5 % of a processor. With the port, `--resume` then said that the session is still open in another window. Not tried with Rust red.
+- **Way out:** `kill PID`. With the port, the unsaved text came back with `--resume` after that, also after `kill -9`. Not tried with Rust red.
+- **Shortest test:** `trap '' HUP; red FILE` in a terminal, and close its window.
+- **Status:** confirmed on macOS with the recorder's copy of 881ac1915: still there 20 seconds later, both when the terminal closes at once and after 14 seconds. Not tried on Linux.
+- **Fix:** end after several empty reads right after each other. A single one can be a Ctrl-D in line mode.
+- **The port** had this too, up to the eighth package. Its check only asked `poll`, which says nothing about it on macOS, so red ended only when it had something to draw. A Ctrl-D in line mode also left it without a keyboard for good. Both are repaired since `closed-terminal`, with tests in `tools/check-tty` and `tools/check-editor`.
+
+### The check `one_last_snapshot` can fail on a loaded computer
+
+- **Where:** `one_last_snapshot` in `tools/check-editor`, and `save_last_values` in `red/editor/prompt/saves.blood`.
+- **What happens:** when red quits, it waits at most 100 ms for the preferences to be saved. If that takes longer, it writes the session with the mark that a plugin's value isn't saved yet, and later a corrected session. The check wants to see only one. Nothing gets lost.
+- **Seen:** once on 2026-12-28 with the ninth package, on a loaded Mac. The files of that run show the corrected session with all values. After that it passed 20 of 20, and 20 of 20 with the eighth package, which has the same code.
+- **Status:** explained from the code and those files. The 100 ms weren't measured in that run.
+
+### The port up to the ninth package: letters typed within milliseconds before the window closes are lost
+
+- **Where:** `run_turns` in `red/editor/interactive_turns.blood` and `drain_input` in `red/editor/run_loop.blood`. Red reads many keys at once, handles them for a few milliseconds and draws. If drawing fails because the terminal is gone, red ends, and the keys that it has read but not handled are gone. After SIGHUP it's the same.
+- **What happens:** the check `closed_terminal` typed "unsaved" and closed the terminal in the same moment. `--resume` showed "uns". With the eighth package and SIGHUP, six runs each: the word was complete in 1 of 6 when the terminal closed at once, in 3 of 6 after 20 ms, and in all 6 after 200 ms and after a second.
+- **Rust red 0.17.0** had no session to resume in any of these 24 runs, not even a second after the word. That's the entry about closing the window or `kill`.
+- **Status:** confirmed on macOS. It stays as it is for the ninth package, because nobody types that fast before closing a window, and a repair changes the main loop.
+
 ### red with Flare (881ac1915, 519f91520 and 23ff7163f): the editor hangs when a finished search isn't needed any more
 
 - **Where:** `carry_out` in `src/editor/guide/requests.rs:512`, and the same check in `consent.rs:492`. While `guide.search` is there, the command goes back to the front of the queue. Only `search_project` takes a finished search away. If the command ends before it gets there, the search stays, and `carry_out_steps` runs the same command again and again without ever waiting.
@@ -493,8 +517,14 @@ On a drive that doesn't number its files, red asks before it repairs a file that
 - **What happens:** while the agent works, you send "go on" and then "what went wrong in @shell?". As soon as "go on" goes out, the agent gets the end of the terminal's text and may read the rest. The message that names the terminal goes out without that text. If you discard the queue in between, the agent can still read the terminal, although no message named it. It stays readable for the whole conversation, until you press Ctrl-w Enter in the terminal, or its shell ends.
 - **What you see of it:** the message "Codex can read @shell", which comes too early, and the terminal's title.
 - **Status:** confirmed in the port by three tests (4aba2341, on `mentions-taken`), before the port had its repair. For Rust red only read in the code, which is the same.
-- **Fix:** keep the mentions with their message in the queue, and share them when that message goes out.
-- **The port** does that since `message-mentions`. In Rust red, nothing is changed or reported before the user decides.
+- **Repaired in red** in b8c1e59f8 (#651), for 0.18.1: each message keeps its own mentions, and shares them once the agent has it. **The port** has that repair too.
+
+### red (0.18.0, also in `main` b8c1e59f8): Ctrl-w Enter does nothing in a terminal that no agent can use yet
+
+- **Where:** `add_control_keys` in `src/editor/terminal_windows.rs`. It only assigns the key if `active_terminal_control` finds something to take back.
+- **What happens:** the sentence that says how to share the terminal never shows. And what #651 added for this key, taking the terminal out of a message that waits, can't be reached: the message shares the terminal when it goes out. Discarding the message helps.
+- **Status:** confirmed in the installed 0.18.0, with a home of its own, and in the port with `tools/check-editor taken_from_a_waiting_message`. The session that repairs red confirmed it on `main`.
+- **Repaired in red** in d9c5bcd4 (#653), for 0.18.1: the key works in every terminal of the user's own, except with `disable_ai`. It also took some of the user's own key bindings away there, which e03a7092 (#654) repaired. **The port** does the same as both together (`PLAN.md`).
 
 ### red 0.18 (881ac191): after `--resume`, the pictures that the agent looked at are missing
 
@@ -993,6 +1023,11 @@ None of them loses work, and the port does the same unless noted.
 | vimlet's `engine/put.rs`, join | `J` in Visual mode with only one line selected does nothing. Neovim joins at least two lines (`:help v_J`), and so does red's own `gJ`. The port does the same as red for both. |
 | vimlet's `parser.rs`, Enter | In Normal mode, Enter isn't a motion. `d Enter`, `y Enter` and `c Enter` do nothing, where Neovim takes two lines. Confirmed with `tools/compare-keys --keys "j d Enter"`. The port does the same. Right after a `gc` over a selection it does work in red, because vimlet then still thinks that it's in Visual mode (see the entry about `q` and `@`). There the port does nothing. |
 | `src/editor.rs`, windows | After `3gcw` in the middle of a wrapped line at the top of a split window, red's screen starts one line further up than red itself thinks. Seen once, with random keys (seed 130197 of `--more --colors`). The port has the line that's on the screen. |
+| `src/editor/guide/requests.rs`, `guide_handover`, with `replace_mentions` | Flare's handover to the agent can mention a terminal that the user didn't name, and sending that draft lets the agent read it. What the model or an earlier question said is quoted without its `@`, but only one: `@@shell` becomes `@shell`. The user sees the draft before sending it. Confirmed with the two functions of 881ac1915 on their own, not in a whole session. Repaired in red with #643 (56f619ef7, 2026-12-26), which is newer than the pin. The port has that repair on `flare-terminals`, with red's test. |
+| `src/editor/agent_pane_host.rs:181`, `src/editor.rs:10376` | A message to the agent with `@shell` in it is refused because the queue is full. The mention stays, and the next message that goes out shares that terminal. A message that waits in the queue has the same effect on the one before it. Read in the code. #643 (56f619ef7, 2026-12-26) repairs the full queue in red, but not the waiting message. The port still does both (`red/editor/agent/requests.blood`, `.AgentSubmit`). |
+| `src/editor/terminal_windows.rs:316,331` | Two terminals get the names `@Make` and `@make`, because new names are compared exactly. Looking one up ignores upper and lower case, so both mean the older one, also when the agent gets to read it. A name that ends in `-` can't be mentioned at all. Read in the code. The port does the same. |
+| `src/editor/guide/undo.rs`, `note_step`, and `commands.rs:156` | After a request to Flare that changed nothing, `u` still takes back the one before it. But red then notes the present windows as what that one left behind, so `u` also takes back what the user did to the windows in between. Read in the code. The port does the same. |
+| `src/editor/terminal_windows.rs`, `open_terminal_at` (its error branch) | A terminal can't start, for example because `terminal.shell` is wrong. Closing its split evens out the sizes of the other windows and ends the zoom, so the layout isn't what it was. If a panel had the focus, the file window under it can be another one afterwards. When Flare's step opened it through `terminal.toggle`, that could count as having worked, and the next step would work on the other file. Read in the code, by GPT-Ada. The port does the same. |
 | `src/editor/shared_terminals.rs:653` | An agent's command in the user's terminal asks something after the user has already taken the terminal back. red then says "@shell needs you · Ctrl-w Enter in it takes it back", but it's already theirs, and Ctrl-w Enter would now stop the agent from reading it. Seen in the recordings of `record-shared-terminals`. The port does the same. |
 | `src/editor/terminal_windows.rs:528,535`, `src/editor.rs:20508` | Typing into a terminal while the agent has control should say "The agent has control · Ctrl-w Enter takes it". The user never sees it: the same key also redraws the screen as an action, and every action deletes the message first. The same goes for "Nothing runs here" and "The agent has your shell". red's own test looks at the message before that action runs. Found when the port ran the action too. Read in Rust's code, not tried there. The port does the same. A fix would be to let `Refresh` keep the message. |
 | `src/editor.rs`, `<` and `>` | The column that the cursor returns to stays the old one. After `$` and `v<`, red draws the cursor at the end of the line, although the status line says column 1. The next `j` goes to that column too. The port does the same. Seen with `tools/compare-keys --keys "$ v < j"`. |
@@ -1358,6 +1393,15 @@ Found in 0.0.19. Issues #917, #717 and #1610 are still open in 0.0.22, and #917 
 - **Shortest test:** a test that calls a function with `std.os.exit(0)` in it and then says `assert false`. It passes.
 - **Status:** confirmed. The issue is closed, and the version after 0.0.22 brings the fix.
 - **The port** works around it: the check also compares how many tests ran (`PLAN.md`, "Risks").
+
+### `blood test` also builds tests that nobody chose, and can need three times the memory
+
+- **Where:** the test runner of 0.0.22, on purpose (`K2_COHORT_WIDEN_MIN` and `k2_cohort_choose_mode` in `compiler/drive/test_run/graph.blood`)
+- **What happens:** if 8 or more chosen tests lie in one folder right below the package, it builds all tests of that folder, as long as that adds at most 128. The same goes for a whole package. If they lie in one file, it stays at that file unless the folder is small enough. Only the chosen ones run, and nothing says that others were built.
+- **Example:** `red/editor/agent` has 147 tests, so 19 chosen ones are enough. `agent_terminals/calls_tests` and `windows_tests` have 5 and 18. Alone they take 8.2 and 7.6 GB. Together they were stopped at 24.9 GB. With a file from another folder they take 8.4 GB. It's the same on c401efe6. `BLOOD_TEST_COHORT=0` switches the groups off, but doesn't help reliably: 9.3 GB on 0446e582, and stopped at 13.1 GB on c401efe6.
+- **Shortest test:** a package with two files of 4 small tests in a folder, and a third one there with 60 long functions and a test for each. With 7 tests chosen from the first two, Blood compiles 2 pieces. With all 8, it compiles 33.
+- **Status:** confirmed. It's meant to save time in the next run, so there's no error to report, at most a wish.
+- **The port** works around it: `tools/test-parts` puts a part from another folder into such a run. It can't do that if it gets only one folder. Then call `blood test` with a file from another folder too.
 
 ### A loop over pairs can calculate with wrong values (Blood's PR #4872)
 
