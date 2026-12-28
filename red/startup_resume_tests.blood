@@ -1,0 +1,281 @@
+// `--resume` beside sessions that it can't read, or not right now. Rust red always ends there with an error, and has no
+// journal and no `replaying.json`.
+namespace red.startup
+
+/// The next test's sessions are all in here, and it starts in the folder that they belong to.
+priv fn session_named(name: str) -> red.session.SessionStore needs { std.sys.Env, std.sys.Fs } fails { red.session.Error } {
+    red.session.SessionStore.for_owner(red.config.Config.path("sessions"), name)?
+}
+
+/// Writes `saved` as a session with this name and time.
+priv fn write_session(
+    name: str,
+    saved: red.session.SessionSnapshot,
+    saved_at_ms: u64
+) -> red.session.SessionStore needs { ConfiguredStartup } fails { red.session.Error } {
+    let store = session_named(name)?
+    let snapshot = saved.clone()
+    snapshot.saved_at_ms = saved_at_ms
+    store.write(mut snapshot)?
+    store
+}
+
+priv fn without_changes(saved: red.session.SessionSnapshot) -> red.session.SessionSnapshot {
+    let clean = saved.clone()
+    for buffer in mut clean.buffers { buffer.dirty = false }
+    clean
+}
+
+/// Gives the snapshot a journal block that no red knows yet. None writes such a block, so it goes into the finished file.
+priv fn from_newer_red(store: red.session.SessionStore) needs { std.sys.Fs, std.r#test.Asserts } fails { std.sys.IoError, std.Malformed } {
+    let latest = store.directory().join_str("latest.json")
+    let text = std.sys.Fs.read_text_os(latest)?
+    assert text.starts_with("{")
+    std.sys.Fs.write_os(latest, std.bytes.of_str("{\"${red.session.JOURNAL_FIELD}\":{\"version\":9},${text[1..]}"))?
+}
+
+// Rust red has no such file. The port ended here before, on every try, and never showed the other sessions.
+test "session --resume goes on with the next unsaved work if it can't read the first, and otherwise names its folder" {
+    provide { StartupHost } {
+        let dir = startup_home()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let saved = startup_recording("unnamed_buffer", "crash", dir.path())?
+        let original = std.sys.Fs.resolve(".")?
+        defer change_directory(original)?
+        change_directory(dir.path())?
+        let sessions = red.config.Config.path("sessions")
+        let first = red.session.SessionStore.for_owner(sessions, "editor-first")?
+        let newest = saved.clone()
+        newest.saved_at_ms += 1
+        first.write(mut newest)?
+        // Whatever this says, it counts as a crash during --resume, so this session always comes first.
+        std.sys.Fs.write_os(first.directory().join_str("replaying.json"), std.bytes.of_str("damaged"))?
+        let folder = first.directory().to_str_lossy()
+        let before = files_in(first.directory())?
+
+        let assert .Err(alone) = try start_with_session(resume_args())
+        assert alone.message.ends_with(" (in $folder)")
+
+        // Somebody who wants the unsaved work back doesn't expect a session without any.
+        let clean = saved.clone()
+        for buffer in mut clean.buffers { buffer.dirty = false }
+        red.session.SessionStore.for_owner(sessions, "editor-clean")?.write(mut clean)?
+        let assert .Err(beside_clean) = try start_with_session(resume_args())
+        assert beside_clean.message == alone.message
+
+        red.session.SessionStore.for_owner(sessions, "editor-next")?.write(mut saved)?
+        for _ in 0..2 {
+            let editor = start_with_session(resume_args())?
+            assert editor.buffers()[0].contents() == saved.buffers[0].contents
+            let warnings = start_warnings(editor, "session:unreadable")
+            assert warnings.len() == 1 && warnings[0].contains(folder)
+        }
+        let after = files_in(first.directory())?
+        for name in ["latest.json", "replaying.json"] {
+            assert after.get_cloned(name).is_some() && after.get_cloned(name) == before.get_cloned(name)
+        }
+    }
+}
+
+/// Red leaves files alone that somebody else could read.
+priv fn make_private(path: std.path.OsPath) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno } {
+    let file = std.sys.Fs.open_os(path, .ReadWrite)?
+    defer std.sys.Fs.close_quiet(move file)
+    std.os.fchmod(file.borrow().raw_fd(), 0o600)?
+}
+
+/// `replaying.json` gets written, and then the disk is full.
+priv layer RefusedArchive: red.system.file_io.RenameSys needs { red.system.file_io.RenameSys } {
+    fn rename_exclusive(old_parent: i32, old_leaf: [u8], new_parent: i32, new_leaf: [u8]) fails { std.os.Errno } {
+        if !new_leaf.eq(b"replaying.json") { fail std.os.Errno { code: std.os.ENOSPC } }
+        red.system.file_io.RenameSys.rename_exclusive(old_parent, old_leaf, new_parent, new_leaf)?
+    }
+}
+
+/// Only `replaying.json` can't be written, so everything else can go on.
+priv layer RefusedMarker(code: i32): red.system.file_io.RenameSys needs { red.system.file_io.RenameSys } {
+    fn rename_exclusive(old_parent: i32, old_leaf: [u8], new_parent: i32, new_leaf: [u8]) fails { std.os.Errno } {
+        if new_leaf.eq(b"replaying.json") { fail std.os.Errno { code } }
+        red.system.file_io.RenameSys.rename_exclusive(old_parent, old_leaf, new_parent, new_leaf)?
+    }
+}
+
+test "session --resume doesn't pass over a session if only the disk or another program is in the way" {
+    provide { StartupHost } {
+        let dir = startup_home()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let saved = startup_recording("unnamed_buffer", "crash", dir.path())?
+        let original = std.sys.Fs.resolve(".")?
+        defer change_directory(original)?
+        change_directory(dir.path())?
+        let newest = write_session("editor-newest", saved, 20)?
+        let folder = newest.directory().to_str_lossy()
+        let _ = write_session("editor-older", saved, 10)?
+        // Rust red went on with this session, so red puts the journal away, and first writes that down.
+        let journal = newest.directory().join_str("journal")
+        std.sys.Fs.write_os(journal, std.bytes.of_str("older"))?
+        make_private(journal)?
+
+        provide { RefusedMarker(std.os.ENOSPC) } {
+            let assert .Err(full) = try start_with_session(resume_args())
+            assert full.message.starts_with("replaying.json (") && full.message.ends_with(" (in $folder)")
+        }
+        {
+            let lock = std.sys.Fs.open_os(newest.directory().join_str(".snapshot.lock"), .ReadWrite)?
+            defer std.sys.Fs.close_quiet(move lock)
+            std.os.Libc.flock(lock.borrow().raw_fd(), std.os.flock_flags(.Exclusive))?
+            let assert .Err(busy) = try start_with_session(resume_args())
+            assert busy.message == "Session is in use: session snapshot is being updated (in $folder)"
+        }
+        // The next try starts with the same session.
+        let editor = start_with_session(resume_args())?
+        assert start_warnings(editor, "session:unreadable").is_empty()
+        assert !std.sys.Fs.exists(journal.to_str_lossy())?
+    }
+}
+
+test "session --resume goes on if red may never write in a session's folder" {
+    provide { StartupHost } {
+        let dir = startup_home()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let saved = startup_recording("unnamed_buffer", "crash", dir.path())?
+        let original = std.sys.Fs.resolve(".")?
+        defer change_directory(original)?
+        change_directory(dir.path())?
+        let locked = write_session("editor-locked", saved, 20)?
+        let folder = locked.directory().to_str_lossy()
+        let next = saved.clone()
+        next.buffers[0].contents = "the next one"
+        let _ = write_session("editor-next", next, 10)?
+        std.sys.Fs.write_os(locked.directory().join_str("journal"), std.bytes.of_str("older"))?
+        make_private(locked.directory().join_str("journal"))?
+        // Red gives its own folders the right mode by itself. These come from an access list and from an immutable folder.
+        for code in [std.os.EACCES, std.os.EPERM] {
+            provide { RefusedMarker(code) } {
+                let editor = start_with_session(resume_args())?
+                assert editor.buffers()[0].contents() == "the next one"
+                let warnings = start_warnings(editor, "session:unreadable")
+                assert warnings.len() == 1 && warnings[0].contains(folder)
+            }
+        }
+    }
+}
+
+test "session --resume goes on if the journal is gone that it wanted to put away" {
+    provide { StartupHost } {
+        let dir = startup_home()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let saved = startup_recording("unnamed_buffer", "crash", dir.path())?
+        let original = std.sys.Fs.resolve(".")?
+        defer change_directory(original)?
+        change_directory(dir.path())?
+        let newest = write_session("editor-newest", saved, 20)?
+        let folder = newest.directory().to_str_lossy()
+        let journal = newest.directory().join_str("journal")
+        std.sys.Fs.write_os(journal, std.bytes.of_str("older"))?
+        make_private(journal)?
+        provide { RefusedArchive } { assert (try start_with_session(resume_args())).is_err() }
+        assert std.sys.Fs.exists(newest.directory().join_str("replaying.json").to_str_lossy())?
+        std.sys.Fs.remove_os(journal)?
+
+        let next = saved.clone()
+        next.buffers[0].contents = "the next one"
+        let _ = write_session("editor-next", next, 10)?
+        let editor = start_with_session(resume_args())?
+        assert editor.buffers()[0].contents() == "the next one"
+        let warnings = start_warnings(editor, "session:unreadable")
+        assert warnings.len() == 1 && warnings[0].contains(folder)
+    }
+}
+
+test "session --resume says so if the folder for old journals is the problem, and not the session" {
+    provide { StartupHost } {
+        let dir = startup_home()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let saved = startup_recording("unnamed_buffer", "crash", dir.path())?
+        let original = std.sys.Fs.resolve(".")?
+        defer change_directory(original)?
+        change_directory(dir.path())?
+        let newest = write_session("editor-newest", saved, 20)?
+        std.sys.Fs.write_os(newest.directory().join_str("journal"), std.bytes.of_str("older"))?
+        make_private(newest.directory().join_str("journal"))?
+        let shared = red.config.Config.path("failed-journals")
+        std.sys.Fs.create_dir_os(shared)?
+        let opened = std.os.DirFd.open_dir(shared.to_str_lossy())?
+        defer std.os.DirFd.close_quiet(move opened)
+        std.os.fchmod(opened.raw_fd(), 0o755)?
+        let _ = write_session("editor-next", saved, 10)?
+        let warnings = start_warnings(start_with_session(resume_args())?, "session:unreadable")
+        assert warnings.len() == 1 && warnings[0].contains("${shared.to_str_lossy()}: archive directory is not private")
+    }
+}
+
+test "session --resume goes on if a journal is missing that its snapshot needs" {
+    provide { StartupHost } {
+        let dir = startup_home()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let saved = startup_recording("unnamed_buffer", "crash", dir.path())?
+        let original = std.sys.Fs.resolve(".")?
+        defer change_directory(original)?
+        change_directory(dir.path())?
+        let next = write_session("editor-next", saved, 10)?
+        let folder = red.session.session_without_journal(red.config.Config.path("sessions"))?.directory().to_str_lossy()
+        let editor = start_with_session(resume_args())?
+        assert editor.buffers()[0].contents() == saved.buffers[0].contents
+        let warnings = start_warnings(editor, "session:unreadable")
+        assert warnings.len() == 1 && warnings[0].contains("$folder (missing journal)")
+
+        std.sys.Fs.rename_os(next.directory().to_owned(), red.config.Config.path("elsewhere"))?
+        let assert .Err(alone) = try start_with_session(resume_args())
+        assert alone.message == "missing journal (in $folder)"
+    }
+}
+
+test "session --resume names a session without a readable snapshot, and still opens the same one as before" {
+    provide { StartupHost } {
+        let dir = startup_home()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let saved = startup_recording("unnamed_buffer", "crash", dir.path())?
+        let original = std.sys.Fs.resolve(".")?
+        defer change_directory(original)?
+        change_directory(dir.path())?
+        let damaged = write_session("editor-damaged", saved, 20)?
+        std.sys.Fs.write_os(damaged.directory().join_str("latest.json"), std.bytes.of_str("{"))?
+        let folder = damaged.directory().to_str_lossy()
+        // One that ended before its first snapshot has lost nothing.
+        for name in ["editor-a-empty", "editor-z-empty"] {
+            std.sys.Fs.make_dir_all(session_named(name)?.directory().to_str_lossy())?
+        }
+        let assert .Err(alone) = try start_with_session(resume_args())
+        assert alone.message.ends_with(" (in $folder)") && !alone.message.contains("empty")
+
+        let _ = write_session("editor-clean", without_changes(saved), 10)?
+        let editor = start_with_session(resume_args())?
+        assert editor.buffers()[0].contents() == saved.buffers[0].contents
+        let warnings = start_warnings(editor, "session:unreadable")
+        assert warnings.len() == 1 && warnings[0].contains(folder) && !warnings[0].contains("empty")
+
+        // Its owner still has it open, and its next snapshot replaces the damaged one.
+        let owner = damaged.for_editor()?
+        defer red.session.EditorClaim.release(move owner)?
+        assert start_warnings(start_with_session(resume_args())?, "session:unreadable").is_empty()
+    }
+}
+
+test "session --resume tells of a damaged session and of one of a newer red, each with its folder" {
+    provide { StartupHost } {
+        let dir = startup_home()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let saved = startup_recording("unnamed_buffer", "crash", dir.path())?
+        let original = std.sys.Fs.resolve(".")?
+        defer change_directory(original)?
+        change_directory(dir.path())?
+        let damaged = write_session("editor-damaged", saved, 20)?
+        std.sys.Fs.write_os(damaged.directory().join_str("replaying.json"), std.bytes.of_str("damaged"))?
+        let newer = write_session("editor-newer", saved, 10)?
+        from_newer_red(newer)?
+        let assert .Err(both) = try start_with_session(resume_args())
+        assert both.message.contains("there may be unsaved work in ${newer.directory().to_str_lossy()}, but it's from a newer red")
+        assert both.message.contains("${damaged.directory().to_str_lossy()} (")
+    }
+}

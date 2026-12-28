@@ -10,12 +10,14 @@ runs --resume. What it has to keep to:
   user has discarded what it had.
 - The file on disk is never newer than what --resume shows.
 
-The same steps are held up for a while instead, and then no key may be lost. tasks/first-key-order.md has the steps.
+The same steps are held up for a while instead, and then no key may be lost: red is killed as soon as its marks say that it
+has finished the last one. The output says how long that took. tasks/first-key-order.md has the steps.
 """
 import os
 import re
 import shutil
 import signal
+import statistics
 import time
 from concurrent.futures import ThreadPoolExecutor
 
@@ -24,6 +26,7 @@ OLDER = "older "
 FRAME = 60  # The bytes that each record of the journal has around its content.
 LONGEST = 1.0  # Seconds that red may take keys without a journal.
 STARTED = "journal is open"  # The last step.
+PATIENCE = 10  # Seconds that red gets to finish the typed keys. A red that never goes on has to fail.
 
 FREEZE = "/// Compare the complete revision set before freezing any text."
 HOLD = """
@@ -78,6 +81,7 @@ class Starts:
             typed += key
             after.append(typed + crash.START)
         self.texts = [crash.START, *after, after[-1]]  # Before the first key and after each one.
+        self.waits = []  # How long red took for the keys after each step that was held up, and which step.
 
     def build(self):
         self.crash.build_changed(self.stopping, "red/editor/events/process.blood", self.crash.HANDLE, self.crash.WATCH, more=CHANGES)
@@ -129,6 +133,14 @@ class Starts:
         reached = steps_of(home)
         later = [name for name in self.order[self.order.index(step) + 1:] if on_writer(name) == on_writer(step)]
         assert step in reached and not set(later) & set(reached), f"red didn't stop at {step!r}, but came to {reached[-1]!r}"
+
+    def finishes(self, window, home, step, count):
+        """Waits until the journal is open and red has finished this many keys since the step. Returns the seconds."""
+        since = time.time()
+        while STARTED not in (steps := steps_of(home)) or keys_after(home, step, ">") < count:
+            assert time.time() < since + PATIENCE and window.read(0.002), \
+                f"red finished only {keys_after(home, step, '>')} of {count} keys in {time.time() - since:.1f} s, and came to {steps[-1]!r}"
+        return time.time() - since
 
     def killed(self, step, older, saves):
         """Stops an ordinary start at a step, types, and kills it there."""
@@ -209,7 +221,8 @@ class Starts:
         window.type("".join(TYPED[:-1]))
         window.type(TYPED[-1])
         window.read(0.05)
-        window.type({"save": ":w\r", "quit": ":w\r:q\r", "discard": ":q!\r", "crash": ""}[ending])
+        command = {"save": ":w\r", "quit": ":w\r:q\r", "discard": ":q!\r", "crash": ""}[ending]
+        window.type(command)
         window.read(seconds - (time.time() - since))
         if seconds > LONGEST:
             before_late = keys_after(home, step)
@@ -227,8 +240,10 @@ class Starts:
             # the text that a crash has left comes first.
             shown = OLDER + self.crash.START
         else:
-            window.wait_for(rb"written") if ending == "save" else None
-            window.read(0.5)
+            self.waits.append((self.finishes(window, home, step, len(TYPED) + len(command) + (seconds > LONGEST)), step))
+            if ending == "save":
+                window.wait_for(rb"written")
+                window.read(0.5)
             window.end()
             assert file.read_text() == (typed if ending == "save" else self.crash.START), "the file has the wrong text"
             shown = OLDER + self.crash.START if ending == "save" else typed
@@ -301,7 +316,7 @@ class Starts:
         end = time.time() + 15
         while not (new / "journal").exists():
             assert time.time() < end and window.read(0.05), "red never tried again"
-        window.read(0.3)
+        self.finishes(window, home, "the first picture is drawn", len(TYPED))
         window.end()
         now = contents(config / "sessions")
         assert all(now.get(name) == data for name, data in kept.items()), "the older session was changed"
@@ -316,9 +331,9 @@ def steps_of(home):
     return re.findall(r"!(.*)\n", marks.read_text(errors="replace")) if marks.exists() else []
 
 
-def keys_after(home, step):
-    """How many keys red started on after it had come to this step."""
-    return (home / "marks").read_text(errors="replace").split(f"!{step}\n", 1)[1].count("<")
+def keys_after(home, step, mark="<"):
+    """How many keys red started on after it had come to this step, or finished, with the mark ">"."""
+    return (home / "marks").read_text(errors="replace").split(f"!{step}\n", 1)[1].count(mark)
 
 
 def contents(folder):
@@ -383,4 +398,8 @@ def check(crash, at_once, keep):
         shutil.rmtree(starts.work, ignore_errors=True)
     print(f"{len(tests)} checks at {len(steps)} steps of a start and {len(resuming)} of --resume, {failed} failed. "
           f"This port took at most {taken} of {len(TYPED)} keys before its journal was open.")
+    if starts.waits:
+        slowest, step = max(starts.waits)
+        print(f"After a held up step, it had finished all the keys within {statistics.median(wait for wait, _ in starts.waits) * 1000:.0f} ms "
+              f"in the middle, and {slowest * 1000:.0f} ms at most, after {step!r}.")
     return not failed
