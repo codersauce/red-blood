@@ -2,7 +2,7 @@
 import subprocess
 
 from .common import Stop, git, snapshot
-from .settings import BLOOD_PACKAGES, CHECK_GB, CHECK_MINUTES, JOBS, LONG_FILE, ROOT
+from .settings import CHECK_GB, CHECK_MINUTES, JOBS, LONG_FILE, ROOT
 
 
 def starting_commit(task):
@@ -89,8 +89,9 @@ def package_of(file, tree):
 
 def run_sandboxed(script, folder, log):
     """Run a shell script in Codex's local sandbox: no network, and no writing outside the folder."""
+    packages = subprocess.check_output([ROOT / "tools/blood-packages"], text=True).strip()  # outside of the sandbox
     script = ('export PATH="$HOME/.blood/bin:$PATH"\n'
-              f'export BLOOD_PKG_CACHE="$(git rev-parse --show-toplevel)/{BLOOD_PACKAGES}"\n{script}')
+              f'export BLOOD_PKG_CACHE="{packages}"\n{script}')
     with log.open("wb") as out:
         # With `nice`, the user's own commands go first. `limited` also ends anything the script left running, such as a program stuck in a loop.
         status = subprocess.run(
