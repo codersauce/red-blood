@@ -1666,6 +1666,13 @@ Found in 0.0.19. Issues #917, #717 and #1610 are still open. Tried again with 0.
 - **Status:** seen in 0.0.25 with the commit before the workaround, no small test yet. 0.0.22 builds it.
 - **The port** works around it: the second search has a function with a scratch of its own (`matched_groups`).
 
+### Not a bug: since 0.0.23, an error that leaves `main` is printed without its values
+
+- **What happens:** `fail std.sys.io(.UnexpectedEof, "terminal closed")` in `main` prints `blood failure: std.sys.IoError`. In 0.0.22 it was `blood failure: { kind: UnexpectedEof, path: terminal closed }`. An enum of ours only shows its type too, not which of its cases it was. Debug and release builds do the same, on macOS and Linux.
+- **Status:** meant that way. Blood's release notes for 0.0.23 say it. Tried with 0.0.22 and 0.0.25.
+- **Crashes stay as they were:** a failed `assert`, an index out of range and an overflow still print their kind, the file, the line and a backtrace, also in release builds.
+- **The port:** `red` lets no error out of `main`. The probe in `pkg/tty_check` now prints the text itself, because `tools/check-tty` looks for it. `red/play_recordings.blood`, `pkg/embed_check`, `pkg/rope_time`, `pkg/vimlet_host/time.blood` and the old `probes` still let errors out. No check needs their text, but a missing file is only an `IoError` there, without its name.
+
 ### `blood test` can repeat the whole check at each run
 
 - **Where:** the compiler, its store. The profile of `blood test --self-profile` then names a stage `fallback_full_stage`, and `check` is `0/1`.
