@@ -27,7 +27,7 @@ Each recovery session is a folder with an `editor.lock`, which the running edito
 
 The code of the 6th, the 8th and `smaller-snapshots` that opens and checks the file is the same as in `main`, compared function by function. I didn't look at the 7th: the user never had it.
 
-**Tried** with the finished 8th package, two older ones and Rust red 0.18.0, with the note and the new field put in by hand: each opens the session, shows the text, protects what's typed there, and saves it. None refuses, and none changes the note.
+**Tried** with the finished 8th package, two older ones and Rust red 0.18.0, with the note and the new field put in by hand: each opens the session, shows the text, protects what's typed there, and saves it. None refuses, and none changes the note. Rust red 0.17 was only read.
 
 **Old and new versions together:**
 
