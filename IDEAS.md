@@ -182,26 +182,13 @@ You want this one, later, as a change of its own in red.
 - **Effort:** small to medium, but it touches crash safety: a review by Ada and Port core, and `crash-red`.
 - **My advice:** only together with "Take keys while the first snapshot is written", because both change the same order of steps. By itself, 4.5 ms aren't worth it.
 
-## Count characters outside ASCII in groups
+## Text outside ASCII: what's left after counting in groups
 
-- **Where:** the port, `scan` in `pkg/rope/scan.blood`. Rust red's `ropey` doesn't have this problem.
-- **Today:** to find a place in the text, the port counts characters, 64 or 16 bytes at a time while they're plain ASCII. A group with an emoji, a Chinese character or an `é` is counted one character at a time, at least up to that character. After each key, several steps do that for the visible lines.
-- **What it costs:** a single `é` in each line nearly doubles the work for a letter. Millions of instructions for each key, Rust red (881ac191) → port (the tenth package), M5 Max in use, two rounds that agree within 5%:
+Counting characters like `é` and emoji in groups is built (`count-in-groups`, see "What was tried" in `SPEED.md`). Two more things make such text slow in the port:
 
-  | | Plain text | One `é` in each line | Many such characters |
-  |---|---|---|---|
-  | Type, lines of about 90 characters | 10.3 → 9.0 | 11.3 → **16.4** | 16.1 → **66.0** |
-  | Move by words, the same lines | 2.9 → 1.8 | 3.0 → **3.4** | 4.9 → **11.9** |
-  | Move by words in a line of about 20,000 characters | 8.3 → 5.6 | 24.6 → **77.1**, with an `é` every 14 words | 62.9 → **1,917**, about 29,000 characters |
-
-  In everyday lines nobody feels that yet: a letter in text with one `é` in each line takes a millisecond or two in both. In the long line with many such characters, a key takes about 40 ms, and 2.5 in Rust red. Minified files and long paragraphs without line breaks come close to that.
-- **Better:** count such groups at once too. Every byte that isn't in the middle of a character begins one, and `scalar_byte` in the same file already counts that way.
-- **Saves:** not measured, but the profile shows what's at stake (a build of 2026-12-26). In the long line, 88% of the work is this counting. While typing in lines with many such characters it's 29%.
-- **Could break:** every place in every text goes through this function, so a mistake would put the cursor, an edit or a restored text in the wrong place. It's easy to test, though: `block scans agree with scalar counts` compares it with the simple way, and needs random texts with characters of every length, cut at every byte. `crash-files` and `compare-keys` come on top.
-- **Effort:** small, one function, plus a review by another model.
-- **My advice:** yes, first of all speed ideas, right after the move to Blood 0.0.25. A trial first, which measures how much it really saves.
-- **Not covered by it:** the search for suggestions looks up in a table whether each such character belongs to a word. That's another 27% while typing in lines with many of them, nearly all of it at the first letter of a word. A second small step could check the common ranges first.
-- **In the long line, there's more to it:** after each key, `clamp_cursor_to_line` asks for the length of the whole line again (81% of the work there). The counting makes that slow, but asking less often would help too.
+- **Asking for the line's length less often.** After each key, `clamp_cursor_to_line` asks for the length of the whole line. In a line of about 29,000 characters, that was 81% of the work before the counting got faster. Moving by words there still takes 2.6 times as long as in Rust red. Not measured since.
+- **Suggestions: check the common ranges first.** The search looks up in a table whether each such character belongs to a word. That was 27% of the work while typing in lines with many of them, nearly all of it at the first letter of a word.
+- **My advice:** measure both again before building one.
 
 ## Look only for the end of a paste
 
@@ -221,7 +208,7 @@ You want this one, later, as a change of its own in red.
 - **Saves:** at most 7 to 11% of the owner's time for a letter, about 0.2 to 0.3 ms, in every kind of text. That's the background work's share in the profile, not a measured gain.
 - **Could break:** the owner tells the editor that a picture was seen once it's sent. That would come before the background work instead of after it, so messages that disappear by themselves could count from a moment earlier. When a key quits red, or another client stops the session, the last answers have to go out in the same order as today. `check-sessions` and the recordings of `red/detach` cover both.
 - **Effort:** small.
-- **My advice:** yes, together with the idea above, and measured in pairs.
+- **My advice:** yes, measured in pairs.
 
 ## Write an unchanged file's text only once in a snapshot
 
