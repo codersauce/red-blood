@@ -1,6 +1,7 @@
 # The fourth port session: phase 10, "Agents"
 
-**Ready to merge: `undo-in-open-step` 48fa0dc8,** on `main` 8ddab395, for the fifteenth package. Port core has it in `typing-bundle` 730763a0, and Port plugins runs the complete round on that.
+**Ready to merge: `undo-in-open-step` 48fa0dc8,** on `main` 8ddab395, for the fifteenth package. Port core has it in `typing-bundle` 9b1fc966, together with `undo-recordings-list` f852c7ae. The user has to say yes to that exception before the merge.
+- **Ten recordings differ on purpose:** all of `completions.jsonl` with an undo while typing. Checked one by one on 2026-12-29: the port has the text and cursor that Rust red has after Escape and `u`. The table with all texts is `.jobs/undo-recordings.md`, not in Git. The code that writes the list is on `undo-recordings` d432d08d.
 - **What it does:** `--resume` copies a newest snapshot that it can't read, or that it passes over, before anything replaces it. Undo, redo and a revert in Insert mode end the open step first, so the history stays sound, and Ctrl-U deletes only what is typed from there. The card of an agent's change doesn't offer `u` while there are newer letters.
 - **Shown on 48fa0dc8, finished program:** `check-unsaved` 22 of 22, 14 of 14 crashes after undo, 24 of 24 cases of damage, the revert while typing, the cases from Ada's first review, and 14 of 14 moments of a crash around the first save after a damaged journal.
 - **Shown on 48fa0dc8, tests:** 18 of 18 undo tests, 11 of 11 resume tests, 111 of 111 existing tests around them. With each of 16 parts of the repair taken out, at least one test fails.
@@ -8,7 +9,7 @@
 - **Confirmed in Rust red 881ac1915:** the undo key, a plugin's undo, and the agent's note with a stand-in for the agent. "red bug fixes" knows and repairs it there.
 - **Scripts of these trials:** `.jobs/undo-trials` in `red-port.agents`, not in Git.
 
-**In progress for the sixteenth package: `edits-while-typing` 02bb5f1e,** on 48fa0dc8. Its tests wait until the round of the fifteenth package and Port plugins' runs are through (`typing-tests.sh` in `.jobs/undo-trials`). Only `reload_hunks_tests` has run, 3 of 3. Nothing new starts here until the fifteenth package is through.
+**In progress for the sixteenth package: `edits-while-typing`,** on 48fa0dc8. Nothing new starts here until the fifteenth package is through. Then: undo, redo and the revert use `go_on_typing`, which also repairs the cursor at Escape (`BUGS.md`); its tests (`typing-tests.sh` in `.jobs/undo-trials`); and **all recordings with `--all` and `--plugins`** before it's called finished, as `PLAN.md` says since b4ffad48. Only `reload_hunks_tests` has run, 3 of 3.
 - **What it does:** if somebody else edits the text while the user types, that's an undo step of its own, and typing goes on in the right place. In Insert mode, the cursor stays with its text after a changed file and after an external formatter. Outside of Insert mode, all is as in Rust red.
 - **Still open:** the time of the whole reload with 60 MB for `SPEED.md`, `reload_crash.py`, `agent_typing.py`, `others_typing.py` and `servers_typing.py` with a finished program, and moving undo, redo and the revert to the same helper after the fifteenth package is merged.
 - **Replacing 60 MB on the second Mac:** with one more line 30 ms by lines, 9 to 24 ms at once. If every line changed, 284 ms by lines, 9 ms at once. Only in Insert mode.
