@@ -6,6 +6,15 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 
 ## Can lose work, hang or crash the installed red
 
+### The port up to the thirteenth package: after `J`, a replacement over the selection also changes the line below
+
+- **Where:** `update_mark_anchors` in `red/editor/edit/anchors.blood`, since 263d06e5 (2026-12-24), so in every package so far. The end of a selection stays on its character if an edit keeps the number of characters. `gv` needs that after `~` and `r`. `J` puts a space where a line break was, and that keeps the number too. Only the line of the mark wasn't worked out again, and the range `'<,'>` reads that line.
+- **What happens:** you join the lines of a selection and then replace something in `'<,'>`. The line below the joined one changes as well, although it was never selected. It doesn't have to be the selection itself: a `J` further up in the file does the same, and `r` with Enter further up takes the line above along. `gJ` doesn't, because it puts nothing in between.
+- **Shortest test:** a file with the lines `one bee`, `two cat dog`, `three`, `four bird` and `last`. After `2GVjJ`, Escape and `:'<,'>s/\w+/X/e`, the fourth line is `X bird`. Rust red and Neovim 0.12.2 leave it alone.
+- **Way out:** select the lines again right before `:'<,'>`. One `u` takes the replacement back.
+- **Saved sessions:** a session saved by one of these packages can still bring a wrong line along. It's right again after the next edit in that file, or the next selection.
+- **Status:** confirmed in 443a92b2 and in the eighth, ninth, tenth, twelfth and thirteenth package. Repaired on `joined-selection-range`, and `red/editor/edit/selection_range_tests.blood` fails without it. Found by `tools/compare-keys --more`, seed 7197.
+
 ### red 0.18.0 and the port up to the ninth package: an agent's `RM -rf` runs without a question in a terminal that you handed over
 
 - **Where:** `looks_destructive` in `src/agent_tools/terminal.rs`, and in the port in `red/terminal/approval/checks.blood`. Both look for `rm`, `sudo` and `doas` in small letters. A Mac's disk usually ignores the case, so `RM` starts `rm`.
@@ -591,7 +600,7 @@ Nothing gets lost in any of these, and only the last one was tried.
   2. Delete `journal` in the folder of the newest session.
   3. Start `red --resume`: it shows "OLDER", and `:messages` names the folder. End it with SIGKILL.
   4. Start `red --resume` again: it shows "OLDER", and `:messages` doesn't name the folder.
-- **Status:** seen with the finished program of cf555e51 on 2026-12-28, and repaired the same day on `names-damaged-sessions`. The search looks at every session anyway, and now also remembers those that can never be opened although they have unsaved text in their snapshot or a journal that can't be used. Which one opens is the same as before. The shortest test is now `unreadable_is_named_every_time` in `tools/check-unsaved`. The eleventh package opened nothing at all in this case. Rust red has no journal.
+- **Status:** seen with the finished program of cf555e51 on 2026-12-28, and repaired the same day (PR 54, the thirteenth package). The search looks at every session anyway, and now also remembers those that can never be opened although they have unsaved text in their snapshot or a journal that can't be used. Which one opens is the same as before. The shortest test is now `unreadable_is_named_every_time` in `tools/check-unsaved`. The eleventh package opened nothing at all in this case. Rust red has no journal.
 - **Still not named each time (known limits):**
   - Two sessions that both ended in the middle of a `--resume`. The newer one comes first, and the other one only shows up once that one is done.
   - A session that only gets stuck when red writes, for example because its folder has an access list or `failed-journals` isn't private.
