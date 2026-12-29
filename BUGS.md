@@ -607,6 +607,7 @@ Nothing gets lost in any of these, and only the last one was tried.
 - **What's lost:** nothing on the disk, and the message names the folder. But somebody could go on with the older text.
 - **Why:** `select` in `red/session/generation.blood` dropped that error. It was found by reading, in the review of `names-damaged-sessions` on 2026-12-28.
 - **Status:** repaired on the same branch. `select` still chooses the same snapshot, so nothing changes for saving and for detached sessions, but it passes the error on. `--resume` now ends with it, as with any other disk error, and the next try starts with the same session. The error only counts if going back could have worked: without a journal, or with a finished archive, an unreadable `previous.json` doesn't stop `--resume`. Tests: "if only the disk keeps --resume from going back behind a damaged snapshot, the next one still can" and "a snapshot that the disk can't read stops --resume only if it's needed for the way back".
+- **What's left:** if `previous.json` stays unreadable, red opens the text from the archive but can't save the session after that, and warns that crash recovery isn't being saved, as with a full disk. Saving files isn't affected.
 
 ### The port: while a session ends, its owner can run without a pause for up to five seconds
 
