@@ -44,12 +44,16 @@ def run(crash_files, binary, home, rng, windows):
         taken_away = replace_again_and_again(path, rng.uniform(0.005, 0.08), rng.choice([0, 0.0001, 0.001]))
         user.settle()
         text, = [text for text in user.open_texts("after a save") if text.path == str(path)]
-        at_the_end = path.read_text()  # Only now. On a busy computer, red may still have been saving before it answered.
+        # Only now. On a busy computer, red may still have been saving before it answered. But not after it.
+        at_the_end, written = path.read_text(), path.stat().st_mtime_ns
+        answered = min(file.stat().st_mtime_ns for file in (home / "texts").glob("text-*[0-9]"))
         counts["saves"] += 1
         if text.dirty:
             counts["saves that failed"] += 1
             assert line in text.words, f"the save of {line} failed, and red doesn't have it any more: {text.words!r}"
-        elif line not in at_the_end:
+        elif line in at_the_end:
+            assert written <= answered, f"red counted {line} as saved {(written - answered) / 1e6:.1f} ms before it was in the file"
+        else:
             counts["saved and then replaced"] += 1
             assert any(line in old for old in taken_away), f"red counts {line} as saved, but it was never in the file at that path"
         # Nobody disturbs this one, so the next round starts with a text that's saved.

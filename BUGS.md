@@ -122,7 +122,7 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **What happened:** after `:w!`, the check waited until red had drawn nothing for 0.4 seconds, read the file, and only then asked red whether the text is saved. If red stalled for longer than that, it saved in between. The check then said "red counts user-7-end as saved, but it was never in the file at that path".
 - **Seen:** once in 60 runs on 2026-12-29 with 730763a0 (seed 22). The line is in the file of that run, with the 43 bytes that red reported. Red wrote it 0.4 seconds before it answered the check. Nothing was lost.
 - **Shown:** with red stopped for 1.2 seconds right after `:w!`, the check fails with this message in 4 of 4 runs, two with 730763a0 and two with the fourteenth package.
-- **Status:** repaired in the check. It asks red first and then reads the file, and the same 4 cases pass.
+- **Status:** repaired in the check. It asks red first and then reads the file. It also compares the times: if red counts the text as saved, the file must not be newer than red's answer. A slow red passes now. A forged answer that says "saved" before the file is written gets found, also if the check reads the file 1.5 seconds later. A red that really makes that mistake hasn't been tried yet.
 
 ### The port up to the fifteenth package: quitting sometimes takes up to a second on a busy Mac, and `quits_by_key` can fail then
 
