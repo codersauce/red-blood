@@ -1,6 +1,6 @@
 # Questions for the next stop
 
-As of 2026-12-29, in the afternoon. Seven are open, and none is urgent. Everything else is below as "I'd do it like this unless you object".
+As of 2026-12-29, in the afternoon. Eight are open, and none is urgent. Everything else is below as "I'd do it like this unless you object".
 
 ## Please decide
 
@@ -11,6 +11,7 @@ As of 2026-12-29, in the afternoon. Seven are open, and none is urgent. Everythi
 5. **May two small steps make text with characters such as `é` faster?** (`IDEAS.md`) Neither touches saving or crash recovery. **First:** after each key, red counts the whole line only to see whether the cursor is behind its end. Counting up to the cursor is enough, which could save up to three quarters of the work near the start of a very long line. **Second:** the search for suggestions looks up each such character in a big table. Checking the common letters first could save up to 1.7 ms of work for each key. Both are estimates. My advice is yes to both.
 6. **May `red --resume` open the newest texts even if only their undo history is broken?** Today both editors then go back to the older recovery copy, and what was typed since is missing. The port would open the newest texts, say that undo is gone for that file, and keep the damaged copy. For that, two tests that come from Rust red have to expect the newest text instead of the older one, in twelve cases. The known cause gets repaired anyway (undo in Insert mode), so this is a safety net against mistakes that nobody knows yet, and for sessions that already have it. My advice is yes. Since then, Rust red has a repair that does the same. It's finished but not published, and its complete checks are still running. If the user publishes it, the port follows with the next pin, and this question is settled.
 7. **May a plugin's edit while the user types behave differently from Rust red?** Today, in both editors, the cursor stays in its column when a plugin inserts text before it, so the next letters land in the wrong place, in the worst case in another line. One `u` takes back the plugin's edit and the letters typed before it. The port would let the cursor follow its text, and give the plugin's edit an undo step of its own, as it will for an agent's edit. For that, two recordings from Rust red (`edits_while_typing` and `undo_after_typing`) have to expect something else. My advice is yes. Until then, it stays as in Rust red.
+8. **May ten recordings from Rust red have the port's own values from an undo while typing on?** The fifteenth package waits for this one. In these ten, Rust red undoes the wrong letters, and in eight its own check refuses the undo history afterwards. The port takes back what was just typed. Rust red does the same after Escape and `u`, in all ten. The recordings stay as they are, and every step before the undo is still compared with them. From there on, a list (`red/fixtures/next/undo_while_typing.jsonl`) has the port's values, with Rust red's value and the reason. It fails as soon as Rust red no longer differs, so it goes away once red's own repair is pinned. My advice is yes.
 
 ## I'd do it like this unless you object
 
