@@ -4,9 +4,13 @@ In `~/code/red-port.plugins`. The first session owns `STATUS.md`, `main` and all
 
 **Files I'm changing:** none right now.
 
-**Ready to merge:** nothing right now. `joined-selection-range` (de089a49) is in `count-bundle` e352852d: after `J`, `U`, `~` or `r`, the range `'<,'>` no longer takes a line too many (`BUGS.md`).
+**Ready to merge:** `notes-marks-after-join`, only `BUGS.md`. `joined-selection-range` is in `main` with PR 55.
 
-**The second Mac's round for `count-bundle` is through, on e352852d.** Everything passed. The only change from d0f009ee, the same without the repair, is seed 7197, which agrees with Rust red now. The table is in `.jobs/count-bundle-e352852d/table.md`, and Port core has it. Open: whether small files start about 11 ms slower since the thirteenth package. One run of the twelfth says so, and nobody has repeated it.
+**Seeds that `compare-keys` has used in rounds:** 0 to 299 in every round, and 7000 to 7299 for d0f009ee, b11f824f and e352852d, each with `--edit` and `--more`. The next round takes 7300 to 7599, then on from there. What differs in 7000 to 7299 is all known (`BUGS.md`): 7188 is `.` after `J` on a selection, 7242 is `gv` right after `gJ`, 7140 and 7274 are the lost `q`, and 7009 is a range that Rust red makes one line too long.
+
+**Open, for Port core and the user:** after `J` or `gJ` on indented lines, `gv` selects the whole joined line, in Rust red too after `J`. Neovim selects what was selected.
+
+**The second Mac's round for `count-bundle` is through, on e352852d.** Everything passed. The only change from d0f009ee, the same without the repair, is seed 7197, which agrees with Rust red now. The table is in `.jobs/count-bundle-e352852d/table.md`, and Port core has it. The start isn't slower than in the twelfth package: three runs each gave 69 to 75 ms there and 75 to 78 ms here.
 
 **The second Mac's round for the bundle of the thirteenth package is through, on b11f824f.** Everything passed, with no new difference from Rust red. `check-unsaved` has 18 scenes now, and all pass with the finished program. The table is in `.jobs/next-bundle-b11f824f/table.md`, and Port core has it.
 
