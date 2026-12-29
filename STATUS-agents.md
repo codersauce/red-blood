@@ -1,16 +1,15 @@
 # The fourth port session: phase 10, "Agents"
 
-**In progress: `undo-in-open-step`,** on `main` 8ddab395, for the next package. Not ready to merge yet.
-- **What it does:** `--resume` copies a newest snapshot that it can't read before anything replaces it (ecebf56e and 8cd5df54, both read by Port core), and undo or redo in Insert mode ends the open step first (26ab0eaa and later).
-- **UNFINISHED, stopped on 2026-12-29 because this Mac's battery was at 7%.** The branch is at 095b0688. Its code is complete, but the new tests have never run.
-- **Shown with the finished program of 6433438d** (the commit after it changes no code of the program): `check-unsaved` 20 of 20, 14 ways to undo while typing with a crash and two `--resume` after each, and eight kinds of damage.
-- **Still running or queued on the second Mac,** both on `undo-open-step-try` 095b0688. The logs are in `~/port/logs` there:
-  - Side lane: twelve kinds of damage for sessions of both reds, and `check-unsaved` with the new check `note_after_undo_while_typing`.
-  - Big lane: `undo_in_insert_tests`, `undo_while_typing_tests`, four versions with a part of the repair taken out, and the tests around them.
-- **Then:** `blood check` and lint of the whole branch, and the commit goes to Port core.
-- **Not confirmed in Rust red:** the way through an agent's note (a click while typing, then `u`). So far I've only read it in the code of both. Port core waits for the answer before it tells "red bug fixes".
+**In progress: `undo-in-open-step` 667a0aed,** on `main` 8ddab395, maybe alone as the fifteenth package. Not ready to merge yet: the runs on this commit and Ada's second look are missing.
+- **What it does:** `--resume` copies a newest snapshot that it can't read before anything replaces it. Undo, redo and a plugin's revert in Insert mode end the open step first, so the history stays sound. The card of an agent's change doesn't offer `u` while there are newer letters.
+- **Shown on cfe82137, finished program:** `check-unsaved` 22 of 22, 14 of 14 ways to undo while typing with a crash and two `--resume` after each, 24 of 24 cases of damage in sessions of both reds, and the revert while typing.
+- **Shown before that:** 71 existing tests around the repair on f0c88aa1, `red/editor/session` 84 of 84 on 26ab0eaa, `red/session` 281 of 281 on ecebf56e.
+- **Ada's review of cfe82137** (`red-port/.jobs/open-step-review/01-reply.md`), each finding tried. Repaired in 667a0aed: whitespace of the next line got lost after `o` and undo (caused by my repair), and a newest snapshot that recovery passes over is copied. The others are red's own rules, or in `BUGS.md`.
+- **Running on the second Mac, `undo-open-step-try` 667a0aed, big lane:** the undo and resume tests, nine versions with a part of the repair taken out, and the tests around them. Then the build with all trials.
+- **Confirmed in Rust red 881ac1915:** the undo key, a plugin's undo, and the agent's note with a stand-in for the agent. "red bug fixes" knows and repairs it there.
+- **Next package:** an agent's edit or a forced reload while the user types lands in the user's own undo step (`BUGS.md`).
 - **Scripts of these trials:** `.jobs/undo-trials` in `red-port.agents`, not in Git.
-- **Files I'm changing:** `red/session/journal/damaged_*`, `red/editor/session/{replay_journal,restore,revisions}.blood`, `red/editor/state/sessions.blood`, `red/editor/edit/transactions.blood`, `red/editor/file_vim/apply.blood`, `red/editor/inline/change_review.blood`, `red/editor/guide/restore.blood`, their tests, and `tools/check-unsaved`.
+- **Files I'm changing:** `red/session/journal/damaged_*`, `red/editor/session/{replay_journal,restore,revisions}.blood`, `red/editor/state/sessions.blood`, `red/editor/edit/transactions.blood`, `red/editor/edit_history.blood`, `red/editor/file_vim/apply.blood`, `red/editor/inline/change_review.blood`, their tests, `red/text/buffer/history_tests.blood`, `red/providers/fixtures/stand_in_codex.py` and `tools/check-unsaved`.
 - **Parked: `undo-read-guard` ce8480a2,** a draft: a damaged undo history costs only undo, not the text. It waits for the user's yes, because two tests ported from Rust red expect the older snapshot. Missing: a test that the journal's later actions go on from the empty history, and the same guard while writing.
 
 **Merged: `names-damaged-sessions` 740d4190,** on `main` 17859026, for the next package, with the repairs from both of Ada's reviews. Port core reads the last difference.
@@ -435,6 +434,10 @@ Parts 6 and 7 run on the program service, against scripted stand-ins with a home
 
 | What | Why | Commit |
 |---|---|---|
+| Undo, redo and a plugin's revert in Insert mode end the open step first. Rust red doesn't | Following it hits the wrong letters, and a crash then loses text | 26ab0eaa, 7ce0516d |
+| The card of an agent's change has no `u` while there are newer letters. Rust red shows it | `u` would take back the letters, not the agent's change | 26ab0eaa |
+| `--resume` copies a newest snapshot that it can't read, and ends if it can't | Rust red's next save deletes it without a word | ecebf56e, 667a0aed |
+| In a macro, undo in Insert mode takes back as much as `u` in Normal mode | The whole macro is one step, that's red's own rule | none |
 | Two editor tests of the terminals look at something else than before, with the same expectations. "control changes hands only when the user says so" checks the hint right after the key, as `control_changes_hands_only_when_the_user_says_so` does in `agent_terminals_tests.rs:1003`. "closing the terminal answers a call that waits for it" reads the error from the object that the agent gets (`shared_terminals.rs:72-78`, no Rust test). | The first looked after the refresh, which deletes the hint in Rust red too (see `BUGS.md`). The second expected plain text, but the provider wraps errors. | 7052126d |
 | red wakes ten times a second as long as an agent's command runs in a shared terminal, also after the user took it back | The command may ask something, and its end decides when the user's own commands copy again. Rust red wakes a hundred times a second all the time (`editor.rs:9706`). | 9a001a52 |
 | `tools/run-bodies` runs the bodies of tests as a program | Some test files need more memory than a Mac here may use. It only helps to find mistakes and replaces no test run. | this one |
