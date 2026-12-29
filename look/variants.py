@@ -19,7 +19,9 @@ for n,k in UNDO.items():
     for v,steps in {'full':r['steps']+[ESC,ESC]+[act('Undo')]*MANY+[act('Redo')]*MANY,
                     'chain':before+[act('Undo')]*MANY+[act('Redo')]*MANY,
                     'escape':before+[ESC]+[act('Undo')]*MANY+[act('Redo')]*MANY,
-                    'letter':r['steps'][:k]+[key({'Char':'Q'}),ESC,act('Undo'),act('Redo')]}.items():
+                    'letter':r['steps'][:k]+[key({'Char':'Q'}),ESC,act('Undo'),act('Redo')],
+                    'follow_i':before+[ESC,act('Undo'),key({'Char':'i'})]+r['steps'][k:],
+                    'follow_a':before+[ESC,act('Undo'),key({'Char':'a'})]+r['steps'][k:]}.items():
         x=copy.deepcopy(r); x['name']=f'{n}__{v}'; x['steps']=copy.deepcopy(steps); lines.append(x)
         y=copy.deepcopy(x); s=y['start']
         for part in ('config','theme'):
