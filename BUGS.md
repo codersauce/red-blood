@@ -29,6 +29,14 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **Known limits:** a file above the size limit of a snapshot can't be copied, and neither can a link or a folder with that name. red never writes such a thing. `--resume` then leaves the session as it is and names it. It reads the newest snapshot of a session without a journal once more, to see if it's damaged.
 - **Known gap:** if the newest snapshot has both a journal block of a newer red and a damaged undo history, the port treats it as damaged. It makes the copy and then replaces the file, so the text isn't lost. Read in the code.
 
+### red 881ac1915 and the port up to the fifteenth package: if a file changes on disk while you're in Insert mode, your next letters can go into another line
+
+- **Where:** `reload_changed_file` in `src/editor/file_watch.rs` and `red/editor/file_watch/conflicts.blood`. red reloads a file without unsaved text by itself, and puts the cursor back on its old line number.
+- **How it happens:** open a file with `file one two`, press `A`, and let another program add the line `above` before it. Then type `two`: the file says `abovetwo`. It needs neither a key of your own nor a plugin, only Insert mode without unsaved letters, for example after `A` while an agent or a formatter works on the same file. Ctrl-U there deletes the old text of that line.
+- **Way out:** press `u`, or look where the cursor is before you type.
+- **Status:** tried on 2026-12-29 with the finished fourteenth package and 881ac1915.
+- **Repaired in the port** on `edits-while-typing`: in Insert mode, the cursor stays with its text. Outside of Insert mode it keeps its line number, as in Rust red. Test: `red/editor/edit/edits_while_typing_tests.blood`.
+
 ### red 881ac1915 and the port: an agent's edit or a forced reload while you type lands in your own undo step
 
 - **Where:** `begin_transaction_with_origin` does nothing while a step is open (`src/undo.rs:351`, `red/text/undo/history.blood`). An agent's edit (`src/editor.rs:9102`, `red/editor/agent/write.blood`) and `ReloadFile(true)` (`src/editor.rs:21753`, `red/editor/actions/files.blood`) then go on in the user's open step and end it.
