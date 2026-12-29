@@ -14,6 +14,7 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **Way out:** select the lines again right before `:'<,'>`. One `u` takes the replacement back.
 - **Saved sessions:** a session saved by one of these packages can still bring a wrong line along. It's right again after the next edit in that file, or the next selection.
 - **Status:** confirmed in 443a92b2 and in the eighth, ninth, tenth, twelfth and thirteenth package. Repaired on `joined-selection-range`, and `red/editor/edit/selection_range_tests.blood` fails without it. Found by `tools/compare-keys --more`, seed 7197.
+- **Still different after the repair,** without a change of the text: after `VjJ`, `` `> `` goes to the start of the second part, and in Rust red and Neovim to the end of the line. After `r` with Enter over two characters, `'>` is one line lower than in Neovim.
 
 ### red 0.18.0 and the port up to the ninth package: an agent's `RM -rf` runs without a question in a terminal that you handed over
 
