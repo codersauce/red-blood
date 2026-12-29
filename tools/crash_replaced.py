@@ -43,8 +43,8 @@ def run(crash_files, binary, home, rng, windows):
         window.type("\r")
         taken_away = replace_again_and_again(path, rng.uniform(0.005, 0.08), rng.choice([0, 0.0001, 0.001]))
         user.settle()
-        at_the_end = path.read_text()
         text, = [text for text in user.open_texts("after a save") if text.path == str(path)]
+        at_the_end = path.read_text()  # Only now. On a busy computer, red may still have been saving before it answered.
         counts["saves"] += 1
         if text.dirty:
             counts["saves that failed"] += 1
