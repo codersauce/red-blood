@@ -1,6 +1,6 @@
 # Where the speed work stands
 
-For a session that starts fresh. The worktree is `/Users/fcoury/code/red-port.audit/.jobs/speed/bundle`. `SPEED.md` has the goal, the table and what was tried. Last updated 2026-12-29, 06:45.
+For a session that starts fresh. The worktree is `/Users/fcoury/code/red-port.audit/.jobs/speed/bundle`. `SPEED.md` has the goal, the table and what was tried. Last updated 2026-12-29, 10:20.
 
 **In `main` since PR 51** (3681c84f, 2026-12-28): `smaller-snapshots`, the second step of improvement 35. Results are in `tasks/smaller-snapshots.md`.
 
@@ -11,6 +11,8 @@ For a session that starts fresh. The worktree is `/Users/fcoury/code/red-port.au
 **`count-in-groups`** is in `main` since PR 55 (db9f2998, 2026-12-29). The complete table of 2026-12-29 has the fourteenth package's program next to Rust red.
 
 **Pasting:** the 15% more instructions since PR 48 come from the compiler, which builds `parse_csi` as a function of its own (`SPEED.md`, "What the table says"). `@inline` was tried (`inline-paste-check`, 774daf36, not for merging) and changes nothing. "Look only for the end of a paste" in `IDEAS.md` would help. Port core asks the user.
+
+**The three slowest scenarios** (starting with 60 MB, long lines with `é`, quitting) are taken apart, on `slowest-three`, only documents. Causes and steps are in `SPEED.md`, "The three slowest scenarios, step by step", and four ideas in `IDEAS.md`. Nothing is built. Port core takes the best ones to the user.
 
 **The test files:** `tools/time-red` copies them from `.rust/red-plain`. On the second Mac that's red at the pin, and on the user's Mac an older version. So compare instructions of Rust files only between runs on the same Mac.
 

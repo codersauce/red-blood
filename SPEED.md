@@ -313,6 +313,40 @@ The tenth package (0.0.22) against 7cea2354 (0.0.25), both with `--lto thin`, in
 
 Nothing is slower by more than the spread, and nothing needs more instructions. `move-none` is the only one below 1.00: 0.95 in a first run of nine rounds on a busy Mac, and 0.98 in 21 rounds on a quiet one. That's 0.03 ms for a key, with 2% fewer instructions. For comparison, typing with one `é` in each line (`type-one`) is at 1.41 in instructions and 1.22 in time.
 
+## The three slowest scenarios, step by step
+
+Measured on 2026-12-29 with the fourteenth package (e352852d) against Rust red (881ac191), on the M3 Max, alone. The steps come from a log of what each editor asks from macOS, in 10 rounds with 60 MB and 16 for quitting. The shares of the work come from `sample`. Both slow the editors down a little, so the totals are higher than in the table. Nothing is built from this yet. The ideas are in `IDEAS.md`, with what they'd touch.
+
+**Start with 60 MB of text** (0.48 in time, 0.73 in instructions). **Loading the text isn't the problem.** Reading it, checking it and building the rope takes the port about 10 ms, and Rust red about 15. Up to the first picture, a file of 61 instead of 1 MB costs the port 154 million more instructions, and Rust red 457 million (M5 Max, three rounds, as are the nine seconds below). Everything that the port does more comes after the first picture, and none of it is needed for that picture:
+
+| After the first picture (at 92 ms, Rust red 78) | Time |
+|---|---|
+| Bring the text into the snapshot's format | 17 ms |
+| Write the recovery copy, and wait until the disk has it and its folder | 28 ms |
+| Read the copy back and check it: SHA-256 is 20 ms, checking the text 12 ms | 43 ms |
+| Open the journal: five syncs, one after the other | 21 ms |
+
+- **The rest of the 128 ms** is handing the text over, starting threads and drawing.
+- **The scenario compares different work.** It ends before Rust red writes its first copy, which comes about five seconds later. After nine seconds, Rust red has needed 2,390 million instructions and 456 MB of memory, and the port 1,111 million and 273 MB.
+- **What could go:** the SHA-256 and the check of the text could run while red waits for the disk anyway. That's up to 28 ms, estimated.
+
+**Move by words in a very long line** with é, 漢 and 👋 (0.38 in time, 0.22 in instructions). After each key, `clamp_cursor_to_line` counts all of the line's 29,000 characters, only to see whether the cursor is behind the end. That's 498 of 648 ms of work, and 134 of 283 in Rust red. Counting up to the cursor would be enough.
+
+**Quit** (0.62 in time, 1.19 in instructions). It's still the waiting for the disk. The port does less work than Rust red, but syncs 10 times for 47 ms, one after the other. Rust red syncs three times for 16 ms:
+
+| Step, from pressing the key | Port | Syncs | Rust red |
+|---|---|---|---|
+| Save the preferences | 3 to 17 ms | 2 | 7 to 15 ms, 1 sync |
+| Save them again, with what the plugins store at the end | 17 to 29 ms | 2 | - |
+| Sync the journal | 29 to 34 ms | 1 | - |
+| The last snapshot: a copy of the one before, the new one, and their folder twice | 34 to 59 ms | 4 | 17 to 32 ms, 2 syncs |
+| End the plugins and threads | 59 to 68 ms | 0 | 32 to 46 ms, also the end of the program |
+| Sync the journal once more | 68 to 72 ms | 1 | - |
+| End the program | 72 to 79 ms | 0 | see above |
+
+- **Two saves at the same time are nearly as fast as one** on this disk: 6.7 ms, and 11.2 one after the other (4 KB each, medians of 60 rounds, outside of red). With 120 KB it's 6.6 and 11.8. So overlapping some of the steps would save time without leaving out a sync, about 9 ms by estimate.
+- **Even then it stays slower than Rust red,** as long as every sync stays.
+
 ## Where 2x can't be reached
 
 - **Starting.** The port is slower by the clock (0.47 to 0.84, without the two starts with 60 MB), though it needs fewer instructions (1.07 to 1.31) and less processor time. **Where an everyday start goes,** with a text file and in a home already in use (M3 Max, alone, 2026-12-26, medians of 16 starts each in turns, port a7af376d):
@@ -335,8 +369,8 @@ Nothing is slower by more than the spread, and nothing needs more instructions. 
   - **What was measured how:** the first table without any tool. The parts come from a log of what each editor asks from macOS, and from `sample`. Both slow a start down, so only the parts' sizes count, and they add up to the first table.
 
   With the old pin the port was ahead, only because Rust red waited 60 ms for the terminal. macOS alone takes 42 million instructions before the port does anything, and 59 for Rust red (measured with `--version`). An empty start takes 278 against 331 in all.
-- **Starting with 60 MB of text.** The port writes its first snapshot right after the first picture, because the crash journal builds on it, and Rust red writes its first one about five seconds later. **Until that snapshot is on the disk, the port takes no key.** The text is there sooner than in Rust red (51 against 104 ms), but a `j` pressed at that moment is answered after 126 ms, and after 7 in Rust red. So with 60 MB one can work after about 177 ms, and after 111 in Rust red. On the M3 Max it was 258 and 85, and since the smaller recovery copies it's 207 and 84. **Where that time goes** (a profile on the M3 Max, 2026-12-26): the snapshot takes 122 ms in a thread of its own. 47 are for writing the file, nearly all of it waiting until the disk really has it, 17 for bringing the text into the snapshot's format, and 58 for reading the file back and checking it, mostly SHA-256. With a small file it's 63 against 84 ms, though the `j` itself takes 29 against 5 (M5 Max, seven starts each, 2026-12-25). This page said before that nobody waits for this snapshot, which was wrong. The two scenarios that move at once show it now. A way out is in `IDEAS.md`. It touches crash safety, so it isn't built.
-- **Quitting.** The terminal is free again after about 0.5 ms, but the shell's prompt only comes once red has ended. That takes about 50 ms, in Rust red 21 to 25. On the M3 Max it's 65 and 44. Most of the time is waiting for the disk: with a 100 KB file, the port asks it 10 times to write everything down, which takes 39 to 46 ms, and Rust red twice, for 13 to 16 ms (M5 Max, 2026-12-25). Four of the ten are for the preferences, which the port saves before the plugins' last word and again after it, and Rust red doesn't sync them at all. The others are for the snapshot, the one before it, and the journal. With a 1.4 MB file it was 8 in an earlier version. After that, up to 18 ms go into freeing memory that macOS would take back anyway: the index of `:explore` and the syntax trees. Blood has no way to skip that. That's what crash safety costs, and it stays.
+- **Starting with 60 MB of text.** The port writes its first snapshot right after the first picture, because the crash journal builds on it, and Rust red writes its first one about five seconds later. **Until that snapshot is on the disk, the port takes no key.** The text is there sooner than in Rust red (51 against 104 ms), but a `j` pressed at that moment is answered after 126 ms, and after 7 in Rust red. So with 60 MB one can work after about 177 ms, and after 111 in Rust red. On the M3 Max it was 258 and 85, and since the smaller recovery copies it's 207 and 84. Where that time goes now is above, in "The three slowest scenarios, step by step". With a small file it's 63 against 84 ms, though the `j` itself takes 29 against 5 (M5 Max, seven starts each, 2026-12-25). This page said before that nobody waits for this snapshot, which was wrong. The two scenarios that move at once show it now. A way out is in `IDEAS.md`. It touches crash safety, so it isn't built.
+- **Quitting.** The terminal is free again after about 0.5 ms, but the shell's prompt only comes once red has ended. That takes 75 ms on the M3 Max, and 44 in Rust red. Most of it is waiting for the disk, see the steps above. This page said before that Rust red doesn't sync the preferences. That was wrong: the pinned version does it once. After a longer session, freeing memory that macOS would take back anyway can add up to 18 ms (M5 Max, 2026-12-25), for the index of `:explore` and the syntax trees. Blood has no way to skip that. The syncs are what crash safety costs, and they stay.
 
 - **With the smaller recovery copies** (improvement 35, tenth package), a 61 MB file on the M3 Max, 2026-12-28:
 
@@ -379,15 +413,18 @@ The highest amount in each scenario, in MB, medians of three runs each on 2026-1
 
 - **Pasting: look only for the end of the paste,** instead of checking all of it again as keys for each byte. See `IDEAS.md`. Up to 18 ms for 1 MB, not measured.
 - **Starting: take keys while the first snapshot is written.** See `IDEAS.md`.
-- **Quitting: save the preferences and the last snapshot at the same time.** See `IDEAS.md`.
-- **No SHA-256 for snapshots that the writer still has.** It could compare the file with the bytes it holds. A quarter of the time of a start with 60 MB is hashing, all of it in the background.
+- **Long lines with characters outside ASCII: count only up to the cursor.** See `IDEAS.md`. 77% of the work while moving by words there.
+- **Suggestions: check the common letters first.** See `IDEAS.md`. Up to 40% of the work while typing with an `é` in each line.
+- **Quitting: prepare the last snapshot while the preferences are saved.** See `IDEAS.md`. About 9 ms, estimated.
+- **Starting with 60 MB: check the recovery copy while the disk writes it.** See `IDEAS.md`. Up to 28 ms, estimated.
 - **Starting: read the plugins' source code on other threads.** See `IDEAS.md`. A timing test outside of red says 7.5 → 2.2 ms with four threads, so about 5 of the 8 ms that the plugins cost more than in Rust red.
 - **Starting: sync the new session's folder while the plugins load.** See `IDEAS.md`. Up to 4.5 ms, not measured.
 
 ## Ideas that would also help Rust red
 
-From profiles of Rust red at the old pin, a9af0d1f. None of them has been tried there.
+From profiles of Rust red at the old pin, a9af0d1f, unless an entry says something else. None of them has been tried there.
 
+- **Long lines: each key counts the whole line,** several times, only to see whether the cursor is behind its end (`clamp_cursor_to_line`). In a line of 29,000 characters with some outside ASCII, that's 134 of 283 ms of work while moving by words (881ac191). Counting up to the cursor would be enough.
 - **Pasting: each byte is checked as a key.** The modified crossterm adds a byte and then calls `parse_event` for everything so far (`vendor/crossterm/src/event/source/parser.rs`), also in the middle of a paste, where only the closing mark matters. The port has the same loop, and there it's most of the time for reading a paste. From reading the code, not measured in Rust red.
 - **Typing: the state for plugins** is put together again after each key, for 15% of the time, also if no plugin asks for it.
 - **Typing: the current folder** is asked from macOS on every key (`getcwd`, 6%), and the project folder is looked at for Git's branch. Both could be remembered for a moment.
