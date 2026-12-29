@@ -1,0 +1,139 @@
+// Undo and redo in Insert mode, by keys that the user has bound. Rust red leaves the open step where it was, replays the
+// step before it over the wrong letters, and then writes sessions that no red can open (BUGS.md).
+namespace red.editor
+
+priv fn insert_undo_editor(
+    services: Services
+) -> Editor needs { std.sys.Env, std.sys.Fs, red.assets.Data, red.filetype.Callback } fails { Error } {
+    let editor = input_editor(services)?
+    editor.settings.config.keys.insert.insert("Ctrl-z", .Single(.Edits(.Undo)))
+    editor.settings.config.keys.insert.insert("Ctrl-y", .Single(.Edits(.Redo)))
+    editor
+}
+
+/// Types `text`, with `<` for undo and `>` for redo.
+priv fn type_with_undo(
+    mut editor: Editor, text: str, services: Services
+) needs { ActionServices, red.ui.FilterWorkers } fails { Error } {
+    for c in text.chars() {
+        let bound: Option<u8> = if c == 60 { .Some('z') } else if c == 62 { .Some('y') } else { .None }
+        if bound is .Some(letter) {
+            let key: tty.KeyCode = .Char(std.text.Char(letter.to_u32()))
+            let _ = editor.process_editor_event(.Key(tty.KeyEvent.new(key, tty.KeyModifiers.CONTROL)), services)?
+        } else {
+            let code: tty.KeyCode = if c == 27 { .Esc } else { .Char(std.text.Char(c)) }
+            let _ = editor.process_editor_event(input_key(code), services)?
+        }
+    }
+}
+
+priv fn insert_undo_text(editor: Editor) -> str { current_buffer(editor.documents).contents() }
+
+priv fn has_sound_history(editor: Editor) -> bool {
+    (try current_buffer(editor.documents).undo_history().validate()).is_ok()
+}
+
+test "undo in Insert mode takes back the letters that were just typed, then the step before them" {
+    provide { InputTestHost, std.tasks.PoolTasks } {
+        let services = input_services()
+        let editor = insert_undo_editor(services)?
+        type_with_undo(mut editor, "iFIRST\u{1b}0iXYZ", services)?
+        assert insert_undo_text(editor) == "XYZFIRSTvalue\n"
+        type_with_undo(mut editor, "<", services)?
+        assert insert_undo_text(editor) == "FIRSTvalue\n" && is_insert(editor.input.mode)
+        type_with_undo(mut editor, "<", services)?
+        assert insert_undo_text(editor) == "value\n" && is_insert(editor.input.mode)
+        type_with_undo(mut editor, "<", services)?
+        assert insert_undo_text(editor) == "value\n" && editor.notifications.last_error == .Some("already at oldest change")
+        type_with_undo(mut editor, ">>", services)?
+        assert insert_undo_text(editor) == "XYZFIRSTvalue\n"
+        // New letters start a step of their own, at the state that redo reached.
+        type_with_undo(mut editor, "new\u{1b}", services)?
+        assert insert_undo_text(editor).contains("new") && has_sound_history(editor)
+        type_with_undo(mut editor, "u", services)?
+        assert insert_undo_text(editor) == "XYZFIRSTvalue\n"
+        type_with_undo(mut editor, "uu", services)?
+        assert insert_undo_text(editor) == "value\n" && !current_buffer(editor.documents).is_dirty()
+    }
+}
+
+test "after undo in Insert mode without new letters, the next ones have a sound history" {
+    provide { InputTestHost, std.tasks.PoolTasks } {
+        let services = input_services()
+        for keys in ["iONE\u{1b}i<", "iONE\u{1b}iTWO\u{1b}i<<>", "iONE\u{1b}ui>"] {
+            let editor = insert_undo_editor(services)?
+            type_with_undo(mut editor, keys, services)?
+            let before = insert_undo_text(editor)
+            type_with_undo(mut editor, "late", services)?
+            type_with_undo(mut editor, "\u{1b}", services)?
+            assert has_sound_history(editor)
+            type_with_undo(mut editor, "u", services)?
+            assert insert_undo_text(editor) == before
+        }
+    }
+}
+
+test "any order of letters, undo and redo in Insert mode leaves a sound history that leads back to the start" {
+    provide { InputTestHost, std.tasks.PoolTasks } {
+        let services = input_services()
+        let seed: u64 = 7
+        for _ in 0..40 {
+            let editor = insert_undo_editor(services)?
+            let typed = ""
+            for _ in 0..25 {
+                seed = (seed * 1_103_515_245 + 12_345) % 2_147_483_648
+                let next = ["i", "a", "bc", "<", "<", ">", "\u{1b}", "0"][(seed / 65_536) % 8]
+                // In Normal mode, some of these are other commands.
+                if !is_insert(editor.input.mode) && next is "bc" | "<" | ">" { continue }
+                if next == "0" && is_insert(editor.input.mode) { type_with_undo(mut editor, "\u{1b}0i", services)? }
+                else { type_with_undo(mut editor, next, services)? }
+                typed.push(next)
+                assert has_sound_history(editor)
+            }
+            type_with_undo(mut editor, "\u{1b}", services)?
+            assert has_sound_history(editor)
+            for _ in 0..30 { type_with_undo(mut editor, "u", services)? }
+            assert insert_undo_text(editor) == "value\n"
+        }
+    }
+}
+
+test "letters in an open step count as a newer change than an agent's" {
+    provide { InputTestHost, std.tasks.PoolTasks } {
+        let services = input_services()
+        let editor = insert_undo_editor(services)?
+        type_with_undo(mut editor, "iAGENT\u{1b}", services)?
+        let assert .Some(last) = current_buffer(editor.documents).undo_history().latest_transaction()
+        let step = last.id.clone()
+        assert is_latest_step(current_buffer(editor.documents), step)
+        type_with_undo(mut editor, "i", services)?
+        assert is_latest_step(current_buffer(editor.documents), step)
+        type_with_undo(mut editor, "x", services)?
+        assert !is_latest_step(current_buffer(editor.documents), step)
+    }
+}
+
+test "a plugin's undo in Insert mode leaves a sound history" {
+    provide { InputTestHost, std.tasks.PoolTasks } {
+        let services = input_services()
+        for selects in [true, false] {
+            let editor = insert_undo_editor(services)?
+            let edit = plugin_replacement(0, 5, "world")
+            let request = PluginDocumentTransaction {
+                owner: "rpc-test", target: .{}, focus: .Preserve(false),
+                expected_revision: current_buffer(editor.documents).revision(), label: "plugin edit", edits: [move edit]
+            }
+            let commit = apply_plugin_document_transaction(mut editor, move request, services)?
+            type_with_undo(mut editor, "i", services)?
+            let undo = PluginDocumentUndo {
+                owner: "rpc-test", target: .{}, focus: if selects { .Select } else { .Preserve(false) },
+                transaction_id: move commit.transaction_id
+            }
+            let _ = undo_plugin_document_transaction(mut editor, undo, services)?
+            assert insert_undo_text(editor) == "value\n"
+            if !is_insert(editor.input.mode) { type_with_undo(mut editor, "i", services)? }
+            type_with_undo(mut editor, "late\u{1b}", services)?
+            assert has_sound_history(editor)
+        }
+    }
+}
