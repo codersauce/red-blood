@@ -4,6 +4,10 @@ In `~/code/red-port.plugins`. The first session owns `STATUS.md`, `main` and all
 
 **Files I'm changing** (`marks-after-undo`): `red/editor/marks.blood`, `selection_memory.blood` (new), `selection.blood`, `edit_history.blood`, `input/enter_mode.blood`, `state/marks.blood`, `state/selection.blood`, `edit/anchors.blood`, `edit/replace_range.blood`, `documents/changes.blood`, and one line each in `documents/buffers.blood`, `onboarding/learning.blood` and `session/restore.blood`.
 
+**The second Mac's round for the fifteenth package runs on 730763a0** (`typing-bundle`), since 16:02 on 2026-12-29. **It isn't green:** ten recordings in `completions.jsonl` differ and matched on e352852d, each first at an undo in Insert mode: `undo_in_a_snippet` and `random_completions_` 2, 6, 15, 29, 45, 46, 53, 55 and 59. Port agents checks whether all ten are intended. Three tests in `suite_tests.blood` play that file, so they should fail too. Seeds 7300 to 7599 of `compare-keys` are used now. 16 of them differ, all the same way on e352852d. 7321, 7476 and 7574 are explained, the other 13 wait until the pull request is open. The scripts are in `.jobs/typing-bundle/`.
+
+**Rule since 2026-12-29 (Port core): a frozen commit needs all recordings,** so `tools/play-recordings --all` and `--plugins` beside the last package's results, not only the tests around the change. Without `--all`, `play-recordings` leaves out whatever phase 3b didn't need yet, such as recordings that change text. The "518 of 518" therefore says nothing about most of them. The same was missed twice that day: `found.jsonl` on `marks-after-undo`, and `completions.jsonl` on `undo-in-open-step`.
+
 **NOT READY TO MERGE: `marks-after-undo` (33296dd4, pushed),** for the sixteenth package, with `marks-after-join` in it. The ends of the last selection stay right after joins, undo, redo, changes in place and a dot, as in Neovim. Port core has approved the code up to 33296dd4. Small checks passed on this Mac, the complete list below didn't run yet.
 
 **Running on the second Mac on 33296dd4:** check, lint, `red/text`, all of the editor's tests, all recordings, `compare-keys` with 0 to 299 and 7000 to 7299, `compare-sessions`, a macro with 20,000 steps, and sessions of the fourteenth package. `last/all7.sh` in `.jobs/marks-after-undo/` runs all of it. Nobody has seen a result yet. Anything new goes to Port core first.
@@ -18,7 +22,7 @@ In `~/code/red-port.plugins`. The first session owns `STATUS.md`, `main` and all
 
 **New differences from Rust red in `compare-keys`, all explained and accepted by Port core on 1a3f0465:** `--edit` 60, 67, 101, 125, 7128, 7130, 7131 and 7299, `--more` 90, 210 and 7192. The port has Neovim's lines and ends in all of them.
 
-**Seeds that `compare-keys` has used in rounds:** 0 to 299 in every round, and 7000 to 7299 for d0f009ee, b11f824f and e352852d, each with `--edit` and `--more`. The next round takes 7300 to 7599, then on from there. What differs in 7000 to 7299 is all known (`BUGS.md`): 7188 is `.` after `J` on a selection, 7242 is `gv` right after `gJ`, 7140 and 7274 are the lost `q`, and 7009 is a range that Rust red makes one line too long.
+**Seeds that `compare-keys` has used in rounds:** 0 to 299 in every round, and 7000 to 7299 for d0f009ee, b11f824f and e352852d, each with `--edit` and `--more`. 7300 to 7599 are used for 730763a0, and the next round takes 7600 to 7899. What differs in 7000 to 7299 is all known (`BUGS.md`): 7188 is `.` after `J` on a selection, 7242 is `gv` right after `gJ`, 7140 and 7274 are the lost `q`, and 7009 is a range that Rust red makes one line too long.
 
 **Explained:** `compare-sessions` seed 1 has `'>` after `V` and a join on the cursor's old character, in Rust red at the end of the line. The range is the same.
 
