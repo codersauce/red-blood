@@ -591,7 +591,23 @@ Nothing gets lost in any of these, and only the last one was tried.
   2. Delete `journal` in the folder of the newest session.
   3. Start `red --resume`: it shows "OLDER", and `:messages` names the folder. End it with SIGKILL.
   4. Start `red --resume` again: it shows "OLDER", and `:messages` doesn't name the folder.
-- **Status:** seen with the finished program of cf555e51 on 2026-12-28, not repaired yet. The eleventh package opened nothing at all in this case. Rust red has no journal.
+- **Status:** seen with the finished program of cf555e51 on 2026-12-28, and repaired the same day on `names-damaged-sessions`. The search looks at every session anyway, and now also remembers those that can never be opened although they have unsaved text in their snapshot or a journal that can't be used. Which one opens is the same as before. The shortest test is now `unreadable_is_named_every_time` in `tools/check-unsaved`. The eleventh package opened nothing at all in this case. Rust red has no journal.
+- **Still not named each time (known limits):**
+  - Two sessions that both ended in the middle of a `--resume`. The newer one comes first, and the other one only shows up once that one is done.
+  - A session that only gets stuck when red writes, for example because its folder has an access list or `failed-journals` isn't private.
+  - A session whose snapshot has nothing unsaved and whose journal is missing. Nobody knows if there was more, and there's nothing left to bring back.
+  - A session whose lock can't be read, because nobody can tell if a window still has it open.
+  - A session whose archive is there but cut off or changed. The search only looks whether its files are there and private.
+- **Known limit of the second look:** it holds the lock of a session that looks damaged for a moment. Another `red --resume` that wants the same session just then waits up to about 100 ms, and could then pass over it.
+
+### The port, repaired: a disk error can make `red --resume` open an older text
+
+- **When:** the newest snapshot of a crashed session has a damaged journal block, and the disk can't read the snapshot before it or the journal at that moment.
+- **What happens:** `--resume` normally goes back to the snapshot before it and brings everything back from the journal. With the disk error, it called the session damaged and opened an older text with unsaved work instead. The next try could have opened the right one.
+- **What's lost:** nothing on the disk, and the message names the folder. But somebody could go on with the older text.
+- **Why:** `select` in `red/session/generation.blood` dropped that error. It was found by reading, in the review of `names-damaged-sessions` on 2026-12-28.
+- **Status:** repaired on the same branch. `select` still chooses the same snapshot, so nothing changes for saving and for detached sessions, but it passes the error on. `--resume` now ends with it, as with any other disk error, and the next try starts with the same session. The error only counts if going back could have worked: without a journal, or with a finished archive, an unreadable `previous.json` doesn't stop `--resume`. Tests: "if only the disk keeps --resume from going back behind a damaged snapshot, the next one still can" and "a snapshot that the disk can't read stops --resume only if it's needed for the way back".
+- **What's left:** if `previous.json` stays unreadable, red opens the text from the archive but can't save the session after that, and warns that crash recovery isn't being saved, as with a full disk. Saving files isn't affected.
 
 ### The port: while a session ends, its owner can run without a pause for up to five seconds
 
@@ -1747,6 +1763,42 @@ Release notes and `UPGRADE.md` of 0.0.23, 0.0.24 and 0.0.25, and the source of s
 - On macOS, threads wait with `os_sync_wait_on_address` only, which needs macOS 14.4. On an older one the program shouldn't start at all, because the system's loader wouldn't find these functions (not tried). The installer asks for 15, and so did the program built with 0.0.22.
 
 Read, but not run: signals, suspending with Ctrl-Z, and the waiting of threads. For those there are `tools/check-tty`, the checks for sessions and crashes, and the tests of the editor.
+
+### New in 0.0.26: in generic code, a value that comes back from a call can't be changed
+
+- **Where:** the compiler, error `cannot_mutate_immutable_borrow`
+- **What happens:** in code with a type parameter `T`, a `T` that a trait's function or another function gave back counts as borrowed. Passing it on with `move` is refused, if the called function changes it.
+- **Shortest test:** 0.0.25 accepts it.
+
+  ```blood
+  pub trait Part { fn tick(move c: Self, mut changed: bool) -> Self from {} }
+  fn twice<T: Part>(move c: T) -> bool {
+      let changed = true
+      let once = Part.tick(move c, mut changed)
+      let again = Part.tick(move once, mut changed)
+      let _ = move again
+      changed
+  }
+  ```
+
+- **Status:** confirmed in 0.0.26 on 2026-12-28. No issue filed.
+- **The way around** is the one for 0.0.25's mistake above: `T: Storable`. Four functions need it (`read_record`, `read_record_map` and `read_optional` in `red/config`, and a test in `red/ui`).
+
+### New in 0.0.26: a call inside of another call's closure can't pass the same text
+
+- **Where:** the compiler, error `call_aliases`
+- **What happens:** `transaction(root) { … transaction(root) { … } … }` is refused, although both only read `root`. `transaction` is `@inline` and has a type parameter.
+- **Shortest test:** `red/system/publication_tests.blood`, "a competing publisher cannot enter until rollback completes", with `root` in both calls.
+- **Status:** confirmed in 0.0.26 with a program of 20 lines. 0.0.25 accepts it. No issue filed.
+- **The way around:** a copy of the text for the inner call.
+
+### New in 0.0.26: a loop can't change a list if something borrowed lies next to it
+
+- **Where:** the compiler, error `cannot_mutate_immutable_borrow`
+- **What happens:** `for query in mut desk.editor.agents.servers.queries { query.number = 1 }` is refused if `desk` also has a field with the editor's `Services`, which borrows its hosts. Without that field it's accepted, and so is `desk.editor.agents.servers.queries[i].number = 1`.
+- **Shortest test:** `struct ProbeA { editor: Editor, services: Services }` in `red/editor`, with that loop. Small structs with the same kinds of fields are accepted, so something about the editor's type matters too.
+- **Status:** confirmed in 0.0.26, in two tests of `red/editor`. 0.0.25 accepts them. No issue filed.
+- **The way around:** a loop over the numbers of the entries.
 
 ### `blood test` can repeat the whole check at each run
 
