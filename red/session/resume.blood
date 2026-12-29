@@ -13,7 +13,7 @@ pub struct LeftAlone {
     /// Neither of its snapshots can be read, so nobody knows if there's unsaved text. As in Rust red, that changes
     /// nothing about which one opens.
     pub damaged: Vec<CleanupFailure> = []
-    /// Their snapshots have unsaved text, but they can never be opened. Nobody has chosen them, because another one comes
+    /// They have or may have unsaved text, but can never be opened. Nobody has chosen them, because another one comes
     /// first, and they change nothing about that.
     pub unopenable: Vec<CleanupFailure> = []
     /// Only a newer red can open these.
@@ -127,6 +127,10 @@ priv fn recheck_session(
         let reason = "there may be unsaved work in ${folder.to_str_lossy()}, but it's from a newer red, and only that one can open it"
         fail ResumeFailure { error: .Unsupported(move reason), folder: .None }
     }
+    // An older text in front would be the wrong one, see `resume_beside`.
+    if current.disk_error is .Some(error) {
+        fail ResumeFailure { error: error.clone(), folder: .Some(folder.clone()) }
+    }
     .Some(move current)
 }
 
@@ -141,36 +145,99 @@ priv fn check_still_readable(
     .None
 }
 
-/// Why this session can never be opened, however often somebody tries. Only reads, and only the start of the journal, so
-/// damage further on doesn't show. There, `begin_replay` has a way out anyway.
-priv fn why_never_opens(
-    directory: SnapshotWriteDirectory,
-    snapshot: SessionSnapshot
+/// Why this session can never be opened, however often somebody tries. A window that has just closed can have saved again
+/// since the search read it, so this reads everything once more while nobody else can open it. In doubt it's None.
+priv fn why_never_opens(store: SessionStore) -> Option<Error> needs { std.sys.Fs, std.os.Libc } {
+    let held = claim_for_editor(store, .Cleanup) catch {
+        // `--resume` makes a missing lock. One that nobody can take is a reason by itself.
+        Error.Io(io) if io.kind == .NotFound => return blocked_now(store, .None),
+        error => return if error.is_about_session() { blocked_lock(store) } else { .None },
+    }
+    let .Some(claim) = move held else { return .None }
+    defer { let _ = try EditorClaim.release(move claim) }
+    let .Ok(folder) = try open_file_identity(claim.directory.directory) else { return .None }
+    blocked_now(store, .Some(folder))
+}
+
+priv fn blocked_now(
+    store: SessionStore,
+    claimed: Option<std.sys.FileId>
 ) -> Option<Error> needs { std.sys.Fs, std.os.Libc } {
-    let .Err(error) = try check_opens(directory, snapshot) else { return .None }
-    // `--resume` makes a missing lock, and a folder that has just been deleted has nothing to read.
+    let .Ok(.Some(session)) = try rank_if_any(store, .LeaveAlone) else { return .None }
+    if claimed is .Some(folder) && folder != session.directory_id { return .None }
+    session.blocked.clone()
+}
+
+priv fn blocked_lock(store: SessionStore) -> Option<Error> needs { std.sys.Fs, std.os.Libc } {
+    let .Ok(directory) = try open_read_directory(store) else { return .None }
+    defer close_directory(move directory)
+    lasting(try check_locks(directory))
+}
+
+/// What keeps `--resume` from opening the session as it is now. Only reads, and only the start of the journal, so damage
+/// further on doesn't show. There, `begin_replay` has a way out anyway. This isn't for an interrupted session: its journal
+/// can be in the archive already, and `--resume` prefers it anyway.
+priv fn what_blocks(
+    store: SessionStore,
+    directory: SnapshotWriteDirectory,
+    snapshot: SessionSnapshot,
+    is_latest: bool
+) -> Option<Error> needs { std.sys.Fs, std.os.Libc } { lasting(try check_opens(store, directory, snapshot, is_latest)) }
+
+/// A folder that has just been deleted has nothing to read, and with a disk error the session itself can be fine.
+priv fn lasting(checked: Result<(), Error>) -> Option<Error> {
+    let .Err(error) = checked else { return .None }
     if !error.is_about_session() || (error is .Io(io) && io.kind == .NotFound) { return .None }
     .Some(error.clone())
 }
 
-/// What `begin_replay` and the claim before it ask for. This isn't for an interrupted session: its journal can be in the
-/// archive already, and `--resume` prefers it anyway.
+/// What the claim and `begin_replay` ask for.
 priv fn check_opens(
+    store: SessionStore,
     directory: SnapshotWriteDirectory,
-    snapshot: SessionSnapshot
+    snapshot: SessionSnapshot,
+    is_latest: bool
 ) needs { std.sys.Fs, std.os.Libc } fails { Error } {
-    // Such a one opens from the archive.
+    check_locks(directory)?
     if has_damaged_checkpoint(snapshot) && read_marker(directory)? is .Some(marker)
-        && marker.archived_journal_sha256.is_some() { return }
+        && marker.archived_journal_sha256.is_some() { return check_archive(store, marker.archive_leaf)? }
     let binding = checked_checkpoint(snapshot)?
     if entry_metadata(directory, JOURNAL_NAME)?.is_none() {
         if binding is .Some(saved) && saved.position.sequence != 0 { fail .Journal("missing journal") }
-    } else {
-        let file = private_file(directory, JOURNAL_NAME)?
-        defer std.sys.Fs.close_quiet(move file)
-        if binding is .Some(saved) { reject_foreign_anchor(file, session_metadata(file)?.len, saved.position)? }
+        return
     }
-    std.sys.Fs.close_quiet(create(directory, EDITOR_LOCK, .ExistingLock)?)
+    let _ = private_metadata(directory, if is_latest { LATEST } else { PREVIOUS })?
+    let file = private_file(directory, JOURNAL_NAME)?
+    defer std.sys.Fs.close_quiet(move file)
+    if binding is .Some(saved) { reject_foreign_anchor(file, session_metadata(file)?.len, saved.position)? }
+}
+
+/// Whether the archive that `set_aside` goes on from is still there. This doesn't compare its contents.
+priv fn check_archive(store: SessionStore, leaf: str) needs { std.sys.Fs, std.os.Libc } fails { Error } {
+    let sessions = if store.namespace_root is .Some(root) { root.clone() } else { store.directory.clone() }
+    let .Some(above) = sessions.parent() else { return }
+    let config_dir = std.path.OsPath.from_bytes(above)
+    let root = pin_session_directory(config_dir, .None, false, false)?
+    defer close_directory(move root)
+    let parent = failed_journals(root, config_dir.join_str(FAILED_JOURNALS), false)?
+    defer close_directory(move parent)
+    let archive = archive_directory(parent, leaf, false)?
+    defer close_directory(move archive)
+    for name in [ARCHIVED_BASE, JOURNAL_NAME] {
+        if entry_metadata(archive, name)?.is_none() { fail .Journal("$name is missing in the archive") }
+        let _ = private_metadata(archive, name)?
+    }
+}
+
+/// Whether both locks can be taken, or made if they're missing. This takes neither.
+priv fn check_locks(directory: SnapshotWriteDirectory) needs { std.sys.Fs, std.os.Libc } fails { Error } {
+    for name in [EDITOR_LOCK, SNAPSHOT_LOCK] {
+        let lock = create(directory, name, .LockProbe) catch {
+            Error.Io(io) if io.kind == .NotFound => continue,
+            _ => ?
+        }
+        std.sys.Fs.close_quiet(move lock)
+    }
 }
 
 priv fn release_unopened(move claim: EditorClaim) needs { std.sys.Fs } fails { ResumeFailure } {

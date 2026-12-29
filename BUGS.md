@@ -591,7 +591,20 @@ Nothing gets lost in any of these, and only the last one was tried.
   2. Delete `journal` in the folder of the newest session.
   3. Start `red --resume`: it shows "OLDER", and `:messages` names the folder. End it with SIGKILL.
   4. Start `red --resume` again: it shows "OLDER", and `:messages` doesn't name the folder.
-- **Status:** seen with the finished program of cf555e51 on 2026-12-28, and repaired the same day on `names-damaged-sessions`. The search looks at every session anyway, and now also remembers those with unsaved text in their snapshot that can never be opened. Which one opens is the same as before. The shortest test is now `unreadable_is_named_every_time` in `tools/check-unsaved`. The eleventh package opened nothing at all in this case. Rust red has no journal.
+- **Status:** seen with the finished program of cf555e51 on 2026-12-28, and repaired the same day on `names-damaged-sessions`. The search looks at every session anyway, and now also remembers those that can never be opened although they have unsaved text in their snapshot or a journal that can't be used. Which one opens is the same as before. The shortest test is now `unreadable_is_named_every_time` in `tools/check-unsaved`. The eleventh package opened nothing at all in this case. Rust red has no journal.
+- **Still not named each time (known limits):**
+  - Two sessions that both ended in the middle of a `--resume`. The newer one comes first, and the other one only shows up once that one is done.
+  - A session that only gets stuck when red writes, for example because its folder has an access list or `failed-journals` isn't private.
+  - A session whose snapshot has nothing unsaved and whose journal is missing. Nobody knows if there was more, and there's nothing left to bring back.
+  - A session whose lock can't be read, because nobody can tell if a window still has it open.
+
+### The port, repaired: a disk error can make `red --resume` open an older text
+
+- **When:** the newest snapshot of a crashed session has a damaged journal block, and the disk can't read the snapshot before it or the journal at that moment.
+- **What happens:** `--resume` normally goes back to the snapshot before it and brings everything back from the journal. With the disk error, it called the session damaged and opened an older text with unsaved work instead. The next try could have opened the right one.
+- **What's lost:** nothing on the disk, and the message names the folder. But somebody could go on with the older text.
+- **Why:** `select` in `red/session/generation.blood` dropped that error. It was found by reading, in the review of `names-damaged-sessions` on 2026-12-28.
+- **Status:** repaired on the same branch. `select` still chooses the same snapshot, so nothing changes for saving and for detached sessions, but it passes the error on. `--resume` now ends with it, as with any other disk error, and the next try starts with the same session. Test: "if only the disk keeps --resume from going back behind a damaged snapshot, the next one still can".
 
 ### The port: while a session ends, its owner can run without a pause for up to five seconds
 
