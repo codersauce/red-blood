@@ -4,15 +4,23 @@ In `~/code/red-port.plugins`. The first session owns `STATUS.md`, `main` and all
 
 **Files I'm changing** (`marks-after-undo`): `red/editor/marks.blood`, `selection_memory.blood` (new), `selection.blood`, `edit_history.blood`, `input/enter_mode.blood`, `state/marks.blood`, `state/selection.blood`, `edit/anchors.blood`, `edit/replace_range.blood`, `documents/changes.blood`, and one line each in `documents/buffers.blood`, `onboarding/learning.blood` and `session/restore.blood`.
 
-**UNFINISHED, don't merge yet:** `marks-after-undo` (1a3f0465, pushed), for the next bundle, with `marks-after-join` in it. The ends of the last selection stay right after joins, undo, redo and changes in place, as in Neovim. The four cases of the fresh reader are repaired in 89f9cbae (approved by Port core), and `'<` after `g~~` in 1a3f0465. Check, lint and the tests that this touches most passed on this Mac.
+**NOT READY TO MERGE: `marks-after-undo` (33296dd4, pushed),** for the sixteenth package, with `marks-after-join` in it. The ends of the last selection stay right after joins, undo, redo, changes in place and a dot, as in Neovim. Port core has approved the code up to 33296dd4. Small checks passed on this Mac, the complete list below didn't run yet.
 
-**Still open there, all on the second Mac on 1a3f0465:** `compare-keys` differs from Rust red in seeds that e352852d didn't have: `--edit` 60, 67, 101, 125, 7128, 7130, 7131, 7299, and `--more` 90, 210, 7192 (first, because the text differs). None is explained yet, and 101 was expected to be gone. They're being shortened. After that come the tests (`edit_history` with 4 jobs, it was stopped at 24 GB with 8), `compare-sessions`, the recordings, a macro with 20,000 steps, and a session of the fourteenth package. The scripts and logs up to 13:25 are in `.jobs/marks-after-undo/`, and `last/all3.sh` runs all of it. No new cases go into this branch.
+**Running on the second Mac on 33296dd4:** check, lint, `red/text`, all of the editor's tests, all recordings, `compare-keys` with 0 to 299 and 7000 to 7299, `compare-sessions`, a macro with 20,000 steps, and sessions of the fourteenth package. `last/all7.sh` in `.jobs/marks-after-undo/` runs all of it. Nobody has seen a result yet. Anything new goes to Port core first.
 
-**`compare-selections`** (b0be3bad, pushed, on top of 1a3f0465): the new tool against Neovim, for the same bundle. Seeds 1 to 740 are used. It last ran on 89f9cbae, so it has to run once more on 1a3f0465.
+**Two recordings of Rust red will differ, each in its last step:** `comment_and_change_case_of_a_block` and `comment_and_replace_a_block` in `found.jsonl`. After `U` or `r`, `gv` has the block's own columns, as in Neovim. An exception for exactly these two steps is on `selection-exceptions` (de4b458f), not in the branch and not yet played to the end. It gets one commit with the reason, and Port core names it to the user.
+
+**`edit_core_tests` found a mistake in 1a3f0465:** a new text of the same length with its line breaks elsewhere could put `'<` on the line below. Repaired in 33296dd4, the test is unchanged. An earlier list of tests was my own choice and left out `comments_tests`, so now all of the editor's tests run.
+
+**Not in the branch: `gq-range` (fd6b4c8c).** After `gq` over several lines, `gv` takes a line too many, as in Rust red (`BUGS.md`). The repair finds the ends by comparing text, which can be wrong. Port core looks at it after the sixteenth package.
+
+**`compare-selections`** (a643c467, pushed, with 33296dd4 in it): the new tool against Neovim, for the same package. Seeds 1 to 1400 are used, and the next run starts at 1401.
+
+**New differences from Rust red in `compare-keys`, all explained and accepted by Port core on 1a3f0465:** `--edit` 60, 67, 101, 125, 7128, 7130, 7131 and 7299, `--more` 90, 210 and 7192. The port has Neovim's lines and ends in all of them.
 
 **Seeds that `compare-keys` has used in rounds:** 0 to 299 in every round, and 7000 to 7299 for d0f009ee, b11f824f and e352852d, each with `--edit` and `--more`. The next round takes 7300 to 7599, then on from there. What differs in 7000 to 7299 is all known (`BUGS.md`): 7188 is `.` after `J` on a selection, 7242 is `gv` right after `gJ`, 7140 and 7274 are the lost `q`, and 7009 is a range that Rust red makes one line too long.
 
-**Explained:** `compare-keys --edit` seed 101 differed in `marks-after-join` alone. Shortened, it's `v b J u gv` with an empty line above, and `marks-after-undo` settles it. `compare-sessions` seed 1 has `'>` after `V` and a join on the cursor's old character, in Rust red at the end of the line. The range is the same.
+**Explained:** `compare-sessions` seed 1 has `'>` after `V` and a join on the cursor's old character, in Rust red at the end of the line. The range is the same.
 
 **The second Mac's round for `count-bundle` is through, on e352852d.** Everything passed. The only change from d0f009ee, the same without the repair, is seed 7197, which agrees with Rust red now. The table is in `.jobs/count-bundle-e352852d/table.md`, and Port core has it. The start isn't slower than in the twelfth package: three runs each gave 69 to 75 ms there and 75 to 78 ms here.
 
