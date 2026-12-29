@@ -254,7 +254,46 @@ The tenth package (0.0.22) against 7cea2354 (0.0.25), both with `--lto thin`, in
 | **Plugins: hand over their 160 editor calls at once** when they load, instead of one by one (`speed-plugins`, fdc7051b) | 3 ms per start: in a timing test, these calls took 4.2 of the 31 ms that a first round of loading takes | Instructions 1.00, time 0.97 to 1.01 in four kinds of start, five rounds each. Building the list costs as much as the calls it saves | no |
 | **Suggestions: look for the beginnings of words 64 bytes at a time** (3352b2a3), and read only the words that begin with the right letter | Clearly faster typing in text, because the search was about 60% of the work at the letters that start one | Five rounds against the same code without it: typing text 1.39 in instructions and 1.19 in time, wrapped lines 1.75 and 1.24, Rust 1.13 and 1.11, whole blocks 1.07 and 1.04, Markdown 1.02 and 1.00. **Against Rust red: typing text 1.17 in time, wrapped lines 1.38.** Before that they were at 0.94 and 1.07 | yes |
 | **Selecting: work out readable colors once per run of equal cells** (dbdc0ee5, `speed-select`). For each selected cell, red looks for a text color that stays readable on the selection's background, in up to 32 steps. With several lines selected that was 76% of a key | Less than half the processor time for `j` and `k` with a selection | Seven rounds against the same code without it: 1.60 in instructions and 1.44 in time. Against Rust red, 0.92 → **1.34** in time and 1.41 → 2.23 in instructions. `j` and `k` with lines selected went from 1.38 to 0.88 ms of processor time, so 36% less and not half. Five other scenarios stayed the same (0.99 to 1.09) | yes |
-| **Count characters outside ASCII in groups** (99988d17, `count-in-groups`). To find a place in the text, red counts characters. A group of 64 or 16 bytes with an `é` or an emoji in it was counted one character at a time | Typing with such characters clearly faster, plain text the same | Nine rounds against the same code without it, M3 Max, alone. **Instructions and time:** typing with one `é` in each line 1.41 and 1.22, with many such characters 1.53 and 1.67, moving by words in a line of about 29,000 characters 6.18 and 2.62. **Plain text:** typing 1.01 and 1.00, moving by words 1.01 and 1.01, in a very long line 1.00 and 0.99. Scrolling, searching, undo and starting with a text file: 1.00 and 0.98 to 1.05. **Against Rust red** (time): `type-accents` 0.68 → **0.91**, `words-accents` 0.28 → **0.39**. A first version needed 0.6% more instructions for typing plain text. Counting the last few bytes in one group as well turned that into 0.8% less | yes, if the review agrees |
+| **Count characters outside ASCII in groups** (99988d17, `count-in-groups`). To find a place in the text, red counts characters. A group of 64 or 16 bytes with an `é` or an emoji in it was counted one character at a time | Typing with such characters clearly faster, plain text the same | Nine rounds against the same code without it, M3 Max, alone. **Instructions and time:** typing with one `é` in each line 1.41 and 1.22, with many such characters 1.53 and 1.67, moving by words in a line of about 29,000 characters 6.18 and 2.62. **Plain text:** typing 1.01 and 1.00, moving by words 1.01 and 1.01, in a very long line 1.00 and 0.99. Scrolling, searching, undo and starting with a text file: 1.00 and 0.98 to 1.05. **Against Rust red** (time): `type-accents` 0.68 → **0.91**, `words-accents` 0.28 → **0.39**. A first version needed 0.6% more instructions for typing plain text. Counting the last few bytes in one group as well turned that into 0.8% less. The final version (39c787e1) is measured below | yes, Ada and Port core have read it |
+
+**Counting in groups makes 1 to 3 bytes of plain text slower, and that stays.** Processor cycles for one call of `scan` with 39c787e1, a program that does nothing else, 60 million calls, median of five (M5 Max):
+
+| Plain text | Old | New |
+|---|---|---|
+| 1 byte | 4 | 15 |
+| 2 bytes | 9 | 15 |
+| 3 bytes | 13 | 14 |
+| 4 bytes | 17 | 15 |
+| 8 bytes | 34 | 15 |
+| 15 bytes | 61 | 15 |
+| 17 bytes, so a group of 16 and 1 | 10 | 21 |
+| 65 bytes, so a group of 64 and 1 | 10 | 22 |
+| 79 bytes, so a group of 64 and 15 | 71 | 22 |
+| A text that is only 1 byte long | 3.5 | 6.3 |
+| A text that is only 15 bytes long | 57 | 67 |
+
+- **Why:** the last bytes are now counted together, which costs the same for 1 byte as for 15. Before, each byte was counted by itself. Texts under 16 bytes still are, and take 3 to 10 cycles more than before.
+- **Why it stays:** at worst it's about 11 cycles more, a few billionths of a second for a call. From 4 bytes on it's faster, up to four times. A special way for so few bytes would be one more place for a mistake. In red itself, plain text isn't slower, as the next table shows.
+
+**Plain text with the final version** (39c787e1), which also stops when the end lies behind the text. Compared with the twelfth package's program (85945c8a), M3 Max, alone, 2026-12-28 and 29. Above 1.00, the new one is better:
+
+| Scenario | Rounds | Instructions | Time | Spread of the time |
+|---|---|---|---|---|
+| `type-none` | 21 | 1.01 | 1.00 | 0.90 to 1.19 |
+| `type-rust` | 9 | 1.01 | 1.02 | 0.83 to 1.10 |
+| `move-none` | 21 | 1.02 | 0.98 | 0.83 to 1.21 |
+| `words-ascii` | 9 | 1.01 | 1.05 | 0.99 to 1.35 |
+| `scroll-rust` | 9 | 1.01 | 1.01 | 0.94 to 1.13 |
+| `pages` | 9 | 1.02 | 1.02 | 0.85 to 1.04 |
+| `search-rust` | 9 | 1.01 | 1.01 | 0.85 to 1.35 |
+| `search-big` | 9 | 1.01 | 1.02 | 0.85 to 1.40 |
+| `undo` | 9 | 1.00 | 1.02 | 1.00 to 1.15 |
+| `start-text` | 9 | 1.00 | 1.01 | 0.94 to 1.15 |
+| `start-again-text` | 9 | 1.00 | 1.00 | 0.95 to 1.14 |
+| `start-rust` | 9 | 1.00 | 1.03 | 0.92 to 1.19 |
+| `start-big` | 9 | 1.00 | 1.01 | 0.98 to 1.06 |
+
+Nothing is slower by more than the spread, and nothing needs more instructions. `move-none` is the only one below 1.00: 0.95 in a first run of nine rounds on a busy Mac, and 0.98 in 21 rounds on a quiet one. That's 0.03 ms for a key, with 2% fewer instructions. For comparison, typing with one `é` in each line (`type-one`) is at 1.41 in instructions and 1.22 in time.
 
 ## Where 2x can't be reached
 
