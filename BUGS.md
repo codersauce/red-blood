@@ -6,6 +6,15 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 
 ## Can lose work, hang or crash the installed red
 
+### The port up to the fourteenth package, and red: `red --resume` deletes the newest snapshot if it can't read it
+
+- **Where:** `keep_damaged_snapshot` in `red/session/journal/damaged_snapshot.blood`. It only copied a file that could be read and had a damaged journal block. In Rust red, `load_optional` in `src/session.rs`, as in "a damaged saved workspace is deleted without a word".
+- **What happens:** the newest snapshot of a crashed session is empty, cut off, no valid JSON, or its undo history doesn't fit. `--resume` opens the one before it and says nothing about the damage. The next save then deletes the newest one, although its text can be whole.
+- **What's lost:** in a session of the port, the journal usually brings everything back all the same. Not if the mistake is in the undo history, because then the replay fails too, and not in a session of Rust red, which has no journal. Then what was typed since the snapshot before it is gone.
+- **Way out:** copy the folder `sessions` before the first `--resume`. It's in `~/.config/red-blood`, or in `~/.config/red` for Rust red.
+- **Status:** tried on 2026-12-29 with the finished fourteenth package and five kinds of damage, for sessions of the port and of 881ac1915. In the port, repaired on `undo-in-open-step`: a copy goes to `failed-journals/` before anything replaces the file, and a message names it. Tests: `red/session/journal/damaged_snapshot_tests.blood` and `damaged_copy_is_kept` in `tools/check-unsaved`.
+- **Known limits:** a file above the size limit of a snapshot isn't copied, because red never writes one. `--resume` reads the newest snapshot of a session without a journal once more, to see if it's damaged.
+
 ### The port up to the thirteenth package: after `J`, a replacement over the selection also changes the line below
 
 - **Where:** `update_mark_anchors` in `red/editor/edit/anchors.blood`, since 263d06e5 (2026-12-24), so in every package so far. The end of a selection stays on its character if an edit keeps the number of characters. `gv` needs that after `~` and `r`. `J` puts a space where a line break was, and that keeps the number too. Only the line of the mark wasn't worked out again, and the range `'<,'>` reads that line.
