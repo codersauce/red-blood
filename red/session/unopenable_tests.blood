@@ -301,17 +301,122 @@ test "if only the disk keeps --resume from going back behind a damaged snapshot,
         let refused = Atomic.new(0u64)
         assert replay_on_bad_disk(store, refused)? is .Io(_)
 
-        // It's the only one with unsaved text, so nothing older takes its place.
-        let _ = older_without_journal(root, "editor-saved", false)?
+        // Nothing older takes its place, not even with unsaved text.
+        let _ = older_usable(root, config)?
         let failure = resume_without_journals(root, refused)?
         assert failure.error is .Io(_) && failure.folder == .Some(store.directory.clone())
         assert refused.load(.Relaxed) > 1
+        {
+            let (claim, base) = resume_any(root)?
+            defer EditorClaim.release(move claim)?
+            assert claim.store.directory == store.directory
+            assert base.generation == 1 && base.buffers[0].contents == "exact base"
+            let marker = test_marker(claim, base)?
+            assert read_test_actions(claim, marker)?.position.sequence == 3
+            abandon_replay(claim, marker, { _ => () })?
+        }
 
         let _ = newest_session(root, config)?
         assert named_on_bad_disk(root, std.os.EIO, refused)?.is_empty()
         assert named_beside_newest(root)?.is_empty()
         std.sys.Fs.remove_os(store.directory.join_str(PREVIOUS))?
         assert named_beside_newest(root)? == ["editor-damaged"]
+    }
+}
+
+/// A session with unsaved text that opens without any trouble.
+priv fn older_usable(
+    root: std.path.OsPath, config: std.path.OsPath
+) -> SessionStore needs { red.system.file_io.TestFiles } fails { Error } {
+    let snapshot = crashed_session(config)
+    snapshot.saved_at_ms = 0
+    past_session(root, "editor-usable", move snapshot, true)?
+}
+
+priv fn resume_any(
+    root: std.path.OsPath
+) -> (EditorClaim, SessionSnapshot) needs { std.sys.Fs, std.os.Libc, std.sys.Clock } fails { Error } {
+    let left = LeftAlone {}
+    SessionStore.resume_beside(root, mut left) catch { failure => fail failure.error.clone() }
+}
+
+/// The disk can't read this one file any more.
+priv layer UnreadableFile(file: Option<std.sys.FileId>, refused: Atomic<u64>): std.sys.Fs needs { std.sys.Fs } {
+    fn read_some_max(fd: std.os.Fd, mut bytes: std.bytes.Bytes, limit: u64) -> u64 fails { std.sys.IoError } {
+        if std.sys.Fs.stat_fd(fd)?.file_id() == file {
+            let _ = refused.fetch_add(1, .Relaxed)
+            fail std.sys.io_of(std.os.EIO, "previous.json")
+        }
+        std.sys.Fs.read_some_max(fd, mut bytes, limit)?
+    }
+    ..
+}
+
+/// What `--resume` does with this session if the disk can't read `file`.
+priv fn check_beside_unreadable(
+    store: SessionStore, config: std.path.OsPath, case: str, file: Option<std.sys.FileId>, refused: Atomic<u64>
+) needs { red.system.file_io.TestFiles, std.sys.Clock, std.r#test.Asserts } fails { Error } {
+    let root = config.join_str("sessions")
+    provide { UnreadableFile(file, refused) } {
+        if case == "journal" {
+            let left = LeftAlone {}
+            let (claim, _) = SessionStore.resume_beside(root, mut left) catch {
+                failure => {
+                    assert failure.error is .Io(_) && failure.folder == .Some(store.directory.clone())
+                    return
+                }
+            }
+            EditorClaim.release(move claim)?
+            fail .Invalid("a session opened")
+        }
+        let (claim, base) = resume_any(root)?
+        defer EditorClaim.release(move claim)?
+        assert claim.store.directory == store.directory
+        let begun = try begin_replay(claim, base, { _ => () })
+        if case.starts_with("archive") {
+            let assert .Ok(.SetAside(marker)) = begun
+            assert set_aside(claim, config, marker, { _ => () })?.snapshot.buffers[0].contents == "exact base"
+        } else {
+            // Red's start goes on with the next session then.
+            let assert .Err(error) = begun
+            assert error.is_about_session()
+        }
+    }
+}
+
+test "a snapshot that the disk can't read stops --resume only if it's needed for the way back" {
+    provide { red.system.file_io.TestFiles, std.sys.Clock.Live } {
+        for case in ["journal", "no journal", "archive", "archive and journal", "damaged marker"] {
+            let dir = session_temp()?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let config = std.path.OsPath.from_str(dir.path())
+            let root = config.join_str("sessions")
+            std.sys.Fs.create_dir_os(root)?
+            let _ = older_usable(root, config)?
+            let store = with_way_back(root, "editor-damaged")?
+            let journal = store.directory.join_str(JOURNAL_NAME)
+            match case {
+                "no journal" => std.sys.Fs.remove_os(journal)?,
+                "archive" => { let _ = archive_journal(store, config)? },
+                "archive and journal" => {
+                    // The --resume ended just before it deleted the journal.
+                    let bytes = std.sys.Fs.read_os(journal)?
+                    let _ = archive_journal(store, config)?
+                    std.sys.Fs.write_os(journal, bytes)?
+                    set_rights(store, JOURNAL_NAME, 0o600)?
+                },
+                "damaged marker" => {
+                    std.sys.Fs.write_os(store.directory.join_str(REPLAY_MARKER), b"{}")?
+                    set_rights(store, REPLAY_MARKER, 0o600)?
+                },
+                _ => {},
+            }
+            let previous = std.sys.Fs.stat_follow_os(store.directory.join_str(PREVIOUS))?.file_id()
+            let refused = Atomic.new(0u64)
+            check_beside_unreadable(store, config, case, previous, refused)?
+            // Without a journal, there's nothing to go back to, so nobody has to read it.
+            assert (refused.load(.Relaxed) == 0) == (case == "no journal" || case == "archive")
+        }
     }
 }
 
@@ -323,6 +428,13 @@ priv fn archive_journal(
     defer EditorClaim.release(move claim)?
     let marker = test_marker(claim, chosen(claim)?)?
     set_aside(claim, config, marker, { _ => () })?.archive
+}
+
+priv fn archived_text(
+    claim: EditorClaim, config: std.path.OsPath
+) -> SessionSnapshot needs { red.system.file_io.TestFiles } fails { Error } {
+    let .SetAside(marker) = begin_replay(claim, chosen(claim)?, { _ => () })? else { fail .Journal("no archive") }
+    set_aside(claim, config, marker, { _ => () })?.snapshot
 }
 
 test "--resume names a session whose text is in the archive only if a part of the archive is missing" {
@@ -349,15 +461,16 @@ test "--resume names a session whose text is in the archive only if a part of th
                 assert next.generation == 2
                 let _ = damage_latest(claim)?
                 assert !is_interrupted(claim.directory, chosen(claim)?)
-                let .SetAside(marker) = begin_replay(claim, chosen(claim)?, { _ => () })? else {
-                    fail Error.Journal("no archive")
-                }
-                assert set_aside(claim, config, marker, { _ => () })?.snapshot.buffers[0].dirty
-                assert named_beside_newest(root)?.is_empty()
+                assert archived_text(claim, config)?.buffers[0].dirty
+            }
+            assert named_beside_newest(root)?.is_empty()
 
-                if missing.is_empty() { std.sys.Fs.rename_os(archive, config.join_str("elsewhere"))? }
-                else { std.sys.Fs.remove_os(archive.join_str(missing))? }
-                assert (try set_aside(claim, config, marker, { _ => () })).is_err()
+            if missing.is_empty() { std.sys.Fs.rename_os(archive, config.join_str("elsewhere"))? }
+            else { std.sys.Fs.remove_os(archive.join_str(missing))? }
+            {
+                let claim = test_claim(store)?
+                defer EditorClaim.release(move claim)?
+                assert (try archived_text(claim, config)).is_err()
             }
             assert named_beside_newest(root)? == ["editor-damaged"]
 

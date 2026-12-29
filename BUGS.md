@@ -597,6 +597,8 @@ Nothing gets lost in any of these, and only the last one was tried.
   - A session that only gets stuck when red writes, for example because its folder has an access list or `failed-journals` isn't private.
   - A session whose snapshot has nothing unsaved and whose journal is missing. Nobody knows if there was more, and there's nothing left to bring back.
   - A session whose lock can't be read, because nobody can tell if a window still has it open.
+  - A session whose archive is there but cut off or changed. The search only looks whether its files are there and private.
+- **Known limit of the second look:** it holds the lock of a session that looks damaged for a moment. Another `red --resume` that wants the same session just then waits up to about 100 ms, and could then pass over it.
 
 ### The port, repaired: a disk error can make `red --resume` open an older text
 
@@ -604,7 +606,7 @@ Nothing gets lost in any of these, and only the last one was tried.
 - **What happens:** `--resume` normally goes back to the snapshot before it and brings everything back from the journal. With the disk error, it called the session damaged and opened an older text with unsaved work instead. The next try could have opened the right one.
 - **What's lost:** nothing on the disk, and the message names the folder. But somebody could go on with the older text.
 - **Why:** `select` in `red/session/generation.blood` dropped that error. It was found by reading, in the review of `names-damaged-sessions` on 2026-12-28.
-- **Status:** repaired on the same branch. `select` still chooses the same snapshot, so nothing changes for saving and for detached sessions, but it passes the error on. `--resume` now ends with it, as with any other disk error, and the next try starts with the same session. Test: "if only the disk keeps --resume from going back behind a damaged snapshot, the next one still can".
+- **Status:** repaired on the same branch. `select` still chooses the same snapshot, so nothing changes for saving and for detached sessions, but it passes the error on. `--resume` now ends with it, as with any other disk error, and the next try starts with the same session. The error only counts if going back could have worked: without a journal, or with a finished archive, an unreadable `previous.json` doesn't stop `--resume`. Tests: "if only the disk keeps --resume from going back behind a damaged snapshot, the next one still can" and "a snapshot that the disk can't read stops --resume only if it's needed for the way back".
 
 ### The port: while a session ends, its owner can run without a pause for up to five seconds
 
