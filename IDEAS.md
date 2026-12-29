@@ -194,11 +194,17 @@ Counting characters like `é` and emoji in groups is built (`count-in-groups`, s
 
 - **Where:** the port, `Parser.advance` in `pkg/tty/input.blood`. Rust red's modified crossterm has the same loop.
 - **Today:** a terminal sends a paste between two marks. The port takes each byte by itself, adds it to what it has, and asks each time whether that's a complete key or report. In a paste the answer is no until the closing mark arrives.
-- **What it costs:** about 18 ms and 221 million instructions for 1 MB, 267 since Blood 0.0.25 (a small program with only this parser, M5 Max in use). The whole answer to such a paste takes about 28 ms in both editors (M3 Max).
+- **What it costs:** about 18 ms and 221 million instructions for 1 MB, 267 since Blood 0.0.25 (a small program with only this parser, M5 Max in use). The whole answer to such a paste takes about 28 ms in both editors (M3 Max). In red itself, the parser is 52% of the processor time while pasting (samples of the thirteenth package, 2026-12-29). About 61 instructions for each byte are only there because the answer "not complete yet" is copied once more since PR 48 (`SPEED.md`, "What the table says"). `@inline` doesn't bring those back (tried, "What was tried"). With this idea, the parser wouldn't ask for each byte any more, so they'd go as well.
 - **Better:** once the opening mark is there, take over the bytes in one piece and only look for the closing one. The mark can be split between two reads, so the last five bytes have to be looked at again.
 - **Saves:** not measured. At most the 18 ms for each MB, and nothing for a paste of a few lines, which takes less than a tenth of a millisecond.
-- **Risk:** small. The same bytes have to give the same events, also if a read ends in the middle of a mark or the paste contains control characters. The recordings of crossterm in `pkg/tty` cover the parser, and splits at every place of a mark would need tests of their own.
-- **My advice:** yes, but later. It's small and safe, and only people who paste very much notice it.
+- **Risk:** small. The same bytes have to give the same events. The recordings of crossterm in `pkg/tty_check` cover the parser and stay as they are.
+- **Tests it needs,** each against what the parser does today:
+  - the opening and the closing mark split at every place, and a read that ends inside of one
+  - control characters in the paste, a second opening mark, and the beginning of a closing mark that turns out to be text
+  - bytes that aren't valid UTF-8, also right before the closing mark
+  - keys that follow the closing mark in the same read
+  - a paste whose end never comes, and one that a hangup cuts off
+- **My advice:** yes, but later. It's small and safe, and only people who paste very much notice it. Port core asks the user, without hurry.
 
 ## Send a detached session's answer before the background work
 

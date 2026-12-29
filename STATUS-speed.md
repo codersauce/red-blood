@@ -1,6 +1,6 @@
 # Where the speed work stands
 
-For a session that starts fresh. The worktree is `/Users/fcoury/code/red-port.audit/.jobs/speed/bundle`. `SPEED.md` has the goal, the table and what was tried. Last updated 2026-12-29, 01:00.
+For a session that starts fresh. The worktree is `/Users/fcoury/code/red-port.audit/.jobs/speed/bundle`. `SPEED.md` has the goal, the table and what was tried. Last updated 2026-12-29, 06:45.
 
 **In `main` since PR 51** (3681c84f, 2026-12-28): `smaller-snapshots`, the second step of improvement 35. Results are in `tasks/smaller-snapshots.md`.
 
@@ -8,7 +8,9 @@ For a session that starts fresh. The worktree is `/Users/fcoury/code/red-port.au
 
 **Also done:** `read-big-files` and `speed-accents` are in `main` since PR 53. The complete table of 2026-12-28 has the twelfth package's program next to Rust red, with both scenarios for characters outside ASCII. Linux is checked for `read-big-files` (`tasks/read-big-files.md`).
 
-**Known, not looked into:** pasting needs about 15% more instructions since PR 48, and 9% more since Blood 0.0.25. The time is the same. Finding the reason for the first part needs two builds with function names (`--symbols`).
+**`count-in-groups`** is in `main` since PR 55 (db9f2998, 2026-12-29). The complete table of 2026-12-29 has the fourteenth package's program next to Rust red.
+
+**Pasting:** the 15% more instructions since PR 48 come from the compiler, which builds `parse_csi` as a function of its own (`SPEED.md`, "What the table says"). `@inline` was tried (`inline-paste-check`, 774daf36, not for merging) and changes nothing. "Look only for the end of a paste" in `IDEAS.md` would help. Port core asks the user.
 
 **The test files:** `tools/time-red` copies them from `.rust/red-plain`. On the second Mac that's red at the pin, and on the user's Mac an older version. So compare instructions of Rust files only between runs on the same Mac.
 
@@ -20,7 +22,6 @@ For a session that starts fresh. The worktree is `/Users/fcoury/code/red-port.au
 
 | Branch | What | State |
 |---|---|---|
-| `count-in-groups` | Characters outside ASCII are counted in groups. | Finished: tested, measured, and read by Ada and Port core. Port core merges it after the thirteenth package is out. |
 | `speed-first-key` | Only a design, for taking keys while the first snapshot is written. | On hold until the user has decided. |
 
 **Tests and measurements:** big runs on the second Mac, one paid run on GitHub per pull request, and only Port core opens those.
