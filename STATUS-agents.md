@@ -2,7 +2,14 @@
 
 **In progress: `undo-in-open-step`,** on `main` 8ddab395, for the next package. Not ready to merge yet.
 - **What it does:** `--resume` copies a newest snapshot that it can't read before anything replaces it (ecebf56e and 8cd5df54, both read by Port core), and undo or redo in Insert mode ends the open step first (26ab0eaa and later).
-- **Waits for the second Mac:** the tests of the second part, `check-unsaved`, 14 ways to undo while typing with a crash after each, and eight kinds of damage, all with the finished program.
+- **UNFINISHED, stopped on 2026-12-29 because this Mac's battery was at 7%.** The branch is at 095b0688. Its code is complete, but the new tests have never run.
+- **Shown with the finished program of 6433438d** (the commit after it changes no code of the program): `check-unsaved` 20 of 20, 14 ways to undo while typing with a crash and two `--resume` after each, and eight kinds of damage.
+- **Still running or queued on the second Mac,** both on `undo-open-step-try` 095b0688. The logs are in `~/port/logs` there:
+  - Side lane: twelve kinds of damage for sessions of both reds, and `check-unsaved` with the new check `note_after_undo_while_typing`.
+  - Big lane: `undo_in_insert_tests`, `undo_while_typing_tests`, four versions with a part of the repair taken out, and the tests around them.
+- **Then:** `blood check` and lint of the whole branch, and the commit goes to Port core.
+- **Not confirmed in Rust red:** the way through an agent's note (a click while typing, then `u`). So far I've only read it in the code of both. Port core waits for the answer before it tells "red bug fixes".
+- **Scripts of these trials:** `.jobs/undo-trials` in `red-port.agents`, not in Git.
 - **Files I'm changing:** `red/session/journal/damaged_*`, `red/editor/session/{replay_journal,restore,revisions}.blood`, `red/editor/state/sessions.blood`, `red/editor/edit/transactions.blood`, `red/editor/file_vim/apply.blood`, `red/editor/inline/change_review.blood`, `red/editor/guide/restore.blood`, their tests, and `tools/check-unsaved`.
 - **Parked: `undo-read-guard` ce8480a2,** a draft: a damaged undo history costs only undo, not the text. It waits for the user's yes, because two tests ported from Rust red expect the older snapshot. Missing: a test that the journal's later actions go on from the empty history, and the same guard while writing.
 
