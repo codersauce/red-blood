@@ -12,7 +12,14 @@
 **In progress for the sixteenth package: `edits-while-typing` d3944a9a,** on 48fa0dc8. Nothing new starts here until the fifteenth package is through.
 - **Tests, 2026-12-29:** 146 of 146 on the second Mac: its own 11 and 135 around them. 4 of the 11 failed at first, because they wanted a temporary folder in a file system that only exists in memory. That was a mistake in the tests. `edits_while_typing_tests` has 8 tests, so Blood builds the whole folder and goes over 24 GB. In three groups with `-k` it needs 12.5 GB (`typing-tests5.sh` in `.jobs/undo-trials`).
 - **All recordings, on bd6f24b5,** which has the same editor code: `--all` differs from the last package only in the ten with an undo while typing, at the same steps and values as in the round on 730763a0. `--plugins` is the same as before. The player stops at the first difference, so the steps after the undo in those ten haven't been compared here yet.
-- **Still to do after the merge:** undo, redo and the revert use `go_on_typing`, which also repairs the cursor at Escape (`BUGS.md`); the exception list comes in with `main`; then all recordings again with `--all` and `--plugins`, the trials with the finished program, and the 60 MB times for `SPEED.md`.
+- **Read by Port core at d3944a9a, no mistake found.** Pull request 56 with the fifteenth package waits for the user's yes.
+- **Still to do after the merge, in this order:**
+  1. Take in `main` with the exception list.
+  2. Try an agent's edit and a changed file, one line added above, while something else is open: a snippet with its places, several cursors, a completion list, and `3i`. The text has to be right after the next letters and after Escape.
+  3. Try a formatter that takes away what was just typed, such as spaces at the end of the line. The cursor stays in the line, and the next letter goes to its end.
+  4. A test for the fallback in `replace_whole_text`, with hunks that don't lead to the text, if it costs little.
+  5. Undo, redo and the revert use `go_on_typing`. That repairs the cursor at Escape and the letters after a revert (`BUGS.md`), and changes the list for `random_completions_15` and `_46`.
+  6. All recordings with `--all` and `--plugins`, then the trials with the finished program and the 60 MB times for `SPEED.md`, then a review by Ada.
 - **What it does:** if somebody else edits the text while the user types, that's an undo step of its own, and typing goes on in the right place. In Insert mode, the cursor stays with its text after a changed file and after an external formatter. Outside of Insert mode, all is as in Rust red.
 - **Still open:** the time of the whole reload with 60 MB for `SPEED.md`, `reload_crash.py`, `agent_typing.py`, `others_typing.py` and `servers_typing.py` with a finished program, and moving undo, redo and the revert to the same helper after the fifteenth package is merged.
 - **Replacing 60 MB on the second Mac:** with one more line 30 ms by lines, 9 to 24 ms at once. If every line changed, 284 ms by lines, 9 ms at once. Only in Insert mode.
