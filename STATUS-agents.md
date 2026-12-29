@@ -1,31 +1,35 @@
 # The fourth port session: phase 10, "Agents"
 
-**In progress: `undo-in-open-step` 667a0aed,** on `main` 8ddab395, maybe alone as the fifteenth package. Not ready to merge yet: the runs on this commit and Ada's second look are missing.
-- **What it does:** `--resume` copies a newest snapshot that it can't read before anything replaces it. Undo, redo and a plugin's revert in Insert mode end the open step first, so the history stays sound. The card of an agent's change doesn't offer `u` while there are newer letters.
-- **Shown on cfe82137, finished program:** `check-unsaved` 22 of 22, 14 of 14 ways to undo while typing with a crash and two `--resume` after each, 24 of 24 cases of damage in sessions of both reds, and the revert while typing.
-- **Shown before that:** 71 existing tests around the repair on f0c88aa1, `red/editor/session` 84 of 84 on 26ab0eaa, `red/session` 281 of 281 on ecebf56e.
-- **Ada's review of cfe82137** (`red-port/.jobs/open-step-review/01-reply.md`), each finding tried. Repaired in 667a0aed: whitespace of the next line got lost after `o` and undo (caused by my repair), and a newest snapshot that recovery passes over is copied. The others are red's own rules, or in `BUGS.md`.
-- **Running on the second Mac, `undo-open-step-try` 667a0aed, big lane:** the undo and resume tests, nine versions with a part of the repair taken out, and the tests around them. Then the build with all trials.
+**In progress: `undo-in-open-step` 48fa0dc8,** on `main` 8ddab395, for the fifteenth package. Port core has approved the program, and the commit is frozen: only a red test may still change it. Not ready to merge yet, because the runs on it are queued.
+- **What it does:** `--resume` copies a newest snapshot that it can't read, or that it passes over, before anything replaces it. Undo, redo and a revert in Insert mode end the open step first, so the history stays sound, and Ctrl-U deletes only what is typed from there. The card of an agent's change doesn't offer `u` while there are newer letters.
+- **Shown on 667a0aed, finished program:** `check-unsaved` 22 of 22, 14 of 14 crashes after undo, 24 of 24 cases of damage, the revert while typing, and the cases from Ada's first review.
+- **Shown on 619fb276:** 17 of 17 undo tests.
+- **Queued on 48fa0dc8:** the undo and resume tests, 16 versions with a part of the repair taken out, the tests around them, and the build with all trials and a new one, a crash around the first save after a damaged journal. With the fourteenth package, that one passed at 14 of 14 moments.
+- **Ada's reviews:** `red-port/.jobs/open-step-review/01-reply.md` and `open-step-review-2/01-reply.md`. Each finding is repaired or in `BUGS.md`.
 - **Confirmed in Rust red 881ac1915:** the undo key, a plugin's undo, and the agent's note with a stand-in for the agent. "red bug fixes" knows and repairs it there.
-- **Next package:** an agent's edit or a forced reload while the user types lands in the user's own undo step (`BUGS.md`).
 - **Scripts of these trials:** `.jobs/undo-trials` in `red-port.agents`, not in Git.
-- **Files I'm changing:** `red/session/journal/damaged_*`, `red/editor/session/{replay_journal,restore,revisions}.blood`, `red/editor/state/sessions.blood`, `red/editor/edit/transactions.blood`, `red/editor/edit_history.blood`, `red/editor/file_vim/apply.blood`, `red/editor/inline/change_review.blood`, their tests, `red/text/buffer/history_tests.blood`, `red/providers/fixtures/stand_in_codex.py` and `tools/check-unsaved`.
-- **For the sixteenth package: who edits the text while the user types.** "Tried" means with the finished fourteenth package and Rust red 881ac1915, the rest is read in the port's code only. In every row, the insertion's start stays at its old line and column, so Ctrl-U can delete too much after an edit in front of it.
 
-| Who | The user's open step | What happens today | Known from |
-|---|---|---|---|
-| The agent writes a file | Goes on, and ends with the edit | One `u` takes back both, the step counts as the user's, and each later letter is a step of its own | Tried |
-| Forced reload, `ReloadFile(true)` | Goes on, and ends with the reload | The letters typed just before are gone, `u` and redo don't bring them back | Tried |
-| A plugin's edit in Lua (`documents.apply`) | Goes on, and ends with the edit | As with the agent, and on purpose so far, because Rust red does it | Read |
-| The result of an inline request | Only an empty one is possible: with a letter in it, red refuses the result | The step counts as the user's, and red goes to Normal mode | Read |
-| Keys of one's own in Insert mode: swap, comment, shift, task, substitute | Goes on, and ends with the command | One step for both, all of it by the user | Read |
-| A plugin's edit through its program (RPC) | Ends first, a new one starts | Right | Read |
-| Language server: rename, code action, an agent's `lsp_apply_edit` | Ends first, a new one starts | Right, and the cursor follows | Read |
-| Completion with more edits, Copilot | Ends first, a new one starts | Right | Read |
-| Formatter and trailing blanks on save | Ends before the save, a new one starts after it | Right | Read |
-| A file that changed on disk | Ends first, a new one starts | Right. red only does it if nothing is unsaved | Read |
-| Shell filter | Ends first, a new one starts | Right | Read |
-| Undo, redo, a plugin's revert | Ends first since `undo-in-open-step` | Right | Tried |
+**In progress for the sixteenth package: `edits-while-typing` 498919fc,** on 48fa0dc8. Its tests are queued behind the others and have not run yet, except `reload_hunks_tests` (3 of 3).
+- **What it does:** if somebody else edits the text while the user types, that's an undo step of its own, and typing goes on in the right place. In Insert mode, the cursor stays with its text after a changed file and after an external formatter. Outside of Insert mode, all is as in Rust red.
+- **Still open:** the time of the whole reload with 60 MB for `SPEED.md`, `reload_crash.py`, `agent_typing.py`, `others_typing.py` and `servers_typing.py` with a finished program, and moving undo, redo and the revert to the same helper after the fifteenth package is merged.
+- **Replacing 60 MB on the second Mac:** with one more line 30 ms by lines, 9 to 24 ms at once. If every line changed, 284 ms by lines, 9 ms at once. Only in Insert mode.
+- **Waits for the user, question 7 in `QUESTIONS.md`:** a plugin's edit, because two recordings from Rust red expect today's behavior.
+- **Who edits the text while the user types,** tried in the fourteenth package and in Rust red 881ac1915, which do the same:
+
+| Who | What happens in both | On `edits-while-typing` |
+|---|---|---|
+| A file that changes on disk | The cursor keeps its line number, so the next letters can go into another line | Repaired |
+| External formatter on save | The same | Repaired |
+| The agent writes a file | One `u` takes back both, the step counts as the user's, and each later letter is a step of its own | Repaired |
+| Forced reload, `ReloadFile(true)` | The letters typed just before are gone, `u` and redo don't bring them back | Repaired |
+| Language server, also as a formatter | Only Ctrl-U is wrong: it also deletes old text | Repaired |
+| Completion with a line added above | The same | Repaired. The completed word still goes with the letters |
+| A plugin's edit in Lua | As with the agent, and the cursor stays at its old place | Waits for the user |
+| Result of an inline request | Refused as soon as the user types in the text | Nothing to do |
+| Shell filter | Keys don't reach the text while it runs | Nothing to do |
+| Keys of one's own in Insert mode: swap, comment, shift, task, substitute | One step for both, all of it by the user. Only read in the code | Nothing to do |
+
+- **Files I'm changing:** `red/session/journal/damaged_*`, `red/editor/session/replay_journal.blood`, `red/editor/edit/{transactions,replace_range}.blood`, `red/editor/edit_history.blood`, `red/editor/plugins/documents.blood`, `red/editor/agent/write.blood`, `red/editor/actions/files.blood`, `red/editor/file_watch/conflicts.blood`, `red/editor/save/before_format.blood`, `red/editor/language_servers/edits.blood`, `red/editor/completion/apply.blood`, and their tests.
 
 - **Parked: `undo-read-guard` ce8480a2,** a draft: a damaged undo history costs only undo, not the text. It waits for the user's yes, because two tests ported from Rust red expect the older snapshot. Missing: a test that the journal's later actions go on from the empty history, and the same guard while writing.
 
