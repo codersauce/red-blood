@@ -40,6 +40,10 @@ As of 2026-12-28, about 13:00. Three are open, and none is urgent. Everything el
 
 ## Decided
 
+On 2026-12-28, in the evening, through your other Claude session:
+
+- **Blood 0.0.26 gets skipped, and the port stays on 0.0.25.** The branch `blood-26-trial` with its notes and the installed version stay for comparison. The lists of packages that newer versions ask for still go into `main`, tested with 0.0.25.
+
 On 2026-12-28, about 13:00, through your other Claude session ("Yes to all 5 questions"):
 
 - **The smaller recovery copies may go into `main` with the tenth package: yes** (improvement 35).
