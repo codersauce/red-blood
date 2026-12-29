@@ -4,7 +4,9 @@ In `~/code/red-port.plugins`. The first session owns `STATUS.md`, `main` and all
 
 **Files I'm changing:** none right now.
 
-**The second Mac's round for the next bundle is through, on 85945c8a.** Everything passed, with no new difference from Rust red. The table is in `.jobs/next-bundle-85945c8a/table.md`, and Port core has it. `red/session` needs no special number of jobs any more. Still open: the user's answer about the scene in `check-unsaved`.
+**Ready to merge: `check-unsaved-save-record` (eb0e02d0),** one commit on `main`, only `tools/check-unsaved`. The scene after `:w` waits for the save's record in the journal, and a new scene kills red just before that record. The user said yes on 2026-12-28. The proof with broken copies of red is in the commit's message.
+
+**The second Mac's round for the next bundle is through, on 85945c8a.** Everything passed, with no new difference from Rust red. The table is in `.jobs/next-bundle-85945c8a/table.md`, and Port core has it. `red/session` needs no special number of jobs any more. It's merged with PR 53.
 
 **The second Mac's round for the move to Blood 0.0.25 is through, on 7cea2354.** No new difference from Rust red, nothing slower when saving, no more memory worth naming. The table is in `.jobs/blood-25-pull-request/table.md`, and Port core has it. Two things stay for the bundle after the move: Port speed's split of the slow tests in `red/session` (d6347dc5, measured), and the scene in `check-unsaved` that can kill red between the new file and its record in the journal. Port core asks the user about changing that check.
 
