@@ -130,15 +130,28 @@ You want this one, later, as a change of its own in red.
 - **Effort:** medium.
 - **My advice:** not now.
 
-## Save the preferences and the last snapshot at the same time while quitting
+## Prepare the last snapshot while the preferences are saved
 
-- **Where:** the port
-- **Today:** quitting takes about 50 ms, and 21 to 25 in Rust red. On the M3 Max it's 65 and 44. The terminal is free again after about 0.5 ms, but the shell's prompt only comes once red has ended. Nearly all of the time is waiting for the disk: the port has it write everything down 10 times, for 39 to 46 ms, and Rust red twice, for 13 to 16 ms. Four of the ten are for the preferences, which the port saves before the plugins' last word and again after it. The other six are for the session. (M5 Max, a 95 KB file, 2026-12-25)
-- **Better:** the preferences and the session are different files, so both could be written at the same time. Every sync stays.
-- **Saves:** up to 10 ms, estimated. The second save of the preferences takes about 9 ms, and the snapshot could be written meanwhile. The first one has to end before the plugins get their last word.
-- **Could break:** the order is there on purpose. One slow disk could hold up both, and an error in one must not hide one in the other.
-- **Effort:** medium, because it touches crash safety: a review by Ada, and `crash-red`.
-- **My advice:** after the beta at the earliest.
+This was called "Save the preferences and the last snapshot at the same time while quitting" before.
+
+- **Where:** the port, `shutdown_with_plugins` in `red/editor/turn.blood`, `save_last_values` in `red/editor/prompt/saves.blood`, and the order of the steps in `red/session/write_directory.blood`
+- **Today:** quitting takes 75 ms on the M3 Max, and 44 in Rust red. The port has the disk write everything down 10 times, one after the other, which takes 47 ms, and Rust red three times for 16 ms. The steps are in `SPEED.md`, "The three slowest scenarios, step by step".
+- **The snapshot itself has to wait.** This entry said before that it could be written during the second save of the preferences. That's wrong: it would then call the plugins' last values unsaved, and red would have to write it again. That's why red waits there.
+- **Better:** two of its steps don't depend on the preferences, the journal's sync and the copy of the snapshot before it. They could run during the second save. Every sync stays, and so does the order of everything that belongs to the session.
+- **Saves:** about 9 of the 75 ms, estimated. On this disk, two saves at the same time take 6.7 ms, and 11.2 one after the other.
+- **Could break:** this comes near saving and crash recovery. The older snapshot would be replaced a little earlier than today, and a slow disk or an error in one must not hold up or hide the other.
+- **Effort:** medium: a review by Ada and Port core, and `crash-red`.
+- **My advice:** not now. 9 ms at the very end are hard to notice, and it stays slower than Rust red anyway.
+
+## Check the recovery copy while the disk writes it
+
+- **Where:** the port, `check_written` and `read_windows` in `red/session/checked_generation.blood`, and `publish_with_decoder` in `red/session/write_directory.blood`
+- **Today:** the writer's thread writes the copy, waits for the disk, and then reads the file back. While reading, it compares every byte with what it holds in memory, computes the SHA-256, and checks that the text is valid JSON. With 60 MB, the SHA-256 takes 20 ms and checking the text 12 ms. The port takes no key until all of this is done.
+- **Better:** a second thread computes the SHA-256 and checks the text from memory, while the first one waits for the disk. The file is still read back in full, and every byte still gets compared. The SHA-256 only counts if that comparison finds no difference, so it's the file's own.
+- **Saves:** up to 28 of the 205 ms with 60 MB, estimated. That's how long the disk takes. It helps the later copies of big files too, but nobody waits for those. With small files it saves next to nothing.
+- **Could break:** this comes near crash recovery, because the SHA-256 decides later which copies red trusts. No sync goes away and none comes later. A copy whose text isn't valid must still be refused as today.
+- **Effort:** small to medium: a review by Ada and Port core, and `crash-red`.
+- **My advice:** only if "Take keys while the first snapshot is written" doesn't get built. That one takes away the whole wait.
 
 ## Take keys while the first snapshot is written
 
@@ -184,21 +197,43 @@ You want this one, later, as a change of its own in red.
 
 ## Text outside ASCII: what's left after counting in groups
 
-Counting characters like `é` and emoji in groups is built (`count-in-groups`, see "What was tried" in `SPEED.md`). Two more things make such text slow in the port:
+Counting characters like `é` and emoji in groups is built (`count-in-groups`, see "What was tried" in `SPEED.md`). Both leftovers were measured again on 2026-12-29 (the fourteenth package, M3 Max, alone, three rounds). They're separate ideas, and neither comes near saving or crash recovery.
 
-- **Asking for the line's length less often.** After each key, `clamp_cursor_to_line` asks for the length of the whole line. In a line of about 29,000 characters, that was 81% of the work before the counting got faster. Moving by words there still takes 2.6 times as long as in Rust red. Not measured since.
-- **Suggestions: check the common ranges first.** The search looks up in a table whether each such character belongs to a word. That was 27% of the work while typing in lines with many of them, nearly all of it at the first letter of a word.
-- **My advice:** measure both again before building one.
+**1. Count a line only up to the cursor**
+
+- **Where:** `clamp_cursor_to_line` in `red/editor/selection.blood`. Rust red does the same work in its function of the same name.
+- **Today:** after each key, red counts all characters of the cursor's line, only to see whether the cursor is behind its end. In a line of about 29,000 characters, with `é`, 漢 and 👋 in it, that's 498 of 648 ms of work while moving by words, or 77%. In Rust red it's 134 of 283 ms.
+- **Better:** stop counting one character behind the cursor. `graphemes_in` can already do that. The special case for lines above 512 KB, which reads the line's beginning for the same reason, may no longer be needed then.
+- **Saves:** nearly all of the 498 ms while the cursor is near the beginning of the line, as in this scenario. That would leave about 150 ms, half of what Rust red needs. This is an estimate, nothing is built. The further right the cursor is, the less it saves, and at the end of the line nothing. Lines in plain ASCII don't need to be counted, so nothing changes for them.
+- **Could break:** the cursor's place at the end of a line, in insert mode, and with characters made of several parts. The result has to be the same for each position, which a test can compare with the full count.
+- **Effort:** small, a few lines and the test.
+- **My advice:** yes. It's the most gain for the least work here.
+
+**2. Suggestions: check the common letters first**
+
+- **Where:** `word_character` in `red/editor/completion/words.blood`, and `is_keyword_char` in `red/text/unicode_utils.blood`
+- **Today:** while typing, the search for suggestions looks up in a table whether each character outside ASCII belongs to a word. With one `é` in each line, that's 270 of 682 ms of work, or 40%. The whole search takes 466 ms, and 193 in Rust red.
+- **Better:** answer for the common letters, such as `é`, with one comparison, and ask the table only for the rest.
+- **Saves:** up to 1.7 ms of work for each key in such a file, estimated. By the clock, a key takes about as long as in Rust red already (2.9 against 2.8 ms).
+- **Could break:** nothing, if a test compares the short way with the table for every character there is.
+- **Effort:** small.
+- **My advice:** yes, but after the first one.
 
 ## Look only for the end of a paste
 
 - **Where:** the port, `Parser.advance` in `pkg/tty/input.blood`. Rust red's modified crossterm has the same loop.
 - **Today:** a terminal sends a paste between two marks. The port takes each byte by itself, adds it to what it has, and asks each time whether that's a complete key or report. In a paste the answer is no until the closing mark arrives.
-- **What it costs:** about 18 ms and 221 million instructions for 1 MB, 267 since Blood 0.0.25 (a small program with only this parser, M5 Max in use). The whole answer to such a paste takes about 28 ms in both editors (M3 Max).
+- **What it costs:** about 18 ms and 221 million instructions for 1 MB, 267 since Blood 0.0.25 (a small program with only this parser, M5 Max in use). The whole answer to such a paste takes about 28 ms in both editors (M3 Max). In red itself, the parser is 52% of the processor time while pasting (samples of the thirteenth package, 2026-12-29). About 61 instructions for each byte are only there because the answer "not complete yet" is copied once more since PR 48 (`SPEED.md`, "What the table says"). `@inline` doesn't bring those back (tried, "What was tried"). With this idea, the parser wouldn't ask for each byte any more, so they'd go as well.
 - **Better:** once the opening mark is there, take over the bytes in one piece and only look for the closing one. The mark can be split between two reads, so the last five bytes have to be looked at again.
 - **Saves:** not measured. At most the 18 ms for each MB, and nothing for a paste of a few lines, which takes less than a tenth of a millisecond.
-- **Risk:** small. The same bytes have to give the same events, also if a read ends in the middle of a mark or the paste contains control characters. The recordings of crossterm in `pkg/tty` cover the parser, and splits at every place of a mark would need tests of their own.
-- **My advice:** yes, but later. It's small and safe, and only people who paste very much notice it.
+- **Risk:** small. The same bytes have to give the same events. The recordings of crossterm in `pkg/tty_check` cover the parser and stay as they are.
+- **Tests it needs,** each against what the parser does today:
+  - the opening and the closing mark split at every place, and a read that ends inside of one
+  - control characters in the paste, a second opening mark, and the beginning of a closing mark that turns out to be text
+  - bytes that aren't valid UTF-8, also right before the closing mark
+  - keys that follow the closing mark in the same read
+  - a paste whose end never comes, and one that a hangup cuts off
+- **My advice:** yes, but later. It's small and safe, and only people who paste very much notice it. Port core asks the user, without hurry.
 
 ## Send a detached session's answer before the background work
 
