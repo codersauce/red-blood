@@ -4,7 +4,7 @@ What we learned from each new version, so that the next evaluation can start her
 
 | | 0.0.22 to 0.0.25 | 0.0.25 to 0.0.26 |
 |---|---|---|
-| State | moved on 2026-12-28 (PR 52) | tried on 2026-12-28, the port stays on 0.0.25 until the user decides |
+| State | moved on 2026-12-28 (PR 52) | tried on 2026-12-28 and skipped, the port stays on 0.0.25 |
 | Refused by the first `blood check` | 170 definitions | 658 definitions, 692 of 695 messages about packages that aren't listed |
 | Source changed by hand | about 32 files | 7 files, 15 lines |
 | Changes that nothing refuses, and that needed a repair | 3 | none found |
@@ -19,7 +19,7 @@ What we learned from each new version, so that the next evaluation can start her
 
 ## 0.0.26
 
-**Recommendation: skip it, and look again at the next version.** The move would be small, but we'd gain nothing that we noticed:
+**The user decided on 2026-12-28 to skip it.** The next version gets a trial of its own. The move would be small, but we'd gain nothing that we noticed:
 
 - The mistakes of 0.0.25 that we have ways around are all still there: `LenderKilled`, a value with a recursive type that counts as borrowed in generic code (hence `Storable`), a map inside of a map, a cursor that moves its own text, and the order of arguments.
 - A growing buffer still needs too much memory: 112 MB for a file of 60 MB, with both versions.
