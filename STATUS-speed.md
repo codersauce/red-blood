@@ -12,7 +12,7 @@ For a session that starts fresh. The worktree is `/Users/fcoury/code/red-port.au
 
 **The test files:** `tools/time-red` copies them from `.rust/red-plain`. On the second Mac that's red at the pin, and on the user's Mac an older version. So compare instructions of Rust files only between runs on the same Mac.
 
-**Not before the user has said yes:** the two ideas in `IDEAS.md` for text outside ASCII.
+**Not before the user has said yes:** sending a detached session's answer before the background work, and what's left for text outside ASCII (`IDEAS.md`).
 
 **Measurements** on the second Mac only while nothing else runs in either lane.
 
@@ -20,6 +20,7 @@ For a session that starts fresh. The worktree is `/Users/fcoury/code/red-port.au
 
 | Branch | What | State |
 |---|---|---|
+| `count-in-groups` | Characters outside ASCII are counted in groups. | Built, tested and measured. Waits for Ada's review, which Port core starts. Not part of the thirteenth package. |
 | `speed-first-key` | Only a design, for taking keys while the first snapshot is written. | On hold until the user has decided. |
 
 **Tests and measurements:** big runs on the second Mac, one paid run on GitHub per pull request, and only Port core opens those.
