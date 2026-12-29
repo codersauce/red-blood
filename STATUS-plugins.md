@@ -10,9 +10,13 @@ In `~/code/red-port.plugins`. The first session owns `STATUS.md`, `main` and all
 
 **Rule since 2026-12-29 (Port core): a frozen commit needs all recordings,** so `tools/play-recordings --all` and `--plugins` beside the last package's results, not only the tests around the change. Without `--all`, `play-recordings` leaves out whatever phase 3b didn't need yet, such as recordings that change text. The "518 of 518" therefore says nothing about most of them. The same was missed twice that day: `found.jsonl` on `marks-after-undo`, and `completions.jsonl` on `undo-in-open-step`.
 
-**NOT READY TO MERGE: `marks-after-undo` (89fea366, pushed),** for the sixteenth package, with `marks-after-join` in it. The ends of the last selection stay right after joins, undo, redo, changes in place and a dot, as in Neovim. Port core has approved the code up to 33296dd4. Small checks passed on this Mac, the complete list below didn't run yet.
+**NOT READY TO MERGE: `marks-after-undo` (313cc65e, pushed),** for the sixteenth package, with `marks-after-join` in it. The ends of the last selection stay right after joins, undo, redo, changes in place and a dot, as in Neovim. Port core has approved the code up to 33296dd4. Small checks passed on this Mac, the complete list below didn't run yet.
 
-**Running on the second Mac on 89fea366,** since 18:50 on 2026-12-29: check, lint, `red/text`, all of the editor's tests, all recordings, `compare-keys` with 0 to 299 and 7000 to 7299, `compare-sessions`, a macro with 20,000 steps, and sessions of the fourteenth package. `last/all7.sh` in `.jobs/marks-after-undo/` runs all of it. Nobody has seen a result yet. Anything new goes to Port core first.
+**The complete list for `marks-after-undo` ran once on 89fea366** (2026-12-29), with everything in it as expected or explained. All of the editor's tests and all recordings: only the two block recordings below are new. `compare-keys`: only the eleven seeds below. `crash-red` (200, and 60 with `--big`), `check-recovery` and `check-older` with the fourteenth (115 trials): 0 failed. A macro with 20,000 steps takes as long as with the fourteenth. **The list runs again** once the fifteenth package is merged and `main` is in the branch, because it has to count for the commit that gets merged. Since then only `BUGS.md` has changed (313cc65e).
+
+**`compare-sessions` has nine known seeds on this branch,** all accepted by Port core. New are 1 and 37 (the column of `'>` after `V`; in 37 `u` also brings back the older selection, as in Neovim) and 12 (`u` brings back the older selection, with a line that `P` had put right above it, see "text right above a selection" in `BUGS.md`). 39 was known, and the port now keeps the block on its line after `12g~~`, as Neovim does.
+
+**For the pull request:** a wrong range that the fourteenth package saved stays wrong after the update, until the user selects again.
 
 **Two recordings of Rust red will differ, each in its last step:** `comment_and_change_case_of_a_block` and `comment_and_replace_a_block` in `found.jsonl`. After `U` or `r`, `gv` has the block's own columns, as in Neovim. An exception for exactly these two steps is on `selection-exceptions` (0b6bcbd0), not in the branch and not yet played to the end. It gets one commit with the reason, and Port core names it to the user.
 
@@ -25,8 +29,6 @@ In `~/code/red-port.plugins`. The first session owns `STATUS.md`, `main` and all
 **New differences from Rust red in `compare-keys`, all explained and accepted by Port core on 1a3f0465:** `--edit` 60, 67, 101, 125, 7128, 7130, 7131 and 7299, `--more` 90, 210 and 7192. The port has Neovim's lines and ends in all of them.
 
 **Seeds that `compare-keys` has used in rounds:** 0 to 299 in every round, and 7000 to 7299 for d0f009ee, b11f824f and e352852d, each with `--edit` and `--more`. 7300 to 7599 are used for 730763a0, and the next round takes 7600 to 7899. What differs in 7000 to 7299 is all known (`BUGS.md`): 7188 is `.` after `J` on a selection, 7242 is `gv` right after `gJ`, 7140 and 7274 are the lost `q`, and 7009 is a range that Rust red makes one line too long.
-
-**Explained:** `compare-sessions` seed 1 has `'>` after `V` and a join on the cursor's old character, in Rust red at the end of the line. The range is the same.
 
 **The second Mac's round for `count-bundle` is through, on e352852d.** Everything passed. The only change from d0f009ee, the same without the repair, is seed 7197, which agrees with Rust red now. The table is in `.jobs/count-bundle-e352852d/table.md`, and Port core has it. The start isn't slower than in the twelfth package: three runs each gave 69 to 75 ms there and 75 to 78 ms here.
 
