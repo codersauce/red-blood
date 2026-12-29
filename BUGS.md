@@ -116,6 +116,16 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **Seen:** once on 2026-12-28 with the ninth package, on a loaded Mac. The files of that run show the corrected session with all values. After that it passed 20 of 20, and 20 of 20 with the eighth package, which has the same code.
 - **Status:** explained from the code and those files. The 100 ms weren't measured in that run.
 
+### The port up to the fifteenth package: quitting sometimes takes up to a second on a busy Mac, and `quits_by_key` can fail then
+
+- **Where:** `DarwinWatch.close` in Blood's package `watch` (`darwin.blood`), which red calls for its file watcher when it quits. The check is `quits_by_key` in `tools/check-editor`.
+- **What happens:** closing stops the streams of FSEvents and then waits for their queue with `dispatch_sync`. On that queue, macOS signs the stream off with its own service for file events (`f2d_unregister_rpc`). If that service answers late, red waits, with everything saved already. The check waits 0.7 seconds after the key, then changes the size of the window and reports that red ended with that.
+- **Measured** on 2026-12-29 with 730763a0 and the fourteenth package in turn, on a Mac with other work, eight at once. Three cases that quit, 200 runs each per program: normally 0.04 to 0.14 seconds, at most 1.15, over 0.7 seconds 4 times with 730763a0 and once with the fourteenth. 200 more runs per program of the repeated change alone: 9 times over 0.7 seconds with each. Every run ended with the right status. The cases that have to go on did so in all 600 runs per program.
+- **Shown by** `sample`, started when red was still there 0.3 seconds after the key. It caught red waiting in 5 runs, 3 with 730763a0 and 2 with the fourteenth, and all 5 wait in that place. In the other 4 samples red was gone too soon to tell.
+- **Seen in the check:** once on 2026-12-29 with 730763a0. That run left an orderly quit behind, with nothing lost. It took 0.87 seconds between the last snapshot and the end. That fits, but there's no sample of that run.
+- **Not looked at:** whether Rust red waits in the same way, and Linux.
+- **Status:** open. The check stays as it is for now. Its message could name the case, the status and the time. When red quits, the system cleans up the watcher anyway, so red might not have to wait for it at all. That needs a look at what else relies on the wait.
+
 ### The port up to the ninth package: letters typed within milliseconds before the window closes are lost
 
 - **Where:** `run_turns` in `red/editor/interactive_turns.blood` and `drain_input` in `red/editor/run_loop.blood`. Red reads many keys at once, handles them for a few milliseconds and draws. If drawing fails because the terminal is gone, red ends, and the keys that it has read but not handled are gone. After SIGHUP it's the same.
