@@ -1,0 +1,253 @@
+#!/usr/bin/env python3
+"""Selects, edits, undoes and redoes at random in the port and in Neovim, and compares both ends of the last selection.
+
+    tools/compare-selections [--runs 100] [--from SEED] [--texts]
+
+Neovim is the reference here, not Rust red, whose ends follow every edit (see "marks of a selection" in BUGS.md). After every
+step, both say where '< and '> are, what the text is, and which undo step it belongs to. Only steps with undo or redo count.
+They may differ in two ways:
+
+- As before the undo: the port's ends follow an ordinary edit as in Rust red, and Neovim's stay in their column. Undo and redo
+  then bring back the same difference.
+- A newer selection: the port keeps one if the text wasn't edited after it, and Neovim goes back to the older one (PLAN.md).
+
+Anything else fails, unless its seed is in KNOWN. A run ends where the texts differ, or where only one of the two makes an undo
+step, for example for ~ on a blank. --texts shows those places. It needs `nvim`, and plays the port in its test editor with a
+file that's gone afterwards.
+"""
+import argparse
+import json
+import os
+import random
+import subprocess
+import sys
+import tempfile
+from collections import Counter
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+PLAYED = ROOT / "red/editor/compare_selections_tests.blood"
+AT_ONCE = 20  # runs in one test, because Blood cuts long messages
+TEXTS = [
+    "one bee\ntwo cat dog\nthree é世\nfour bird\nlast\n",
+    "fn a() {\n    one two\n    three four\n        five\n    six\n}\n",
+    "a\n\nb c\n\n\nd e f\n",
+    "é世 a\n\t世é b\n  x y z\nend\n",
+    "aa bb\ncc dd\nee ff\ngg hh\nii jj\n",
+]
+ESCAPE, BLOCK, REDO = "\x1b", "\x16", "\x12"
+OVER_SELECTION = ["d", "J", "gJ", "~", "rX", f"cnew{ESCAPE}", ">", "U", "gc", "y", "d", "p", "d"]
+WITHOUT = ["x", "dd", "J", "gJ", f"iab{ESCAPE}", f"onew{ESCAPE}", f"Onew{ESCAPE}", "yyp", "P", ".", "~", f"sq{ESCAPE}", ">>",
+           "gcc"]
+COMMANDS = [":%s/e/EE/e\r", ":2,3join\r", ":s/zzz/y/e\r"]
+KNOWN = {
+    93: "é世 is one word for red and two for Neovim, so e selects something else",
+    370: "a newer selection was kept two steps before, and follows its text",
+}
+NAMES = {ESCAPE: "<Esc>", "\r": "<CR>", REDO: "<C-r>", BLOCK: "<C-v>", "<": "<lt>"}
+
+LUA = """
+local arg_in, arg_out = ...
+vim.o.shiftwidth = 4; vim.o.expandtab = true; vim.o.joinspaces = false
+local function place(mark)
+  local at = vim.api.nvim_buf_get_mark(0, mark)
+  return { at[1], vim.fn.strchars(vim.fn.getline(at[1]):sub(1, at[2])) }
+end
+local out = {}
+for _, run in ipairs(vim.json.decode(table.concat(vim.fn.readfile(arg_in), "\\n"))) do
+  vim.cmd("silent edit! " .. run.file); vim.bo.commentstring = "// %s"
+  local seen = {}
+  for _, keys in ipairs(run.steps) do
+    vim.api.nvim_feedkeys(keys, "xmt", false)
+    local text = table.concat(vim.api.nvim_buf_get_lines(0, 0, -1, false), "\\n") .. "\\n"
+    table.insert(seen, { place("<"), place(">"), text, vim.fn.undotree().seq_cur })
+  end
+  table.insert(out, seen)
+end
+vim.fn.writefile({ vim.json.encode(out) }, arg_out); vim.cmd("qa!")
+"""
+
+PLAY = """/// Written by tools/compare-selections, which also removes it.
+namespace red.editor
+
+priv fn compared_mark(editor: Editor, name: std.text.Char) -> str needs { std.r#test.Asserts } {
+    let buffer = current_buffer(editor.documents)
+    let .Some(mark) = named_mark(editor.marks, buffer.id(), name) else { return "0 0" }
+    let place = buffer.char_idx_to_position(mark.char_index)
+    // The range '<,'> reads this one.
+    assert mark.fallback == place
+    "${place.line + 1} ${place.character}"
+}
+
+priv fn compared_state(editor: Editor) -> str needs { std.r#test.Asserts } {
+    let buffer = current_buffer(editor.documents)
+    let lines = editor.marks.last_visual_selections.lookup(buffer.id()) is .Some(last) && last.mode is .VisualLine
+    let places = "${compared_mark(editor, std.text.Char('<'))} ${compared_mark(editor, std.text.Char('>'))}"
+    let text = buffer.contents().replace("\\n", "⏎")
+    "¦$places ${buffer.undo_history().current_revision()} ${if lines { "V" } else { "v" }}¦$text"
+}
+
+priv fn play_compared(first: u64, runs: [(str, str)]) needs { InputTestHost, std.r#test.Asserts } fails { Error } {
+    let seen = ""
+    let number = first
+    for (text, steps) in runs {
+        let services = input_services()
+        let editor = macro_test_editor(services, text)?
+        seen.push("RUN$number")
+        for keys in steps.split("§") {
+            type_macro_keys(mut editor, keys, services)?
+            seen.push(compared_state(editor))
+        }
+        seen.push("\\n")
+        number += 1
+    }
+    std.r#test.fail_msg(seen)
+}
+"""
+
+
+def place(rng):
+    line = rng.randint(1, 5)
+    return f"{line}G" + rng.choice(["0", "0", "^", "$", "0e" if line < 4 else "0"])
+
+
+def select(rng):
+    mode = rng.choice(["v", "v", "V", "V", BLOCK])
+    return place(rng) + mode + rng.choice(["", place(rng), place(rng)])
+
+
+def step(rng):
+    """Its kind and its keys. A motion that fails would make Neovim drop the rest of the keys, so there's none here."""
+    chance = rng.random()
+    if chance < 0.20:
+        return "select", select(rng) + ESCAPE
+    if chance < 0.42:
+        return "edit", select(rng) + rng.choice(OVER_SELECTION)
+    if chance < 0.62:
+        return "edit", place(rng) + rng.choice(WITHOUT)
+    if chance < 0.67:
+        return "edit", rng.choice(COMMANDS)
+    if chance < 0.88:
+        return "undo", rng.choice(["u", "u", "u", "2u", "3u"])
+    return "redo", rng.choice([REDO, REDO, f"2{REDO}"])
+
+
+def random_run(seed):
+    rng = random.Random(seed)
+    text = rng.choice(TEXTS)
+    # Something to paste.
+    return text, [("yank", "gg0yw")] + [step(rng) for _ in range(rng.randint(4, 14))]
+
+
+def noted(keys):
+    return "".join(NAMES.get(key, key) for key in keys)
+
+
+def in_neovim(runs):
+    with tempfile.TemporaryDirectory(prefix="compare-selections-") as folder:
+        home = Path(folder)
+        for number, (text, _) in enumerate(runs):
+            (home / f"{number}.txt").write_text(text)
+        (home / "in.json").write_text(json.dumps(
+            [{"file": f"{home}/{number}.txt", "steps": [keys for _, keys in steps]} for number, (_, steps) in enumerate(runs)]))
+        (home / "play.lua").write_text(LUA)
+        environment = {**os.environ, "HOME": folder, "XDG_CONFIG_HOME": f"{folder}/config", "XDG_STATE_HOME": f"{folder}/state"}
+        script = f"lua assert(loadfile('{home}/play.lua'))('{home}/in.json', '{home}/out.json')"
+        subprocess.run(["nvim", "--clean", "--headless", "-n", "-c", script],
+                       env=environment, check=True, capture_output=True, timeout=300)
+        return json.loads((home / "out.json").read_text())
+
+
+def quoted(text):
+    return json.dumps(text, ensure_ascii=False).replace("$", "$$")
+
+
+def in_port(runs):
+    tests = [PLAY]
+    for first in range(0, len(runs), AT_ONCE):
+        rows = ",\n".join(f"            ({quoted(text)}, {quoted('§'.join(noted(keys) for _, keys in steps))})"
+                          for text, steps in runs[first:first + AT_ONCE])
+        tests.append(f'test "compared selections {first}" {{\n    provide {{ InputTestHost }} {{\n'
+                     f"        play_compared({first}, [\n{rows}\n        ])?\n    }}\n}}\n")
+    if PLAYED.exists():
+        sys.exit(f"{PLAYED} is still there from a run that was stopped. Remove it first.")
+    try:
+        PLAYED.write_text("\n".join(tests))
+        result = subprocess.run(["blood", "test", str(PLAYED.relative_to(ROOT)), "--release", "--show-output"], cwd=ROOT,
+                                env={**os.environ, "BLOOD_NO_VERDICT_CACHE": "1"}, capture_output=True, text=True)
+    finally:
+        PLAYED.unlink(missing_ok=True)
+    seen = {}
+    for line in (result.stdout + result.stderr).split("\n"):
+        if "RUN" in line and "¦" in line:
+            number, *parts = line[line.index("RUN") + 3:].split("¦")
+            seen[int(number)] = [(parts[at].split(), parts[at + 1].replace("⏎", "\n")) for at in range(0, len(parts) - 1, 2)]
+    if len(seen) != len(runs):
+        sys.exit(f"The port played {len(seen)} of {len(runs)} runs:\n{(result.stdout + result.stderr)[-3000:]}")
+    return [seen[number] for number in range(len(runs))]
+
+
+def neovim_ends(first, last, text):
+    """In Visual mode, Neovim's cursor can be behind the last character."""
+    lines = text.split("\n")
+    return [(line, min(column, max(0, len(lines[line - 1]) - 1)) if line else column) for line, column in (first, last)]
+
+
+def compare(steps, neovim, port):
+    """Counts the steps with undo and redo, and returns the first that nothing explains."""
+    counts, left = Counter(), {}
+    newer, revision, sequence = False, 0, 0
+    for at, ((kind, keys), (first, last, text, now), (state, shown)) in enumerate(zip(steps, neovim, port)):
+        replays = kind in ("undo", "redo")
+        reached, lines = int(state[4]), state[5] == "V"
+        if text != shown:
+            counts["texts"] += 1
+            return counts, None, f"{[noted(each) for _, each in steps[:at + 1]]} leaves {shown!r}, in Neovim {text!r}"
+        if not replays and (reached != revision) != (now != sequence):
+            counts["steps"] += 1
+            return counts, None, f"{noted(keys)!r} is an undo step in only one of the two"
+        ends = neovim_ends(first, last, text), [(int(state[0]), int(state[1])), (int(state[2]), int(state[3]))]
+        if lines:
+            ends = tuple([line for line, _ in each] for each in ends)
+        if replays:
+            how = ("same" if ends[0] == ends[1] else "as before" if left.get(reached) == ends else "newer" if newer else "new")
+            counts[how] += 1
+            if how == "new":
+                return counts, f"{[noted(each) for _, each in steps[:at + 1]]}: Neovim {ends[0]}, port {ends[1]}", None
+        elif kind == "select" or (reached == revision and kind == "edit" and any(key in keys for key in "vV" + BLOCK)):
+            newer = True
+        elif reached != revision:
+            newer = False
+        revision, sequence, left[reached] = reached, now, ends
+    return counts, None, None
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--runs", type=int, default=100)
+    parser.add_argument("--from", type=int, default=1, dest="first", metavar="SEED")
+    parser.add_argument("--texts", action="store_true")
+    options = parser.parse_args()
+
+    seeds = range(options.first, options.first + options.runs)
+    runs = [random_run(seed) for seed in seeds]
+    total, failed = Counter(), 0
+    for seed, (text, steps), neovim, port in zip(seeds, runs, in_neovim(runs), in_port(runs)):
+        counts, difference, stopped = compare(steps, neovim, port)
+        total += counts
+        if difference:
+            failed += seed not in KNOWN
+            print(f"seed {seed}: {f'known, {KNOWN[seed]}' if seed in KNOWN else f'{text!r} {difference}'}")
+        elif stopped and options.texts:
+            print(f"seed {seed}: ends early: {stopped}")
+    replayed = sum(total[how] for how in ("same", "as before", "newer", "new"))
+    print(f"{options.runs} runs, {replayed} steps with undo or redo: {total['same']} same, {total['as before']} differ as "
+          f"before the undo, {total['newer']} keep a newer selection, {total['new'] - failed} known, {failed} new. "
+          f"{total['texts']} runs end where the texts differ, {total['steps']} where only one makes an undo step.")
+    if not replayed:
+        sys.exit("Nothing was compared.")
+    sys.exit(failed > 0)
+
+
+if __name__ == "__main__":
+    main()
