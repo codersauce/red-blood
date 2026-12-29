@@ -1,6 +1,12 @@
 # The fourth port session: phase 10, "Agents"
 
-**Ready to merge: `names-damaged-sessions` 740d4190,** on `main` 17859026, for the next package, with the repairs from both of Ada's reviews. Port core reads the last difference.
+**In progress: `undo-in-open-step`,** on `main` 8ddab395, for the next package. Not ready to merge yet.
+- **What it does:** `--resume` copies a newest snapshot that it can't read before anything replaces it (ecebf56e and 8cd5df54, both read by Port core), and undo or redo in Insert mode ends the open step first (26ab0eaa and later).
+- **Waits for the second Mac:** the tests of the second part, `check-unsaved`, 14 ways to undo while typing with a crash after each, and eight kinds of damage, all with the finished program.
+- **Files I'm changing:** `red/session/journal/damaged_*`, `red/editor/session/{replay_journal,restore,revisions}.blood`, `red/editor/state/sessions.blood`, `red/editor/edit/transactions.blood`, `red/editor/file_vim/apply.blood`, `red/editor/inline/change_review.blood`, `red/editor/guide/restore.blood`, their tests, and `tools/check-unsaved`.
+- **Parked: `undo-read-guard` ce8480a2,** a draft: a damaged undo history costs only undo, not the text. It waits for the user's yes, because two tests ported from Rust red expect the older snapshot. Missing: a test that the journal's later actions go on from the empty history, and the same guard while writing.
+
+**Merged: `names-damaged-sessions` 740d4190,** on `main` 17859026, for the next package, with the repairs from both of Ada's reviews. Port core reads the last difference.
 - **What it does:** every `red --resume` names the sessions with unsaved text that can never be opened, also if it opens another one first (`BUGS.md`, "can name a session that it can't read only once"). And a disk error on the way back to an older snapshot ends `--resume` with that error, instead of opening an older text. It only does so if going back could have worked.
 - **Shown on the second Mac:** `red/session` 278 tests, the start's 27, `check-unsaved` 17 of 17, on cb9cd719. The commit after it only adds a line to `BUGS.md`. The new check fails with the program from before the repair. Each new condition has a test that fails without it, except the one for a folder that gets replaced between the two looks.
 - **Time to the first picture beside 300 older sessions,** measured on 06811684: all good 386 → 422 ms. All without a journal 335 → 636 ms, because each suspicious session is read a second time under its lock, about 1 ms each.
