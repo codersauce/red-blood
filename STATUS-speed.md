@@ -1,16 +1,16 @@
 # Where the speed work stands
 
-For a session that starts fresh. The worktree is `/Users/fcoury/code/red-port.audit/.jobs/speed/bundle`. `SPEED.md` has the goal, the table and what was tried. Last updated 2026-12-28, 17:55.
+For a session that starts fresh. The worktree is `/Users/fcoury/code/red-port.audit/.jobs/speed/bundle`. `SPEED.md` has the goal, the table and what was tried. Last updated 2026-12-28, late evening.
 
 **In `main` since PR 51** (3681c84f, 2026-12-28): `smaller-snapshots`, the second step of improvement 35. Results are in `tasks/smaller-snapshots.md`.
 
 **Done:** Blood 0.0.22 against 0.0.25, before and after PR 52. Nothing is slower by more than the spread, see `SPEED.md`, "Blood 0.0.22 and 0.0.25".
 
-**Next,** in this order:
+**Also done:** `read-big-files` and `speed-accents` are in `main` since PR 53. The complete table of 2026-12-28 has the twelfth package's program next to Rust red, with both scenarios for characters outside ASCII. Linux is checked for `read-big-files` (`tasks/read-big-files.md`).
 
-1. `type-accents` and `words-accents` with Rust red (881ac191) beside them, for the table.
-2. Why pasting needs 9% more instructions since 0.0.25. It needs a build with function names (`--symbols`). Reading and measuring only.
-3. Linux for `read-big-files`: the program in `tasks/read-big-files.md` runs in the container of the next complete round, which Port core starts.
+**Known, not looked into:** pasting needs about 15% more instructions since PR 48, and 9% more since Blood 0.0.25. The time is the same. Finding the reason for the first part needs two builds with function names (`--symbols`).
+
+**The test files:** `tools/time-red` copies them from `.rust/red-plain`. On the second Mac that's red at the pin, and on the user's Mac an older version. So compare instructions of Rust files only between runs on the same Mac.
 
 **Not before the user has said yes:** the two ideas in `IDEAS.md` for text outside ASCII.
 
@@ -20,8 +20,6 @@ For a session that starts fresh. The worktree is `/Users/fcoury/code/red-port.au
 
 | Branch | What | State |
 |---|---|---|
-| `read-big-files` | Files up to 256 MB get all their room from the start, against the 50 MB. | Finished and measured. Only the memory on Linux is still to be checked. |
-| `speed-accents` | Two scenarios with characters outside ASCII, and five that waited for a picture the port doesn't draw. | Written. The numbers for the table are missing. |
 | `speed-first-key` | Only a design, for taking keys while the first snapshot is written. | On hold until the user has decided. |
 
 **Tests and measurements:** big runs on the second Mac, one paid run on GitHub per pull request, and only Port core opens those.

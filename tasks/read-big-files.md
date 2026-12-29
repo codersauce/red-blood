@@ -16,11 +16,23 @@ M3 Max, alone, five rounds in turns, 2026-12-28: 7cea2354 against c904247b, both
 
 - **Up to 256 MB,** the memory is the same as with 0.0.22 again.
 - **300 MB still grow once,** from 256 to 512 MB, so some of the additional memory stays there.
-- **The start with a text file** was measured first, right after the build, at a load of 14 to 16. Its time says little, but its instructions are the same.
+- **The start with a text file** was measured first, right after the build, at a load of 14 to 16. Its time says little, but its instructions are the same. **Measured again** with the finished programs, 85945c8a against e703b840, alone, 15 rounds: time 0.99 (0.86 to 1.12), and 1.01 (0.86 to 1.08) for the second start. So small files start as fast as before.
 
-## Still to check: Linux
+## Linux
 
-On macOS, unused room takes no memory: with 256 MB of room, a tiny file leaves the program at 1.5 MB. Linux should do the same, because it only hands out memory that gets written to. This program shows it. It goes into the container of the next complete round.
+**Unused room takes no memory there either, so `FIRST_ROOM` stays at 256 MB.** The program below ran twice in the container of 85945c8a's complete round (x86-64, Blood 0.0.25):
+
+| Command | `VmHWM`, the most memory |
+|---|---|
+| `./room four 256` | 1.8 and 1.6 MB |
+| `./room sixty 256` | 60.3 MB both times |
+| `./room sixty 16` | 93.1 and 93.0 MB, so growing costs memory there too |
+
+On the user's Mac, the finished program needs at most 262 MB to open a 60 MB file. It was 310 to 311 with the eleventh package and 263 with the tenth.
+
+## How Linux was checked
+
+On macOS, unused room takes no memory: with 256 MB of room, a tiny file leaves the program at 1.5 MB. Linux should do the same, because it only hands out memory that gets written to. This program shows it.
 
 `main.blood`:
 
@@ -54,7 +66,5 @@ printf text > four; head -c 60000000 /dev/zero | tr '\0' a > sixty
 | `./room four 256` | `VmHWM` and `VmRSS` of a few MB, far below 256 | 1.5 MB |
 | `./room sixty 256` | about 60 MB more than the first | 62 MB |
 | `./room sixty 16` | shows whether growing costs memory there too: about the same as the second if not, up to 48 MB more if so | 112 MB |
-
-If the first one is near 256 MB, `FIRST_ROOM` needs a smaller value on Linux. Nothing breaks in that case. The room is never more than the file's size up to 256 MB, so only files above 16 MB could be affected.
 
 On macOS the program ends with an error after its first line, because there's no `/proc`. The numbers there are from `/usr/bin/time -l`.
