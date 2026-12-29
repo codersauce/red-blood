@@ -42,6 +42,8 @@ As of 2026-12-28, about 13:00. Three are open, and none is urgent. Everything el
 
 On 2026-12-28, in the evening, through your other Claude session:
 
+- **Counting characters such as `é` and emoji in groups: yes** (first idea in `IDEAS.md`), as a step of its own. Before the merge: the new counting compared with the old one on many random texts, the recordings, a review by another model, and numbers before and after. Plain text mustn't get slower. The second idea there, sending the answer before the background work, wasn't part of it.
+- **`tools/check-unsaved` may change: yes,** in a commit of its own. It may wait until red has noted a save, and a new scene ends red just before that note and requires that no text is lost. The new scene has to fail with a copy of red that loses text.
 - **Blood 0.0.26 gets skipped, and the port stays on 0.0.25.** The branch `blood-26-trial` with its notes and the installed version stay for comparison. The lists of packages that newer versions ask for still go into `main`, tested with 0.0.25.
 
 On 2026-12-28, about 13:00, through your other Claude session ("Yes to all 5 questions"):
