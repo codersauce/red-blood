@@ -881,7 +881,7 @@ Read in the code by Ada, not tried in red.
 - **Shortest test:** a file with the lines `one bee` and `two`, and the keys `wveUgvd`. red leaves `one two`, Neovim leaves `one ` and `two`.
 - **Status:** confirmed with the release build and with Neovim 0.12.2.
 - **Fix:** keep the mark on the last character of the new text, for example by moving a mark right behind the selection instead, and stepping back one character for `gv`.
-- **The port** does what Neovim does, also in the middle of a line, where Rust red selects one character too many (`veUgvd`). Found by `tools/compare-keys --edit`.
+- **The port** does what Neovim does, also in the middle of a line, where Rust red selects one character too many (`veUgvd`). Since `marks-after-undo` that holds for the start of the selection too: after `wve`, Escape and `g~~`, `gv` selects the word, and in Rust red everything from the start of the line. Found by `tools/compare-keys --edit`.
 
 ### red 0.17.0: Markdown below a code block can lose its colors after scrolling up
 
