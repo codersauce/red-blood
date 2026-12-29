@@ -10,6 +10,23 @@
 - **Next package:** an agent's edit or a forced reload while the user types lands in the user's own undo step (`BUGS.md`).
 - **Scripts of these trials:** `.jobs/undo-trials` in `red-port.agents`, not in Git.
 - **Files I'm changing:** `red/session/journal/damaged_*`, `red/editor/session/{replay_journal,restore,revisions}.blood`, `red/editor/state/sessions.blood`, `red/editor/edit/transactions.blood`, `red/editor/edit_history.blood`, `red/editor/file_vim/apply.blood`, `red/editor/inline/change_review.blood`, their tests, `red/text/buffer/history_tests.blood`, `red/providers/fixtures/stand_in_codex.py` and `tools/check-unsaved`.
+- **For the sixteenth package: who edits the text while the user types.** "Tried" means with the finished fourteenth package and Rust red 881ac1915, the rest is read in the port's code only. In every row, the insertion's start stays at its old line and column, so Ctrl-U can delete too much after an edit in front of it.
+
+| Who | The user's open step | What happens today | Known from |
+|---|---|---|---|
+| The agent writes a file | Goes on, and ends with the edit | One `u` takes back both, the step counts as the user's, and each later letter is a step of its own | Tried |
+| Forced reload, `ReloadFile(true)` | Goes on, and ends with the reload | The letters typed just before are gone, `u` and redo don't bring them back | Tried |
+| A plugin's edit in Lua (`documents.apply`) | Goes on, and ends with the edit | As with the agent, and on purpose so far, because Rust red does it | Read |
+| The result of an inline request | Only an empty one is possible: with a letter in it, red refuses the result | The step counts as the user's, and red goes to Normal mode | Read |
+| Keys of one's own in Insert mode: swap, comment, shift, task, substitute | Goes on, and ends with the command | One step for both, all of it by the user | Read |
+| A plugin's edit through its program (RPC) | Ends first, a new one starts | Right | Read |
+| Language server: rename, code action, an agent's `lsp_apply_edit` | Ends first, a new one starts | Right, and the cursor follows | Read |
+| Completion with more edits, Copilot | Ends first, a new one starts | Right | Read |
+| Formatter and trailing blanks on save | Ends before the save, a new one starts after it | Right | Read |
+| A file that changed on disk | Ends first, a new one starts | Right. red only does it if nothing is unsaved | Read |
+| Shell filter | Ends first, a new one starts | Right | Read |
+| Undo, redo, a plugin's revert | Ends first since `undo-in-open-step` | Right | Tried |
+
 - **Parked: `undo-read-guard` ce8480a2,** a draft: a damaged undo history costs only undo, not the text. It waits for the user's yes, because two tests ported from Rust red expect the older snapshot. Missing: a test that the journal's later actions go on from the empty history, and the same guard while writing.
 
 **Merged: `names-damaged-sessions` 740d4190,** on `main` 17859026, for the next package, with the repairs from both of Ada's reviews. Port core reads the last difference.
