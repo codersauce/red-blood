@@ -35,8 +35,10 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **Where:** `reload_changed_file` in `src/editor/file_watch.rs` and `red/editor/file_watch/conflicts.blood`. red reloads a file without unsaved text by itself, and puts the cursor back on its old line number.
 - **How it happens:** open a file with `file one two`, press `A`, and let another program add the line `above` before it. Then type `two`: the file says `abovetwo`. It needs neither a key of your own nor a plugin, only Insert mode without unsaved letters, for example after `A` while an agent or a formatter works on the same file. Ctrl-U there deletes the old text of that line.
 - **Way out:** press `u`, or look where the cursor is before you type.
-- **Status:** tried on 2026-12-29 with the finished fourteenth package and 881ac1915.
-- **Repaired in the port** on `edits-while-typing`: in Insert mode, the cursor stays with its text. Outside of Insert mode it keeps its line number, as in Rust red. Test: `red/editor/edit/edits_while_typing_tests.blood`.
+- **An external formatter on save does the same** (`replace_document_text` in `red/editor/save/before_format.blood`, `format_current_buffer_with_external` in `src/editor/save.rs`): with `on_save = true` and a key for saving in Insert mode, a formatter that adds or removes lines above sends the next letters into another line. One that a language server runs doesn't, because the cursor follows that.
+- **Ctrl-U after an edit by a language server,** by a formatter, or by a completion that adds a line above: it deletes the whole line, also the old text in it. `u` brings that back.
+- **Status:** tried on 2026-12-29 with the finished fourteenth package and 881ac1915, both the same.
+- **Repaired in the port** on `edits-while-typing`: in Insert mode, the cursor stays with its text, and Ctrl-U deletes only what was typed after such an edit. A completed word still goes together with the letters before it. Outside of Insert mode it keeps its line number, as in Rust red. Test: `red/editor/edit/edits_while_typing_tests.blood`.
 
 ### red 881ac1915 and the port: an agent's edit or a forced reload while you type lands in your own undo step
 

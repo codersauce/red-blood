@@ -792,7 +792,7 @@ Each phase adds what it finds.
 - If red's private folder can't be read by its owner, because its permissions were changed by hand, the port reports an error. Rust red resets the permissions.
 - `red --resume` brings back edits made after the last snapshot. Rust red loses those.
 - Undo and redo in Insert mode, on a key of your own or by a plugin, end the open undo step first. So undo takes back the letters just typed, and then the step before them. Rust red undoes the step before them right away, over the wrong letters, and no red can open the session after that (`BUGS.md`). A plugin's revert of an older step ends the open step in the same way.
-- If a file changes on disk while you're in Insert mode in it, the cursor stays with its text. Rust red keeps the line number, and the next letters can go into another line (`BUGS.md`). Outside of Insert mode, the port does the same as Rust red.
+- If a file changes on disk, or a formatter rewrites it on save, while you're in Insert mode in it, the cursor stays with its text. Rust red keeps the line number, and the next letters can go into another line (`BUGS.md`). Outside of Insert mode, the port does the same as Rust red.
 - After a forced reload on a key of your own in Insert mode, `u` brings back the letters you just typed. In Rust red they're gone (`BUGS.md`).
 - An agent's edit while you type in the same file is an undo step of its own, in the agent's name. In Rust red it goes into the step of your letters, and `u` takes back both (`BUGS.md`).
 - The card of an agent's inline change doesn't offer `u` while you've typed newer letters in Insert mode. Rust red does, and `u` then hits the wrong letters (`BUGS.md`).
