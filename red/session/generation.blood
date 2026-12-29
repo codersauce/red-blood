@@ -85,6 +85,15 @@ priv fn earlier_base(
     .Some(move earlier)
 }
 
+/// For everything that may delete the file. One with a damaged undo history isn't safe to delete.
+priv fn read_whole_generation(
+    directory: SnapshotWriteDirectory,
+    name: str,
+    texts: Texts = .Keep
+) -> SessionSnapshot needs { std.sys.Fs, std.os.Libc } fails { Error } {
+    with_undo(read_generation(directory, name, .Rotate, texts)?)?
+}
+
 priv fn read_generation(
     directory: SnapshotWriteDirectory,
     name: str,
@@ -172,7 +181,7 @@ priv fn decode_read(
     access: Access,
     texts: Texts
 ) -> SessionSnapshot needs { std.sys.Fs } fails { Error } {
-    let snapshot = decode_snapshot_with(bytes, texts) catch {
+    let snapshot = decode_despite_undo(bytes, texts) catch {
         Error.Invalid(message) => {
             if access == .Rotate { check_prefix(file, length, MAX_SESSION_SNAPSHOT_BYTES)? }
             fail .Invalid(message.clone())
@@ -269,6 +278,7 @@ priv fn read_snapshot(bytes: [u8], texts: Texts) -> SessionSnapshot fails { std.
     let core = std.json.Writer.new()
     core.begin_object()
     let buffers: Vec<SessionBufferSnapshot> = []
+    let lost_undo: Vec<LostUndo> = []
     let others: Vec<(str, u64, u64)> = []
     let seen = std.BTreeSet.new<str>()
     let input = std.json.Pull.with_surrogates(bytes, .Reject)
@@ -283,7 +293,13 @@ priv fn read_snapshot(bytes: [u8], texts: Texts) -> SessionSnapshot fails { std.
                 copy_field(mut core, name, mut input)?,
             "buffers" => {
                 input.enter_array()?
-                while input.next_elem_kind()?.is_some() { buffers.push(read_buffer(mut input, texts)?) }
+                while input.next_elem_kind()?.is_some() {
+                    let (buffer, reason) = read_buffer(mut input, texts)?
+                    if reason is .Some(why) {
+                        lost_undo.push(LostUndo { name: buffer.path.clone() ?? "[No Name]", reason: why.clone() })
+                    }
+                    buffers.push(move buffer)
+                }
             },
             _ => {
                 let start = input.offset()
@@ -299,6 +315,7 @@ priv fn read_snapshot(bytes: [u8], texts: Texts) -> SessionSnapshot fails { std.
         move cwd, saved_at_ms, move buffers, current_buffer_index, move window_layout, .None
     )
     snapshot.version = version
+    snapshot.lost_undo = move lost_undo
     for (name, start, end) in others {
         let value = std.json.Pull.with_surrogates(bytes[start..end], .Reject)
         read_snapshot_field(mut snapshot, name, mut value)?
@@ -332,7 +349,11 @@ priv fn small_fields<T: std.Json>(move json: std.json.Writer) -> T fails { std.j
     std.json.decode_bytes<T>(json.finish_bytes())?
 }
 
-priv fn read_buffer(mut input: std.json.Pull, keep: Texts) -> SessionBufferSnapshot fails { std.json.Bad } {
+/// The text says it too if the undo history is damaged. Then the buffer has an empty one.
+priv fn read_buffer(
+    mut input: std.json.Pull, keep: Texts
+) -> (SessionBufferSnapshot, Option<str>) fails { std.json.Bad } {
+    let (history, lost) = (red.text.undo.UndoHistory.default(), Option<str>.None)
     let small = std.json.Writer.new()
     small.begin_object()
     let texts = std.BTreeMap.new<str, Option<str>>()
@@ -346,6 +367,12 @@ priv fn read_buffer(mut input: std.json.Pull, keep: Texts) -> SessionBufferSnaps
                 }
                 texts.insert(name, read_buffer_text(mut input, keep)?)
             },
+            "undo_history" => {
+                small.field_raw(name, std.json.encode(red.text.undo.UndoHistory.default()))?
+                let (found, reason) = red.text.undo.UndoHistory.salvage(input.read_raw()?)
+                history = move found
+                lost = move reason
+            },
             _ => copy_field(mut small, name, mut input)?,
         }
     }
@@ -355,9 +382,10 @@ priv fn read_buffer(mut input: std.json.Pull, keep: Texts) -> SessionBufferSnaps
     small.field_str("contents", "")
     let buffer = small_fields<SessionBufferSnapshot>(move small)?
     buffer.contents = move contents
+    buffer.undo_history = move history
     if texts.remove("saved_contents") is .Some(saved) { buffer.saved_contents = move saved }
     if texts.remove("disk_contents") is .Some(disk) { buffer.disk_contents = move disk }
-    move buffer
+    (move buffer, move lost)
 }
 
 /// Check one text just as strictly as `read_snapshot` does.
