@@ -4,7 +4,9 @@ In `~/code/red-port.plugins`. The first session owns `STATUS.md`, `main` and all
 
 **Files I'm changing:** none right now.
 
-**Ready to merge:** nothing right now. `check-unsaved-save-record` (eb0e02d0) is in the bundle b11f824f.
+**Ready to merge:** nothing right now. `joined-selection-range` (de089a49) is in `count-bundle` e352852d: after `J`, `U`, `~` or `r`, the range `'<,'>` no longer takes a line too many (`BUGS.md`).
+
+**The second Mac's round for `count-bundle` is through, on e352852d.** Everything passed. The only change from d0f009ee, the same without the repair, is seed 7197, which agrees with Rust red now. The table is in `.jobs/count-bundle-e352852d/table.md`, and Port core has it. Open: whether small files start about 11 ms slower since the thirteenth package. One run of the twelfth says so, and nobody has repeated it.
 
 **The second Mac's round for the bundle of the thirteenth package is through, on b11f824f.** Everything passed, with no new difference from Rust red. `check-unsaved` has 18 scenes now, and all pass with the finished program. The table is in `.jobs/next-bundle-b11f824f/table.md`, and Port core has it.
 
