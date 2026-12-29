@@ -1,12 +1,14 @@
 # The third port session: phase 7, "Plugins"
 
-In `~/code/red-port.plugins`. The first session owns `STATUS.md`, `main` and all merges. Last updated 2026-12-28.
+In `~/code/red-port.plugins`. The first session owns `STATUS.md`, `main` and all merges. Last updated 2026-12-29.
 
 **Files I'm changing:** none right now.
 
-**Ready to merge: `check-unsaved-save-record` (eb0e02d0),** one commit on `main`, only `tools/check-unsaved`. The scene after `:w` waits for the save's record in the journal, and a new scene kills red just before that record. The user said yes on 2026-12-28. The proof with broken copies of red is in the commit's message.
+**Ready to merge:** nothing right now. `check-unsaved-save-record` (eb0e02d0) is in the bundle b11f824f.
 
-**The second Mac's round for the next bundle is through, on 85945c8a.** Everything passed, with no new difference from Rust red. The table is in `.jobs/next-bundle-85945c8a/table.md`, and Port core has it. `red/session` needs no special number of jobs any more. It's merged with PR 53.
+**The second Mac's round for the bundle of the thirteenth package is through, on b11f824f.** Everything passed, with no new difference from Rust red. `check-unsaved` has 18 scenes now, and all pass with the finished program. The table is in `.jobs/next-bundle-b11f824f/table.md`, and Port core has it.
+
+**The second Mac's round for the twelfth package is through, on 85945c8a.** Everything passed, with no new difference from Rust red. The table is in `.jobs/next-bundle-85945c8a/table.md`, and Port core has it. `red/session` needs no special number of jobs any more. It's merged with PR 53.
 
 **The second Mac's round for the move to Blood 0.0.25 is through, on 7cea2354.** No new difference from Rust red, nothing slower when saving, no more memory worth naming. The table is in `.jobs/blood-25-pull-request/table.md`, and Port core has it. Two things stay for the bundle after the move: Port speed's split of the slow tests in `red/session` (d6347dc5, measured), and the scene in `check-unsaved` that can kill red between the new file and its record in the journal. Port core asks the user about changing that check.
 
