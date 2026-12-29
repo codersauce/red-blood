@@ -1,0 +1,162 @@
+#!/usr/bin/env python3
+"""Lists in each package.blood the packages that it uses, with no more rights than Blood asks for.
+
+    tools/declare-packages
+
+Blood 0.0.26 and newer refuse a package that uses another one without listing it. This runs `blood check` with the version
+in workspace.blood, adds what it names, and starts again until Blood has nothing more to say about packages. What else it
+refuses is shown at the end. A check needs up to 6 GB.
+
+The check doesn't ask for allow_ffi, but Blood's guide does, for each package that reaches C code, also through others.
+Without it, tests can be refused, depending on the order of the packages. So this adds it, too.
+
+A package that only tests use goes into test_deps. It refuses to start if a package.blood has changes that aren't committed.
+"""
+import collections
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+CHECK = ["tools/limited", "--gb", "8", "--seconds", "600", "--", "blood", "check", "--all-errors"]
+MOST_CHECKS = 200
+RIGHTS = [".Clock", ".Env", ".Fs", ".Net", ".Process", ".Random", ".Scheduler", ".Stdio", ".Tty"]
+
+NOT_LISTED = re.compile(
+    r"undeclared_dep: .*belongs to package `(?P<used>[\w.]+)`, which package `(?P<user>[\w.]+)`.*?"
+    r"does not list in `deps`(?P<only_tests> or `test_deps`)?:"
+)
+RIGHTS_MISSING = re.compile(
+    r"error: (?P<file>\S+package\.blood): dependency '(?P<used>[^']+)' requires capabilit\w+ (?P<rights>.*?), not granted"
+)
+# For Blood's own packages it only says which one, and not in whose package.blood.
+LOCK_EXCEEDS = re.compile(r"error: package\.lock: `(?P<used>[^`]+)` exceeds its package\.blood edge: (?P<missing>.*)")
+C_CODE_MISSING = re.compile(r"error: (?P<file>\S+package\.blood): dependency '(?P<used>[^']+)' .*allow_ffi")
+
+
+def check():
+    run = subprocess.run(CHECK, cwd=ROOT, capture_output=True, text=True, errors="replace")
+    return run.returncode, run.stdout + run.stderr
+
+
+def package_files():
+    """The package.blood of each of our packages, by the package's name."""
+    files = {}
+    for path in subprocess.check_output(["git", "ls-files", "*package.blood"], cwd=ROOT, text=True).splitlines():
+        name = re.search(r'name: "([^"]+)"', (ROOT / path).read_text())
+        if name and not path.startswith("third_party/"):
+            files[name[1]] = ROOT / path
+    return files
+
+
+def add_entry(path, group, entry):
+    """Adds a line at the end of deps or test_deps, and the list itself if there's none yet."""
+    text = path.read_text()
+    group_found = re.search(rf"^    {group}: \[\n(?:.*\n)*?(?=^    \]\n)", text, re.M)
+    if group_found:
+        place = group_found.end()
+        lines = entry
+    else:
+        above = re.search(r"^    deps: \[\n(?:.*\n)*?^    \]\n", text, re.M) or re.search(r"^    name: .*\n", text, re.M)
+        place = above.end()
+        lines = f"    {group}: [\n{entry}    ]\n"
+    path.write_text(text[:place] + lines + text[place:])
+
+
+def list_packages(output, ours):
+    """Adds an entry without any rights for each package that Blood names. Returns how many."""
+    only_tests = collections.defaultdict(lambda: True)
+    for found in NOT_LISTED.finditer(output):
+        only_tests[found["user"], found["used"]] &= bool(found["only_tests"])
+    for (user, used), tests in sorted(only_tests.items()):
+        source = "" if used in ours else ", source: .Blood"
+        add_entry(ours[user], "test_deps" if tests else "deps", f'        Dep {{ name: "{used}"{source} }}\n')
+    return len(only_tests)
+
+
+def change_entry(path, used, change):
+    text = path.read_text()
+    entry = re.search(rf'Dep {{ name: "{re.escape(used)}"[^}}]*}}', text)
+    if entry:
+        path.write_text(text[:entry.start()] + change(entry[0]) + text[entry.end():])
+
+
+def grant_rights(entry, missing):
+    listed = re.search(r"caps: \[([^\]]*)\]", entry)
+    rights = {right for right in RIGHTS if re.search(rf"\b{right[1:]}\b", missing)}
+    if listed:
+        rights |= set(re.findall(r"\.\w+", listed[1]))
+    caps = "caps: [" + ", ".join(sorted(rights, key=RIGHTS.index)) + "]"
+    if listed:
+        return entry[:listed.start()] + caps + entry[listed.end():]
+    return re.sub(r'(name: "[^"]+"(?:, source: \.Blood)?)', lambda name: f"{name[1]}, {caps}", entry, count=1)
+
+
+def allow_c_code(entry):
+    if "allow_ffi" in entry:
+        return entry
+    return entry.removesuffix(" }") + ", allow_ffi: true }"
+
+
+def grant_missing(output, ours):
+    """Gives one entry what Blood says it lacks, or all entries for one of Blood's own packages. Returns whether it did."""
+    if missing := RIGHTS_MISSING.search(output):
+        change_entry(ROOT / missing["file"], missing["used"], lambda entry: grant_rights(entry, missing["rights"]))
+    elif missing := C_CODE_MISSING.search(output):
+        change_entry(ROOT / missing["file"], missing["used"], allow_c_code)
+    elif missing := LOCK_EXCEEDS.search(output):
+        for path in ours.values():
+            if "capabilit" in missing["missing"]:
+                change_entry(path, missing["used"], lambda entry: grant_rights(entry, missing["missing"]))
+            if "ffi" in missing["missing"]:
+                change_entry(path, missing["used"], allow_c_code)
+    else:
+        return False
+    return True
+
+
+def reaches_c(package, texts, seen=()):
+    """Whether a package has C code of its own, or uses one that has, outside of its tests."""
+    if package not in texts or package in seen:
+        return False
+    text = re.sub(r"^    test_deps: \[\n(?:.*\n)*?    \]\n", "", texts[package], flags=re.M)
+    if re.search(r"^    ffi:", text, re.M):
+        return True
+    return any(reaches_c(used, texts, (*seen, package)) for used in re.findall(r'Dep \{ name: "([^"]+)"', text))
+
+
+def allow_reached_c(ours):
+    texts = {package: path.read_text() for package, path in ours.items()}
+    for user, path in ours.items():
+        for used in re.findall(r'Dep \{ name: "([^"]+)"', texts[user]):
+            if reaches_c(used, texts):
+                change_entry(path, used, allow_c_code)
+
+
+def main():
+    changed = subprocess.check_output(["git", "status", "--porcelain", "--", "*package.blood"], cwd=ROOT, text=True)
+    if changed:
+        sys.exit(f"commit these first, because this writes into them:\n{changed.rstrip()}")
+
+    ours = package_files()
+    added = 0
+    for _ in range(MOST_CHECKS):
+        code, output = check()
+        new = list_packages(output, ours)
+        added += new
+        if new == 0 and not grant_missing(output, ours):
+            break
+    else:
+        sys.exit(f"Blood still asks for something after {MOST_CHECKS} checks")
+
+    allow_reached_c(ours)
+    code, output = check()
+    print(f"{added} packages listed")
+    if code != 0:
+        print("Blood still refuses:\n" + "\n".join(output.splitlines()[-40:]))
+    sys.exit(code)
+
+
+if __name__ == "__main__":
+    main()
