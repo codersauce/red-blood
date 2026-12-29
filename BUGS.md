@@ -6,6 +6,18 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 
 ## Can lose work, hang or crash the installed red
 
+### The port up to the fourteenth package, and red 881ac1915: after undo in Insert mode, a crash loses what comes after it
+
+- **Where:** `replay_transaction` in `red/editor/edit/transactions.blood` and in `src/editor.rs:27732`. Insert mode opens an undo step that starts at the present revision. Undo or redo moves on to another revision, but the open step keeps the old number. The check of a saved session refuses that history: "undo-tree root child 1 starts at an inconsistent revision".
+- **What you need for it:** a key of your own for `Undo` or `Redo` in `[keys.insert]`, or a plugin that calls `documents.undo` while you're in Insert mode. The author template `edit.lua` does. By reading, there's also a way without either: click the note of an agent's inline change while you type, and press `u` on its card.
+- **What's lost after a crash:** `red --resume` opens an older snapshot, or in Rust red sometimes refuses. Neither red writes another snapshot of that window, so everything typed from then on is missing. The port says "Later edits are missing", and red says little or nothing.
+- **What's lost after `:q`:** the folder's saved workspace has the same mistake, so the next start doesn't show texts without a name. If an older version of the workspace can be read, the next quit replaces the damaged one: the port keeps it as `damaged.json` and says so, and Rust red deletes it without a word. Otherwise it stays where it is.
+- **Without a crash:** if you've typed letters before the undo, it hits the wrong ones. `AFIRST`, Escape, `0i`, `XYZ` and undo turn `XYZfile a.txtFIRST` into `XYZfile a.RST`.
+- **Way out:** press Escape before you undo.
+- **Status:** tried on 2026-12-29 with the finished fourteenth package and 881ac1915. In the port, 9 of 14 ways to undo while typing lost text after a crash.
+- **Repaired in the port** on `undo-in-open-step`: undo and redo end the open step first, and Insert mode starts a new one where they arrive. So the letters just typed are the first thing that undo takes back. The card of an agent's change doesn't offer `u` while there are newer letters. Tests: `red/editor/edit/undo_in_insert_tests.blood`, `red/editor/inline/undo_while_typing_tests.blood`, and `undo_while_typing_comes_back` and `note_after_undo_while_typing` in `tools/check-unsaved`.
+- **Known limit:** a session that already has such a history isn't repaired. `--resume` still opens the older snapshot, but keeps a copy of the newest one, see the next entry.
+
 ### The port up to the fourteenth package, and red: `red --resume` deletes the newest snapshot if it can't read it
 
 - **Where:** `keep_damaged_snapshot` in `red/session/journal/damaged_snapshot.blood`. It only copied a file that could be read and had a damaged journal block. In Rust red, `load_optional` in `src/session.rs`, as in "a damaged saved workspace is deleted without a word".
