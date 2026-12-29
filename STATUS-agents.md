@@ -1,5 +1,11 @@
 # The fourth port session: phase 10, "Agents"
 
+**Ready for review: `names-damaged-sessions` aa5bb5f3,** on `main` 17859026, for the next package. Port core has Ada review it.
+- **What it does:** every `red --resume` names the sessions with unsaved text that can never be opened, also if it opens another one first (`BUGS.md`, "can name a session that it can't read only once").
+- **Shown:** `red/session` 273 tests, the start's 27, `check-unsaved` 17 of 17. The new check fails with the program from before the repair. Beside 300 older sessions, the first picture takes 403 ms instead of 379.
+- **Not run:** `crash-red` and `crash-files`.
+- **Files I'm changing:** `red/session/{old_sessions,resume,unopenable_tests}.blood`, `red/startup_resume.blood` and its tests, `tools/check-unsaved`.
+
 **Handed over: `list-of-prefix-keys-2` ceca6f5f,** one commit on `next-bundle` 0eef93c0. Port core has reviewed it, and Port syntax puts it into the ninth package's new final commit.
 - **What it does:** two checks expect the new line "Enter  Take or return control" in the list of keys after Ctrl-w, as Rust red's `main` draws it (e03a7092): step 4 of the recording `prefix_shows_its_keys`, and one step of the scene `windows` in `tools/compare-terminals`. The user said yes on 2026-12-28 (`QUESTIONS.md`).
 - **Shown:** all nine scenes are the same, and on that step's whole screen, the port draws what e03a7092 draws. The tool fails with a red that already has the line, and without the line in the port. A test shows the same for the recording's rows. Check and lint of the whole branch are fine.
