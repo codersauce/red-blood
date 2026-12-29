@@ -43,7 +43,7 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **The agent's edit:** it needs nothing but Insert mode. One `u` then takes back both, the agent's edit and what you typed, and redo brings both back. The step counts as yours, not the agent's. After it, each letter you type is an undo step of its own, and Ctrl-U deletes the line back to its start, also what was there before. `u` brings that back. Letters that you type between the agent's reading and its edit are safe: red refuses that edit as out of date. And if the file has unsaved text, red asks before the edit. Tried in both reds with a stand-in for the agent.
 - **The forced reload:** it needs a key of your own in `[keys.insert]`. The letters you just typed are gone, and neither `u` nor redo brings them back, because one step has the letters and the reload. Outside of Insert mode, `u` brings them back. Tried on 2026-12-29 with the finished fourteenth package and 881ac1915.
 - **Way out:** press Escape before a reload, or when you see that the agent edits the same file.
-- **Not repaired yet.** It's planned for the package after `undo-in-open-step`.
+- **Repaired in the port** on `edits-while-typing`: each of these edits ends the open step first and gets one of its own. Test: `red/editor/edit/edits_while_typing_tests.blood`.
 
 ### The port up to the thirteenth package: after `J`, a replacement over the selection also changes the line below
 
