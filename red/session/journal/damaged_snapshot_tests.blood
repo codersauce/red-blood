@@ -4,7 +4,12 @@ namespace red.session
 
 /// The ways to damage a snapshot. `invalid history` is what an undo in the middle of a step left there.
 priv fn damaged_text(good: str, kind: str) -> str {
+    let text = "\"contents\":\""
     match kind {
+        "bad escape" => good.replace(text, "$text\\q"),
+        "half a surrogate pair" => good.replace(text, "$text\\ud83d"),
+        "zero byte" => good.replace(text, "$text\u{0}"),
+        "number for a text" => good.replace(text, "\"contents\":7,\"other\":\""),
         "no JSON" => good.replace("\"contents\":", "\"contents\";"),
         "empty" => "",
         "cut off" => good[..good.floor_char_boundary(good.len() / 2)].clone(),
@@ -14,10 +19,24 @@ priv fn damaged_text(good: str, kind: str) -> str {
     }
 }
 
+/// The same as bytes, because one kind is no text any more.
+priv fn damaged_file(good: str, kind: str) -> Vec<u8> {
+    let bytes = text_bytes(damaged_text(good, kind))
+    if kind != "no UTF-8" { return move bytes }
+    let assert .Ok(at) = try good.find("\"contents\":\"")
+    let start = at + "\"contents\":\"".len()
+    bytes[start] = 0xff
+    move bytes
+}
+
 test "every newest snapshot that --resume can't read is copied before anything replaces it" {
     provide { red.system.file_io.TestFiles } {
+        let kinds = [
+            "no JSON", "empty", "cut off", "missing field", "invalid history", "bad escape", "half a surrogate pair",
+            "zero byte", "number for a text", "no UTF-8"
+        ]
         for has_journal in [true, false] {
-            for kind in ["no JSON", "empty", "cut off", "missing field", "invalid history", "good"] {
+            for kind in kinds {
                 let dir = session_temp()?
                 defer std.r#test.TempDir.close_quiet(move dir)
                 let claim = journal_claim(dir.path())?
@@ -29,25 +48,23 @@ test "every newest snapshot that --resume can't read is copied before anything r
                     }
                 }
                 let latest = claim.store.latest_path()
-                let damaged = damaged_text(std.sys.Fs.read_text_os(latest)?, kind)
-                std.sys.Fs.write_os(latest, text_bytes(damaged))?
-                let base = chosen(claim)?
-                assert base.generation == if kind == "good" { 2 } else { 1 }
-
                 let config = claim.store.directory.join_str("config")
-                let copy = keep_damaged_snapshot(claim, config, { _ => () })?
-                assert std.sys.Fs.read_text_os(latest)? == damaged
-                if kind == "good" {
-                    assert copy.is_none() && !std.sys.Fs.exists_os(config)?
-                    continue
-                }
-                let assert .Some(path) = copy
+                assert chosen(claim)?.generation == 2
+                assert keep_damaged_snapshot(claim, chosen(claim)?, config, { _ => () })?.is_none()
+                assert !std.sys.Fs.exists_os(config)?
+
+                let damaged = damaged_file(std.sys.Fs.read_text_os(latest)?, kind)
+                std.sys.Fs.write_os(latest, damaged)?
+                let base = chosen(claim)?
+                assert base.generation == 1
+                let assert .Some(path) = keep_damaged_snapshot(claim, base, config, { _ => () })?
+                assert std.sys.Fs.read_os(latest)? == damaged
                 // The next save replaces the damaged file, and the copy stays.
                 if has_journal { finish_resume(claim, false, { _ => () })? } else {
                     let next = folder_snapshot("typed after --resume")
                     publish_snapshot(claim.directory, mut next, { s => try encode_snapshot(s) }, .None, { _ => () })?
                 }
-                assert std.sys.Fs.read_text_os(latest)? != damaged && std.sys.Fs.read_text_os(path)? == damaged
+                assert std.sys.Fs.read_os(latest)? != damaged && std.sys.Fs.read_os(path)? == damaged
                 assert kept_copies(claim)?.len() == 1
             }
         }
@@ -69,7 +86,7 @@ test "a snapshot of a newer red is no damage, and no save replaces it" {
         std.sys.Fs.write_os(latest, text_bytes(newer))?
         assert chosen(claim)?.generation == 1
         let config = claim.store.directory.join_str("config")
-        assert keep_damaged_snapshot(claim, config, { _ => () })?.is_none() && !std.sys.Fs.exists_os(config)?
+        assert keep_damaged_snapshot(claim, chosen(claim)?, config, { _ => () })?.is_none() && !std.sys.Fs.exists_os(config)?
         let next = folder_snapshot("typed after --resume")
         assert (try publish_snapshot(claim.directory, mut next, { s => try encode_snapshot(s) }, .None, { _ => () }))
             is .Err(.Unsupported(_))
@@ -95,10 +112,32 @@ test "if the copy can't be written, --resume ends with that error, and the damag
         std.sys.Fs.write_os(latest, text_bytes(damaged_text(std.sys.Fs.read_text_os(latest)?, "cut off")))?
         let before = both_snapshots(claim)?
         let config = claim.store.directory.join_str("config")
-        let full = provide { FullDisk } { try keep_damaged_snapshot(claim, config, { _ => () }) }
+        let full = provide { FullDisk } { try keep_damaged_snapshot(claim, chosen(claim)?, config, { _ => () }) }
         let assert .Err(error) = full
         assert !error.is_about_session()
         assert both_snapshots(claim)? == before && kept_copies(claim)?.is_empty()
-        assert keep_damaged_snapshot(claim, config, { _ => () })?.is_some()
+        assert keep_damaged_snapshot(claim, chosen(claim)?, config, { _ => () })?.is_some()
+    }
+}
+
+test "a newest snapshot that --resume didn't take is copied even if it looks fine, and stays if it can't be copied" {
+    provide { red.system.file_io.TestFiles } {
+        let dir = session_temp()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let claim = journal_claim(dir.path())?
+        defer EditorClaim.release(move claim)?
+        two_snapshots(claim, 1, 3)?
+        let config = claim.store.directory.join_str("config")
+        let latest = claim.store.latest_path()
+        let earlier = decode_snapshot(std.sys.Fs.read_text_os(claim.store.directory.join_str(PREVIOUS))?)?
+        let assert .Some(path) = keep_damaged_snapshot(claim, earlier, config, { _ => () })?
+        assert std.sys.Fs.read_os(path)? == std.sys.Fs.read_os(latest)?
+
+        // Something that isn't a file can't be copied.
+        std.sys.Fs.rename_os(latest, claim.store.directory.join_str("elsewhere"))?
+        std.sys.Fs.make_dir_all(latest.to_str_lossy())?
+        assert chosen(claim)?.generation == 1
+        assert (try keep_damaged_snapshot(claim, earlier, config, { _ => () })) is .Err(.Invalid(_))
+        assert std.sys.Fs.exists_os(latest)? && kept_copies(claim)?.len() == 1
     }
 }

@@ -13,7 +13,7 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **What's lost:** in a session of the port, the journal usually brings everything back all the same. Not if the mistake is in the undo history, because then the replay fails too, and not in a session of Rust red, which has no journal. Then what was typed since the snapshot before it is gone.
 - **Way out:** copy the folder `sessions` before the first `--resume`. It's in `~/.config/red-blood`, or in `~/.config/red` for Rust red.
 - **Status:** tried on 2026-12-29 with the finished fourteenth package and five kinds of damage, for sessions of the port and of 881ac1915. In the port, repaired on `undo-in-open-step`: a copy goes to `failed-journals/` before anything replaces the file, and a message names it. Tests: `red/session/journal/damaged_snapshot_tests.blood` and `damaged_copy_is_kept` in `tools/check-unsaved`.
-- **Known limits:** a file above the size limit of a snapshot isn't copied, because red never writes one. `--resume` reads the newest snapshot of a session without a journal once more, to see if it's damaged.
+- **Known limits:** a file above the size limit of a snapshot can't be copied, and neither can a link or a folder with that name. red never writes such a thing. `--resume` then leaves the session as it is and names it. It reads the newest snapshot of a session without a journal once more, to see if it's damaged.
 
 ### The port up to the thirteenth package: after `J`, a replacement over the selection also changes the line below
 
