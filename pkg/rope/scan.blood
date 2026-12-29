@@ -1,7 +1,7 @@
 // UTF-8 and line boundaries for ropey/src/str_utils.rs.
-// Kernel: scan skips groups of ASCII scalars with SIMD.
+// Kernel: scan counts groups of 64 and 16 bytes with SIMD.
 // Reference: pkg/rope/scan.blood#scalar_counts
-// Test: pkg/rope/tree_tests.blood#block scans agree with scalar counts
+// Test: pkg/rope/scan_tests.blood#counting in groups agrees with counting one scalar at a time
 namespace rope
 
 // As in Ropey, no block or chunk ends between the halves of a CRLF.
@@ -37,16 +37,24 @@ priv fn measure(text: str) -> Counts {
 }
 
 // Stop after the requested break or at a scalar boundary, whichever
-// comes first.
+// comes first. A group may end inside a scalar, which counts where it
+// begins.
 priv fn scan(text: str, end: u64, breaks: u64) -> Counts {
+    assert end <= text.len()
     let found = ZERO
     while found.bytes < end && found.breaks < breaks {
         // Most of a leaf is ASCII before the wanted break, so four groups at once pay off.
         if end - found.bytes >= 64 {
             let group = std.simd.u8x64.load(text, found.bytes)
             let count = (group == '\n').bitmask().popcount()
-            if count < breaks - found.breaks && !(group >= 128).any() {
-                found = plus(found, Counts { bytes: 64, chars: 64, breaks: count, utf16_cu: 64 })
+            if count < breaks - found.breaks {
+                if !(group >= 128).any() {
+                    found = plus(found, Counts { bytes: 64, chars: 64, breaks: count, utf16_cu: 64 })
+                    continue
+                }
+                let tails = group.in_range(0x80, 0xbf).bitmask().popcount()
+                let pairs = (group >= 0xf0).bitmask().popcount()
+                found = plus(found, Counts { bytes: 64, chars: 64 - tails, breaks: count, utf16_cu: 64 - tails + pairs })
                 continue
             }
         }
@@ -59,15 +67,51 @@ priv fn scan(text: str, end: u64, breaks: u64) -> Counts {
                     found = plus(found, Counts { bytes: 16, chars: 16, breaks: count, utf16_cu: 16 })
                     continue
                 }
-                let rest = mask
-                for _ in 1..breaks - found.breaks { rest &= rest - 1 }
-                let n = rest.trailing_zeros().to_u64() + 1
+                let n = after_break(mask, breaks - found.breaks)
                 return plus(found, Counts { bytes: n, chars: n, breaks: breaks - found.breaks, utf16_cu: n })
             }
         }
-        found = plus(found, scalar_counts(text, found.bytes))
+        found = plus(found, if text.len() >= 16 {
+            near_counts(text, found.bytes, end, breaks - found.breaks)
+        } else {
+            scalar_counts(text, found.bytes)
+        })
     }
+    // An end inside a scalar takes all of it.
+    while found.bytes < text.len() && !text.is_char_boundary(found.bytes) { found.bytes += 1 }
     found
+}
+
+// Up to 16 bytes from `from`, but not past the end or the wanted break.
+// Near the end of the text, the group begins before `from`, and the
+// masks leave out what comes before.
+@inline
+priv fn near_counts(text: str, from: u64, end: u64, wanted: u64) -> Counts {
+    let at = std.num.min(from, text.len() - 16)
+    let before = (from - at).to_u32()
+    let group = std.simd.u8x16.load(text, at)
+    let n = std.num.min(end, at + 16) - from
+    let lines = ((group == '\n').bitmask() >> before) & lowest(n)
+    let breaks = std.num.min(lines.popcount().to_u64(), wanted)
+    if breaks == wanted { n = after_break(lines, wanted) }
+    // Only a scalar's first byte counts it, and one of four bytes takes two UTF-16 units.
+    let tails = ((group.in_range(0x80, 0xbf).bitmask() >> before) & lowest(n)).popcount().to_u64()
+    let pairs = (((group >= 0xf0).bitmask() >> before) & lowest(n)).popcount().to_u64()
+    Counts { bytes: n, chars: n - tails, breaks, utf16_cu: n - tails + pairs }
+}
+
+// A mask for the first n bytes of a group.
+@inline
+priv fn lowest(n: u64) -> u32 {
+    0xffff >> (16 - n).to_u32()
+}
+
+// How many bytes of a group end with its wanted break.
+@inline
+priv fn after_break(mask: u32, wanted: u64) -> u64 {
+    let rest = mask
+    for _ in 1..wanted { rest &= rest - 1 }
+    rest.trailing_zeros().to_u64() + 1
 }
 
 // Most leaves are ASCII, even in documents containing Unicode. Their
