@@ -2,12 +2,12 @@
 
 What we learned from each new version, so that the next evaluation can start here. Mistakes in Blood itself are in `BUGS.md`.
 
-| | 0.0.22 to 0.0.25 | 0.0.25 to 0.0.26 |
-|---|---|---|
-| State | moved on 2026-12-28 (PR 52) | tried on 2026-12-28 and skipped, the port stays on 0.0.25 |
-| Refused by the first `blood check` | 170 definitions | 658 definitions, 692 of 695 messages about packages that aren't listed |
-| Source changed by hand | about 32 files | 7 files, 15 lines |
-| Changes that nothing refuses, and that needed a repair | 3 | none found |
+| | 0.0.22 to 0.0.25 | 0.0.25 to 0.0.26 | 0.0.25 to 0.0.28 |
+|---|---|---|---|
+| State | moved on 2026-12-28 (PR 52) | tried on 2026-12-28 and skipped, the port stays on 0.0.25 | tried on 2026-12-30, and the user said yes to the move on the same day |
+| Refused by the first `blood check` | 170 definitions | 658 definitions, 692 of 695 messages about packages that aren't listed | 3 definitions |
+| Source changed by hand | about 32 files | 7 files, 15 lines | 3 files, about 15 lines, and one test helper moved |
+| Changes that nothing refuses, and that needed a repair | 3 | none found | 1, the completion scripts |
 
 ## How to try a version
 
@@ -16,6 +16,68 @@ What we learned from each new version, so that the next evaluation can start her
 3. Run `blood check --all-errors`. Before changing code, try whether the older version accepts the new form too. Then the change can go into main before the move.
 4. Look for changes that nothing refuses: read `UPGRADE.md` and `api-diff.txt` of the release, compare the sources of the parts of `std` and the packages that we use, and run the same program with both versions.
 5. Try the mistakes in `BUGS.md` again. Ways around them may be able to go.
+6. Run every test, also those right in `red/` (`blood test red/*_tests.blood`). `blood test` with each package's folder leaves them out.
+7. Build the finished program before anything long runs. `blood check` and `blood lint` don't notice if code outside of tests uses something from a test file.
+
+## 0.0.28
+
+**Tried on 2026-12-30, branch `blood-28-trial`.** 0.0.27 came out a few hours before it and was skipped. The user said yes to the move on the same day.
+
+**It builds after three changes,** and 0.0.25 accepts them too:
+
+| Place | What 0.0.28 refuses | The change |
+|---|---|---|
+| `run_agent_files` in `red/editor/agent/service.blood` | `fork` with a service that a `provide` inside of the `scope` gives. This rule is new in the release notes. | The `provide` goes around the `scope`. |
+| `red/program.blood` | A function that isn't `main` provides a layer that needs C code, and doesn't say so. Also a new rule. | `red.plugin.AuthorAlarm` is in the bundle `Host`. |
+| `read_comment_id` in `red/editor/inline/popup.blood` | A borrowed text that later gets a new one. The rule is in the release notes, but this code was correct. | A small function and early returns. |
+
+`blood lint` now also looks at `pkg`. It found two functions that only tests use, `parse_keys` and `StringHost.keys` in `pkg/vimlet_host`. They're in test files now. The 58 entries for packages were all there already.
+
+**Faster and smaller,** measured on the second Mac (M3 Max) with the same source, one version after the other. Most are single runs, `n` says how many:
+
+| | 0.0.25 | 0.0.28 |
+|---|---|---|
+| Release build from nothing (n=2) | 102 s, 17.5 GB | 92 s, 16.0 GB |
+| Release build after a small change (n=3) | 41 s, 13.4 GB | 25 s, 4.7 GB |
+| Release build without a change (n=3) | 14 s, 13.4 GB | 7 s, 4.9 GB |
+| `blood check` after a small change | 27 s, 6.5 GB | 18 s, 3.8 GB |
+| Tests: pickers and theme browser | 66 s, 17.8 GB | 56 s, 16.8 GB |
+| Tests: comments, macros, shortcuts, substitute | 64 s, 19.4 GB | 41 s, 15.4 GB |
+| Tests of `red/detach` | 59 s, 24.7 GB | 45 s, 12.4 GB |
+| Tests of `red/terminal_recordings` | 52 s, 22.8 GB | 38 s, 11.6 GB |
+| `blood test red/filetype` again (n=5) | 4.3 s, 1.7 GB | 3.2 s, 1.0 GB |
+| `blood test --list` for one file of `red/editor` | 4.4 s, 2.3 GB | 0.5 s, 0.1 GB |
+| The finished program | 45.3 MB | 42.6 MB |
+
+**It behaves the same, but for one mistake that the trial missed:** 5,447 tests in 52 packages pass. The tests right in `red/` weren't among them. One of those failed in the complete Linux round before the move, and showed the change to the completion scripts below. The recordings give the same lines with both versions, also those that fail or wait for later work. `check-tty`, `check-editor`, `check-sessions` (also with an owner or a client from 0.0.25), `crash-red`, `crash-red --start` and `check-recovery` pass.
+
+**The finished program is about as fast.** `tools/time-red` played 32 scenarios with both builds in turns, 5 rounds each. The start, typing and scrolling differ by less than the spread. Pasting needs a quarter fewer instructions, but the same time. Typing in a Rust file looked slower in the first 5 rounds (0.87 in instructions), but over 15 rounds it's 1.02.
+
+**Not tried:** Codex's jail, and long use by a person.
+
+### What changes without a word from the compiler
+
+| Change | What it means for us |
+|---|---|
+| `std.cli` writes other completion scripts, and the release notes don't say so | bash, zsh and fish also offered red's own options after a command, where red refuses them. PowerShell and Elvish offered `--detach[=<SESSION>]`. Both are repaired in `red/cli/completions.blood`, with a test. Two things got better: hidden options no longer show, and fish knows commands inside of commands. The answers to 500 random command lines are the same with both versions. |
+| `regex` no longer ends a repeat too early if something in it can be empty | A mistake that we have today is gone (`BUGS.md`). In 13,916 small cases 0.0.28 agrees with Rust each time. In 13,032 lines of the older comparison, only two differ, both for this reason. |
+| `watch` looks up the real spelling of a name on the Mac | After `a.txt` becomes `A.txt`, a language server hears that the old name was deleted, where 0.0.25 said "changed". red itself does the same with both, with saved and unsaved text. 180 quits each took as long as before. |
+| `walk` has new code for patterns | Nothing. Both versions give the same answers for 6,000 random lists of rules with 72,000 paths. The entry on braces and `private\/` in `BUGS.md` stays. |
+| `zip` accepts zeros after the end of a file, and `tar` ignores the size of a symbolic link | Read, not tried. They accept more files than before. |
+| C pointers with a type have to come from `std.ffi` | Nothing. Our C parts pass bytes, texts and numbers, and none uses `Ptr`, `MutPtr` or `CFn`. |
+
+The programs that compare numbers and texts (130,300 lines), Unicode characters and JSON that ends too early (5,483 lines) gave the same output.
+
+**Mistakes that we have ways around:** two are gone.
+
+- `blood test` no longer checks everything again at each run after a test file was removed, so nobody has to run `blood check` in between.
+- Reading a big struct no longer copies it. New code needs no care for that any more. The code that we changed for it can stay as it is.
+
+The others were tried again and are still needed: the ones for 0.0.25, for the three wrong refusals from 0.0.26, and for #717, #917 and #1610.
+
+### The move
+
+Besides the three changes: the version in `workspace.blood`, `package.lock`, `third_party/blood-packages`, `tools/own-blood` and `tools/linux/install-blood`. `tools/test-parts` could pack its parts tighter now.
 
 ## 0.0.26
 

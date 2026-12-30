@@ -48,7 +48,14 @@ As of 2026-12-30. Ten are open, and none is urgent. Everything else is below as 
 
 ## Decided
 
+On 2026-12-30, in the session of the trial ("do it"):
+
+- **The port moves to Blood 0.0.28: yes.** It's a pull request of its own after the fifteenth package is merged, with the Linux tests first. The trial's results are in `UPGRADES.md`.
+
+On 2026-12-30, in the same session:
+
 - **Ten recordings with an undo while typing have the port's own values from that undo on** (question 8). The user said yes on 2026-12-30 at 16:34, in the session "Blood 0.0.28 trial". It holds for exactly the ten in `red/fixtures/next/undo_while_typing.jsonl`, and nothing else. They stay unchanged in `completions.jsonl`. The list goes away once the pinned red has its own repair, which 0.18.1 doesn't have.
+
 On 2026-12-28, in the evening, through your other Claude session:
 
 - **Counting characters such as `é` and emoji in groups: yes** (first idea in `IDEAS.md`), as a step of its own. Before the merge: the new counting compared with the old one on many random texts, the recordings, a review by another model, and numbers before and after. Plain text mustn't get slower. The second idea there, sending the answer before the background work, wasn't part of it.

@@ -19,7 +19,7 @@ Splitting red's big files and functions is expected, as long as the behavior sta
 
 ## How Rust patterns look in Blood
 
-The examples compile with Blood 0.0.25. Add a pattern when it comes up a second time.
+The examples compile with Blood 0.0.28. Add a pattern when it comes up a second time.
 
 **Code that isn't ported yet** calls `todo.port` with its place in the Rust. It ends the program, so nothing pretends to work. The signature is already final:
 
@@ -84,7 +84,7 @@ These compile, but behave differently from the Rust they resemble.
 - **Overflow** ends the program, also in release builds. Rust's release build wraps silently. Where the Rust relied on that, as in a hash, use `wrapping_add` or `wrapping_mul`. Elsewhere, keep plain arithmetic, and `saturating_sub` stays `saturating_sub`.
 - **Regex alternatives:** `a|ab` on `ab` matches `a` in Rust, but `ab` in Blood's default search. Use the ordered search, `regex.pike`.
 - **`.clone()` copies everything**, also for a whole text. A Ropey clone is nearly free. Borrow, or pass a view.
-- **Looking into a big value copies it**, if it has texts in it: `for x in items` and `let .Some(x) = slot` each copy the whole struct several times. For a struct of a few hundred bytes or more, on a path that runs for each key, use the index and a view: `let item: view Item = items[i]` copies nothing. In a `Vec<Option<Item>>` even that doesn't help, so mark empty places in the struct itself, as `PluginRecord.vacant` does.
+- **Looking into a big value copies nothing since Blood 0.0.28.** Before that, `for x in items` and `let .Some(x) = slot` each copied the whole struct several times if it had texts in it. That's why some older code uses the index and a view (`let item: view Item = items[i]`), or marks empty places in the struct itself, as `PluginRecord.vacant` does. New code doesn't need either.
 - **`Vec` methods that clone:** `get`, `slice`, `find` and `filter`. Prefer `get_view`, `view_of()[a..b]`, `find_index` and `retain`.
 - **Only a line feed ends a line**, and a `\r` right before it belongs to the ending. Any other `\r` is text (improvement 32). Rust red also breaks lines at VT, FF and other characters, and many places check for `\n` or `\r` themselves. Don't copy those checks: ask `rope` for lines, `at_line_end` in vimlet, or one helper per area.
 - **`trim` only knows ASCII** in Blood, and `trim_view`, `trim_start` and `trim_end` too. Rust's take away all Unicode whitespace. Use `trim_text`, `trim_text_start` and `trim_text_end` from `red.text.unicode_utils`.
