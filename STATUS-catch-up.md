@@ -12,7 +12,9 @@ Port core owns `STATUS.md`, `main` and all merges. Last updated 2026-12-30. What
 
 - **The plan:** `CATCHUP.md` on `next-pin-018` (0915dfc8), "The pin to 0.18.1: what it takes". It has the 40 commits, the recordings that change with the reason for each, the way without D and E, what goes with the pin, and what the user has to decide.
 - **The recorder:** `pin-red-0181`, tried in a copy. No recording in the project has changed.
-- **Next, once Port core agrees:** the tools read the version from one place, then the five small pieces (#649 twice, #662 twice, Ctrl-w Tab).
+- **Written and tested on `pin-red-0181` (4a44e7a3), for Port core to read:** the tools read the version from one place, the recorders name their own configuration, the reason after "No definition found" (#649), and both points of #662. Port core agreed to the plan.
+- **Waits for the user's yes (questions in `QUESTIONS.md`):** the recordings, and with them the color rule of #649 and Ctrl-w Tab. The text of "What's new" too.
+- **Then:** bring in `main` after the move to Blood 0.0.28, and a release build with `check-sessions`, which also checks the `kill` command in the message. Nothing new on the second Mac until Port core says that the fifteenth package is built.
 - **Not to build:** D and E, until the user's yes (question 9).
 - **Files I'm changing on `pin-red-0181`:** `tools/recorder/{setup,save-patch,copy-terminals,record-terminals,shared_terminals.rs,red-rules.patch,red-removed.patch}` and two files in `red_parts/`.
 
