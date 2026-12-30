@@ -595,6 +595,122 @@ For the user, in one list. Smaller differences are in `PLAN.md`.
 3. Record `apart` and `together` on the second Mac, compare without the version and `calm_blood`, and look at whatever is left.
 4. The changed recordings need the user's yes, one commit for each reason. The new ones come in a commit of their own.
 
+## The pin to 0.18.1: what it takes
+
+By Port catch-up on 2026-12-30, for `main` at c55094d7. Tried with a recorder built from 624916cf, in a copy (`pin-red-0181` has its changes). **No recording in the project has changed.** Port core decides when the pin goes to `main`, after PR 56 and the selections.
+
+### 1. The 40 commits since 881ac1915
+
+The details are in the tables for 0.18.0 and 0.18.1 below.
+
+| State | Commits |
+|---|---|
+| **In the port** | #630, #631, #632, #634, #635, #636, #637, #638, #639, #640, #642, #643, #648, #651, #652, #654, #655, #660, #661 |
+| **In the port, with something left** | #649, #653, #662 (next table) |
+| **Missing** | #650, parts D and E: Claude Code's rules for `Bash` hold in red's terminals. The check itself (A to C) is in `main`, but nothing calls it. Waits for question 9 in `QUESTIONS.md` |
+| **Doesn't concern the port** | #626 (Windows), #627 (Helix), #633 and #657 (Revide), #656 (a library that the port doesn't have) |
+| **Only tests, CI and packages** | #628, #629 (the port has its own check for glibc), #644, #646, #647, #658, dc4728fba, 1e992cf47, ac4251b39 |
+| **Version and texts** | d97aaeb26, d5d1ec8ee, #659: come with the pin |
+
+What's left to port, all small. It can go on the pin's branch:
+
+| From | What |
+|---|---|
+| #649 | One rule in `blood.scm`, for the color of `provide { app.Host }` |
+| #649 | "No definition found" also names the language server's last problem |
+| #662 | The message of `red --stop` names the `kill` command, as `DETACH.md` says |
+| #662 | A changed but empty text without a name doesn't keep a session from stopping |
+| #653 | Ctrl-w Tab in the frozen output of a terminal of one's own |
+
+To compare once: the last picture of #637, and a program's last output on a very busy computer (#653).
+
+### 2. The recordings that change
+
+The rows are counted without `calm_blood` and the configurations' names. "Flare" is `flare` and `flare_terminals`.
+
+| Reason | Rows |
+|---|---|
+| **The version, #659** | `copilot` 126, `guide_voices` 85, `claude_sessions` 53, `editing` 17, `codex_starts` 15, `unicode` 9, `completion` 4, `lib` 2, `inline_comments` 2, `insert`, `simple_unicode`, the terminals' `programs` and `screens` 1 each |
+| **The release's stories, #659** | `welcomes` 61, `whats_new` 7, `lib` 1 |
+| **The manuals, #635, #636, #648, #650 to #652 and #662** | `manual` 16, `sights` 25, `flare` 16, `flare_terminals` 72. In Flare only the parts of the manual that go to the model change |
+| **`calm_blood`, #635** | `settings` 14 new rows, `default.json` one line |
+| **The end of a detached session, #652** | `session_ipc` 15, a new field |
+| **Resuming, #648** | `split_views` 22, a new field in `.back` |
+| **The color in Blood files, #649** | `colors` 2, `color_edits` 1, `viewports` 1, all from `samples/blood.txt` |
+| **Ctrl-w Tab in frozen output, #653 and #654** | `terminal_windows` 3: `prefix_shows_its_keys`, `random_14`, `random_69` |
+| **Without Codex, #632** | `guide_voices` 1 |
+
+**New recordings:** 14 sessions of #655 in `lib` (`a_resumed_editor…`), about 93 of #638 and #639 in `editing`, and those listed under 0.18.0 below: `gv` after `gJ`, a macro with `J` and dot, Flare's joins and the five cases of #640.
+
+**Everything else stays as it is.** What I found there:
+
+- **`record-red --check` played all 3,633 old sessions with 0.18.1.** Apart from the version, the manuals and `calm_blood`, two in `lib` differ, both known: the number of commands in a palette with Helix (`later.tsv`), and `copy_on_select`, which that old recording doesn't name. `pictures`, `terminal_windows` and `flare_terminals` can't be played that way. Their own recorders ran instead.
+- **The ten with an undo while typing** give the same in 0.18.1, both times. So `undo_while_typing.jsonl` stays as PR 56 brings it, and so does question 6.
+- **Only `calm_blood` is no reason to record again.** It would rename the configuration in more than 3,000 rows without a new answer. I'd keep these rows, and let `record-red --check` add the setting where a recording is older.
+- **Many files have an older configuration than red's own,** without Ctrl-w, Ctrl-u, Ctrl-r and Ctrl-c in Insert mode: `completions`, `dialogs`, `prompt`, `lookups`, `explores`, `servers`, `markdown` and others. `default_config()` in `tools/compare-keys` takes the one that most recordings have, and that changes with the pin. With the new one, 12 sessions in `completions` and 21 in `dialogs` get other answers, among others. No change since 881ac1915 is behind that, so the recorders have to name the old configuration. With it, `requests`, `typed`, `surfaces` and `twins` came out the same.
+
+**For whoever records:**
+
+- **Not from Rex.** red takes Rex for a multiplexer, and there it numbers its pictures at random, so `pictures` is never the same twice. Over ssh, on the second Mac, that shouldn't happen (not tried).
+- `record-as-keys --write` comes right after `record-red unicode lib editing`, in the same copy. Tried for `unicode`: 53 of 53.
+- `editing` needs a quiet Mac: the git branch in the status line comes late in 2 to 5 sessions, others each time.
+
+### 3. Without D and E
+
+At each turn, red 0.18.1 asks Claude Code for its settings. The port doesn't. That concerns the 320 sessions in `claude_sessions` and one in `claude_starts`, and also the texts: `AGENT_WORKFLOW.md` has a new section about the rules, Flare reads it, and one story of "What's new" is about them.
+
+| Way | What it costs | What it hides |
+|---|---|---|
+| a. Keep both files at the old pin | 53 sessions fail, because they name the version | Every other change in red's sessions with Claude Code |
+| **b. The recorder leaves out that one request** | A patch of four statements, in `PLAN.md` until D and E come. Then all 320 change once more | Only that request |
+| c. The port's test skips the request | – | It would be a weaker check. No |
+| d. Wait for D and E | The pin waits for the user's yes, the work and a review | Nothing |
+
+**I recommend b, without waiting. Tried:** all 320 sessions recorded, 267 the same to the byte and 53 with only the version changed. All 27 of `claude_starts` are the same.
+
+**The texts the same way:** the port gets its own `AGENT_WORKFLOW.md` without the section and the sentences about the rules, and its own `campaign.toml`. The recorder builds red with these two, so the recordings show what the port shows. Then most of the 72 rows in `flare_terminals` should stay as they are (not tried): they change because of one sentence about the rules. d is cleaner, but it only saves this patch and the two texts.
+
+**A recording of handing a terminal to Claude Code** has to wait for D and E. 0.18.1 no longer says "Your Claude Code rules for Bash do not apply there.", and without D and E the port must go on saying it.
+
+### 4. What goes with the pin
+
+**More than the two exceptions.** Each of these is only there because the pin was older:
+
+1. `red/editor/recordings/newer_rows.blood`, its test, its call in `suite.blood` and `red/fixtures/next/prefix_keys.jsonl`. In `tools/compare-terminals`: `with_newer_list`, `row_of`, `LIST_OF_KEYS` and `prefix_keys_screen.json`.
+2. `NEWER_SETTINGS` in `red/config/recordings_tests.blood`.
+3. Flare's "Codex was not found" in `red/providers/flare/recordings_tests.blood`.
+4. The condition for Tab in `add_control_keys` (`red/editor/terminals/keys.blood`).
+5. `red-removed.patch` in the recorder.
+6. The entries "newer than the pin" in `PLAN.md`.
+
+**The bundled files,** then `make-embed`:
+
+| File | Against the port |
+|---|---|
+| `GETTING_STARTED.md` | True. It also names Revide, as before |
+| `DETACH.md` | True once the message names `kill` |
+| `SESSION_RECOVERY.md` | True |
+| `AGENT_WORKFLOW.md` | The rules aren't true without D and E, the rest is |
+| `CHANGELOG.md` | Red's own, taken as it is |
+| `campaign.toml` | Three of six stories are true: crash (without the sentence on Revide), shared terminals, detached sessions. The folder listing is true after #649. The rules and Revide stay out |
+
+`blood.scm` is a seventh. `default_config.toml` already has `calm_blood`.
+
+### 5. What the user has to decide
+
+1. **May the recordings of section 2 change,** each group in a commit of its own with its reason?
+2. **The port's own headline and summary for "What's new",** because red's name Claude Code's rules and Revide. My proposal: "Your unsaved text comes back", and "After a crash, Red tells you about unsaved text. Agents see a terminal only when you share it, and detached sessions end in order."
+
+Question 9 (D and E) stays on its own. The pin doesn't wait for it with way b.
+
+### 6. The order
+
+1. The tools read the version from one place. Changes nothing else.
+2. The five small pieces.
+3. The pin, the recorder, the version and the texts.
+4. The recordings, one commit for each reason, then the new ones. If the port differs in a new one: first Neovim, then Rust red, and the list goes to the user.
+5. The big runs on the second Mac, after PR 56 and the selections.
+
 ## Red 0.18.1
 
 **Released on 2026-12-30: tag `v0.18.1`, 624916cf1105fa60df03de9b2a464e29b9ca3895.** It's the next pin (the user's yes of 2026-12-28), as soon as Port core says so. Compared with what was read before, nothing changed:
