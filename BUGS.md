@@ -6,6 +6,40 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 
 ## Can lose work, hang or crash the installed red
 
+### The port up to the fourteenth package, and red 881ac1915: after undo in Insert mode, a crash loses what comes after it
+
+- **Where:** `replay_transaction` in `red/editor/edit/transactions.blood` and in `src/editor.rs:27732`. Insert mode opens an undo step that starts at the present revision. Undo or redo moves on to another revision, but the open step keeps the old number. The check of a saved session refuses that history: "undo-tree root child 1 starts at an inconsistent revision".
+- **What you need for it:** a key of your own for `Undo` or `Redo` in `[keys.insert]`, or a plugin that calls `documents.undo` while you're in Insert mode. The author template `edit.lua` does. There's also a way with the default keys: type in the line that an agent's inline change has just replaced, click the note "✓ Applied" while still in Insert mode, and press `u` on its card. In Rust red, `inline_change_can_undo` in `src/editor/inline_changes.rs:109` doesn't count the letters of the open step as a newer change.
+- **What's lost after a crash:** `red --resume` opens an older snapshot. If there's none, Rust red refuses to start. Neither red writes another snapshot of that window, so everything typed from then on is missing. The port says "Later edits are missing", and red says little or nothing.
+- **What's lost after `:q`:** the folder's saved workspace has the same mistake, so the next start doesn't show texts without a name. If an older version of the workspace can be read, the next quit replaces the damaged one: the port keeps it as `damaged.json` and says so, and Rust red deletes it without a word. Otherwise it stays where it is.
+- **Without a crash:** if you've typed letters before the undo, it hits the wrong ones. `AFIRST`, Escape, `0i`, `XYZ` and undo turn `XYZfile a.txtFIRST` into `XYZfile a.RST`. And after an agent has turned `one` into `1`, `gg0iNEW`, a click on its note and `u` turn `NEW1` into `one` and a new line `W1`.
+- **Way out:** press Escape before you undo.
+- **Status:** tried on 2026-12-29 with the finished fourteenth package and 881ac1915: a key of one's own, the plugin and the agent's note, the last with a stand-in for the agent. In the port, 9 of 14 ways to undo while typing lost text after a crash.
+- **The same gap when a plugin reverts an older step** (`documents.revert`, `revert_transaction` in `red/editor/edit_history.blood` and `src/editor.rs:9511`): the letters of the open step don't count when red looks for the place. If the same text stands at the wrong place, red changes that. A plugin turns `file` into `A`, you type `A ` before it, and the revert gives `file A` instead of `A file`. Otherwise it only says that there's a conflict. The history stays sound, so a crash loses nothing. What you type after it becomes one undo step for each letter. Those letters can also land in the wrong place: Rust red leaves the cursor in its old column, and the port put it one letter too far left at the end of a line. Ctrl-U and Ctrl-W then delete words that nobody typed, because red still has the insertion's old start. `u` brings them back.
+- **Repaired in the port,** in the fifteenth package: undo, redo and the revert end the open step first, and Insert mode starts a new one where they arrive. So the letters just typed are the first thing that undo takes back. The card of an agent's change doesn't offer `u` while there are newer letters. Tests: `red/editor/edit/undo_in_insert_tests.blood`, `red/editor/inline/undo_while_typing_tests.blood`, and `undo_while_typing_comes_back`, `note_after_undo_while_typing` and `agents_note_while_typing` in `tools/check-unsaved`.
+- **Known limit:** a session that already has such a history isn't repaired. `--resume` still opens the older snapshot, but keeps a copy of the newest one, see the next entry.
+
+### The port up to the fourteenth package, and red: `red --resume` deletes the newest snapshot if it can't read it
+
+- **Where:** `keep_damaged_snapshot` in `red/session/journal/damaged_snapshot.blood`. It only copied a file that could be read and had a damaged journal block. In Rust red, `load_optional` in `src/session.rs`, as in "a damaged saved workspace is deleted without a word".
+- **What happens:** the newest snapshot of a crashed session is empty, cut off, no valid JSON, or its undo history doesn't fit. `--resume` opens the one before it and says nothing about the damage. The next save then deletes the newest one, although its text can be whole.
+- **What's lost:** in a session of the port, the journal usually brings everything back all the same. Not if the mistake is in the undo history, because then the replay fails too, and not in a session of Rust red, which has no journal. Then what was typed since the snapshot before it is gone.
+- **Way out:** copy the folder `sessions` before the first `--resume`. It's in `~/.config/red-blood`, or in `~/.config/red` for Rust red.
+- **Status:** tried on 2026-12-29 with the finished fourteenth package and five kinds of damage, for sessions of the port and of 881ac1915. In the port, repaired in the fifteenth package: a copy goes to `failed-journals/` before anything replaces the file, and a message names it. Tests: `red/session/journal/damaged_snapshot_tests.blood` and `damaged_copy_is_kept` in `tools/check-unsaved`.
+- **Known limits:** a file above the size limit of a snapshot can't be copied, and neither can a link or a folder with that name. red never writes such a thing. `--resume` then leaves the session as it is and names it. It reads the newest snapshot of a session without a journal once more, to see if it's damaged.
+- **Known gap:** if the newest snapshot has both a journal block of a newer red and a damaged undo history, the port treats it as damaged. It makes the copy and then replaces the file, so the text isn't lost. Read in the code.
+- **Another known gap:** if `--resume` has set a journal aside and red crashes again during its first save, the next `--resume` can stop with "missing journal". That takes two different snapshots with the same number, which only a made-up test has. The journal is in `failed-journals`, with a copy of the newest snapshot, so no text is lost. Read in the code. The ordinary way goes on: tried on 2026-12-29 with the finished fourteenth package, with a crash at 14 moments around that save.
+
+### red 881ac1915 and the port: an agent's edit or a forced reload while you type lands in your own undo step
+
+- **Where:** `begin_transaction_with_origin` does nothing while a step is open (`src/undo.rs:351`, `red/text/undo/history.blood`). An agent's edit (`src/editor.rs:9102`, `red/editor/agent/write.blood`) and `ReloadFile(true)` (`src/editor.rs:21753`, `red/editor/actions/files.blood`) then go on in the user's open step and end it.
+- **The agent's edit:** it needs nothing but Insert mode. One `u` then takes back both, the agent's edit and what you typed, and redo brings both back. The step counts as yours, not the agent's. After it, each letter you type is an undo step of its own, and Ctrl-U deletes the line back to its start, also what was there before. `u` brings that back. Letters that you type between the agent's reading and its edit are safe: red refuses that edit as out of date. And if the file has unsaved text, red asks before the edit. Tried in both reds with a stand-in for the agent.
+- **The forced reload:** it needs a key of your own in `[keys.insert]`. The letters you just typed are gone, and neither `u` nor redo brings them back, because one step has the letters and the reload. Outside of Insert mode, `u` brings them back. Tried on 2026-12-29 with the finished fourteenth package and 881ac1915.
+- **A plugin's edit above a new line with an indent:** if you open a line with `o` above a line that has only whitespace, a plugin deletes a line above both, and you press Escape, then red can delete the whitespace of the old line instead of the new one's. `u` brings it back. Read in the code, in the port.
+- **An external program that undoes its own edit in the file you're typing in:** Ctrl-U still counts from where you started typing before, so it can delete old text. Read in the code, in the port.
+- **Way out:** press Escape before a reload, or when you see that the agent edits the same file.
+- **Not repaired yet.** It's planned for the sixteenth package.
+
 ### The port up to the thirteenth package: after `J`, a replacement over the selection also changes the line below
 
 - **Where:** `update_mark_anchors` in `red/editor/edit/anchors.blood`, since 263d06e5 (2026-12-24), so in every package so far. The end of a selection stays on its character if an edit keeps the number of characters. `gv` needs that after `~` and `r`. `J` puts a space where a line break was, and that keeps the number too. Only the line of the mark wasn't worked out again, and the range `'<,'>` reads that line.
@@ -1166,6 +1200,9 @@ None of them loses work, and the port does the same unless noted.
 | `src/editor.rs:30634` | The Git status for plugins calls a file with status `AD` a conflict. That status only means that a new file was staged and then deleted. Read in the code, not tested. The port does the same. |
 | `src/editor/file_vim/apply.rs:189` | `q` and `@` get lost right after a `gc` or `gq` over a selection. After `vgcqax`, red is in Insert mode and has typed an `x`, where Neovim records a macro. Confirmed with `tools/compare-keys --keys "v g c q a x"`. The port records it. The same happens after `gJ` over a selection, and with 881ac1915 also some keys later (`V j g c Esc y l 4 0 w q`). After `gJ`, `yy` also moves the cursor to the start of the line, seen with `V g J y y`. And `gv` right after `gJ` does nothing, seen with `V g J g v` (seed 7242 of `--edit`). |
 | `src/editor.rs`, marks of a selection | After `Vrf` or `V~`, the range `'<,'>` covers one line too many. `Vrf` and then `:'<,'>s/x*/Z/` change two lines, in Neovim one, and so with `V~`. Confirmed. The port changes one. |
+| `src/undo.rs:874`, `red/text/undo/revert.blood` | A step made with `cw`, `cc` or `s` can't be reverted, neither with `r` in red's edit history (`:AgentHistory`) nor by a plugin, even if nothing was edited after it. The message says "later edits changed the same text", which isn't true: the step's own insertion stands where its deletion was, and that counts as a conflict. `r`, `dw` and `i` can be reverted. Nothing is lost, and `u` works. Confirmed in both reds with `cwA`, `ccA` and `sA`. |
+| `src/editor.rs:12675`, `red/editor/repeat/record.blood` | `.` also repeats an undo in Insert mode, if you have a key for it. After `iA`, Escape, `i`, undo, `B`, Escape, a `.` in another line takes back the last change, wherever it is, before it types `B`. `u` brings that back. Confirmed in both reds. |
+| `red/editor/file_vim.blood` (`leave_file_insert`) | A key of your own that runs a command in Insert mode cancels the repeats of a count: `3iX`, that key and Escape gives one `X`, not three. This also happens if the command changes nothing, or if a revert has a conflict or belongs to another file. Tried on 2026-12-29 with the finished fourteenth package and 881ac1915, both the same. |
 | `src/undo.rs:157`, marks of a selection | After deleting a selection and `u`, the end of the selection comes back one character too far, because undo puts the text in front of the mark. After `Vd` that's the start of the next line. So `2GVd`, `u`, `gvd` deletes two lines, and `:'<,'>` changes two, where Neovim takes one. After `wved`, `u`, `gvd`, the space behind the word goes as well. It's the same if the selected line gets deleted later with `dd` and comes back. If the line above it does (`3GV`, Escape, `2Gdd`, `u`), the range starts one line too early. After `c`, `p`, `>` and `yp`, `u` leaves the range right. Confirmed with 881ac1915, the fourteenth package and Neovim 0.12.2. The port does the same as red. Way out: select again instead of `gv` or `:'<,'>`, and one `u` takes the change back. |
 | `src/editor.rs`, `join_line_range` | After `gJ` over a selection, `gv` selects what was selected before that, or says "last visual selection is not set". Joining forgets the selection before Visual mode ends. After `J`, which goes through vimlet, `gv` works, as in Neovim. The port keeps the selection after both, so `:'<,'>` after `gJ` changes other lines, too. |
 | `src/editor.rs`, `join_line_range` | `:join` over an empty line leaves a space at the end, as after `:2,4j` with two empty lines. If the first line is empty, there's a space at the start. Neovim leaves none, and neither does red's own `J`. The port leaves none. |
@@ -1525,7 +1562,7 @@ Read in `src/editor/terminal_windows.rs` and `src/editor/agent_watch.rs` by the 
 
 ## Blood
 
-Found in 0.0.19. Issues #917, #717 and #1610 are still open. Tried again with 0.0.25 on 2026-12-28: #917 and #717 still give the wrong result there, and #1610 is still refused. #403 and the loop over pairs are fixed.
+Found in 0.0.19. Issues #917, #717 and #1610 are still open. Tried again with 0.0.25 on 2026-12-28 and with 0.0.28 on 2026-12-30: #917 and #717 still give the wrong result there, and #1610 is still refused. #403 and the loop over pairs are fixed.
 
 ### A call can change its own earlier argument (issue #917)
 
@@ -1540,7 +1577,7 @@ Found in 0.0.19. Issues #917, #717 and #1610 are still open. Tried again with 0.
 - **Where:** the compiler
 - **What happens:** a local `Vec` or `Bytes` is freed after its last use in Blood, even if C still has a pointer to it. The guide says it lives until the end of the scope.
 - **Shortest test:** give a C function the `view_of()` of a 64-byte `Bytes` of `A`, and let it keep the pointer. Don't use the `Bytes` again. Then fill 50 other `Bytes` with `B`, and let C read the first one: it finds a `B`.
-- **Status:** confirmed, in debug and release builds, also in 0.0.25. The issue is open.
+- **Status:** confirmed, in debug and release builds, also in 0.0.25 and 0.0.28. The issue is open.
 - **The port** works around it: use the buffer again after the C call (`PORTING.md`).
 
 ### `blood test` passes when the tested code ends the program with 0 (issue #403)
@@ -1557,7 +1594,7 @@ Found in 0.0.19. Issues #917, #717 and #1610 are still open. Tried again with 0.
 - **What happens:** if 8 or more chosen tests lie in one folder right below the package, it builds all tests of that folder, as long as that adds at most 128. The same goes for a whole package. If they lie in one file, it stays at that file unless the folder is small enough. Only the chosen ones run, and nothing says that others were built.
 - **Example:** `red/editor/agent` has 147 tests, so 19 chosen ones are enough. `agent_terminals/calls_tests` and `windows_tests` have 5 and 18. Alone they take 8.2 and 7.6 GB. Together they were stopped at 24.9 GB. With a file from another folder they take 8.4 GB. It's the same on c401efe6. `BLOOD_TEST_COHORT=0` switches the groups off, but doesn't help reliably: 9.3 GB on 0446e582, and stopped at 13.1 GB on c401efe6.
 - **Shortest test:** a package with two files of 4 small tests in a folder, and a third one there with 60 long functions and a test for each. With 7 tests chosen from the first two, Blood compiles 2 pieces. With all 8, it compiles 33.
-- **Status:** confirmed. It's meant to save time in the next run, so there's no error to report, at most a wish.
+- **Status:** confirmed, also in 0.0.28, where 8 chosen tests of the shortest test make it build 68. It's meant to save time in the next run, so there's no error to report, at most a wish.
 - **The port** works around it: `tools/test-parts` puts a part from another folder into such a run. It can't do that if it gets only one folder. Then call `blood test` with a file from another folder too.
 
 ### A loop over pairs can calculate with wrong values (Blood's PR #4872)
@@ -1598,14 +1635,22 @@ Found in 0.0.19. Issues #917, #717 and #1610 are still open. Tried again with 0.
 - **Where:** package `regex`, `RequiredLiteral` in `parse.blood`
 - **What happens:** its documentation says that each literal is "guaranteed to appear inside every match". When the list has several, they can be alternatives, so a match has only one of them. A search that skips lines without the first one loses matches.
 - **Shortest test:** `regex.parse_runtime_bytes("foo|bar")?.info().required_literals` has both `foo` and `bar`.
-- **Status:** confirmed, also in 0.0.25. Found by Ada in the job `search-bodies`.
+- **Status:** confirmed, also in 0.0.25 and 0.0.28. Found by Ada in the job `search-bodies`.
 - **The port** uses the list only when it has a single entry.
+
+### `regex`: a repeat ends too early if something in it can be empty
+
+- **Where:** package `regex` of 0.0.25, in `find_first_bytes` and `captures_bytes`
+- **What happens:** if one of several choices inside of a repeat can be empty, the search may stop at the first choice. The match is then too short.
+- **Shortest test:** `(?:a?|b)*` in `ab` finds only `a`. Rust's `regex` finds `ab`.
+- **Status:** confirmed on 2026-12-30, and fixed in 0.0.28. Of 13,916 pairs of a small pattern and a text, 0.0.25 finds something else than Rust in 485, and 0.0.28 in none.
+- **The port** has the mistake as long as it stays on 0.0.25: a search in the text or in the project can then mark too little. Such patterns are rare, and nobody has reported one.
 
 ### `regex` refuses `[[:foo:]]`, which Rust accepts
 
 - **Where:** package `regex`, named classes inside of brackets
 - **What happens:** a name that doesn't exist, as in `[[:foo:]]`, is an error. Rust's `regex` reads it as a class of the letters `:`, `f` and `o` in a class.
-- **Status:** still so in 0.0.25. Confirmed by the recording `red/search/fixtures/refusals.jsonl`. The other 56 patterns there agree.
+- **Status:** still so in 0.0.25 and 0.0.28. Confirmed by the recording `red/search/fixtures/refusals.jsonl`. The other 56 patterns there agree.
 - **The port** shows an error for such a pattern in the search, where Rust red searches.
 
 ### `blood check` accepts a lock inside a lock that a native test refuses
@@ -1667,7 +1712,7 @@ Found in 0.0.19. Issues #917, #717 and #1610 are still open. Tried again with 0.
 - **Where:** the package `walk`, `Ignore.add_line_range`
 - **What happens:** `!{public/a.key,b.key}` allows a `b.key` in any folder. In the crate that Rust red uses, a slash anywhere ties the whole pattern to the top folder, so only the topmost `b.key` is allowed. `private\/` excludes nothing, where Rust's crate reads it as `private/`.
 - **Shortest test:** the rules `*.key` and `!{public/a.key,b.key}`, and the file `private/b.key`.
-- **Status:** confirmed for Copilot's `excluded_patterns`, found by Ada. Git itself knows no braces. Still so in 0.0.25. No issue filed.
+- **Status:** confirmed for Copilot's `excluded_patterns`, found by Ada. Git itself knows no braces. Still so in 0.0.25 and 0.0.28, both the braces and `private\/`. No issue filed.
 - **The port** matches Copilot's patterns and the ignore files for agents with code of its own (`red/search/exclusions.blood`), which agrees with Rust red on 34,000 random lists and 36,000 paths. Project search, the file picker and an agent's file list still use `walk`.
 
 ### New in 0.0.25: a value that has JSON in it counts as borrowed in generic code
@@ -1685,7 +1730,7 @@ Found in 0.0.19. Issues #917, #717 and #1610 are still open. Tried again with 0.
   }
   ```
 
-- **Status:** confirmed in 0.0.25. No issue filed.
+- **Status:** confirmed in 0.0.25, still so in 0.0.28. No issue filed.
 - **The port** works around it: `T: Storable` says that `T` borrows nothing (`red/lsp`, `red/providers/shared/tools.blood`).
 
 ### New in 0.0.25: a map inside a map can't be changed through `values_view_mut`
@@ -1693,7 +1738,7 @@ Found in 0.0.19. Issues #917, #717 and #1610 are still open. Tried again with 0.
 - **Where:** the compiler, error `live_view`
 - **What happens:** `insert` into a `Map` that `values_view_mut` lent for writing is refused. `push` into a `Vec` is fine there, and so is passing the inner map to a function with `mut`.
 - **Shortest test:** `fn put(mut outer: Map<u64, Map<u64, u64>>, key: u64) { let slot = outer.ensure_default(key); let values = outer.values_view_mut(); values[slot].insert(1, 2) }`
-- **Status:** confirmed in 0.0.25, and accepted by 0.0.22. No issue filed.
+- **Status:** confirmed in 0.0.25, still so in 0.0.28, and accepted by 0.0.22. No issue filed.
 - **The port** works around it with a small function (`set_mark` in `red/editor/marks.blood`, `set_layout` in `red/onboarding/preferences/store.blood`).
 
 ### New in 0.0.25: a cursor can't move its own borrowed text, in a trait's function or a closure
@@ -1710,14 +1755,14 @@ Found in 0.0.19. Issues #917, #717 and #1610 are still open. Tried again with 0.
   }
   ```
 
-- **Status:** confirmed in 0.0.25, and accepted by 0.0.22. No issue filed. The closure is a case of its own, but probably has the same cause.
+- **Status:** confirmed in 0.0.25, still so in 0.0.28, and accepted by 0.0.22. No issue filed. The closure is a case of its own, but probably has the same cause.
 - **The port** works around it: `rope.Chars` has a plain `next`, so a loop is `while chars.next() is .Some(c)` instead of `for c in chars`. `red/syntax/syntax_indent/events.blood` makes its `KeySource` inside the closure.
 
 ### New in 0.0.25: `blood check` accepts a loop that `blood build` refuses with `LenderKilled`
 
 - **Where:** the compiler, error `unsupported ownership: BIR ownership rule LenderKilled`
 - **What happens:** `rule` in `red/filetype/config.blood` used one `scratch` for two searches in a loop. `blood check` passes, and then the build refuses the second search.
-- **Status:** seen in 0.0.25 with the commit before the workaround, no small test yet. 0.0.22 builds it.
+- **Status:** seen in 0.0.25 with the commit before the workaround, no small test yet. Still so in 0.0.28: without `matched_groups`, 8 of the 22 tests of `red/filetype` are refused. 0.0.22 builds it.
 - **The port** works around it: the second search has a function with a scratch of its own (`matched_groups`).
 
 ### New in 0.0.25: a big buffer that grows keeps the memory that it grew out of
@@ -1740,7 +1785,7 @@ Found in 0.0.19. Issues #917, #717 and #1610 are still open. Tried again with 0.
 
   The difference is 48 MB, the two sizes that it grew out of: 16 and 32 MB.
 - **In red:** starting with 60 MB of text took 271 MB at most with 0.0.22 and 321 with 0.0.25, and 3.4% more instructions, in the same time (M3 Max, 5 rounds in turns).
-- **Status:** confirmed in 0.0.25 on 2026-12-28. No issue filed.
+- **Status:** confirmed in 0.0.25 on 2026-12-28, still so in 0.0.28 (112 MB). No issue filed.
 - **The port** works around it where it reads files: `FIRST_ROOM` in `red/system/file_io.blood` gives files up to 256 MB all their room from the start. Unused room takes no memory. With that, the start with 60 MB is at 271 MB again. Bigger files still grow.
 
 ### Not a bug: since 0.0.23, an error that leaves `main` is printed without its values
@@ -1793,7 +1838,7 @@ Read, but not run: signals, suspending with Ctrl-Z, and the waiting of threads. 
   }
   ```
 
-- **Status:** confirmed in 0.0.26 on 2026-12-28. No issue filed.
+- **Status:** confirmed in 0.0.26 on 2026-12-28, still so in 0.0.28. No issue filed.
 - **The way around** is the one for 0.0.25's mistake above: `T: Storable`. Four functions need it (`read_record`, `read_record_map` and `read_optional` in `red/config`, and a test in `red/ui`).
 
 ### New in 0.0.26: a call inside of another call's closure can't pass the same text
@@ -1801,7 +1846,7 @@ Read, but not run: signals, suspending with Ctrl-Z, and the waiting of threads. 
 - **Where:** the compiler, error `call_aliases`
 - **What happens:** `transaction(root) { … transaction(root) { … } … }` is refused, although both only read `root`. `transaction` is `@inline` and has a type parameter.
 - **Shortest test:** `red/system/publication_tests.blood`, "a competing publisher cannot enter until rollback completes", with `root` in both calls.
-- **Status:** confirmed in 0.0.26 with a program of 20 lines. 0.0.25 accepts it. No issue filed.
+- **Status:** confirmed in 0.0.26 with a program of 20 lines, still so in 0.0.28. 0.0.25 accepts it. No issue filed.
 - **The way around:** a copy of the text for the inner call.
 
 ### New in 0.0.26: a loop can't change a list if something borrowed lies next to it
@@ -1809,7 +1854,7 @@ Read, but not run: signals, suspending with Ctrl-Z, and the waiting of threads. 
 - **Where:** the compiler, error `cannot_mutate_immutable_borrow`
 - **What happens:** `for query in mut desk.editor.agents.servers.queries { query.number = 1 }` is refused if `desk` also has a field with the editor's `Services`, which borrows its hosts. Without that field it's accepted, and so is `desk.editor.agents.servers.queries[i].number = 1`.
 - **Shortest test:** `struct ProbeA { editor: Editor, services: Services }` in `red/editor`, with that loop. Small structs with the same kinds of fields are accepted, so something about the editor's type matters too.
-- **Status:** confirmed in 0.0.26, in two tests of `red/editor`. 0.0.25 accepts them. No issue filed.
+- **Status:** confirmed in 0.0.26, in two tests of `red/editor`, still so in 0.0.28. 0.0.25 accepts them. No issue filed.
 - **The way around:** a loop over the numbers of the entries.
 
 ### `blood test` can repeat the whole check at each run
@@ -1817,19 +1862,19 @@ Read, but not run: signals, suspending with Ctrl-Z, and the waiting of threads. 
 - **Where:** the compiler, its store. The profile of `blood test --self-profile` then names a stage `fallback_full_stage`, and `check` is `0/1`.
 - **What happens:** after some edits Blood checks everything again at each test run and doesn't save the result. The tests are right, only slower: with `red/detach`, 54 s instead of 30 s in 0.0.25, and 75 s instead of 28 s in 0.0.22.
 - **Shortest way there:** run the tests twice, remove one test file, and run them twice again. A new function in `red/text` costs only about 1.4 s for each run, a new comment nothing.
-- **Status:** confirmed in 0.0.22 and 0.0.25, on 2026-12-28. No issue filed.
-- **Way around:** run `blood check` once. The next test run still checks everything, and the ones after it are quick.
+- **Status:** confirmed in 0.0.22 and 0.0.25, on 2026-12-28. 0.0.28 doesn't do it any more after a test file is removed: with `red/filetype`, 0.0.25 checks everything at each of three runs (6.6 s), 0.0.28 only at the first (then 2.6 s).
+- **Way around** before 0.0.28: run `blood check` once. The next test run still checks everything, and the ones after it are quick.
 
 ### Since 0.0.23 or later: `blood test` keeps no results for packages that link C
 
 - **Where:** the compiler. It says `test verdict cache disabled for red/detach: native link inputs could not be proved`.
 - **What happens:** it runs all tests each time. 0.0.22 takes 10 of the 51 results of `red/detach` from its cache. That made no difference in time that I could measure.
-- **Status:** seen in 0.0.25 with eight packages, not tried in 0.0.23 and 0.0.24. It stays the same with the C files of the grammars inside their package. No issue filed.
+- **Status:** seen in 0.0.25 with eight packages and in 0.0.28 with nine, not tried in 0.0.23 and 0.0.24. It stays the same with the C files of the grammars inside their package. No issue filed.
 
 ### Looking at a big struct copies it several times
 
 - **Where:** the compiler, in release builds too
 - **What happens:** `for item in items` copies each element about 5 times, and `let .Some(item) = slot` about 13 times inside a loop, although both only read it. That isn't wrong, only slow: the 4,680 bytes of a plugin record were copied so often that it took 12% of the time while typing. `let item: view Item = items[i]` copies nothing.
 - **Shortest test:** none yet. Small structs with the same kinds of fields aren't copied. It shows with `red.plugin.PluginRecord` before the commit "Plugins: read records in place": count the calls to `memmove` in `red.plugin.find_command`.
-- **Status:** confirmed in 0.0.22, by reading the machine code. No issue filed.
+- **Status:** confirmed in 0.0.22, by reading the machine code. Fixed in 0.0.28, tried on 2026-12-30 with two loops over plugin records, one for each form. With 0.0.25 they make 13 and 9 calls, some of which copy a whole record, and need 18 and 20 KB of stack. With 0.0.28 each makes one call, which compares the name. No issue filed.
 - **The port** works around it where it matters (`PORTING.md`).

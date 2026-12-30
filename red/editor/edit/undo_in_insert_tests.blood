@@ -1,0 +1,474 @@
+// Undo and redo in Insert mode, by keys that the user has bound. Rust red leaves the open step where it was, replays the
+// step before it over the wrong letters, and then writes sessions that no red can open (BUGS.md).
+namespace red.editor
+
+/// An editor with the bundled keys and these four in Insert mode. `input_editor` has no keys at all.
+priv fn insert_undo_editor(
+    services: Services
+) -> Editor needs { std.sys.Env, std.sys.Fs, red.assets.Data, red.filetype.Callback } fails { Error } {
+    let editor = input_editor(services)?
+    editor.settings.config = default_keys()?
+    editor.settings.config.clipboard.enabled = false
+    editor.settings.config.keys.insert.insert("Ctrl-z", .Single(.Edits(.Undo)))
+    editor.settings.config.keys.insert.insert("Ctrl-y", .Single(.Edits(.Redo)))
+    editor.settings.config.keys.insert.insert("Ctrl-t", .Multiple([.Edits(.Undo), .Edits(.Undo)]))
+    editor.settings.config.keys.insert.insert("Ctrl-b", .Single(.Edits(.SelectPreviousUndoBranch)))
+    editor
+}
+
+/// Types `text`, with `<` for undo and `>` for redo.
+priv fn type_with_undo(
+    mut editor: Editor, text: str, services: Services
+) needs { ActionServices, red.ui.FilterWorkers } fails { Error } {
+    for c in text.chars() {
+        let bound: Option<u8> = if c == 60 { .Some('z') } else if c == 62 { .Some('y') } else { .None }
+        if bound is .Some(letter) {
+            let key: tty.KeyCode = .Char(std.text.Char(letter.to_u32()))
+            let _ = editor.process_editor_event(.Key(tty.KeyEvent.new(key, tty.KeyModifiers.CONTROL)), services)?
+        } else {
+            let code: tty.KeyCode = if c == 27 { .Esc } else if c == 13 { .Enter } else { .Char(std.text.Char(c)) }
+            let _ = editor.process_editor_event(input_key(code), services)?
+        }
+    }
+}
+
+priv fn insert_undo_text(editor: Editor) -> str { current_buffer(editor.documents).contents() }
+
+priv fn has_sound_history(editor: Editor) -> bool {
+    (try current_buffer(editor.documents).undo_history().validate()).is_ok()
+}
+
+test "undo in Insert mode takes back the letters that were just typed, then the step before them" {
+    provide { InputTestHost, std.tasks.PoolTasks } {
+        let services = input_services()
+        let editor = insert_undo_editor(services)?
+        type_with_undo(mut editor, "iFIRST\u{1b}0iXYZ", services)?
+        assert insert_undo_text(editor) == "XYZFIRSTvalue\n"
+        type_with_undo(mut editor, "<", services)?
+        assert insert_undo_text(editor) == "FIRSTvalue\n" && is_insert(editor.input.mode)
+        type_with_undo(mut editor, "<", services)?
+        assert insert_undo_text(editor) == "value\n" && is_insert(editor.input.mode)
+        type_with_undo(mut editor, "<", services)?
+        assert insert_undo_text(editor) == "value\n" && editor.notifications.last_error == .Some("already at oldest change")
+        type_with_undo(mut editor, ">>", services)?
+        assert insert_undo_text(editor) == "XYZFIRSTvalue\n"
+        // New letters start a step of their own, at the state that redo reached.
+        type_with_undo(mut editor, "new\u{1b}", services)?
+        assert insert_undo_text(editor).contains("new") && has_sound_history(editor)
+        type_with_undo(mut editor, "u", services)?
+        assert insert_undo_text(editor) == "XYZFIRSTvalue\n"
+        type_with_undo(mut editor, "uu", services)?
+        assert insert_undo_text(editor) == "value\n" && !current_buffer(editor.documents).is_dirty()
+    }
+}
+
+test "after undo in Insert mode without new letters, the next ones have a sound history" {
+    provide { InputTestHost, std.tasks.PoolTasks } {
+        let services = input_services()
+        for keys in ["iONE\u{1b}i<", "iONE\u{1b}iTWO\u{1b}i<<>", "iONE\u{1b}ui>"] {
+            let editor = insert_undo_editor(services)?
+            type_with_undo(mut editor, keys, services)?
+            let before = insert_undo_text(editor)
+            type_with_undo(mut editor, "late", services)?
+            assert insert_undo_text(editor).contains("late")
+            type_with_undo(mut editor, "\u{1b}", services)?
+            assert has_sound_history(editor)
+            type_with_undo(mut editor, "u", services)?
+            assert insert_undo_text(editor) == before
+        }
+    }
+}
+
+test "any order of letters, undo and redo in Insert mode leaves a sound history that leads back to the start" {
+    provide { InputTestHost, std.tasks.PoolTasks } {
+        let services = input_services()
+        let seed: u64 = 7
+        let changed = 0u64
+        for _ in 0..40 {
+            let editor = insert_undo_editor(services)?
+            let typed = ""
+            for _ in 0..25 {
+                seed = (seed * 1_103_515_245 + 12_345) % 2_147_483_648
+                let next = ["i", "a", "bc", "<", "<", ">", "\u{1b}", "0"][(seed / 65_536) % 8]
+                // In Normal mode, some of these are other commands.
+                if !is_insert(editor.input.mode) && next is "bc" | "<" | ">" { continue }
+                if next == "0" && is_insert(editor.input.mode) { type_with_undo(mut editor, "\u{1b}0i", services)? }
+                else { type_with_undo(mut editor, next, services)? }
+                typed.push(next)
+                assert has_sound_history(editor)
+                if insert_undo_text(editor) != "value\n" { changed += 1 }
+            }
+            type_with_undo(mut editor, "\u{1b}", services)?
+            assert has_sound_history(editor)
+            for _ in 0..30 { type_with_undo(mut editor, "u", services)? }
+            assert insert_undo_text(editor) == "value\n"
+        }
+        // Otherwise the keys have reached nothing.
+        assert changed > 100
+    }
+}
+
+test "letters in an open step count as a newer change than an agent's" {
+    provide { InputTestHost, std.tasks.PoolTasks } {
+        let services = input_services()
+        let editor = insert_undo_editor(services)?
+        type_with_undo(mut editor, "iAGENT\u{1b}", services)?
+        let assert .Some(last) = current_buffer(editor.documents).undo_history().latest_transaction()
+        let step = last.id.clone()
+        assert is_latest_step(current_buffer(editor.documents), step)
+        type_with_undo(mut editor, "i", services)?
+        assert is_latest_step(current_buffer(editor.documents), step)
+        type_with_undo(mut editor, "x", services)?
+        assert !is_latest_step(current_buffer(editor.documents), step)
+    }
+}
+
+test "a plugin's undo in Insert mode leaves a sound history" {
+    provide { InputTestHost, std.tasks.PoolTasks } {
+        let services = input_services()
+        for selects in [true, false] {
+            let editor = insert_undo_editor(services)?
+            let edit = plugin_replacement(0, 5, "world")
+            let request = PluginDocumentTransaction {
+                owner: "rpc-test", target: .{}, focus: .Preserve(false),
+                expected_revision: current_buffer(editor.documents).revision(), label: "plugin edit", edits: [move edit]
+            }
+            let commit = apply_plugin_document_transaction(mut editor, move request, services)?
+            type_with_undo(mut editor, "i", services)?
+            let undo = PluginDocumentUndo {
+                owner: "rpc-test", target: .{}, focus: if selects { .Select } else { .Preserve(false) },
+                transaction_id: move commit.transaction_id
+            }
+            let _ = undo_plugin_document_transaction(mut editor, undo, services)?
+            assert insert_undo_text(editor) == "value\n"
+            if !is_insert(editor.input.mode) { type_with_undo(mut editor, "i", services)? }
+            type_with_undo(mut editor, "late\u{1b}", services)?
+            assert insert_undo_text(editor).contains("late") && has_sound_history(editor)
+        }
+    }
+}
+
+test "reverting an older step in Insert mode finds its place past the letters that were just typed" {
+    provide { InputTestHost, std.tasks.PoolTasks } {
+        let services = input_services()
+        let editor = insert_undo_editor(services)?
+        // The first letter becomes `A`. Then the same letter is typed in front of it. `cw` would delete and insert at one
+        // place, and no red can revert that.
+        type_with_undo(mut editor, "rA", services)?
+        let assert .Some(last) = current_buffer(editor.documents).undo_history().latest_transaction()
+        let step = last.id.clone()
+        type_with_undo(mut editor, "0iA", services)?
+        assert insert_undo_text(editor) == "AAalue\n"
+        let _ = editor.execute(.Edits(.RevertTransaction(step.clone())), services)?
+        assert insert_undo_text(editor) == "Avalue\n" && is_insert(editor.input.mode)
+        type_with_undo(mut editor, "late\u{1b}", services)?
+        assert insert_undo_text(editor).contains("late") && has_sound_history(editor)
+        // Typed letters, the revert, and the letters before it are steps of their own.
+        for expected in ["Avalue\n", "AAalue\n", "Aalue\n", "value\n"] {
+            type_with_undo(mut editor, "u", services)?
+            assert insert_undo_text(editor) == expected
+        }
+
+        // A conflict leaves the typing as it was.
+        type_with_undo(mut editor, "U", services)?
+        type_with_undo(mut editor, "0iB\u{1b}lxiC", services)?
+        let before = insert_undo_text(editor)
+        let _ = editor.execute(.Edits(.RevertTransaction(step.clone())), services)?
+        assert insert_undo_text(editor) == before && is_insert(editor.input.mode)
+        type_with_undo(mut editor, "D\u{1b}", services)?
+        assert insert_undo_text(editor).contains("CD") && has_sound_history(editor)
+    }
+}
+
+test "reverting a step that a full history drops with the open step says so" {
+    provide { InputTestHost, std.tasks.PoolTasks } {
+        let services = input_services()
+        // The step to revert is the oldest one, or on a branch that undo has left.
+        for (limit, others) in [(1u64, ""), (2u64, "ucwB\u{1b}")] {
+            let editor = insert_undo_editor(services)?
+            type_with_undo(mut editor, "cwA\u{1b}", services)?
+            let assert .Some(last) = current_buffer(editor.documents).undo_history().latest_transaction()
+            let step = last.id.clone()
+            type_with_undo(mut editor, others, services)?
+            let index = active_index(editor.documents)
+            editor.documents.buffers[index].keep_undo_steps(limit)
+            type_with_undo(mut editor, "0iC", services)?
+            assert current_buffer(editor.documents).undo_history().transaction_by_id(step).is_some()
+            let before = insert_undo_text(editor)
+            let _ = editor.execute(.Edits(.RevertTransaction(step.clone())), services)?
+            assert current_buffer(editor.documents).undo_history().transaction_by_id(step).is_none()
+            assert editor.notifications.last_error == .Some("That edit is no longer in an open buffer's history")
+            assert insert_undo_text(editor) == before && is_insert(editor.input.mode)
+            type_with_undo(mut editor, "late\u{1b}", services)?
+            assert has_sound_history(editor)
+            // The letters after it are one step again.
+            type_with_undo(mut editor, "u", services)?
+            assert insert_undo_text(editor) == before
+        }
+    }
+}
+
+test "after a revert in Insert mode, letters go on at the cursor, and Ctrl-U deletes only those" {
+    provide { InputTestHost, std.tasks.PoolTasks } {
+        let services = input_services()
+        // The text, the step to revert, the way into Insert mode, and what the revert puts above the line.
+        let cases: Vec<(str, str, str, str)> = [
+            ("file one two\n", "dw", "A", ""),
+            ("file one two\n", "yyP", "jA", ""),
+            ("gone\nfile one two\n", "dd", "A", "gone\n"),
+        ]
+        for (text, change, enter, above) in cases {
+            let editor = insert_undo_editor_with(services, text)?
+            type_with_undo(mut editor, change, services)?
+            let assert .Some(last) = current_buffer(editor.documents).undo_history().latest_transaction()
+            let step = last.id.clone()
+            type_with_undo(mut editor, "${enter}typed", services)?
+            let _ = editor.execute(.Edits(.RevertTransaction(move step)), services)?
+            assert insert_undo_text(editor) == "${above}file one twotyped\n"
+            type_with_undo(mut editor, "later", services)?
+            assert insert_undo_text(editor) == "${above}file one twotypedlater\n"
+            let _ = editor.execute(.Edits(.DeleteToLineStart), services)?
+            assert insert_undo_text(editor) == "${above}file one twotyped\n"
+            type_with_undo(mut editor, "\u{1b}", services)?
+            assert has_sound_history(editor)
+        }
+    }
+}
+
+test "a revert in Insert mode leaves the cursor of another window on a letter" {
+    provide { InputTestHost, std.tasks.PoolTasks } {
+        let services = input_services()
+        let editor = insert_undo_editor_with(services, "a b\n")?
+        type_with_undo(mut editor, "Ac\u{1b}$$", services)?
+        let assert .Some(last) = current_buffer(editor.documents).undo_history().latest_transaction()
+        let step = last.id.clone()
+        // Only the window with the typing may have its cursor behind the last letter.
+        let _ = editor.execute(.Windows(.SplitVertical), services)?
+        type_with_undo(mut editor, "0iX", services)?
+        let _ = editor.execute(.Edits(.RevertTransaction(move step)), services)?
+        type_with_undo(mut editor, "\u{1b}", services)?
+        assert insert_undo_text(editor) == "Xa b\n"
+        for pane in editor.screen.window_manager.windows() { assert pane.active || pane.cx == 3 }
+        assert editor.screen.window_manager.windows().len() == 2
+    }
+}
+
+test "a revert in another buffer, or behind the command line, leaves the typing in order" {
+    provide { InputTestHost, std.tasks.PoolTasks } {
+        let services = input_services()
+        let editor = insert_undo_editor(services)?
+        type_with_undo(mut editor, "rA", services)?
+        let assert .Some(last) = current_buffer(editor.documents).undo_history().latest_transaction()
+        let step = last.id.clone()
+        let first = active_index(editor.documents)
+        let other = red.text.buffer.Buffer.new(services.buffer_ids, .None, "other\n")
+        let other_id = other.id()
+        editor.documents.buffers.push(move other)
+        let _ = editor.execute(.Files(.OpenBufferById(other_id.as_u64())), services)?
+        type_with_undo(mut editor, "0ione", services)?
+        let _ = editor.execute(.Edits(.RevertTransaction(move step)), services)?
+        assert editor.documents.buffers[first].contents() == "value\n"
+        assert current_buffer(editor.documents).id() == other_id && insert_undo_text(editor) == "oneother\n"
+        // The open step belongs to the active buffer and has gone on, and Ctrl-U still knows where it started.
+        type_with_undo(mut editor, "two", services)?
+        let _ = editor.execute(.Edits(.DeleteToLineStart), services)?
+        assert insert_undo_text(editor) == "other\n"
+        type_with_undo(mut editor, "\u{1b}u", services)?
+        assert insert_undo_text(editor) == "onetwoother\n" && has_sound_history(editor)
+        type_with_undo(mut editor, "u", services)?
+        assert insert_undo_text(editor) == "other\n"
+
+        // The step stays open behind the command line, and the revert ends it.
+        type_with_undo(mut editor, "rA", services)?
+        let assert .Some(newest) = current_buffer(editor.documents).undo_history().latest_transaction()
+        let changed = newest.id.clone()
+        type_with_undo(mut editor, "0iB ", services)?
+        let _ = editor.execute(.App(.EnterMode(.Command)), services)?
+        let _ = editor.execute(.Edits(.RevertTransaction(move changed)), services)?
+        assert insert_undo_text(editor) == "B other\n"
+        type_with_undo(mut editor, "\u{1b}", services)?
+        type_with_undo(mut editor, "0ilate\u{1b}", services)?
+        assert insert_undo_text(editor) == "lateB other\n" && has_sound_history(editor)
+        type_with_undo(mut editor, "u", services)?
+        assert insert_undo_text(editor) == "B other\n"
+    }
+}
+
+test "two undos on one key, and another branch, keep the history sound in Insert mode" {
+    provide { InputTestHost } {
+        let services = input_services()
+        let editor = insert_undo_editor(services)?
+        type_macro_keys(mut editor, "iONE<Esc>iTWO<C-t>", services)?
+        assert insert_undo_text(editor) == "value\n" && has_sound_history(editor)
+        // A second branch beside ONE. The key then selects ONE again.
+        type_macro_keys(mut editor, "OTHER<C-z><C-b><C-y>", services)?
+        assert insert_undo_text(editor) == "ONEvalue\n"
+        type_macro_keys(mut editor, "late<Esc>", services)?
+        assert has_sound_history(editor)
+        type_macro_keys(mut editor, "uu", services)?
+        assert insert_undo_text(editor) == "value\n"
+        // An open step with letters doesn't care which branch is selected.
+        type_macro_keys(mut editor, "ix<C-b>y<Esc>", services)?
+        assert has_sound_history(editor)
+    }
+}
+
+test "undo with several cursors in Insert mode takes back all their letters" {
+    provide { InputTestHost } {
+        let services = input_services()
+        let editor = insert_undo_editor(services)?
+        type_macro_keys(mut editor, "yypyypgg0", services)?
+        assert insert_undo_text(editor) == "value\nvalue\nvalue\n"
+        for _ in 0..2 { let _ = editor.execute(.MultiCursor(.AddCursorDown), services)? }
+        type_macro_keys(mut editor, "iXY", services)?
+        assert insert_undo_text(editor) == "XYvalue\nXYvalue\nXYvalue\n"
+        type_macro_keys(mut editor, "<C-z>", services)?
+        assert insert_undo_text(editor) == "value\nvalue\nvalue\n"
+        type_macro_keys(mut editor, "Z<Esc><Esc>", services)?
+        assert has_sound_history(editor)
+        std.r#test.assert_msg(!insert_undo_text(editor).contains("vZ"), insert_undo_text(editor))
+        type_macro_keys(mut editor, "u", services)?
+        assert insert_undo_text(editor) == "value\nvalue\nvalue\n"
+    }
+}
+
+test "undo inside a snippet ends it and takes back the letters of its placeholder" {
+    provide { InputTestHost } {
+        let services = input_services()
+        let editor = insert_undo_editor(services)?
+        type_macro_keys(mut editor, "O", services)?
+        let snippet = parse_snippet("call($${1:name})$$0")
+        insert_at_start(mut editor, snippet.text)
+        let start = red.text.undo.TextPosition.new(0, 0)
+        start_snippet(mut editor.marks, current_buffer(editor.documents), start, snippet)
+        go_to_text_position(mut editor, red.text.undo.TextPosition.new(0, 5), true)
+        type_macro_keys(mut editor, "abc", services)?
+        assert insert_undo_text(editor) == "call(abc)\nvalue\n"
+        type_macro_keys(mut editor, "<C-z>", services)?
+        assert insert_undo_text(editor) == "value\n" && editor.marks.snippet.is_none()
+        type_macro_keys(mut editor, "<Tab>x<Esc>", services)?
+        assert has_sound_history(editor)
+    }
+}
+
+/// `text` in a buffer of its own, with the cursor in its first line.
+priv fn insert_undo_editor_with(
+    services: Services, text: str
+) -> Editor needs { InputTestHost } fails { Error } {
+    let editor = insert_undo_editor(services)?
+    let buffer = red.text.buffer.Buffer.new(services.buffer_ids, .None, text.clone())
+    let id = buffer.id()
+    editor.documents.buffers.push(move buffer)
+    let _ = editor.execute(.Files(.OpenBufferById(id.as_u64())), services)?
+    editor
+}
+
+test "undo in a new line with an indent leaves the whitespace of the next line alone" {
+    provide { InputTestHost, std.tasks.PoolTasks } {
+        let services = input_services()
+        let text = "    one\n    \nlast\n"
+        for open in ["o", "A\r"] {
+            let editor = insert_undo_editor_with(services, text)?
+            type_with_undo(mut editor, open, services)?
+            assert insert_undo_text(editor) == "    one\n    \n    \nlast\n"
+            type_with_undo(mut editor, "<", services)?
+            assert insert_undo_text(editor) == text && is_insert(editor.input.mode)
+            type_with_undo(mut editor, "\u{1b}", services)?
+            assert insert_undo_text(editor) == text && has_sound_history(editor)
+        }
+        // The same when a revert takes out a line above.
+        let editor = insert_undo_editor_with(services, "a\n$text")?
+        type_with_undo(mut editor, "yyP", services)?
+        let assert .Some(last) = current_buffer(editor.documents).undo_history().latest_transaction()
+        let step = last.id.clone()
+        type_with_undo(mut editor, "jjo", services)?
+        assert insert_undo_text(editor) == "a\na\n    one\n    \n    \nlast\n"
+        let _ = editor.execute(.Edits(.RevertTransaction(move step)), services)?
+        type_with_undo(mut editor, "\u{1b}", services)?
+        assert insert_undo_text(editor) == "a\n    one\n    \n    \nlast\n" && has_sound_history(editor)
+    }
+}
+
+test "after undo in Insert mode, Ctrl-U deletes only what is typed from there" {
+    provide { InputTestHost, std.tasks.PoolTasks } {
+        let services = input_services()
+        let editor = insert_undo_editor(services)?
+        // The second undo goes from the start of the line to its last letter.
+        type_with_undo(mut editor, "$$iX\u{1b}0iXYZ<<abc", services)?
+        assert insert_undo_text(editor) == "valuabce\n"
+        let _ = editor.execute(.Edits(.DeleteToLineStart), services)?
+        assert insert_undo_text(editor) == "value\n" && is_insert(editor.input.mode)
+
+        // After an arrow, no step is open, but typing goes on.
+        for undoes in [true, false] {
+            let after_arrow = insert_undo_editor(services)?
+            type_with_undo(mut after_arrow, "$$iX\u{1b}", services)?
+            let assert .Some(last) = current_buffer(after_arrow.documents).undo_history().latest_transaction()
+            let step = last.id.clone()
+            type_with_undo(mut after_arrow, "0iXYZ", services)?
+            let _ = after_arrow.process_editor_event(input_key(.Right), services)?
+            if undoes { type_with_undo(mut after_arrow, "<<", services)? }
+            else { let _ = after_arrow.execute(.Edits(.RevertTransaction(move step)), services)? }
+            let before = insert_undo_text(after_arrow)
+            assert before == (if undoes { "value\n" } else { "XYZvalue\n" }) && is_insert(after_arrow.input.mode)
+            type_with_undo(mut after_arrow, "abc", services)?
+            let _ = after_arrow.execute(.Edits(.DeleteToLineStart), services)?
+            assert insert_undo_text(after_arrow) == before && has_sound_history(after_arrow)
+        }
+    }
+}
+
+test "after a program's undo in another document, Ctrl-U still knows where the insertion started" {
+    provide { InputTestHost, std.tasks.PoolTasks } {
+        let services = input_services()
+        let editor = insert_undo_editor(services)?
+        let target = PluginDocumentTarget { document_id: .Some(current_buffer(editor.documents).id()) }
+        let revision = current_buffer(editor.documents).revision()
+        let commit = apply_plugin_document_transaction(mut editor, .{
+            owner: "rpc-test", target: target.clone(), focus: .Preserve(true), expected_revision: revision,
+            label: "plugin edit", edits: [plugin_replacement(0, 5, "other")]
+        }, services)?
+        let mine = red.text.buffer.Buffer.new(services.buffer_ids, .None, "one two three\n")
+        let id = mine.id()
+        editor.documents.buffers.push(move mine)
+        let _ = editor.execute(.Files(.OpenBufferById(id.as_u64())), services)?
+        type_with_undo(mut editor, "wiabc", services)?
+        let _ = undo_plugin_document_transaction(mut editor, .{
+            owner: "rpc-test", target: move target, focus: .Preserve(true), transaction_id: move commit.transaction_id
+        }, services)?
+        type_with_undo(mut editor, "def", services)?
+        assert current_buffer(editor.documents).id() == id && insert_undo_text(editor) == "one abcdeftwo three\n"
+        let _ = editor.execute(.Edits(.DeleteToLineStart), services)?
+        assert insert_undo_text(editor) == "one two three\n" && has_sound_history(editor)
+        // The letters before and after the other document's undo are one step.
+        type_with_undo(mut editor, "\u{1b}u", services)?
+        assert insert_undo_text(editor) == "one abcdeftwo three\n"
+        type_with_undo(mut editor, "u", services)?
+        assert insert_undo_text(editor) == "one two three\n"
+        type_with_undo(mut editor, "u", services)?
+        assert editor.notifications.last_error == .Some("already at oldest change")
+    }
+}
+
+test "a step that can't be reverted leaves the letters and the open step alone" {
+    provide { InputTestHost, std.tasks.PoolTasks } {
+        let services = input_services()
+        let editor = insert_undo_editor(services)?
+        // `cw` deletes and inserts at one place. No red can revert that (BUGS.md).
+        type_with_undo(mut editor, "cwA\u{1b}", services)?
+        let assert .Some(last) = current_buffer(editor.documents).undo_history().latest_transaction()
+        let step = last.id.clone()
+        type_with_undo(mut editor, "0iB", services)?
+        let _ = editor.execute(.Edits(.RevertTransaction(move step)), services)?
+        assert insert_undo_text(editor) == "BA\n" && is_insert(editor.input.mode)
+        let assert .Some(message) = editor.notifications.last_error
+        assert message.contains("revert conflict")
+        type_with_undo(mut editor, "C\u{1b}", services)?
+        assert insert_undo_text(editor) == "BCA\n" && has_sound_history(editor)
+        // The letters before the conflict ended a step, so that they count when the place is worked out.
+        type_with_undo(mut editor, "u", services)?
+        assert insert_undo_text(editor) == "BA\n"
+        type_with_undo(mut editor, "u", services)?
+        assert insert_undo_text(editor) == "A\n"
+    }
+}

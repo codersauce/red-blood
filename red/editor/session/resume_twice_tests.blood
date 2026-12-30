@@ -170,6 +170,43 @@ test "session the older snapshot repeats an insertion that a crash left open" {
     }
 }
 
+test "session a newest snapshot that an older marker passes over is copied first" {
+    provide { RestartHost } {
+        std.sys.Env.Test.set("HOME", "/home/user")
+        // The newest snapshot has another time than the marked one, or even the same.
+        for time in ["\"saved_at_ms\":1", "\"saved_at_ms\":"] { passes_over_newest(time)? }
+    }
+}
+
+priv fn passes_over_newest(
+    time: str
+) needs { RestartHost, std.sys.Env.TestControl, std.r#test.Asserts } fails { Error, red.session.Error, std.sys.IoError, std.Malformed } {
+    let dir = std.r#test.TempDir.new()?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let config = std.path.OsPath.from_str(dir.path())
+    let _ = live_once(config, EditorLife { resumes: false, typed: "one " })?
+    let _ = live_once(config, EditorLife { crashes: true })?
+    // The marker of that crash names what is now the older snapshot. The newest one has the same number.
+    let folder = config.join_str("sessions/editor-twice")
+    let latest = folder.join_str("latest.json")
+    let marked = std.sys.Fs.read_text(latest.to_str_lossy())?
+    std.sys.Fs.write_os(folder.join_str("previous.json"), std.bytes.of_str(marked))?
+    let newer = marked.replace("value\\n", "newer\\n").replace("\"saved_at_ms\":", time)
+    assert newer.contains("newer") && newer != marked
+    std.sys.Fs.write_os(latest, std.bytes.of_str(newer))?
+
+    let (claim, base, _) = red.session.SessionStore.resume_for_editor(config.join_str("sessions"))?
+    defer red.session.EditorClaim.release(move claim)?
+    assert base.buffers[0].contents == "newer\n"
+    let ids = red.text.buffer.BufferIds.new()
+    let (snapshot, first) = recover_session_journal(claim, config, ids, move base, { _ => () })?
+    assert snapshot.buffers[0].contents == "value\n"
+    let assert .Archived { kept, .. } = first
+    let assert .Some(copy) = kept
+    assert std.sys.Fs.read_text(copy.to_str_lossy())? == newer
+    assert std.sys.Fs.read_text(latest.to_str_lossy())? == newer
+}
+
 /// From the first action that the replay has read, the disk doesn't answer any more.
 priv layer FailsLater(broken: Atomic<u64>): std.sys.Fs needs { std.sys.Fs } {
     fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
@@ -317,4 +354,46 @@ test "session the user learns where the copy of a damaged snapshot is" {
         let assert .Some(shown) = editor.notifications.last_error
         assert shown.contains("The newest snapshot of this session is damaged") && shown.contains("damaged-1.json")
     }
+}
+
+test "session --resume says where the copy is if there's nothing to replay after a damaged snapshot of Rust red" {
+    provide { RestartHost } {
+        let dir = std.r#test.TempDir.with_prefix("red-resume-copy")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let config = std.path.OsPath.from_str(dir.path())
+        let store = red.session.SessionStore.for_owner(config.join_str("sessions"), "editor-rust")?
+        let saved = restore_recording("untouched")?
+        saved.journal = .None
+        for _ in 0..2 { store.write(mut saved)? }
+        std.sys.Fs.write_os(store.directory().join_str("latest.json"), std.bytes.of_str("{\"version\":2,\"cwd"))?
+
+        let host = SessionHost.new()
+        let told = try tell_of_copy(host, config)
+        SessionHost.close(move host)?
+        assert (move told)?
+    }
+}
+
+priv fn tell_of_copy(host: SessionHost, config: std.path.OsPath) -> bool needs { RestartHost, std.r#test.Asserts } fails { Error } {
+    let services = input_services()
+    services.session = .Some(host)
+    let root = config.join_str("sessions")
+    let (claim, base, _) = red.session.SessionStore.resume_for_editor(root) catch { error => fail session_error(error) }
+    let recovered = try recover_session_journal(claim, config, services.buffer_ids, move base, { _ => () })
+    let assert .Ok((snapshot, first)) = move recovered
+    let assert .WentBack(named) = first
+    let copy = named.clone()
+    let kept = std.sys.Fs.read_os(copy) ?? []
+    assert kept == std.bytes.of_str("{\"version\":2,\"cwd")
+    let editor = {
+        errdefer red.session.EditorClaim.release(move claim) ?? ()
+        restore_test_editor(services, snapshot)?
+    }
+    editor.set_session_store(services, move claim, config, root, .None, move first)?
+    let _ = editor.restore_session_snapshot(services, snapshot)?
+    // Once it's said, this is a start like any other.
+    let assert .Some(manager) = editor.sessions
+    assert manager.first is .Some(.Initial)
+    let assert .Some(shown) = editor.notifications.last_error
+    shown.contains("The newest snapshot of this session is damaged") && shown.contains(copy.to_str_lossy())
 }
