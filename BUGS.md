@@ -1557,7 +1557,7 @@ Found in 0.0.19. Issues #917, #717 and #1610 are still open. Tried again with 0.
 - **What happens:** if 8 or more chosen tests lie in one folder right below the package, it builds all tests of that folder, as long as that adds at most 128. The same goes for a whole package. If they lie in one file, it stays at that file unless the folder is small enough. Only the chosen ones run, and nothing says that others were built.
 - **Example:** `red/editor/agent` has 147 tests, so 19 chosen ones are enough. `agent_terminals/calls_tests` and `windows_tests` have 5 and 18. Alone they take 8.2 and 7.6 GB. Together they were stopped at 24.9 GB. With a file from another folder they take 8.4 GB. It's the same on c401efe6. `BLOOD_TEST_COHORT=0` switches the groups off, but doesn't help reliably: 9.3 GB on 0446e582, and stopped at 13.1 GB on c401efe6.
 - **Shortest test:** a package with two files of 4 small tests in a folder, and a third one there with 60 long functions and a test for each. With 7 tests chosen from the first two, Blood compiles 2 pieces. With all 8, it compiles 33.
-- **Status:** confirmed. It's meant to save time in the next run, so there's no error to report, at most a wish.
+- **Status:** confirmed, also in 0.0.28, where 8 chosen tests of the shortest test make it build 68. It's meant to save time in the next run, so there's no error to report, at most a wish.
 - **The port** works around it: `tools/test-parts` puts a part from another folder into such a run. It can't do that if it gets only one folder. Then call `blood test` with a file from another folder too.
 
 ### A loop over pairs can calculate with wrong values (Blood's PR #4872)
@@ -1825,19 +1825,19 @@ Read, but not run: signals, suspending with Ctrl-Z, and the waiting of threads. 
 - **Where:** the compiler, its store. The profile of `blood test --self-profile` then names a stage `fallback_full_stage`, and `check` is `0/1`.
 - **What happens:** after some edits Blood checks everything again at each test run and doesn't save the result. The tests are right, only slower: with `red/detach`, 54 s instead of 30 s in 0.0.25, and 75 s instead of 28 s in 0.0.22.
 - **Shortest way there:** run the tests twice, remove one test file, and run them twice again. A new function in `red/text` costs only about 1.4 s for each run, a new comment nothing.
-- **Status:** confirmed in 0.0.22 and 0.0.25, on 2026-12-28. No issue filed.
-- **Way around:** run `blood check` once. The next test run still checks everything, and the ones after it are quick.
+- **Status:** confirmed in 0.0.22 and 0.0.25, on 2026-12-28. 0.0.28 doesn't do it any more after a test file is removed: with `red/filetype`, 0.0.25 checks everything at each of three runs (6.6 s), 0.0.28 only at the first (then 2.6 s).
+- **Way around** before 0.0.28: run `blood check` once. The next test run still checks everything, and the ones after it are quick.
 
 ### Since 0.0.23 or later: `blood test` keeps no results for packages that link C
 
 - **Where:** the compiler. It says `test verdict cache disabled for red/detach: native link inputs could not be proved`.
 - **What happens:** it runs all tests each time. 0.0.22 takes 10 of the 51 results of `red/detach` from its cache. That made no difference in time that I could measure.
-- **Status:** seen in 0.0.25 with eight packages, not tried in 0.0.23 and 0.0.24. It stays the same with the C files of the grammars inside their package. No issue filed.
+- **Status:** seen in 0.0.25 with eight packages and in 0.0.28 with nine, not tried in 0.0.23 and 0.0.24. It stays the same with the C files of the grammars inside their package. No issue filed.
 
 ### Looking at a big struct copies it several times
 
 - **Where:** the compiler, in release builds too
 - **What happens:** `for item in items` copies each element about 5 times, and `let .Some(item) = slot` about 13 times inside a loop, although both only read it. That isn't wrong, only slow: the 4,680 bytes of a plugin record were copied so often that it took 12% of the time while typing. `let item: view Item = items[i]` copies nothing.
 - **Shortest test:** none yet. Small structs with the same kinds of fields aren't copied. It shows with `red.plugin.PluginRecord` before the commit "Plugins: read records in place": count the calls to `memmove` in `red.plugin.find_command`.
-- **Status:** confirmed in 0.0.22, by reading the machine code. No issue filed.
+- **Status:** confirmed in 0.0.22, by reading the machine code. Fixed in 0.0.28, tried on 2026-12-30 with two loops over plugin records, one for each form. With 0.0.25 they make 13 and 9 calls, some of which copy a whole record, and need 18 and 20 KB of stack. With 0.0.28 each makes one call, which compares the name. No issue filed.
 - **The port** works around it where it matters (`PORTING.md`).
