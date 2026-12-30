@@ -41,6 +41,14 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **Status:** tried on 2026-12-29 with the finished fourteenth package and 881ac1915, both the same.
 - **Repaired in the port** on `edits-while-typing`: in Insert mode, the cursor stays with its text, and so does the start of the insertion. Ctrl-U then deletes what was typed, before and after such an edit, and nothing older. Outside of Insert mode, the cursor keeps its line number, as in Rust red. Tests: `outside_edits_tests.blood`, `outside_edits_random_tests.blood` and `edits_while_typing_tests.blood` in `red/editor/edit`.
 
+### red 881ac1915 and the port: after a key to another file in Insert mode, Ctrl-U can delete older text there
+
+- **Where:** `insertion_stop` in `src/editor/insert_keys.rs` and `red/editor/insert_keys/stop.blood`. It keeps the place where the insertion started in the old file.
+- **How it happens:** it needs a key of your own in `[keys.insert]`, such as `"Ctrl-x" = "NextBuffer"` or `"NextWindow"`. Type `X` at the end of a line in one file, press the key, and type `abc` in front of `words` in the line `two words` of the other. Ctrl-U then leaves `words`: `two ` is gone as well.
+- **What's lost:** nothing for good, `u` brings it back.
+- **Status:** tried on 2026-12-30 with the finished fifteenth package and 881ac1915, both the same.
+- **Repaired in the port** on `edits-while-typing`: the insertion starts anew in the other file. Test: `red/editor/edit/outside_edits_tests.blood`.
+
 ### red 881ac1915 and the port: a completion that also edits lines above can empty a line that has only spaces
 
 - **Where:** `generated_indent` in `src/editor.rs` and `red/editor/completion/apply.blood`. It remembers the line whose indent nobody has touched by its number, and a completion doesn't change it.
@@ -609,6 +617,7 @@ On a drive that doesn't number its files, red asks before it repairs a file that
 - **Status:** confirmed with a recording of Rust red and a stand-in server.
 - **Fix:** end the snippet when an edit from outside reaches over the edge of one of its places.
 - **The port** does that. Found by Ada in the review `syntax-completion-review`.
+- **Text right beside a place counts as part of it, too:** if somebody inserts text exactly where the selected place starts or ends, such as a line above a place at the start of its line, your next letter replaces that text as well. `u` brings it back. Read in the code of both, and repaired in the port on `edits-while-typing`. Test: `red/editor/edit/outside_edits_snippet_tests.blood`. What changes inside a place still belongs to it.
 
 ### red and the port: after a crash during "save as", the text can have the old name
 
