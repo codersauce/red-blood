@@ -184,6 +184,14 @@ The first three were found by Ada in the review `safe-saves-review`, by reading.
 
 On a drive that doesn't number its files, red asks before it repairs a file that its own save broke, as for any file that somebody else has changed. That's the safe side, and `:w!` still works. The second review tried this one.
 
+### Port: a macro that stops early also ends what comes after it (the port's own difference)
+
+- **Where:** `stop_macro` and `close_macro` in `red/editor/input/macro_play.blood`. They treat the limit of 10,000 keys, too deep nesting and an empty register like an error.
+- **What happens:** if a macro reaches the limit while typing, the port goes back to Normal mode, and it forgets half a command such as `d`. After all three, the rest of a key binding doesn't run, such as `x` in `[{ PlayMacro = "b" }, "DeleteCharAtCursorPos"]`.
+- **What should happen:** as in Rust red, the macro ends and nothing else changes. Insert mode stays, a `w` after the `d` deletes a word, and the binding goes on.
+- **Shortest test:** `qboabcde`, Escape, `q3000@b` and then `l`. Rust red types the `l`, the port moves the cursor.
+- **Status:** found by `tools/compare-keys` (seed 7327 with `--more`), confirmed in a terminal with 881ac1915. The text of the macro itself and `u` are the same in both, and so are real errors and Ctrl-C. No text gets lost. The repair comes on a branch of its own.
+
 ### Port: going back two versions after a crash can leave new text unprotected (known limit)
 
 - **Where:** 443a92b2, the first version that reads short snapshots. It doesn't know yet that a session has to keep version 2 (`leaves_short_snapshot` in `red/session/write_directory.blood`, since f4832fa2).
