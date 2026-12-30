@@ -49,6 +49,22 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **Status:** tried on 2026-12-30 with the finished fifteenth package and 881ac1915, both the same.
 - **In the port,** `edits-while-typing` starts the insertion anew in the other file. Test: `red/editor/edit/outside_edits_tests.blood`.
 
+### red 881ac1915 and the port: reverting a step with several Backspaces puts the letters back in the wrong order
+
+- **Where:** `revert_transaction` in `src/editor.rs:9511` and `red/editor/edit_history.blood`. It puts several deletions at one place back in the reverse of the order in which they happened. That's right for a deletion and a new text at one place, but not for one Backspace after the other.
+- **How it happens:** in `xyfoo`, move to the `f`, press `i` and Backspace twice, then Escape. Open the edit history with `:AgentHistory` and press `r` on that step: the line is `yxfoo`. If the cursor starts one letter further right (`a` instead of `i`), it's `xfyoo`.
+- **Way out:** `u` takes the revert back. Undo itself always gives the right text, so press `u` instead if the step is the newest one.
+- **Status:** tried on 2026-12-30 with the finished fifteenth package and 881ac1915, both the same.
+- **Fix:** work out each place in the text as it is after the reverts before it, newest first, as undo does. The port still does the same as Rust red.
+
+### red 881ac1915 and the port: after `I` in Visual mode, a line added above sends the letters into the wrong rows
+
+- **Where:** `pending_select_action` in `src/editor.rs` and `red/editor/edit/blocks.blood`. It keeps the numbers of the selected rows until Escape.
+- **How it happens:** press `vjI` on two lines, and let another program add a line above before you type. Then `XY` and Escape: the letters are in the new line and the first of the two, not in the second.
+- **What's lost:** nothing, `u` takes the letters out again.
+- **Status:** tried on 2026-12-30 with the finished fifteenth package and 881ac1915, both the same.
+- **In the port,** `edits-while-typing` gives up the other rows after such an edit, as with a count. Only the row with the cursor gets the letters. Test: `red/editor/edit/outside_edits_places_tests.blood`.
+
 ### red 881ac1915 and the port: a completion that also edits lines above can empty a line that has only spaces
 
 - **Where:** `generated_indent` in `src/editor.rs` and `red/editor/completion/apply.blood`. It remembers the line whose indent nobody has touched by its number, and a completion doesn't change it.
