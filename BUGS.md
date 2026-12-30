@@ -562,6 +562,16 @@ On a drive that doesn't number its files, red asks before it repairs a file that
 - **Fixed in red** with 3e11bc81d (#588). Two gaps are left there: if the installation record itself is broken, `red plugin install` fails, although the message says to install the package again. Only `red plugin remove` helps. And `red plugin update --all` skips a damaged package without a word.
 - **The port** does what the newer red does, with recordings from it, also in the two gaps. Found by Ada in the review `plugins-review-session-data`.
 
+### red 0.18.1 and the port: a detached session that can't start on a full disk doesn't say why
+
+- **Where:** `bind_session` in `src/session_ipc/endpoint.rs`, and `wait_for_detached_owner` in `red/detach/owner.blood`. The session's process ends with "No space left on device", but its output goes to `/dev/null`.
+- **What happens:** on a full disk, `red --detach=work text` waits, and then only says "detached owner did not create its socket; run red --self-check". The self-check is about something else. No text is lost.
+- **Only the port:** the same happens with the name of a session that was ended with `kill`, as `red --stop` suggests on a full disk. Rust red starts there, because it takes the old folder again. The port wants a new folder for crash recovery, and `claim_session` in `red/startup.blood` only goes on without one in a normal window.
+- **Also:** without a terminal, `--attach` to a session that's gone says "/dev/tty: Unknown error: 6" in the port, because it looks for the terminal first. Rust red says "Connection refused (os error 61)", and so does the port in a terminal.
+- **Way out:** make room, then start it again.
+- **Status:** tried by Port catch-up on macOS on 2026-12-30, with the published 0.18.1 and the port at 82cb54f2 and 08b3ac91.
+- **Fix:** the port goes on without a place for crash recovery, on a branch of its own. The message stays as it is until Rust red has a better one.
+
 ### red 0.17.0: a full disk can cut off the file you save
 
 - **Where:** `write_contents` in `src/buffer.rs:912`. It overwrites the file in place, and only then sets its new length.
