@@ -1,18 +1,22 @@
 # Where the speed work stands
 
-For a session that starts fresh. The worktree is `/Users/fcoury/code/red-port.audit/.jobs/speed/bundle`. `SPEED.md` has the goal, the table and what was tried. Last updated 2026-12-28, 18:00.
+For a session that starts fresh. The worktree is `/Users/fcoury/code/red-port.audit/.jobs/speed/bundle`. `SPEED.md` has the goal, the table and what was tried. Last updated 2026-12-29, 10:20.
 
 **In `main` since PR 51** (3681c84f, 2026-12-28): `smaller-snapshots`, the second step of improvement 35. Results are in `tasks/smaller-snapshots.md`.
 
 **Done:** Blood 0.0.22 against 0.0.25, before and after PR 52. Nothing is slower by more than the spread, see `SPEED.md`, "Blood 0.0.22 and 0.0.25".
 
-**Next,** in this order, once Port syntax's package is built on the second Mac:
+**Also done:** `read-big-files` and `speed-accents` are in `main` since PR 53. The complete table of 2026-12-28 has the twelfth package's program next to Rust red, with both scenarios for characters outside ASCII. Linux is checked for `read-big-files` (`tasks/read-big-files.md`).
 
-1. `read-big-files`: a start with 60 MB, with 300 MB and with a small file, before and after, and whether unused room takes no memory on Linux either.
-2. `type-accents` and `words-accents` with Rust red (881ac191) beside them, for the table.
-3. Why pasting needs 9% more instructions since 0.0.25. It needs a build with function names (`--symbols`).
+**`count-in-groups`** is in `main` since PR 55 (db9f2998, 2026-12-29). The complete table of 2026-12-29 has the fourteenth package's program next to Rust red.
 
-**Not before the user has said yes:** the two ideas in `IDEAS.md` for text outside ASCII.
+**Pasting:** the 15% more instructions since PR 48 come from the compiler, which builds `parse_csi` as a function of its own (`SPEED.md`, "What the table says"). `@inline` was tried (`inline-paste-check`, 774daf36, not for merging) and changes nothing. "Look only for the end of a paste" in `IDEAS.md` would help. Port core asks the user.
+
+**The three slowest scenarios** (starting with 60 MB, long lines with `é`, quitting) are taken apart, on `slowest-three`, only documents. Causes and steps are in `SPEED.md`, "The three slowest scenarios, step by step", and four ideas in `IDEAS.md`. Nothing is built. Port core takes the best ones to the user.
+
+**The test files:** `tools/time-red` copies them from `.rust/red-plain`. On the second Mac that's red at the pin, and on the user's Mac an older version. So compare instructions of Rust files only between runs on the same Mac.
+
+**Not before the user has said yes:** sending a detached session's answer before the background work, and what's left for text outside ASCII (`IDEAS.md`).
 
 **Measurements** on the second Mac only while nothing else runs in either lane.
 
@@ -20,10 +24,6 @@ For a session that starts fresh. The worktree is `/Users/fcoury/code/red-port.au
 
 | Branch | What | State |
 |---|---|---|
-| `split-replay-tests` | Seven slow tests of the crash safety in 46 parts, because 0.0.25 runs more of them at once. | Finished. Port core and Port plugins have read it. |
-| `speed-blood-25` | The comparison of both Blood versions, documents only. | Finished. |
-| `read-big-files` | Files up to 256 MB get all their room from the start, against the 50 MB. | Written and tested. The measurements and Linux are missing. |
-| `speed-accents` | Two scenarios with characters outside ASCII, and five that waited for a picture the port doesn't draw. | Written. The numbers for the table are missing. |
 | `speed-first-key` | Only a design, for taking keys while the first snapshot is written. | On hold until the user has decided. |
 
 **Tests and measurements:** big runs on the second Mac, one paid run on GitHub per pull request, and only Port core opens those.

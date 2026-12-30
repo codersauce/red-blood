@@ -24,54 +24,91 @@ How fast the Blood port is next to Rust red, step by step. **The goal is twice a
 
 <!-- The table, written by tools/time-red -->
 
-- **Instructions: 1.53 times fewer than Rust red** over all scenarios. Worse in 2 of them: Start with 60 MB of text and move at once, Start with 60 MB of text.
-- **Time: 1.03 times as fast as Rust red** over all scenarios. Worse in 10 of them: Start with 60 MB of text and move at once, Start with 60 MB of text, Start with a text file and move at once, Start without a file, Quit, Start with a text file, for the second time, Start with a text file, Start without a file, for the second time, Start with a Rust file, Start with a Rust file, no plugins.
+- **Instructions: 1.44 times fewer than Rust red** over all scenarios. Worse in 5 of them: Move by words in a very long line with é, 漢 and 👋, Start with 60 MB of text, Start with 60 MB of text and move at once, Paste 1 MB, undo and redo it, Type in a text file with an é in each line.
+- **Time: 0.97 times as fast as Rust red** over all scenarios. Worse in 13 of them: Move by words in a very long line with é, 漢 and 👋, Start with 60 MB of text and move at once, Start with 60 MB of text, Start for the second time and jump to the end at once, Start with a text file and move at once, Start without a file, Quit, Start with a text file, for the second time, Start without a file, for the second time, Start with a text file, Start with a Rust file, Start with a Rust file, no plugins, Type in a text file with an é in each line.
 
 | Scenario | Instructions | Time | Rust red, p50 and p95 | Port, p50 and p95 | Memory, MB | Output, KB | Commit, date, load, Mac |
 |---|---|---|---|---|---|---|---|
-| Start without a file | 1.25 (1.25 to 1.25) | **0.64 (0.59 to 0.75)** | 68.4 and 68.4 ms | 108.9 and 108.9 ms | 17 → 15 | 5 → 5 | 9284ad1e against 881ac191, 2026-12-26, 2 to 2, M3 Max |
-| Start with a text file | 1.34 (1.34 to 1.35) | **0.67 (0.59 to 0.72)** | 69.0 and 69.0 ms | 102.1 and 102.1 ms | 18 → 17 | 12 → 13 | 9284ad1e against 881ac191, 2026-12-26, 2 to 2, M3 Max |
-| Start without a file, for the second time | 1.24 (1.24 to 1.25) | **0.67 (0.65 to 0.72)** | 68.5 and 68.5 ms | 100.6 and 100.6 ms | 17 → 16 | 5 → 5 | 9284ad1e against 881ac191, 2026-12-26, 2 to 2, M3 Max |
-| Start with a text file, for the second time | 1.29 (1.28 to 1.30) | **0.67 (0.61 to 0.71)** | 64.6 and 64.6 ms | 96.2 and 96.2 ms | 18 → 19 | 12 → 13 | 9284ad1e against 881ac191, 2026-12-26, 2 to 2, M3 Max |
-| Start with a Rust file | 1.23 (1.23 to 1.23) | **0.75 (0.71 to 0.78)** | 74.3 and 74.3 ms | 98.6 and 98.6 ms | 20 → 19 | 20 → 20 | 9284ad1e against 881ac191, 2026-12-26, 2 to 2, M3 Max |
-| Start with a Rust file, no plugins | 1.13 (1.12 to 1.13) | **0.82 (0.78 to 0.87)** | 55.1 and 55.1 ms | 67.1 and 67.1 ms | 13 → 13 | 10 → 10 | 9284ad1e against 881ac191, 2026-12-26, 2 to 2, M3 Max |
-| Start with 60 MB of text | **0.63 (0.63 to 0.63)** | **0.36 (0.33 to 0.37)** | 96.1 and 96.1 ms | 260.0 and 260.0 ms | 210 → 271 | 13 → 13 | 9284ad1e against 881ac191, 2026-12-26, 2 to 2, M3 Max |
-| Start with a text file and move at once | 1.34 (1.33 to 1.35) | **0.56 (0.56 to 0.57)** | 57.5 and 57.5 ms | 101.0 and 101.0 ms | 18 → 18 | 13 → 13 | 9284ad1e against 881ac191, 2026-12-26, 2 to 2, M3 Max |
-| Start with 60 MB of text and move at once | **0.63 (0.63 to 0.63)** | **0.32 (0.22 to 0.33)** | 86.3 and 86.3 ms | 267.8 and 267.8 ms | 210 → 271 | 13 → 13 | 9284ad1e against 881ac191, 2026-12-26, 2 to 2, M3 Max |
-| Type in a text file | 1.34 (1.34 to 1.35) | 1.08 (1.04 to 1.20) | 2.4 and 7.6 ms | 2.2 and 5.4 ms | 19 → 18 | 41 → 41 | 9284ad1e against 881ac191, 2026-12-26, 2 to 4, M3 Max |
-| Type in a Rust file | 1.40 (1.21 to 1.45) | 1.19 (1.13 to 1.24) | 3.3 and 7.5 ms | 3.2 and 5.9 ms | 27 → 24 | 115 → 116 | 9284ad1e against 881ac191, 2026-12-26, 2 to 4, M3 Max |
-| Type whole blocks in a Rust file | 1.37 (1.36 to 1.44) | 1.27 (1.27 to 1.29) | 5.2 and 29.1 ms | 4.8 and 23.6 ms | 27 → 26 | 201 → 200 | 9284ad1e against 881ac191, 2026-12-26, 2 to 4, M3 Max |
-| Type in a Markdown file | 1.77 (1.76 to 1.77) | 1.11 (1.10 to 1.20) | 17.8 and 19.9 ms | 15.9 and 18.2 ms | 36 → 37 | 50 → 51 | 9284ad1e against 881ac191, 2026-12-26, 2 to 3, M3 Max |
-| Move and type in long wrapped lines | 1.45 (1.45 to 1.45) | 1.37 (1.32 to 1.45) | 2.3 and 12.7 ms | 1.8 and 5.8 ms | 21 → 28 | 42 → 54 | 9284ad1e against 881ac191, 2026-12-26, 2 to 2, M3 Max |
-| Search in a Rust file | 1.69 (1.68 to 1.71) | 1.37 (1.23 to 1.50) | 1.5 and 2.3 ms | 1.2 and 2.0 ms | 21 → 20 | 55 → 53 | 9284ad1e against 881ac191, 2026-12-26, 2 to 2, M3 Max |
-| Search in 2 MB of Rust | 2.54 (2.54 to 2.56) | 3.19 (2.61 to 3.25) | 8.8 and 17.6 ms | 1.9 and 6.0 ms | 39 → 45 | 308 → 302 | 9284ad1e against 881ac191, 2026-12-26, 2 to 2, M3 Max |
-| Find a file by its name | 1.65 (1.64 to 1.66) | 1.58 (1.42 to 1.77) | 3.7 and 28.0 ms | 3.4 and 9.7 ms | 24 → 21 | 96 → 108 | 9284ad1e against 881ac191, 2026-12-26, 2 to 2, M3 Max |
-| Scroll a Rust file with j | 1.68 (1.67 to 1.68) | 1.55 (1.51 to 1.62) | 6.7 and 8.1 ms | 4.3 and 4.9 ms | 23 → 21 | 1177 → 1177 | 9284ad1e against 881ac191, 2026-12-26, 2 to 3, M3 Max |
-| Scroll Markdown with the wheel | 1.81 (1.80 to 1.82) | 1.57 (1.56 to 1.65) | 6.4 and 13.0 ms | 3.9 and 11.0 ms | 29 → 27 | 685 → 685 | 9284ad1e against 881ac191, 2026-12-26, 2 to 2, M3 Max |
-| Half pages through 2 MB of Rust | 1.83 (1.82 to 1.83) | 1.86 (1.82 to 1.89) | 10.3 and 15.3 ms | 4.8 and 9.4 ms | 31 → 47 | 837 → 797 | 9284ad1e against 881ac191, 2026-12-26, 2 to 3, M3 Max |
-| Jump around in 60 MB of text | 2.30 (2.29 to 2.31) | 1.92 (1.84 to 2.15) | 7.3 and 14.8 ms | 4.7 and 5.1 ms | 459 → 459 | 112 → 108 | 9284ad1e against 881ac191, 2026-12-26, 2 to 2, M3 Max |
-| Save the session twice with 60 MB of text | 1.09 (0.94 to 1.09) | 1.27 (1.03 to 1.36) | 3.8 and 5.4 ms | 3.2 and 4.6 ms | 766 → 707 | 2 → 2 | 9284ad1e against 881ac191, 2026-12-26, 2 to 3, M3 Max |
-| Delete, undo and redo in 2 MB of Rust | 1.25 (1.24 to 1.25) | 1.21 (1.20 to 1.24) | 14.2 and 15.8 ms | 11.6 and 12.8 ms | 27 → 34 | 231 → 226 | 9284ad1e against 881ac191, 2026-12-26, 2 to 3, M3 Max |
-| Paste 1 MB, undo and redo it | 1.01 (1.01 to 1.01) | 1.04 (1.04 to 1.14) | 7.1 and 29.4 ms | 6.5 and 27.8 ms | 31 → 33 | 31 → 31 | 9284ad1e against 881ac191, 2026-12-26, 2 to 2, M3 Max |
-| Open the Git screen and move in it | 1.70 (1.69 to 1.72) | 1.33 (1.26 to 1.40) | 2.2 and 2.8 ms | 2.1 and 2.7 ms | 22 → 20 | 35 → 33 | 9284ad1e against 881ac191, 2026-12-26, 2 to 2, M3 Max |
-| Move and scroll in a detached session | 1.53 (1.52 to 1.53) | 1.48 (1.47 to 1.51) | 10.1 and 12.0 ms | 7.0 and 7.5 ms | 21 → 19 | 770 → 770 | 9284ad1e against 881ac191, 2026-12-26, 2 to 4, M3 Max |
-| Four seconds without a key | 7.83 (7.79 to 7.88) | - | - | - | 21 → 19 | 0 → 0 | 9284ad1e against 881ac191, 2026-12-26, 2 to 3, M3 Max |
-| The same in a detached session | 5.56 (5.34 to 5.65) | - | - | - | 20 → 20 | 0 → 10 | 9284ad1e against 881ac191, 2026-12-26, 2 to 2, M3 Max |
-| Quit | 1.20 (1.20 to 1.21) | **0.65 (0.60 to 0.67)** | 42.9 and 42.9 ms | 67.1 and 67.1 ms | 21 → 19 | 0 → 0 | 9284ad1e against 881ac191, 2026-12-26, 2 to 2, M3 Max |
+| Start without a file | 1.22 (1.22 to 1.23) | **0.59 (0.56 to 0.63)** (busy) | 70.0 and 70.0 ms | 115.3 and 115.3 ms | 17 → 16 | 5 → 5 | e352852d against 881ac191, 2026-12-29, 6 to 7, M3 Max |
+| Start with a text file | 1.31 (1.31 to 1.32) | **0.67 (0.61 to 0.71)** (busy) | 69.1 and 69.1 ms | 103.0 and 103.0 ms | 18 → 18 | 12 → 12 | e352852d against 881ac191, 2026-12-29, 6 to 6, M3 Max |
+| Start without a file, for the second time | 1.21 (1.19 to 1.21) | **0.66 (0.59 to 0.70)** | 66.3 and 66.3 ms | 100.8 and 100.8 ms | 17 → 16 | 5 → 5 | e352852d against 881ac191, 2026-12-29, 4 to 5, M3 Max |
+| Start with a text file, for the second time | 1.28 (1.28 to 1.29) | **0.65 (0.62 to 0.67)** | 64.5 and 64.5 ms | 99.8 and 99.8 ms | 18 → 18 | 12 → 12 | e352852d against 881ac191, 2026-12-29, 3 to 4, M3 Max |
+| Start with a Rust file | 1.21 (1.21 to 1.21) | **0.77 (0.70 to 0.88)** | 76.5 and 76.5 ms | 101.2 and 101.2 ms | 20 → 19 | 20 → 20 | e352852d against 881ac191, 2026-12-29, 3 to 3, M3 Max |
+| Start with a Rust file, no plugins | 1.11 (1.10 to 1.11) | **0.80 (0.62 to 0.86)** | 53.4 and 53.4 ms | 66.4 and 66.4 ms | 13 → 13 | 10 → 10 | e352852d against 881ac191, 2026-12-29, 3 to 3, M3 Max |
+| Start with 60 MB of text | **0.73 (0.73 to 0.73)** | **0.48 (0.47 to 0.50)** | 97.9 and 97.9 ms | 204.7 and 204.7 ms | 210 → 271 | 13 → 13 | e352852d against 881ac191, 2026-12-29, 3 to 3, M3 Max |
+| Start with a text file and move at once | 1.31 (1.31 to 1.32) | **0.56 (0.51 to 0.60)** | 57.7 and 57.7 ms | 102.7 and 102.7 ms | 18 → 18 | 13 → 13 | e352852d against 881ac191, 2026-12-29, 3 to 3, M3 Max |
+| Start for the second time and jump to the end at once | 1.16 (1.15 to 1.16) | **0.48 (0.45 to 0.52)** | 50.4 and 50.4 ms | 99.7 and 99.7 ms | 16 → 17 | 14 → 22 | e352852d against 881ac191, 2026-12-29, 3 to 3, M3 Max |
+| Start with 60 MB of text and move at once | **0.73 (0.73 to 0.74)** | **0.39 (0.36 to 0.40)** | 81.6 and 81.6 ms | 210.8 and 210.8 ms | 210 → 272 | 13 → 13 | e352852d against 881ac191, 2026-12-29, 3 to 3, M3 Max |
+| Type in a text file | 1.35 (1.35 to 1.35) | 1.15 (1.07 to 1.34) | 2.7 and 8.4 ms | 2.6 and 5.8 ms | 19 → 19 | 41 → 41 | e352852d against 881ac191, 2026-12-29, 3 to 3, M3 Max |
+| Type in a Rust file | 1.44 (1.22 to 1.54) | 1.19 (0.94 to 1.23) | 3.7 and 8.4 ms | 3.7 and 6.6 ms | 27 → 26 | 115 → 115 | e352852d against 881ac191, 2026-12-29, 3 to 3, M3 Max |
+| Type whole blocks in a Rust file | 1.39 (1.34 to 1.40) | 1.21 (1.20 to 1.39) | 5.6 and 30.0 ms | 5.3 and 24.8 ms | 27 → 26 | 201 → 199 | e352852d against 881ac191, 2026-12-29, 3 to 3, M3 Max |
+| Type in a Markdown file | 1.82 (1.82 to 1.82) | 1.08 (1.05 to 1.11) | 17.6 and 19.9 ms | 16.3 and 19.1 ms | 36 → 39 | 50 → 50 | e352852d against 881ac191, 2026-12-29, 2 to 3, M3 Max |
+| Move and type in long wrapped lines | 1.52 (1.51 to 1.53) | 1.33 (1.11 to 1.59) | 2.6 and 12.7 ms | 1.9 and 7.0 ms | 21 → 22 | 42 → 54 | e352852d against 881ac191, 2026-12-29, 2 to 3, M3 Max |
+| Type in a text file with an é in each line | **0.91 (0.90 to 0.91)** | **0.96 (0.83 to 0.97)** | 2.8 and 9.1 ms | 2.9 and 9.3 ms | 19 → 19 | 41 → 41 | e352852d against 881ac191, 2026-12-29, 2 to 3, M3 Max |
+| Move by words in a very long line with é, 漢 and 👋 | **0.22 (0.22 to 0.22)** | **0.38 (0.33 to 0.40)** | 6.9 and 19.7 ms | 16.2 and 45.9 ms | 23 → 22 | 57 → 56 | e352852d against 881ac191, 2026-12-29, 2 to 3, M3 Max |
+| Search in a Rust file | 1.83 (1.83 to 1.84) | 1.29 (1.12 to 1.34) | 1.6 and 2.6 ms | 1.5 and 2.1 ms | 21 → 20 | 55 → 53 | e352852d against 881ac191, 2026-12-29, 2 to 2, M3 Max |
+| Search in 2 MB of Rust | 3.42 (3.40 to 3.42) | 2.75 (2.05 to 2.76) | 9.5 and 17.4 ms | 2.1 and 6.2 ms | 36 → 35 | 299 → 293 | e352852d against 881ac191, 2026-12-29, 2 to 2, M3 Max |
+| Find a file by its name | 1.63 (1.63 to 1.65) | 1.42 (1.34 to 1.75) | 4.4 and 27.9 ms | 3.9 and 9.0 ms | 24 → 22 | 100 → 112 | e352852d against 881ac191, 2026-12-29, 2 to 3, M3 Max |
+| Scroll a Rust file with j | 1.67 (1.67 to 1.68) | 1.51 (1.38 to 1.69) | 7.3 and 8.6 ms | 4.8 and 5.7 ms | 23 → 22 | 1230 → 1230 | e352852d against 881ac191, 2026-12-29, 2 to 3, M3 Max |
+| Scroll Markdown with the wheel | 1.82 (1.82 to 1.83) | 1.51 (1.38 to 1.59) | 7.1 and 14.5 ms | 4.5 and 12.6 ms | 29 → 28 | 685 → 685 | e352852d against 881ac191, 2026-12-29, 2 to 3, M3 Max |
+| Half pages through 2 MB of Rust | 1.96 (1.96 to 1.96) | 1.78 (1.68 to 2.19) | 11.0 and 15.7 ms | 5.3 and 10.0 ms | 32 → 39 | 832 → 791 | e352852d against 881ac191, 2026-12-29, 2 to 3, M3 Max |
+| Jump around in 60 MB of text | 2.31 (2.30 to 2.33) | 2.01 (1.88 to 2.87) | 7.5 and 15.6 ms | 4.6 and 5.3 ms | 459 → 398 | 112 → 108 | e352852d against 881ac191, 2026-12-29, 2 to 3, M3 Max |
+| Save the session twice with 60 MB of text | 1.18 (1.17 to 1.18) | 1.20 (1.07 to 1.50) | 4.0 and 5.7 ms | 3.3 and 4.8 ms | 766 → 769 | 2 → 2 | e352852d against 881ac191, 2026-12-29, 2 to 3, M3 Max |
+| Delete, undo and redo in 2 MB of Rust | 1.32 (1.32 to 1.33) | 1.30 (1.28 to 1.41) | 12.7 and 14.6 ms | 9.7 and 11.0 ms | 29 → 35 | 240 → 235 | e352852d against 881ac191, 2026-12-29, 2 to 2, M3 Max |
+| Paste 1 MB, undo and redo it | **0.81 (0.80 to 0.81)** | 1.05 (1.00 to 1.20) | 7.3 and 29.0 ms | 6.8 and 27.8 ms | 31 → 33 | 31 → 31 | e352852d against 881ac191, 2026-12-29, 2 to 2, M3 Max |
+| Open the Git screen and move in it | 1.75 (1.72 to 1.76) | 1.28 (1.19 to 1.58) | 2.4 and 2.9 ms | 2.4 and 2.5 ms | 22 → 21 | 35 → 33 | e352852d against 881ac191, 2026-12-29, 2 to 2, M3 Max |
+| Move and scroll in a detached session | 1.54 (1.53 to 1.54) | 1.55 (1.46 to 1.59) | 11.0 and 12.4 ms | 7.5 and 8.5 ms | 21 → 20 | 770 → 770 | e352852d against 881ac191, 2026-12-29, 2 to 2, M3 Max |
+| Four seconds without a key | 8.31 (8.23 to 8.34) | - | - | - | 21 → 20 | 0 → 0 | e352852d against 881ac191, 2026-12-29, 2 to 4, M3 Max |
+| The same in a detached session | 6.15 (6.06 to 6.32) | - | - | - | 21 → 20 | 0 → 0 | e352852d against 881ac191, 2026-12-29, 3 to 4, M3 Max |
+| Quit | 1.19 (1.18 to 1.20) | **0.62 (0.40 to 0.64)** | 44.3 and 44.3 ms | 75.3 and 75.3 ms | 21 → 20 | 0 → 0 | e352852d against 881ac191, 2026-12-29, 3 to 3, M3 Max |
 
 <!-- End of the table -->
 
-**What the table says.** It's from the quiet M3 Max (2026-12-26, from 11:09 to 11:29), with the port at 9284ad1e and Rust red at the pin, 881ac191. **2x isn't reached yet:** the time is 1.03 times as fast.
+**What the table says.** It's from the quiet M3 Max (2026-12-29, from 05:56 to 06:18), with the fourteenth package's program (e352852d, Blood 0.0.25) and Rust red at the pin, 881ac191. **2x isn't reached yet:** the time is 0.97 of Rust red's speed.
 
-- **The first key after an everyday start is answered after 107 ms, and after 63 in Rust red.** That's what one feels most, and saving is the bigger part of it. Below is where the 44 ms go.
-- **Everything after the start is at least as fast as in Rust red:** 1.44 times over the 17 scenarios that are neither a start nor quitting. The slowest is pasting 1 MB, at 1.04.
-- **The ten that are slower by the clock** are the nine starts and quitting, all of them because the port makes sure that work is safe on the disk, or because of the plugins ("Where 2x can't be reached").
-- **Against the table before** (5dffc412): typing in text went from 0.94 to 1.08, long wrapped lines from 1.07 to 1.37, and typing in Rust from 1.09 to 1.19, all from the faster search for suggestions. No scenario got slower by more than the spread. Two starts are new in the table, those for the second time. Without them, the time went from 1.04 to 1.07, and the instructions from 1.49 to 1.55.
-- **Processor time** is 1.61 times less than Rust red's, instructions are 1.53 times fewer. Only the two starts with 60 MB need more instructions.
-- **Kept aside** (`--spare`, three rounds): 1.55 for instructions and 1.18 for the time. Selecting is at 1.32, typing in Lua at 1.02, and repeating a macro at 0.98, which is within what counts as "the same". Only the start with a Lua file is slower (0.70).
+**New since the twelfth package: text with characters like `é` is faster, and everything else is the same.** The thirteenth and fourteenth package changed nothing else that these scenarios notice.
+
+| Rust red's cost divided by the port's | Twelfth package (85945c8a) | Now | Now, without the two for `é` |
+|---|---|---|---|
+| Instructions | 1.35 | **1.44** | 1.56 |
+| Processor time | 1.55 | **1.60** | 1.70 |
+| Time | 0.95 | **0.97** | 1.00 |
+| Time, without starts and quitting | 1.24 | **1.28** | 1.40 |
+| Scenarios, and those with a time | 32 and 30 | 32 and 30 | 30 and 28 |
+
+**The fourteenth package against the twelfth,** seven rounds in turns (M3 Max, alone, 2026-12-29). Above 1.00, the fourteenth is better:
+
+| Scenario | Instructions | Time | Spread of the time |
+|---|---|---|---|
+| `type-accents` | 1.81 | **1.43** | 1.35 to 1.59 |
+| `words-accents` | 3.67 | **1.49** | 1.46 to 1.55 |
+| `type-text` | 1.01 | 1.03 | 0.96 to 1.18 |
+| `type-rust` | 0.99 | 1.02 | 0.84 to 1.08 |
+| `detached` | 1.00 | 1.00 | 0.79 to 1.21 |
+| `undo` | 1.00 | 0.98 | 0.73 to 1.02 |
+| `start-text` | 1.00 | 1.03 | 0.87 to 1.06 |
+| `start-again-text` | 1.00 | 1.01 | 0.97 to 1.22 |
+| `start-rust` | 1.00 | 1.02 | 0.98 to 1.06 |
+| `quit` | 1.00 | 0.91 | 0.75 to 1.02 |
+
+Quitting looked slower here and in the table (68 → 76 ms), so it was measured again by itself: 1.01 in 25 rounds (0.72 to 1.30), 72.7 and 73.2 ms. It waits for the disk, and that varies.
+
+- **Text with many characters outside ASCII is still the slowest thing after the start.** Moving by words in a line of about 29,000 characters with many of them takes 16.2 ms, and 6.9 in Rust red (medians). It was 18.2 with the twelfth package. A letter in a line with one `é` takes 2.9 ms now, and 2.8 in Rust red. It was 4.6. What's left is in `IDEAS.md`.
+- **The first key after an everyday start is answered after 107 ms, and after 63 in Rust red** (measured by itself on 2026-12-26, `start-again-key` says 100 and 50). That's what one feels most, and saving is the bigger part of it. Below is where the 44 ms go.
+- **Everything else after the start is at least as fast as in Rust red:** 1.40 times over 17 scenarios. The slowest is pasting 1 MB, at 1.05, so the same.
+- **The eleven others that are clearly slower by the clock** are the ten starts and quitting, all of them because the port makes sure that work is safe on the disk, or because of the plugins ("Where 2x can't be reached").
+- **Clearly better since 9284ad1e,** the table before the twelfth package: starting with 60 MB of text, 260 → 205 ms (0.36 → 0.48), from the smaller recovery copies. Searching in 2 MB needs 3.42 times fewer instructions than Rust red instead of 2.54.
+- **Clearly worse since 9284ad1e: pasting 1 MB needs a quarter more instructions,** 394 → 496 million with the twelfth package. That's 0.81 against Rust red, and it was 1.01. The time is the same as before (1.04 → 1.05). It happened in two steps:
+  - **About 15% with PR 48** (Flare, switched off in a normal build). **The cause is the compiler, not our code** (looked at on 2026-12-29): `pkg/tty` is the same before (443a92b2) and after (0ab643f3). For each pasted byte, `parse_event` asks `parse_csi` whether the paste is complete. Before, `parse_csi` was built into `parse_event`. Since then it's a function of its own, and its answer of 56 bytes is copied once more for each byte. That's about 61 instructions for a byte, 335 → 398 million for 1 MB (M5 Max, two rounds, from the machine code of both packages). Escape, undo and redo need the same as before. Why the compiler decides differently isn't known. `@inline` doesn't change it ("What was tried"). What would help is in `IDEAS.md`, "Look only for the end of a paste".
+  - **+9% with Blood 0.0.25,** see "Blood 0.0.22 and 0.0.25".
+- **Memory:** within 4 MB of Rust red nearly everywhere. The start with 60 MB takes more (210 → 271 MB), and so do half pages (32 → 39) and undo (29 → 35) in 2 MB of Rust. Jumping around in 60 MB takes less (459 → 398).
+- **The files are a little different from the table of 9284ad1e.** Since the twelfth package's table, the scenarios with Rust files open red's source at the pin, and before that it was an older one (`src/editor.rs` has 53,226 instead of 51,558 lines). Both editors always open the same file. The twelfth package with both versions (instructions, three rounds, M5 Max): the average changes by less than 1%. Of the differences above, that explains none, only that undo went from 1.25 to 1.32.
+- **Small files start as fast as before the repair for big ones** (`read-big-files`). The twelfth against the eleventh package, 15 rounds: 0.99 (0.86 to 1.12) for the first start and 1.01 (0.86 to 1.08) for the second. Instructions are at 1.00.
+- **Processor time** is 1.60 times less than Rust red's. Three scenarios need clearly more: moving by words with many characters outside ASCII, and the two starts with 60 MB.
+- **Kept aside** (`--spare`, three rounds, with 9284ad1e): 1.55 for instructions and 1.18 for the time. Selecting is at 1.32, typing in Lua at 1.02, and repeating a macro at 0.98, which is within what counts as "the same". Only the start with a Lua file is slower (0.70).
 - **A detached session** (`tools/time-sessions`): a letter takes 6.1 ms and 5.0 in Rust red (0.82) in the test's text, which has emoji and Chinese characters in every line. In plain ASCII text the port is faster, see "Sessions" below. The wheel is at 1.09 and a whole redraw at 1.10. A paste and coming back are the same in both (1.02 and 1.01).
 - **How exact the times are:** the same program twice came out at 0.95 to 1.01. So a time between about 0.9 and 1.1 means "the same". Instructions were at 0.99 to 1.00.
-- **What else ran there:** nothing of ours, load 2 to 4, no swap in use.
+- **What else ran there:** nothing of ours, load 2 to 4, and up to 7 in the first two starts.
 
 **Until the first key is answered,** in a home already in use (M3 Max, alone, 2026-12-26, medians of 24 starts each in turns, 8 with 60 MB, half a second between them). `G`, pressed at the first picture, jumps to a line that nothing else can bring to the screen, so no other picture counts:
 
@@ -89,16 +126,16 @@ How fast the Blood port is next to Rust red, step by step. **The goal is twice a
 - The parts were recorded in starts of their own, so they don't add up exactly. "First key answered" in the next table stops at the last picture after `j`, also if a plugin drew it, and it's from new homes.
 - `start-again-key` in `tools/time-red` measures this from now on. It's at 0.48 of Rust red's speed there (0.42 to 0.51), and not at 0.59 as here, because the starts follow each other without a pause.
 
-**Starting, in milliseconds** (the same run): until the first picture, until the last one, and until a `j` pressed at the first picture is answered:
+**Starting, in milliseconds** (the same run as the table): until the first picture, until the last one, and until a `j` pressed at the first picture is answered:
 
 | Start | First picture, Rust red → port | Last picture | First key answered |
 |---|---|---|---|
-| Without a file | 49 → 78 | 68 → 109 | - |
-| Text file | 50 → 69 | 69 → 102 | 58 → 101 |
-| Rust file | 55 → 67 | 74 → 99 | - |
-| Without a file, for the second time | 49 → 67 | 69 → 101 | - |
-| Text file, for the second time | 45 → 66 | 65 → 96 | - |
-| 60 MB of text | 76 → 81 | 96 → 260 | 86 → 268 |
+| Without a file | 49 → 80 | 68 → 112 | - |
+| Text file | 52 → 71 | 71 → 103 | 55 → 105 |
+| Rust file | 54 → 69 | 73 → 100 | - |
+| Without a file, for the second time | 49 → 65 | 67 → 99 | - |
+| Text file, for the second time | 45 → 70 | 64 → 102 | - |
+| 60 MB of text | 77 → 82 | 96 → 206 | 84 → 207 |
 
 **That's the first start in a new home,** because the scoreboard gives each run an empty one. In a home already in use, the difference is smaller (medians of 11 or 12 starts each, 2026-12-26, three editors in turns, load 3 to 5, M3 Max):
 
@@ -109,7 +146,7 @@ How fast the Blood port is next to Rust red, step by step. **The goal is twice a
 | Without a file, no plugins | 44 → 64 | 42 → 47 |
 | Text file, no plugins | 43 → 52 | 41 → 47 |
 
-`start-again-empty` and `start-again-text` measure that from now on. By the last picture, they're at 0.67 and 0.64 of Rust red's speed, with 1.25 and 1.29 times fewer instructions.
+`start-again-empty` and `start-again-text` measure that from now on. By the last picture, they're at 0.69 and 0.64 of Rust red's speed, with 1.20 and 1.29 times fewer instructions.
 
 **Sessions** (`tools/time-sessions`, M3 Max, alone, 2026-12-28, 138eaa47 against 881ac191, the middle of four rounds in turns):
 
@@ -130,9 +167,9 @@ How fast the Blood port is next to Rust red, step by step. **The goal is twice a
   | Plain ASCII | 3.90 ms | 3.34 ms | 1.17 |
   | The same without suggestions | 4.11 ms | 3.15 ms | 1.30 |
 
-  It's not only detached sessions: in a normal window, a single `é` in each line already takes the port from 9.0 to 16.4 million instructions for a letter, and Rust red from 10.3 to 11.3. In a line of about 29,000 characters with many of them, moving by words takes about 40 ms for a key, and 2.5 in Rust red. **No scenario of the board has such text,** so it didn't show there.
+  It's not only detached sessions: in a normal window, a single `é` in each line already takes the port from 9.0 to 16.4 million instructions for a letter, and Rust red from 10.3 to 11.3. In a line of about 29,000 characters with many of them, moving by words takes about 40 ms for a key, and 2.5 in Rust red. **Since 2026-12-28 the board has two scenarios with such text.** Before, it didn't show there.
 
-  Two ideas for it are in `IDEAS.md`: "Count characters outside ASCII in groups" and "Send a detached session's answer before the background work".
+  Counting in groups helps here (`count-in-groups`, "What was tried"). These tables are from before it. More ideas are in `IDEAS.md`: "Text outside ASCII: what's left after counting in groups" and "Send a detached session's answer before the background work".
 - **Only compare numbers of the same run.** On 2026-12-26 a letter was at 4.5 → 5.4 ms, and within an hour the redraw went from 15.0 → 15.4 to 9.6 → 9.0.
 - **Rust red looks for updates** a second after a start, once a day in each home, also in a detached session. The port doesn't. Until e4d543e3 (2026-12-27), `time-sessions`, `time-letters` and `time-plugins` left that on. With it on and off in turn, only the whole redraw differs: Rust red takes 9.48 ms with it (8.59 to 9.74) and 10.44 without (10.08 to 10.59). Why it's faster with it wasn't looked into. So the ratio there was 0.99 with it, and is 1.10 without.
 - **The board isn't affected,** because `tools/time-red` has had updates off from the start. Neither are the terminals, which it measures too.
@@ -186,8 +223,8 @@ The tenth package (0.0.22) against 7cea2354 (0.0.25), both with `--lto thin`, in
 | Save the session twice with 60 MB of text | 0.99 (0.99 to 1.00) | 1.00 (0.86 to 1.03) | **769 → 819** | 5 |
 
 - **The other scenarios of the board,** without the second start with 60 MB, are between 0.98 and 1.04 in time, with 1.00 inside the spread, and at 0.99 to 1.00 in instructions. The most memory is within 2 MB.
-- **50 MB more with 60 MB of text,** the same in both starts: the buffer for reading a file starts at 16 MB and grows. Since 0.0.25, what it grew out of still counts as red's memory, 16 and 32 MB. It stays in use, and saving the session adds nothing to it. `BUGS.md` has a small program for it. Files up to 16 MB aren't affected.
-- **Pasting 1 MB needs 9% more instructions.** Why isn't known yet.
+- **50 MB more with 60 MB of text,** the same in both starts: the buffer for reading a file starts at 16 MB and grows. Since 0.0.25, what it grew out of still counts as red's memory, 16 and 32 MB. It stays in use, and saving the session adds nothing to it. `BUGS.md` has a small program for it. Files up to 16 MB aren't affected. **Repaired:** files up to 256 MB now get all their room from the start, and with 60 MB the memory is at 271, 397 and 769 MB again (`tasks/read-big-files.md`).
+- **Pasting 1 MB needs 9% more instructions,** all of them where the terminal's input is read. For each pasted byte, `pkg/tty` compares with the two marks around a paste. 0.0.22 built `std.bytes.starts_with` and `ends_with` into that loop, and 0.0.25 calls them. A small program with only this parser needs 267 instead of 221 million instructions for 1 MB, so 46 million more, and red needs 45 million more. The time is the same, about 18 ms (M5 Max in use). An idea that avoids most of this work is in `IDEAS.md`, "Look only for the end of a paste".
 - **Indenting in Rust** (five rounds, scenarios of this comparison only): 50 lines again at 1.00 for instructions and 0.98 (0.88 to 1.07) for the time, typing nested blocks at 0.99 and 1.02 (0.96 to 1.03).
 - **Moving by words in a very long line** with plain text, one accent every 14 words or many other characters: 0.99, 1.00 and 1.00 for instructions, and 0.99 to 1.00 for the time.
 - **Typing in a Rust file varies a lot between runs,** by up to 16% in instructions, with either version. Five rounds gave 0.93 once and 0.98 once, nine gave 0.99. So a single comparison with five rounds says little there.
@@ -234,10 +271,85 @@ The tenth package (0.0.22) against 7cea2354 (0.0.25), both with `--lto thin`, in
 | **Plugins: hand over their 160 editor calls at once** when they load, instead of one by one (`speed-plugins`, fdc7051b) | 3 ms per start: in a timing test, these calls took 4.2 of the 31 ms that a first round of loading takes | Instructions 1.00, time 0.97 to 1.01 in four kinds of start, five rounds each. Building the list costs as much as the calls it saves | no |
 | **Suggestions: look for the beginnings of words 64 bytes at a time** (3352b2a3), and read only the words that begin with the right letter | Clearly faster typing in text, because the search was about 60% of the work at the letters that start one | Five rounds against the same code without it: typing text 1.39 in instructions and 1.19 in time, wrapped lines 1.75 and 1.24, Rust 1.13 and 1.11, whole blocks 1.07 and 1.04, Markdown 1.02 and 1.00. **Against Rust red: typing text 1.17 in time, wrapped lines 1.38.** Before that they were at 0.94 and 1.07 | yes |
 | **Selecting: work out readable colors once per run of equal cells** (dbdc0ee5, `speed-select`). For each selected cell, red looks for a text color that stays readable on the selection's background, in up to 32 steps. With several lines selected that was 76% of a key | Less than half the processor time for `j` and `k` with a selection | Seven rounds against the same code without it: 1.60 in instructions and 1.44 in time. Against Rust red, 0.92 → **1.34** in time and 1.41 → 2.23 in instructions. `j` and `k` with lines selected went from 1.38 to 0.88 ms of processor time, so 36% less and not half. Five other scenarios stayed the same (0.99 to 1.09) | yes |
+| **Count characters outside ASCII in groups** (99988d17, `count-in-groups`). To find a place in the text, red counts characters. A group of 64 or 16 bytes with an `é` or an emoji in it was counted one character at a time | Typing with such characters clearly faster, plain text the same | Nine rounds against the same code without it, M3 Max, alone. **Instructions and time:** typing with one `é` in each line 1.41 and 1.22, with many such characters 1.53 and 1.67, moving by words in a line of about 29,000 characters 6.18 and 2.62. **Plain text:** typing 1.01 and 1.00, moving by words 1.01 and 1.01, in a very long line 1.00 and 0.99. Scrolling, searching, undo and starting with a text file: 1.00 and 0.98 to 1.05. **Against Rust red** (time): `type-accents` 0.68 → **0.91**, `words-accents` 0.28 → **0.39**. A first version needed 0.6% more instructions for typing plain text. Counting the last few bytes in one group as well turned that into 0.8% less. The final version (39c787e1) is measured below | yes, Ada and Port core have read it |
+| **`@inline` for the check for a paste's end** (774daf36, `inline-paste-check`). Since PR 48 the compiler makes a function of its own of `parse_csi`, which runs for every byte of a paste ("What the table says") | About 61 instructions less for each byte, so about 60 million of 495 for 1 MB | Nine rounds against the fourteenth package, M3 Max, alone: pasting 1 MB 1.00 in instructions and 1.00 in time, half a megabyte 1.00 and 0.97. Typing and starting 0.95 to 1.01 in time. **The compiler didn't follow the hint:** both programs have the same machine code, instruction by instruction (compared without the numbers in them, such as addresses). `@inline` only becomes LLVM's `inlinehint`, not `alwaysinline`, so LLVM still weighs whether it's worth it | no, it brings nothing |
+
+**Counting in groups makes 1 to 3 bytes of plain text slower, and that stays.** Processor cycles for one call of `scan` with 39c787e1, a program that does nothing else, 60 million calls, median of five (M5 Max):
+
+| Plain text | Old | New |
+|---|---|---|
+| 1 byte | 4 | 15 |
+| 2 bytes | 9 | 15 |
+| 3 bytes | 13 | 14 |
+| 4 bytes | 17 | 15 |
+| 8 bytes | 34 | 15 |
+| 15 bytes | 61 | 15 |
+| 17 bytes, so a group of 16 and 1 | 10 | 21 |
+| 65 bytes, so a group of 64 and 1 | 10 | 22 |
+| 79 bytes, so a group of 64 and 15 | 71 | 22 |
+| A text that is only 1 byte long | 3.5 | 6.3 |
+| A text that is only 15 bytes long | 57 | 67 |
+
+- **Why:** the last bytes are now counted together, which costs the same for 1 byte as for 15. Before, each byte was counted by itself. Texts under 16 bytes still are, and take 3 to 10 cycles more than before.
+- **Why it stays:** at worst it's about 11 cycles more, a few billionths of a second for a call. From 4 bytes on it's faster, up to four times. A special way for so few bytes would be one more place for a mistake. In red itself, plain text isn't slower, as the next table shows.
+
+**Plain text with the final version** (39c787e1), which also stops when the end lies behind the text. Compared with the twelfth package's program (85945c8a), M3 Max, alone, 2026-12-28 and 29. Above 1.00, the new one is better:
+
+| Scenario | Rounds | Instructions | Time | Spread of the time |
+|---|---|---|---|---|
+| `type-none` | 21 | 1.01 | 1.00 | 0.90 to 1.19 |
+| `type-rust` | 9 | 1.01 | 1.02 | 0.83 to 1.10 |
+| `move-none` | 21 | 1.02 | 0.98 | 0.83 to 1.21 |
+| `words-ascii` | 9 | 1.01 | 1.05 | 0.99 to 1.35 |
+| `scroll-rust` | 9 | 1.01 | 1.01 | 0.94 to 1.13 |
+| `pages` | 9 | 1.02 | 1.02 | 0.85 to 1.04 |
+| `search-rust` | 9 | 1.01 | 1.01 | 0.85 to 1.35 |
+| `search-big` | 9 | 1.01 | 1.02 | 0.85 to 1.40 |
+| `undo` | 9 | 1.00 | 1.02 | 1.00 to 1.15 |
+| `start-text` | 9 | 1.00 | 1.01 | 0.94 to 1.15 |
+| `start-again-text` | 9 | 1.00 | 1.00 | 0.95 to 1.14 |
+| `start-rust` | 9 | 1.00 | 1.03 | 0.92 to 1.19 |
+| `start-big` | 9 | 1.00 | 1.01 | 0.98 to 1.06 |
+
+Nothing is slower by more than the spread, and nothing needs more instructions. `move-none` is the only one below 1.00: 0.95 in a first run of nine rounds on a busy Mac, and 0.98 in 21 rounds on a quiet one. That's 0.03 ms for a key, with 2% fewer instructions. For comparison, typing with one `é` in each line (`type-one`) is at 1.41 in instructions and 1.22 in time.
+
+## The three slowest scenarios, step by step
+
+Measured on 2026-12-29 with the fourteenth package (e352852d) against Rust red (881ac191), on the M3 Max, alone. The steps come from a log of what each editor asks from macOS, in 10 rounds with 60 MB and 16 for quitting. The shares of the work come from `sample`. Both slow the editors down a little, so the totals are higher than in the table. Nothing is built from this yet. The ideas are in `IDEAS.md`, with what they'd touch.
+
+**Start with 60 MB of text** (0.48 in time, 0.73 in instructions). **Loading the text isn't the problem.** Reading it, checking it and building the rope takes the port about 10 ms, and Rust red about 15. Up to the first picture, a file of 61 instead of 1 MB costs the port 154 million more instructions, and Rust red 457 million (M5 Max, three rounds, as are the nine seconds below). Everything that the port does more comes after the first picture, and none of it is needed for that picture:
+
+| After the first picture (at 92 ms, Rust red 78) | Time |
+|---|---|
+| Bring the text into the snapshot's format | 17 ms |
+| Write the recovery copy, and wait until the disk has it and its folder | 28 ms |
+| Read the copy back and check it: SHA-256 is 20 ms, checking the text 12 ms | 43 ms |
+| Open the journal: five syncs, one after the other | 21 ms |
+
+- **The rest of the 128 ms** is handing the text over, starting threads and drawing.
+- **The scenario compares different work.** It ends before Rust red writes its first copy, which comes about five seconds later. After nine seconds, Rust red has needed 2,390 million instructions and 456 MB of memory, and the port 1,111 million and 273 MB.
+- **What could go:** the SHA-256 and the check of the text could run while red waits for the disk anyway. That's up to 28 ms, estimated.
+
+**Move by words in a very long line** with é, 漢 and 👋 (0.38 in time, 0.22 in instructions). After each key, `clamp_cursor_to_line` counts all of the line's 29,000 characters, only to see whether the cursor is behind the end. That's 498 of 648 ms of work, and 134 of 283 in Rust red. Counting up to the cursor would be enough.
+
+**Quit** (0.62 in time, 1.19 in instructions). It's still the waiting for the disk. The port does less work than Rust red, but syncs 10 times for 47 ms, one after the other. Rust red syncs three times for 16 ms:
+
+| Step, from pressing the key | Port | Syncs | Rust red |
+|---|---|---|---|
+| Save the preferences | 3 to 17 ms | 2 | 7 to 15 ms, 1 sync |
+| Save them again, with what the plugins store at the end | 17 to 29 ms | 2 | - |
+| Sync the journal | 29 to 34 ms | 1 | - |
+| The last snapshot: a copy of the one before, the new one, and their folder twice | 34 to 59 ms | 4 | 17 to 32 ms, 2 syncs |
+| End the plugins and threads | 59 to 68 ms | 0 | 32 to 46 ms, also the end of the program |
+| Sync the journal once more | 68 to 72 ms | 1 | - |
+| End the program | 72 to 79 ms | 0 | see above |
+
+- **Two saves at the same time are nearly as fast as one** on this disk: 6.7 ms, and 11.2 one after the other (4 KB each, medians of 60 rounds, outside of red). With 120 KB it's 6.6 and 11.8. So overlapping some of the steps would save time without leaving out a sync, about 9 ms by estimate.
+- **Even then it stays slower than Rust red,** as long as every sync stays.
 
 ## Where 2x can't be reached
 
-- **Starting.** The port is slower by the clock (0.58 to 0.79), though it needs fewer instructions (1.13 to 1.34) and less processor time. **Where an everyday start goes,** with a text file and in a home already in use (M3 Max, alone, 2026-12-26, medians of 16 starts each in turns, port a7af376d):
+- **Starting.** The port is slower by the clock (0.47 to 0.84, without the two starts with 60 MB), though it needs fewer instructions (1.07 to 1.31) and less processor time. **Where an everyday start goes,** with a text file and in a home already in use (M3 Max, alone, 2026-12-26, medians of 16 starts each in turns, port a7af376d):
 
   | Until the first picture | Rust red | Port | Difference |
   |---|---|---|---|
@@ -257,8 +369,8 @@ The tenth package (0.0.22) against 7cea2354 (0.0.25), both with `--lto thin`, in
   - **What was measured how:** the first table without any tool. The parts come from a log of what each editor asks from macOS, and from `sample`. Both slow a start down, so only the parts' sizes count, and they add up to the first table.
 
   With the old pin the port was ahead, only because Rust red waited 60 ms for the terminal. macOS alone takes 42 million instructions before the port does anything, and 59 for Rust red (measured with `--version`). An empty start takes 278 against 331 in all.
-- **Starting with 60 MB of text.** The port writes its first snapshot right after the first picture, because the crash journal builds on it, and Rust red writes its first one about five seconds later. **Until that snapshot is on the disk, the port takes no key.** The text is there sooner than in Rust red (51 against 104 ms), but a `j` pressed at that moment is answered after 126 ms, and after 7 in Rust red. So with 60 MB one can work after about 177 ms, and after 111 in Rust red. On the M3 Max it's 258 and 85. **Where that time goes** (a profile on the M3 Max, 2026-12-26): the snapshot takes 122 ms in a thread of its own. 47 are for writing the file, nearly all of it waiting until the disk really has it, 17 for bringing the text into the snapshot's format, and 58 for reading the file back and checking it, mostly SHA-256. With a small file it's 63 against 84 ms, though the `j` itself takes 29 against 5 (M5 Max, seven starts each, 2026-12-25). This page said before that nobody waits for this snapshot, which was wrong. The two scenarios that move at once show it now. A way out is in `IDEAS.md`. It touches crash safety, so it isn't built.
-- **Quitting.** The terminal is free again after about 0.5 ms, but the shell's prompt only comes once red has ended. That takes about 50 ms, in Rust red 21 to 25. On the M3 Max it's 65 and 44. Most of the time is waiting for the disk: with a 100 KB file, the port asks it 10 times to write everything down, which takes 39 to 46 ms, and Rust red twice, for 13 to 16 ms (M5 Max, 2026-12-25). Four of the ten are for the preferences, which the port saves before the plugins' last word and again after it, and Rust red doesn't sync them at all. The others are for the snapshot, the one before it, and the journal. With a 1.4 MB file it was 8 in an earlier version. After that, up to 18 ms go into freeing memory that macOS would take back anyway: the index of `:explore` and the syntax trees. Blood has no way to skip that. That's what crash safety costs, and it stays.
+- **Starting with 60 MB of text.** The port writes its first snapshot right after the first picture, because the crash journal builds on it, and Rust red writes its first one about five seconds later. **Until that snapshot is on the disk, the port takes no key.** The text is there sooner than in Rust red (51 against 104 ms), but a `j` pressed at that moment is answered after 126 ms, and after 7 in Rust red. So with 60 MB one can work after about 177 ms, and after 111 in Rust red. On the M3 Max it was 258 and 85, and since the smaller recovery copies it's 207 and 84. Where that time goes now is above, in "The three slowest scenarios, step by step". With a small file it's 63 against 84 ms, though the `j` itself takes 29 against 5 (M5 Max, seven starts each, 2026-12-25). This page said before that nobody waits for this snapshot, which was wrong. The two scenarios that move at once show it now. A way out is in `IDEAS.md`. It touches crash safety, so it isn't built.
+- **Quitting.** The terminal is free again after about 0.5 ms, but the shell's prompt only comes once red has ended. That takes 75 ms on the M3 Max, and 44 in Rust red. Most of it is waiting for the disk, see the steps above. This page said before that Rust red doesn't sync the preferences. That was wrong: the pinned version does it once. After a longer session, freeing memory that macOS would take back anyway can add up to 18 ms (M5 Max, 2026-12-25), for the index of `:explore` and the syntax trees. Blood has no way to skip that. The syncs are what crash safety costs, and they stay.
 
 - **With the smaller recovery copies** (improvement 35, tenth package), a 61 MB file on the M3 Max, 2026-12-28:
 
@@ -290,7 +402,7 @@ The highest amount in each scenario, in MB, medians of three runs each on 2026-1
 | Search in 2 MB of Rust | 42 | 70 | 42 |
 | Delete, undo and redo in 2 MB of Rust | 26 | 45 | 32 |
 
-- **Still more than Rust red,** on the M3 Max on 2026-12-26: the start with 60 MB (210 → 271), half pages (31 → 47), undo (27 → 34) and search (39 → 45) in 2 MB of Rust, and long wrapped lines (21 → 28). In an earlier measurement with two runs, Rust red took 41 to 64 MB for half pages, so that one varies.
+- **Still more than Rust red,** on the M3 Max on 2026-12-28, by more than 4 MB: the start with 60 MB (210 → 272), half pages (32 → 39) and undo (29 → 35) in 2 MB of Rust. Search and long wrapped lines aren't among them any more (36 → 35 and 21 → 22). In an earlier measurement with two runs, Rust red took 41 to 64 MB for half pages, so that one varies.
 - **What the last repairs cost:** saving the session twice took 647 MB before them (e8d461fc).
 - **Saving twice with 60 MB** took more processor time than in Rust red here (898 against 611 ms, busy M5 Max). On the quiet M3 Max it's about the same: 806 against 830 ms.
 - **What it was:** besides the text and its saved state, the port held both again for the snapshot, their finished JSON, that JSON once more while writing, and the whole file once more while checking it.
@@ -299,16 +411,21 @@ The highest amount in each scenario, in MB, medians of three runs each on 2026-1
 
 ## Not tried yet
 
+- **Pasting: look only for the end of the paste,** instead of checking all of it again as keys for each byte. See `IDEAS.md`. Up to 18 ms for 1 MB, not measured.
 - **Starting: take keys while the first snapshot is written.** See `IDEAS.md`.
-- **Quitting: save the preferences and the last snapshot at the same time.** See `IDEAS.md`.
-- **No SHA-256 for snapshots that the writer still has.** It could compare the file with the bytes it holds. A quarter of the time of a start with 60 MB is hashing, all of it in the background.
+- **Long lines with characters outside ASCII: count only up to the cursor.** See `IDEAS.md`. 77% of the work while moving by words there.
+- **Suggestions: check the common letters first.** See `IDEAS.md`. Up to 40% of the work while typing with an `é` in each line.
+- **Quitting: prepare the last snapshot while the preferences are saved.** See `IDEAS.md`. About 9 ms, estimated.
+- **Starting with 60 MB: check the recovery copy while the disk writes it.** See `IDEAS.md`. Up to 28 ms, estimated.
 - **Starting: read the plugins' source code on other threads.** See `IDEAS.md`. A timing test outside of red says 7.5 → 2.2 ms with four threads, so about 5 of the 8 ms that the plugins cost more than in Rust red.
 - **Starting: sync the new session's folder while the plugins load.** See `IDEAS.md`. Up to 4.5 ms, not measured.
 
 ## Ideas that would also help Rust red
 
-From profiles of Rust red at the old pin, a9af0d1f. None of them has been tried there.
+From profiles of Rust red at the old pin, a9af0d1f, unless an entry says something else. None of them has been tried there.
 
+- **Long lines: each key counts the whole line,** several times, only to see whether the cursor is behind its end (`clamp_cursor_to_line`). In a line of 29,000 characters with some outside ASCII, that's 134 of 283 ms of work while moving by words (881ac191). Counting up to the cursor would be enough.
+- **Pasting: each byte is checked as a key.** The modified crossterm adds a byte and then calls `parse_event` for everything so far (`vendor/crossterm/src/event/source/parser.rs`), also in the middle of a paste, where only the closing mark matters. The port has the same loop, and there it's most of the time for reading a paste. From reading the code, not measured in Rust red.
 - **Typing: the state for plugins** is put together again after each key, for 15% of the time, also if no plugin asks for it.
 - **Typing: the current folder** is asked from macOS on every key (`getcwd`, 6%), and the project folder is looked at for Git's branch. Both could be remembered for a moment.
 - **Typing: splitting lines into characters as people see them** takes 11%. Lines that are plain ASCII don't need it.

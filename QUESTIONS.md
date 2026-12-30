@@ -1,12 +1,17 @@
 # Questions for the next stop
 
-As of 2026-12-28, about 13:00. Three are open, and none is urgent. Everything else is below as "I'd do it like this unless you object".
+As of 2026-12-29, in the afternoon. Eight are open, and none is urgent. Everything else is below as "I'd do it like this unless you object".
 
 ## Please decide
 
 1. **Should red take keys while it writes its first recovery copy?** On hold: you lean towards yes and wanted a simpler explanation first. Measured since: in 35 of 35 starts, seven of red's own plugins had already asked for something, and then early keys aren't safe. So with the default settings it would save nothing. My advice is to drop it, together with the idea about syncing the session's folder. The first key stays slower than in Rust red then, 107 against 63 ms.
 2. **May two ideas make the first picture come sooner?** (`IDEAS.md`) Today it's there after 73 ms in the port and 58 in Rust red. Getting the plugins ready on several threads saves about 5 ms and touches nothing that saves your work. Syncing the session's folder beside other work saves up to 4.5 ms, touches crash safety, and only makes sense together with taking keys earlier (question 1). I recommend yes to the first one, after the terminals and Flare, and to drop the second one if you drop question 1.
 3. **Should red wait with loading a changed file as long as you can still redo something?** If you have unsaved lines, another program changes the file, and you undo the last of your lines, red loads the version from disk at once. Ctrl-r then does nothing, because your lines are on another branch of the undo history: `u`, `g-` and Ctrl-r bring them back. Rust red does the same, so nothing is lost and nothing is different. Port agents found it with random runs. I'd leave it, unless it bothers you. If it does, please change it in Rust red too.
+4. **May red take over a paste in one piece?** (`IDEAS.md`, "Look only for the end of a paste") Today it checks after every byte whether the paste is complete. That's up to 18 of the 28 ms for 1 MB, and nothing that one notices for a few lines. The risk is small: the same text has to arrive in the same way, and new tests and a review by another model would check that. My advice is yes, but it can wait.
+5. **May two small steps make text with characters such as `é` faster?** (`IDEAS.md`) Neither touches saving or crash recovery. **First:** after each key, red counts the whole line only to see whether the cursor is behind its end. Counting up to the cursor is enough, which could save up to three quarters of the work near the start of a very long line. **Second:** the search for suggestions looks up each such character in a big table. Checking the common letters first could save up to 1.7 ms of work for each key. Both are estimates. My advice is yes to both.
+6. **May `red --resume` open the newest texts even if only their undo history is broken?** Today both editors then go back to the older recovery copy, and what was typed since is missing. The port would open the newest texts, say that undo is gone for that file, and keep the damaged copy. For that, two tests that come from Rust red have to expect the newest text instead of the older one, in twelve cases. The known cause gets repaired anyway (undo in Insert mode), so this is a safety net against mistakes that nobody knows yet, and for sessions that already have it. My advice is yes. Since then, Rust red has a repair that does the same. It's finished but not published, and its complete checks are still running. If the user publishes it, the port follows with the next pin, and this question is settled.
+7. **May a plugin's edit while the user types behave differently from Rust red?** Today, in both editors, the cursor stays in its column when a plugin inserts text before it, so the next letters land in the wrong place, in the worst case in another line. One `u` takes back the plugin's edit and the letters typed before it. The port would let the cursor follow its text, and give the plugin's edit an undo step of its own, as it will for an agent's edit. For that, two recordings from Rust red (`edits_while_typing` and `undo_after_typing`) have to expect something else. My advice is yes. Until then, it stays as in Rust red.
+8. **May ten recordings from Rust red have the port's own values from an undo while typing on?** The fifteenth package waits for this one. In these ten, Rust red undoes the wrong letters, and in eight its own check refuses the undo history afterwards. The port takes back what was just typed. Rust red does the same after Escape and `u`, in all ten. The recordings stay as they are, and every step before the undo is still compared with them. From there on, a list (`red/fixtures/next/undo_while_typing.jsonl`) has the port's values, with Rust red's value and the reason. It fails as soon as Rust red no longer differs, so it goes away once red's own repair is pinned. My advice is yes.
 
 ## I'd do it like this unless you object
 
@@ -39,6 +44,12 @@ As of 2026-12-28, about 13:00. Three are open, and none is urgent. Everything el
 - Quitting keeps saving the settings and then the session. Doing both at once would save up to 10 of 65 ms (estimate) and touches crash safety.
 
 ## Decided
+
+On 2026-12-28, in the evening, through your other Claude session:
+
+- **Counting characters such as `é` and emoji in groups: yes** (first idea in `IDEAS.md`), as a step of its own. Before the merge: the new counting compared with the old one on many random texts, the recordings, a review by another model, and numbers before and after. Plain text mustn't get slower. The second idea there, sending the answer before the background work, wasn't part of it.
+- **`tools/check-unsaved` may change: yes,** in a commit of its own. It may wait until red has noted a save, and a new scene ends red just before that note and requires that no text is lost. The new scene has to fail with a copy of red that loses text.
+- **Blood 0.0.26 gets skipped, and the port stays on 0.0.25.** The branch `blood-26-trial` with its notes and the installed version stay for comparison. The lists of packages that newer versions ask for still go into `main`, tested with 0.0.25.
 
 On 2026-12-28, about 13:00, through your other Claude session ("Yes to all 5 questions"):
 

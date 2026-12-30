@@ -6,6 +6,16 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 
 ## Can lose work, hang or crash the installed red
 
+### The port up to the thirteenth package: after `J`, a replacement over the selection also changes the line below
+
+- **Where:** `update_mark_anchors` in `red/editor/edit/anchors.blood`, since 263d06e5 (2026-12-24), so in every package so far. The end of a selection stays on its character if an edit keeps the number of characters. `gv` needs that after `~` and `r`. `J` puts a space where a line break was, and that keeps the number too. Only the line of the mark wasn't worked out again, and the range `'<,'>` reads that line.
+- **What happens:** you join the lines of a selection and then replace something in `'<,'>`. The line below the joined one changes as well, although it was never selected. It doesn't have to be the selection itself: a `J` further up in the file does the same, and `r` with Enter further up takes the line above along. `gJ` doesn't, because it puts nothing in between.
+- **Shortest test:** a file with the lines `one bee`, `two cat dog`, `three`, `four bird` and `last`. After `2GVjJ`, Escape and `:'<,'>s/\w+/X/e`, the fourth line is `X bird`. Rust red and Neovim 0.12.2 leave it alone.
+- **Way out:** select the lines again right before `:'<,'>`. One `u` takes the replacement back.
+- **Saved sessions:** a session saved by one of these packages can still bring a wrong line along. It's right again after the next edit in that file, or the next selection.
+- **Status:** confirmed in 443a92b2 and in the eighth, ninth, tenth, twelfth and thirteenth package. Repaired with PR 55, in the fourteenth package, and `red/editor/edit/selection_range_tests.blood` fails without it. Found by `tools/compare-keys --more`, seed 7197.
+- **Still different after the repair,** without a change of the text: after `VjJ`, `` `> `` goes to the start of the second part, and in Rust red and Neovim to the end of the line. After `r` with Enter over two characters, `'>` is one line lower than in Neovim.
+
 ### red 0.18.0 and the port up to the ninth package: an agent's `RM -rf` runs without a question in a terminal that you handed over
 
 - **Where:** `looks_destructive` in `src/agent_tools/terminal.rs`, and in the port in `red/terminal/approval/checks.blood`. Both look for `rm`, `sudo` and `doas` in small letters. A Mac's disk usually ignores the case, so `RM` starts `rm`.
@@ -84,8 +94,7 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **Where:** `Line::read` and `Line::add` in `src/claude/rules.rs`. `eval`, `trap`, `alias` and the shells read their words as a line of their own, and the walk through the tree reads the same text again. Inside each other, that grows exponentially. `MAX_DEPTH` and `MAX_COMMANDS` don't count it.
 - **What happens:** with any rule for Bash that denies or asks, `eval $(eval $(eval $(… a)))` with 20 levels (161 bytes) takes 1.7 to 2 s, with 22 levels (177 bytes) 4.8 s, and with 40 levels (320 bytes) it still ran after 40 s.
 - **Status:** confirmed with red's own `rules.rs` from b4459e206 in a small program. Not tried in the editor, so it's open whether only the agent's command waits or the whole screen.
-- **Fix:** a limit for all the text that one line may have read again, and "can't tell" beyond it.
-- **The port** does that (`MAX_READ_AGAIN`), on `claude-bash-rules`.
+- **Fixed in red's `main`** with #660 (80fc24c2a), before any release had it: one limit for all the work on a line. **The port** has the same limit since `newer-bash-rules`, and before that one of its own.
 
 ### red's `main` since #650 (b4459e206, not in 0.18.0), and the port: some commands get past Claude Code's rules
 
@@ -101,7 +110,7 @@ With a rule that denies `Read(~/secrets/**)`, in a folder with a link `one` to `
 - **A whole folder:** `grep -r x`, `git grep x` and `tar cf - sub` are "clear", also if a protected folder is further down. Tried to the end with `grep -rh`.
 
 **Status:** the verdicts come from red's own `rules.rs` in a small program, and the port gives the same ones. The pushes went to an empty repository on this Mac. Not tried in the editor.
-**Idea for the first one:** on a Mac, a command's name with a capital letter or a letter outside ASCII is a doubt. `Rscript` then only gets one more question.
+**Mostly fixed in red's `main`** with #661 (ac77eb881), before any release had it, and in the port on `newer-bash-rules`: the capital letters count, and options before a subcommand and files glued to an option lead to a question. **What stays "clear"** are commands in variables and other languages and a whole folder. Red's manual says since then that a rule can't see which files a program opens that the line doesn't name.
 
 ### red with Flare (881ac1915, 519f91520 and 23ff7163f): the editor hangs when a finished search isn't needed any more
 
@@ -574,6 +583,42 @@ Nothing gets lost in any of these, and only the last one was tried.
 - **Where:** `has_unsaved_detached_work` in `red/session/old_sessions.blood`, from `SessionStore::for_detached_owner` in red's `src/session.rs`. It only asks whether the last snapshot of that name has unsaved text, not how the session ended.
 - **Status:** tried with the port at 1d363c8d. In Rust red up to b4459e206 only read. The port stays like red: sessions of older versions have no note about how they ended, so asking for one would hide the text of a real crash.
 
+### The port: two errors in a row during `red --resume` can leave typed text only in the archive
+
+- **When:** red has written `replaying.json`, then a check right after that fails, and removing the file fails, too. The next `--resume` takes it for a crash during the last one. It puts the journal away and opens the older snapshot.
+- **What's lost:** nothing on the disk, the journal is in `failed-journals`. But red doesn't bring back what was typed after the snapshot, although the journal is fine.
+- **Where:** the two `errdefer` lines with `clear_marker` in `begin_replay`, `red/session/journal/set_aside.blood`. They drop the second error. `recover_session_journal` already tells of it for the time after that.
+- **Status:** found by Ada in the review of `resume-goes-on`, only read, not tried. It was there before that branch. Rust red has no journal.
+
+### The port: `red --resume` can name a session that it can't read only once
+
+- **When:** several crashed sessions have unsaved text, and the journal of the newest one is missing although its snapshot needs it. `--resume` opens the next text and names the folder that it left alone. If that red ends without saving, for example in another crash, the next `--resume` opens the same text again and says nothing about the folder.
+- **What's lost:** nothing on the disk, the folder stays as it was. But somebody who missed the first message can forget that there's more unsaved text.
+- **Why:** `SessionStore.resume_beside` in `red/session/resume.blood` only puts sessions into `left.unreadable` that it has chosen itself. After the first `--resume`, the text that was brought back is the newest and comes first, so the unreadable one isn't tried any more. Sessions without a readable snapshot (`left.damaged`) are named every time, and so is one with a damaged `replaying.json`, because that one is always chosen first.
+- **It's named again** once the brought-back text is saved and red has quit in order. If no other unsaved text is left, `--resume` ends with "missing journal" and the folder.
+- **Shortest test:** with `Desk` from `tools/check-unsaved`:
+  1. Type "OLDER" in `a.txt` and end red with SIGKILL, then the same with "NEWER" in `b.txt`.
+  2. Delete `journal` in the folder of the newest session.
+  3. Start `red --resume`: it shows "OLDER", and `:messages` names the folder. End it with SIGKILL.
+  4. Start `red --resume` again: it shows "OLDER", and `:messages` doesn't name the folder.
+- **Status:** seen with the finished program of cf555e51 on 2026-12-28, and repaired the same day (PR 54, the thirteenth package). The search looks at every session anyway, and now also remembers those that can never be opened although they have unsaved text in their snapshot or a journal that can't be used. Which one opens is the same as before. The shortest test is now `unreadable_is_named_every_time` in `tools/check-unsaved`. The eleventh package opened nothing at all in this case. Rust red has no journal.
+- **Still not named each time (known limits):**
+  - Two sessions that both ended in the middle of a `--resume`. The newer one comes first, and the other one only shows up once that one is done.
+  - A session that only gets stuck when red writes, for example because its folder has an access list or `failed-journals` isn't private.
+  - A session whose snapshot has nothing unsaved and whose journal is missing. Nobody knows if there was more, and there's nothing left to bring back.
+  - A session whose lock can't be read, because nobody can tell if a window still has it open.
+  - A session whose archive is there but cut off or changed. The search only looks whether its files are there and private.
+- **Known limit of the second look:** it holds the lock of a session that looks damaged for a moment. Another `red --resume` that wants the same session just then waits up to about 100 ms, and could then pass over it.
+
+### The port, repaired: a disk error can make `red --resume` open an older text
+
+- **When:** the newest snapshot of a crashed session has a damaged journal block, and the disk can't read the snapshot before it or the journal at that moment.
+- **What happens:** `--resume` normally goes back to the snapshot before it and brings everything back from the journal. With the disk error, it called the session damaged and opened an older text with unsaved work instead. The next try could have opened the right one.
+- **What's lost:** nothing on the disk, and the message names the folder. But somebody could go on with the older text.
+- **Why:** `select` in `red/session/generation.blood` dropped that error. It was found by reading, in the review of `names-damaged-sessions` on 2026-12-28.
+- **Status:** repaired on the same branch. `select` still chooses the same snapshot, so nothing changes for saving and for detached sessions, but it passes the error on. `--resume` now ends with it, as with any other disk error, and the next try starts with the same session. The error only counts if going back could have worked: without a journal, or with a finished archive, an unreadable `previous.json` doesn't stop `--resume`. Tests: "if only the disk keeps --resume from going back behind a damaged snapshot, the next one still can" and "a snapshot that the disk can't read stops --resume only if it's needed for the way back".
+- **What's left:** if `previous.json` stays unreadable, red opens the text from the archive but can't save the session after that, and warns that crash recovery isn't being saved, as with a full disk. Saving files isn't affected.
+
 ### The port: while a session ends, its owner can run without a pause for up to five seconds
 
 - **When:** somebody stops the session but doesn't take the answer, and the attached window has typed something meanwhile. Nobody reads that any more, so its socket stays ready, and the owner never sleeps. Read by Port core, not tried.
@@ -586,13 +631,13 @@ Both found by Ada in `red/editor/session/before_stop.blood` and only read, not t
 - **It can say yes too early:** if the journal on the disk was damaged without changing its length, red doesn't notice, because it only looks at the file's identity and length. If the last snapshot then fails, too, `--resume` loses the edits since the snapshot before it. Reading and checking everything before each stop would take too long for that.
 - **It can refuse although there's room:** if only the journal can't be written, red doesn't get as far as a new snapshot, because it syncs the journal first. The session goes on, and `:w` or `:qa!` helps. That's the safe side.
 
-### The port: one session that can't be read keeps `red --resume` from the others
+### The port: a snapshot of a newer red isn't recognized while the session is open
 
-- **Where:** `SessionStore.resume_for_editor` in `red/session/old_sessions.blood`, and `recover_startup` in `red/startup.blood`.
-- **What happens:** a damaged `replaying.json` counts as an interrupted `--resume`, which goes before all other sessions. Reading the same file then ends the start with an error, every time. A journal that is missing although the snapshot needs it does the same. The texts of the other sessions are still there, but nothing leads to them.
-- **Way out:** find the session's folder under `sessions`, in red's settings folder, and move it somewhere else. The error doesn't name it.
-- **Status:** found by Ada and read by me, not tried, except that a deleted journal ends `--resume` with "missing journal". Rust red has neither file.
-- **Fix:** go on with the next session and say which one was left alone. Planned for a branch of its own.
+- **Where:** `read_slot` in `red/session/checked_generation.blood`. Seen by reading (2026-12-28, Ada's review of 3c8103c7), not tried.
+- **What happens:** once red has written a snapshot, it only trusts its own ones. If somebody puts a newer red's `latest.json` into the folder of the open session, red takes it for a damaged file and replaces it with its next snapshot. Rust red looks at the version first and refuses.
+- **How likely:** somebody has to copy the file in by hand, because the open session's lock keeps a second red out. At the start, both editors refuse a newer snapshot.
+- **Fix:** ask an unknown file for its version (`check_prefix`) before it counts as damaged. That only costs something for a file that isn't ours.
+- **Beside it, only at exactly 256 MB:** `check_oversized` and `check_prefix` ask whether a token begins on the last byte that may be read, and Rust asks whether that byte was used. If a word such as `true` is cut off there, Rust refuses to replace the file, and the port probably does. It has no practical effect.
 
 ## red and vimlet
 
@@ -1119,11 +1164,13 @@ None of them loses work, and the port does the same unless noted.
 | `src/editor/multi_cursor.rs:118` | With several cursors in one split, a change in another file on the screen can hide them, because red compares the wrong file's version. Read in the code, not tested. The port does the same. |
 | `src/editor.rs:16335` | A binding with the action `Substitute` whose last line comes before the first replaces up to the end of the file, because the number of lines wraps around. `:s` checks its range first. The port does the same. |
 | `src/editor.rs:30634` | The Git status for plugins calls a file with status `AD` a conflict. That status only means that a new file was staged and then deleted. Read in the code, not tested. The port does the same. |
-| `src/editor/file_vim/apply.rs:189` | `q` and `@` get lost right after a `gc` or `gq` over a selection. After `vgcqax`, red is in Insert mode and has typed an `x`, where Neovim records a macro. Confirmed with `tools/compare-keys --keys "v g c q a x"`. The port records it. The same happens after `gJ` over a selection, and with 881ac1915 also some keys later (`V j g c Esc y l 4 0 w q`). After `gJ`, `yy` also moves the cursor to the start of the line, seen with `V g J y y`. |
+| `src/editor/file_vim/apply.rs:189` | `q` and `@` get lost right after a `gc` or `gq` over a selection. After `vgcqax`, red is in Insert mode and has typed an `x`, where Neovim records a macro. Confirmed with `tools/compare-keys --keys "v g c q a x"`. The port records it. The same happens after `gJ` over a selection, and with 881ac1915 also some keys later (`V j g c Esc y l 4 0 w q`). After `gJ`, `yy` also moves the cursor to the start of the line, seen with `V g J y y`. And `gv` right after `gJ` does nothing, seen with `V g J g v` (seed 7242 of `--edit`). |
 | `src/editor.rs`, marks of a selection | After `Vrf` or `V~`, the range `'<,'>` covers one line too many. `Vrf` and then `:'<,'>s/x*/Z/` change two lines, in Neovim one, and so with `V~`. Confirmed. The port changes one. |
+| `src/undo.rs:157`, marks of a selection | After deleting a selection and `u`, the end of the selection comes back one character too far, because undo puts the text in front of the mark. After `Vd` that's the start of the next line. So `2GVd`, `u`, `gvd` deletes two lines, and `:'<,'>` changes two, where Neovim takes one. After `wved`, `u`, `gvd`, the space behind the word goes as well. It's the same if the selected line gets deleted later with `dd` and comes back. If the line above it does (`3GV`, Escape, `2Gdd`, `u`), the range starts one line too early. After `c`, `p`, `>` and `yp`, `u` leaves the range right. Confirmed with 881ac1915, the fourteenth package and Neovim 0.12.2. The port does the same as red. Way out: select again instead of `gv` or `:'<,'>`, and one `u` takes the change back. |
 | `src/editor.rs`, `join_line_range` | After `gJ` over a selection, `gv` selects what was selected before that, or says "last visual selection is not set". Joining forgets the selection before Visual mode ends. After `J`, which goes through vimlet, `gv` works, as in Neovim. The port keeps the selection after both, so `:'<,'>` after `gJ` changes other lines, too. |
 | `src/editor.rs`, `join_line_range` | `:join` over an empty line leaves a space at the end, as after `:2,4j` with two empty lines. If the first line is empty, there's a space at the start. Neovim leaves none, and neither does red's own `J`. The port leaves none. |
 | vimlet's `engine/put.rs`, join | `J` in Visual mode with only one line selected does nothing. Neovim joins at least two lines (`:help v_J`), and so does red's own `gJ`. The port does the same as red for both. |
+| vimlet's `engine/put.rs`, join, and `src/undo.rs:157` | After `J`, marks inside the joined lines move to the start or the end of the joined line, because vimlet replaces all of it at once. So `gv` selects the whole line, even if only a few characters were selected, and `gvd` or `gv~` changes all of it. Shortest: `one two` and an indented `three four`, then `wvjJ`, Escape, `gvd`. red deletes the whole line, Neovim leaves `one hree four`. It's the same if the selection was made earlier and `J` comes from the line above, and `` `a `` jumps to the end of the line. Confirmed with 881ac1915 and Neovim 0.12. The port does the same after `J`, except that `gv` stays right if the joined line has as many characters as before, so without an indent. After `gJ`, where red forgets the selection (above), the port selects the whole line as well. |
 | vimlet's `parser.rs`, Enter | In Normal mode, Enter isn't a motion. `d Enter`, `y Enter` and `c Enter` do nothing, where Neovim takes two lines. Confirmed with `tools/compare-keys --keys "j d Enter"`. The port does the same. Right after a `gc` over a selection it does work in red, because vimlet then still thinks that it's in Visual mode (see the entry about `q` and `@`). There the port does nothing. |
 | `src/editor.rs`, windows | After `3gcw` in the middle of a wrapped line at the top of a split window, red's screen starts one line further up than red itself thinks. Seen once, with random keys (seed 130197 of `--more --colors`). The port has the line that's on the screen. |
 | `src/editor/guide/requests.rs`, `guide_handover`, with `replace_mentions` | Flare's handover to the agent can mention a terminal that the user didn't name, and sending that draft lets the agent read it. What the model or an earlier question said is quoted without its `@`, but only one: `@@shell` becomes `@shell`. The user sees the draft before sending it. Confirmed with the two functions of 881ac1915 on their own, not in a whole session. Repaired in red with #643 (56f619ef7, 2026-12-26), which is newer than the pin. The port has that repair on `flare-terminals`, with red's test. |
@@ -1340,6 +1387,13 @@ Read in `src/editor/terminal_windows.rs` and `src/editor/agent_watch.rs` by the 
 - **More than eight commands:** Follow keeps eight. If red runs all of them for the agent, there can be more. Dropping the oldest can also hit a command that still runs with its window open, or leave Follow pointing at a command that's gone.
 - **Status:** suspected, not tried in Rust red.
 - **The port** does the same.
+
+### `red --resume` says nothing about a session whose snapshots are both damaged
+
+- **Where:** red, `src/session.rs`, the choice of the session for `--resume`: an error while reading one is only kept as the last error, and that's shown only if no session can be opened.
+- **What happens:** if a crashed session has neither a readable `latest.json` nor a readable `previous.json`, `--resume` opens another one, even one without unsaved text, and nothing says that the crashed one is there. If no session can be opened, the error can be about another folder.
+- **How sure:** the port did the same, and a test in `red/startup_resume_tests.blood` showed it. In Rust red it's only read.
+- **In the port:** repaired in `resume-goes-on`. It opens the same session as before and names the damaged folder.
 
 ## Codex
 
@@ -1666,6 +1720,29 @@ Found in 0.0.19. Issues #917, #717 and #1610 are still open. Tried again with 0.
 - **Status:** seen in 0.0.25 with the commit before the workaround, no small test yet. 0.0.22 builds it.
 - **The port** works around it: the second search has a function with a scratch of its own (`matched_groups`).
 
+### New in 0.0.25: a big buffer that grows keeps the memory that it grew out of
+
+- **Where:** `std.bytes.Bytes`, tried with `read_some_max` on macOS. Smaller buffers and Linux weren't tried.
+- **What happens:** the buffer grows in the same steps as in 0.0.22, but the memory of each earlier size still counts as the program's. That's also more work, probably because the bytes are copied. Only the effect is known, nobody has looked for the place in Blood's code.
+- **Shortest test:** read a file of 60 MB into a buffer that starts with 16 MB, and look at the memory from outside:
+
+  ```blood
+  let contents = std.bytes.Bytes.with_capacity(16 * 1024 * 1024 + std.sys.READ_SPARE)
+  while std.sys.Fs.read_some_max(file, mut contents, std.u64.MAX)? > 0 {}
+  ```
+
+  | Release build, M5 Max, one run each | 0.0.22 | 0.0.25 |
+  |---|---|---|
+  | Most memory (`/usr/bin/time -l`) | 61 MB | 112 MB |
+  | Instructions | 53 million | 86 million |
+  | Memory 2 seconds later (`footprint`) | 59 MB | 107 MB |
+  | Memory 2 seconds later, with room for the whole file from the start | 59 MB | 59 MB |
+
+  The difference is 48 MB, the two sizes that it grew out of: 16 and 32 MB.
+- **In red:** starting with 60 MB of text took 271 MB at most with 0.0.22 and 321 with 0.0.25, and 3.4% more instructions, in the same time (M3 Max, 5 rounds in turns).
+- **Status:** confirmed in 0.0.25 on 2026-12-28. No issue filed.
+- **The port** works around it where it reads files: `FIRST_ROOM` in `red/system/file_io.blood` gives files up to 256 MB all their room from the start. Unused room takes no memory. With that, the start with 60 MB is at 271 MB again. Bigger files still grow.
+
 ### Not a bug: since 0.0.23, an error that leaves `main` is printed without its values
 
 - **What happens:** `fail std.sys.io(.UnexpectedEof, "terminal closed")` in `main` prints `blood failure: std.sys.IoError`. In 0.0.22 it was `blood failure: { kind: UnexpectedEof, path: terminal closed }`. An enum of ours only shows its type too, not which of its cases it was. Debug and release builds do the same, on macOS and Linux.
@@ -1681,7 +1758,7 @@ Release notes and `UPGRADE.md` of 0.0.23, 0.0.24 and 0.0.25, and the source of s
 
 - **JSON that is cut off inside a string, word or number fails with `found: .End`.** It was `.Other`. The place, which is where the string or word begins, and `expected` stay the same. `check_oversized` in `red/session/store.blood` took a damaged file above 256 MB that begins like that for one with only spaces so far, read on, and could then refuse to replace it. Five functions chose another message: `author_json_error`, `author_worker_json`, `installer_json_error`, `store_json_message` and the `syntax_error` of themes. All six now ask for the place too, which is right in both versions, and have tests that fail without that. `red/lsp/grammar.blood` prints the name of the token, so a damaged list of trusted grammars now says "found Token.End" there. That stays.
   - Older than this move, and left as it is: for a string that is cut off, Rust red says "EOF while parsing a string" and points to the end. Only `author_json_error` does that too. The other four say "expected value" and point to where the string starts, or say something else that doesn't mention the end.
-- **`EPERM` is `IoKind.NotPermitted`.** It was `.Denied`, which now only means `EACCES`. Its text is "Operation not permitted". The two conditions that need both have both: `pkg/trash/folders.blood` and `red/text/buffer/disk.blood`.
+- **`EPERM` is `IoKind.NotPermitted`.** It was `.Denied`, which now only means `EACCES`. Its text is "Operation not permitted". The three conditions that need both have both: `pkg/trash/folders.blood`, `red/text/buffer/disk.blood` and `stays_refused` in `red/session/store.blood`.
 - **An error that leaves `main` is printed without its values:** the entry above.
 - **JPEGs are written with other rounding,** so the files differ by a few bytes. Only `red/images/upload.blood` writes any, for a picture that is too big as a PNG. It needs no change.
 - **`sin`, `cos` and `sin_cos` of `f32` can differ in the last digit.** Only the effects of `red/blood_mode` and `red/ui/guide` use them. Their tests pass.
@@ -1698,6 +1775,42 @@ Release notes and `UPGRADE.md` of 0.0.23, 0.0.24 and 0.0.25, and the source of s
 - On macOS, threads wait with `os_sync_wait_on_address` only, which needs macOS 14.4. On an older one the program shouldn't start at all, because the system's loader wouldn't find these functions (not tried). The installer asks for 15, and so did the program built with 0.0.22.
 
 Read, but not run: signals, suspending with Ctrl-Z, and the waiting of threads. For those there are `tools/check-tty`, the checks for sessions and crashes, and the tests of the editor.
+
+### New in 0.0.26: in generic code, a value that comes back from a call can't be changed
+
+- **Where:** the compiler, error `cannot_mutate_immutable_borrow`
+- **What happens:** in code with a type parameter `T`, a `T` that a trait's function or another function gave back counts as borrowed. Passing it on with `move` is refused, if the called function changes it.
+- **Shortest test:** 0.0.25 accepts it.
+
+  ```blood
+  pub trait Part { fn tick(move c: Self, mut changed: bool) -> Self from {} }
+  fn twice<T: Part>(move c: T) -> bool {
+      let changed = true
+      let once = Part.tick(move c, mut changed)
+      let again = Part.tick(move once, mut changed)
+      let _ = move again
+      changed
+  }
+  ```
+
+- **Status:** confirmed in 0.0.26 on 2026-12-28. No issue filed.
+- **The way around** is the one for 0.0.25's mistake above: `T: Storable`. Four functions need it (`read_record`, `read_record_map` and `read_optional` in `red/config`, and a test in `red/ui`).
+
+### New in 0.0.26: a call inside of another call's closure can't pass the same text
+
+- **Where:** the compiler, error `call_aliases`
+- **What happens:** `transaction(root) { … transaction(root) { … } … }` is refused, although both only read `root`. `transaction` is `@inline` and has a type parameter.
+- **Shortest test:** `red/system/publication_tests.blood`, "a competing publisher cannot enter until rollback completes", with `root` in both calls.
+- **Status:** confirmed in 0.0.26 with a program of 20 lines. 0.0.25 accepts it. No issue filed.
+- **The way around:** a copy of the text for the inner call.
+
+### New in 0.0.26: a loop can't change a list if something borrowed lies next to it
+
+- **Where:** the compiler, error `cannot_mutate_immutable_borrow`
+- **What happens:** `for query in mut desk.editor.agents.servers.queries { query.number = 1 }` is refused if `desk` also has a field with the editor's `Services`, which borrows its hosts. Without that field it's accepted, and so is `desk.editor.agents.servers.queries[i].number = 1`.
+- **Shortest test:** `struct ProbeA { editor: Editor, services: Services }` in `red/editor`, with that loop. Small structs with the same kinds of fields are accepted, so something about the editor's type matters too.
+- **Status:** confirmed in 0.0.26, in two tests of `red/editor`. 0.0.25 accepts them. No issue filed.
+- **The way around:** a loop over the numbers of the entries.
 
 ### `blood test` can repeat the whole check at each run
 

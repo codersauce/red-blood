@@ -16,6 +16,7 @@ import json
 import os
 import re
 import signal
+import struct
 import subprocess
 import time
 import traceback
@@ -26,6 +27,8 @@ from older_home import ESCAPE, Home, end, quits, screen, until
 
 HINT = "bringsbackunsavedtext"  # Red leaves out blanks that are on the screen already.
 SNAPSHOT_SECONDS = 6.5  # Rust red takes one every five seconds, and has no journal in between.
+IN_THE_GAP = 5  # How often killed_before_the_note has to hit its moment, and how many tries it gets.
+TRIES = 30
 
 
 class Desk(Home):
@@ -68,17 +71,35 @@ class Desk(Home):
         end(window, signal.SIGKILL)
         return text
 
+    def noted(self, name):
+        """Whether a journal has the record that this file was saved. Red writes it right after the file."""
+        path = str(self.folder / name).encode()
+        # A save's tag, that it has a path, and the path: PendingAction.record in red/session/journal/record.blood.
+        save = b"\x05\x01" + struct.pack("<Q", len(path)) + path
+        return any(save in action for journal in self.config.glob("sessions/*/journal") for action in actions(journal.read_bytes()))
+
     def notes(self):
         """The texts without a name that the next start in this folder shows."""
         saved, = self.config.glob("workspace-sessions/*/latest.json")
         return [buffer["contents"] for buffer in json.loads(saved.read_text())["buffers"] if not buffer.get("path")]
 
 
+def actions(journal):
+    """What each complete frame of a journal holds. The bytes around it are in red/session/journal/record.blood."""
+    at = 0
+    while journal[at:at + 4] == b"REDJ" and len(journal) >= at + 60:
+        size, = struct.unpack_from("<Q", journal, at + 40)
+        if len(journal) < at + 60 + size:
+            return
+        yield journal[at + 56:at + 56 + size]
+        at += 60 + size
+
+
 def squeezed(shown):
-    """Without colors and blanks."""
+    """Without colors, blanks and the lines at the sides of a panel, because a text in there can wrap anywhere."""
     if isinstance(shown, str):
         shown = shown.encode()
-    return re.sub(rb"\x1b\[[0-9;?<>=]*[A-Za-z]|\s", b"", shown)
+    return re.sub(rb"\x1b\[[0-9;?<>=]*[A-Za-z]|\s|\xe2\x94\x82", b"", shown)
 
 
 def shows(window, words):
@@ -119,12 +140,54 @@ def quitting_says_nothing(desk):
 
 
 def saved_text_says_nothing(desk):
-    """The last snapshot can be older than the last `:w`."""
+    """The last snapshot can be older than the last `:w`. Before red has noted the save, it may tell of the text to be safe."""
     window = desk.typing("SAVED ", "a.txt")
     window.type(":w\r")
     until(lambda: "SAVED" in (desk.folder / "a.txt").read_text(), "`:w` doesn't save", window)
+    until(lambda: desk.noted("a.txt"), "the file is saved, but the journal never gets the record of it", window)
     end(window, signal.SIGKILL)
     assert not desk.says("b.txt"), "it tells of text that is on the disk"
+
+
+def killed_before_the_note(desk):
+    """Between the new file and the record of it in the journal are only a few milliseconds. So this kills red as soon as the
+    file has the whole text, and then looks whether the record is there. Only a kill without it counts."""
+    hits = 0
+    for tries in range(1, TRIES + 1):
+        with Desk(desk.binary) as other:
+            hits += killed_at_the_file(other)
+        if hits == IN_THE_GAP:
+            break
+    assert hits, f"none of {tries} kills came between the file and the record of the save. Does red write the record first?"
+    return f"{hits} of {tries} kills came between the file and the record of the save"
+
+
+def killed_at_the_file(desk):
+    """Whether the kill came before the record. No text may be lost in either case.
+
+    A snapshot has an older text that was never saved, and only the journal has the rest. If --resume came back with the older
+    one, whoever saves that over the file would lose the newer text."""
+    file, wanted = desk.folder / "a.txt", "SAVED OLDER file a.txt\n"
+    window = desk.window("a.txt")
+    window.type(f"iOLDER {ESCAPE}")
+    until(lambda: "OLDER" in desk.latest().read_text(), "no snapshot has the older text", window)
+    window.type(f"0iSAVED {ESCAPE}")
+    window.read(0.4)
+    assert "SAVED" not in desk.latest().read_text(), "the snapshot already has the newer text, so this proves nothing"
+    window.type(":w\r")
+    limit = time.time() + 8
+    while (now := file.read_bytes()) != wanted.encode():  # Without a pause. Red writes the file in place, in two pieces.
+        assert time.time() < limit, f"`:w` never gets the whole text into the file, it has {now!r}: {screen(window)}"
+    end(window, signal.SIGKILL)
+    before_the_note = not desk.noted("a.txt")
+    moment = "before" if before_the_note else "after"
+    window = desk.window("--resume")
+    window.read(1)
+    text = desk.text(window)
+    assert text == wanted, f"killed {moment} the record, --resume shows {text!r}: {screen(window)}"
+    end(window, signal.SIGKILL)
+    assert file.read_text() == wanted, f"killed {moment} the record, the file has {file.read_text()!r} after --resume"
+    return before_the_note
 
 
 def blank_text_says_nothing(desk):
@@ -179,6 +242,52 @@ def two_crashes(desk):
         assert text == wanted, f"--resume shows {text!r} and not {wanted!r}"
         quits(window, ":qa!\r")
     assert not desk.says("b.txt"), "it still tells of text"
+
+
+def unreadable_does_not_hide_the_next(desk):
+    """A journal that's gone although its snapshot needs it, and a damaged note about a `--resume` that crashed."""
+    end(desk.typing("OLDER ", "a.txt"), signal.SIGKILL)
+    end(desk.typing("NEWER ", "b.txt"), signal.SIGKILL)
+    broken = desk.latest().parent
+    (broken / "journal").rename(desk.path / "journal")
+    for damage in ("no journal", "a damaged note"):
+        if damage == "a damaged note":
+            (desk.path / "journal").rename(broken / "journal")
+            (broken / "replaying.json").write_text("damaged")
+        window = desk.window("--resume")
+        window.read(1.5)
+        assert shows(window, "OLDER"), f"with {damage}, --resume doesn't show the other text: {screen(window)}"
+        window.seen = b""
+        window.type(":messages\r")
+        window.read(1)
+        for words in ("Left alone:", broken.name):
+            assert shows(window, words), f"with {damage}, {words!r} isn't in the messages: {screen(window, 900)}"
+        end(window, signal.SIGKILL)
+    (broken / "replaying.json").unlink()
+    # Both windows above have saved the other text again, so by now that one is the newest.
+    shown = [desk.resumed(), desk.resumed()]
+    assert shown == ["OLDER file a.txt\n", "NEWER file b.txt\n"], f"with the session repaired, --resume shows {shown}"
+
+
+def unreadable_is_named_every_time(desk):
+    """Also after the other text has come back and crashed again, so that `--resume` doesn't come to the unreadable one."""
+    end(desk.typing("OLDER ", "a.txt"), signal.SIGKILL)
+    end(desk.typing("NEWER ", "b.txt"), signal.SIGKILL)
+    broken = desk.latest().parent
+    (broken / "journal").unlink()
+    before = {path.name: path.read_bytes() for path in broken.iterdir()}
+    for time_ in ("first", "second", "third"):
+        window = desk.window("--resume")
+        window.read(1.5)
+        assert shows(window, "OLDER"), f"the {time_} --resume doesn't show the other text: {screen(window)}"
+        window.seen = b""
+        window.type(":messages\r")
+        window.read(1)
+        for words in ("Left alone:", broken.name, "missing journal"):
+            assert shows(window, words), f"{words!r} isn't in the messages of the {time_} --resume: {screen(window, 900)}"
+        end(window, signal.SIGKILL)
+    after = {path.name: path.read_bytes() for path in broken.iterdir()}
+    assert after == before, f"something has changed in the folder: {sorted(before)} and {sorted(after)}"
 
 
 def open_window_stays_quiet(desk):
@@ -279,9 +388,11 @@ def folder_is_gone_beside_newer(desk):
     assert not desk.says(), "it still tells of text"
 
 
-CHECKS = [crash_says_so, signals_say_so, quitting_says_nothing, saved_text_says_nothing, blank_text_says_nothing,
+CHECKS = [crash_says_so, signals_say_so, quitting_says_nothing, saved_text_says_nothing,
+          killed_before_the_note, blank_text_says_nothing,
           closing_the_window_says_nothing, discarded_later,
-          empty_later, two_crashes, open_window_stays_quiet, detached_session_stays_quiet, closed_note_stays_closed,
+          empty_later, two_crashes, unreadable_does_not_hide_the_next,
+          unreadable_is_named_every_time, open_window_stays_quiet, detached_session_stays_quiet, closed_note_stays_closed,
           unseen_note_stays, folder_is_gone, folder_is_gone_beside_newer]
 
 
@@ -289,8 +400,8 @@ def attempt(check, binary):
     name = check.__name__.replace("_", " ")
     try:
         with Desk(binary) as desk:
-            check(desk)
-        return True, f"ok      {name}"
+            said = check(desk)
+        return True, f"ok      {name}{f': {said}' if said else ''}"
     except AssertionError as error:
         return False, f"failed  {name}: {error}"
     except Exception:  # A mistake in the check itself.
