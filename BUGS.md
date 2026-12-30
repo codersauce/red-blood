@@ -562,6 +562,15 @@ On a drive that doesn't number its files, red asks before it repairs a file that
 - **Fixed in red** with 3e11bc81d (#588). Two gaps are left there: if the installation record itself is broken, `red plugin install` fails, although the message says to install the package again. Only `red plugin remove` helps. And `red plugin update --all` skips a damaged package without a word.
 - **The port** does what the newer red does, with recordings from it, also in the two gaps. Found by Ada in the review `plugins-review-session-data`.
 
+### The port: after dismissing the warning about crash recovery, only a hint about older text is left
+
+- **Where:** `sync_persistent_notification` in `red/editor/notifications/persistent.blood` doesn't publish a dismissed warning again, and `report_unsaved_text` in `publish.blood` doesn't say which session it means.
+- **What happens:** a detached session runs on a full disk, and an earlier one with its name was killed with unsaved text. Once the warning is dismissed, each later window shows "`red-blood --resume` brings back unsaved text." That's only true for the killed session. What's typed in this one is only in memory until there's room.
+- **Shortest test:** `red-blood --detach=work text`, type something, wait six seconds, fill the disk, `kill -9` the session's process, and start it again with the same command. Then `:messages`, Enter, Esc, Ctrl-\, and `red-blood --attach work`.
+- **Way out:** make room. `red-blood --stop work` refuses while text would be lost.
+- **Status:** tried by Port catch-up on macOS on 2026-12-30 with `detach-without-room` (3100c75f). The port at 82cb54f2 doesn't start that session at all.
+- **Fix:** none planned. All windows of a session belong to the same person, who has read the warning by then. The hint could name the session that it means.
+
 ### red 0.17.0: a full disk can cut off the file you save
 
 - **Where:** `write_contents` in `src/buffer.rs:912`. It overwrites the file in place, and only then sets its new length.
