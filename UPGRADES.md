@@ -4,7 +4,7 @@ What we learned from each new version, so that the next evaluation can start her
 
 | | 0.0.22 to 0.0.25 | 0.0.25 to 0.0.26 | 0.0.25 to 0.0.28 |
 |---|---|---|---|
-| State | moved on 2026-12-28 (PR 52) | tried on 2026-12-28 and skipped, the port stays on 0.0.25 | tried on 2026-12-30, the user hasn't decided yet |
+| State | moved on 2026-12-28 (PR 52) | tried on 2026-12-28 and skipped, the port stays on 0.0.25 | tried on 2026-12-30, and the user said yes to the move on the same day |
 | Refused by the first `blood check` | 170 definitions | 658 definitions, 692 of 695 messages about packages that aren't listed | 3 definitions |
 | Source changed by hand | about 32 files | 7 files, 15 lines | 3 files, about 15 lines, and one test helper moved |
 | Changes that nothing refuses, and that needed a repair | 3 | none found | none found |
@@ -20,7 +20,7 @@ What we learned from each new version, so that the next evaluation can start her
 
 ## 0.0.28
 
-**Tried on 2026-12-30, branch `blood-28-trial`.** 0.0.27 came out a few hours before it and was skipped. The port stays on 0.0.25 until the user decides.
+**Tried on 2026-12-30, branch `blood-28-trial`.** 0.0.27 came out a few hours before it and was skipped. The user said yes to the move on the same day.
 
 **It builds after three changes,** and 0.0.25 accepts them too:
 
@@ -52,7 +52,7 @@ What we learned from each new version, so that the next evaluation can start her
 
 **The finished program is about as fast.** `tools/time-red` played 32 scenarios with both builds in turns, 5 rounds each. The start, typing and scrolling differ by less than the spread. Pasting needs a quarter fewer instructions, but the same time. Typing in a Rust file looked slower in the first 5 rounds (0.87 in instructions), but over 15 rounds it's 1.02.
 
-**Not tried:** Linux, Codex's jail, the package for a release, and long use by a person.
+**Not tried:** Codex's jail, and long use by a person.
 
 ### What changes without a word from the compiler
 
@@ -73,9 +73,9 @@ The programs that compare numbers and texts (130,300 lines), Unicode characters 
 
 The others were tried again and are still needed: the ones for 0.0.25, for the three wrong refusals from 0.0.26, and for #717, #917 and #1610.
 
-### If we move
+### The move
 
-Besides the three changes: the version in `workspace.blood`, `package.lock`, `third_party/blood-packages`, `tools/own-blood` (all on the branch), and `tools/linux/install-blood` (not done). `tools/test-parts` could pack its parts tighter.
+Besides the three changes: the version in `workspace.blood`, `package.lock`, `third_party/blood-packages`, `tools/own-blood` and `tools/linux/install-blood`. `tools/test-parts` could pack its parts tighter now.
 
 ## 0.0.26
 

@@ -8,7 +8,7 @@ red and Blood both change daily, so recheck a number before a decision depends o
 |---|---|
 | red | commit `4a7f9f30e`. The plan pins `a9af0d1fe`, seven commits later: v0.17.0 plus one change. "At the pin" marks numbers from there. |
 | vimlet | 0.2.1 (tag `v0.2.1`), the version red builds with |
-| Blood | 0.0.19 on macOS arm64. The port has moved to 0.0.25 since. |
+| Blood | 0.0.19 on macOS arm64. The port has moved to 0.0.28 since. |
 
 Sections: Short version, Lessons from other AI ports, red today, vimlet, Blood today, Look-alikes, Libraries to create, Rust dependencies, Probe results, Suggested strategy, Decisions, Not checked yet, Where to read more.
 
