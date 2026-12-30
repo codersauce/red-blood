@@ -92,7 +92,7 @@ These came up while planning. You accepted 1, 2 and 4 as they were, and 5 with a
 |---|---|
 | red | `881ac1915ccca24c3d02033f17e9506962513d3b`, close to 0.18, since 2026-12-26. Recorded without its Cargo feature `terminal`, because agent terminals come after the beta. Until then the pin was `a9af0d1f`, v0.17.0 plus one change (#563) |
 | vimlet | v0.2.2, `4a021dc7f567e0c8c394154ba66008f018302647`, the version red builds with |
-| Blood | 0.0.25, since 2026-12-28 (the user's yes of that day). Phases 0 to 2 were built with 0.0.19, then came 0.0.20, and 0.0.22 on 2026-12-24. |
+| Blood | 0.0.28 (the user's yes of 2026-12-30). Phases 0 to 2 were built with 0.0.19, then came 0.0.20, 0.0.22 on 2026-12-24 and 0.0.25 on 2026-12-28. |
 | Neovim | 0.12.1, for vimlet's test cases. This Mac has 0.12.2. |
 | C code we keep | Lua 5.5.1, tree-sitter 0.25.10 and red's bundled grammars, at the versions in red's `Cargo.lock` |
 
