@@ -13,6 +13,7 @@ import termios
 import time
 from pathlib import Path
 
+from no_browser import SYSTEM_PATH
 from red_version import NOTHING_NEW
 
 from . import counters
@@ -45,7 +46,7 @@ class Editor:
     def __init__(self, binary, folder, environment=None):
         self.binary, self.folder = binary, folder
         self.home = Path(tempfile.mkdtemp(prefix="r")).resolve()  # short, because a session's socket allows 103 characters
-        self.environment = {"HOME": str(self.home), "PATH": "/usr/bin:/bin", "TERM": "xterm-256color",
+        self.environment = {"HOME": str(self.home), "PATH": SYSTEM_PATH, "TERM": "xterm-256color",
                             "COLORTERM": "truecolor", "SHELL": "/bin/sh", **(environment or {})}
         self.process = self.owner = None
         self.before = None
