@@ -622,6 +622,8 @@ What's left to port, all small. It can go on the pin's branch:
 | #662 | A changed but empty text without a name doesn't keep a session from stopping |
 | #653 | Ctrl-w Tab in the frozen output of a terminal of one's own |
 
+**Done on `pin-red-0181`:** the reason after "No definition found" (7466bffd) and both points of #662 (03fcf4a0). Against the code before, their new tests fail: `an_empty_answer_comes_with_the_problem_that_the_server_reports` and "session a text without a name and without a letter keeps nobody from stopping". The color rule and Ctrl-w Tab change recordings, so they come together with those, after the user's yes.
+
 To compare once: the last picture of #637, and a program's last output on a very busy computer (#653).
 
 ### 2. The recordings that change
@@ -646,8 +648,9 @@ The rows are counted without `calm_blood` and the configurations' names. "Flare"
 
 - **`record-red --check` played all 3,633 old sessions with 0.18.1.** Apart from the version, the manuals and `calm_blood`, two in `lib` differ, both known: the number of commands in a palette with Helix (`later.tsv`), and `copy_on_select`, which that old recording doesn't name. `pictures`, `terminal_windows` and `flare_terminals` can't be played that way. Their own recorders ran instead.
 - **The ten with an undo while typing** give the same in 0.18.1, both times. So `undo_while_typing.jsonl` stays as PR 56 brings it, and so does question 6.
-- **Only `calm_blood` is no reason to record again.** It would rename the configuration in more than 3,000 rows without a new answer. I'd keep these rows, and let `record-red --check` add the setting where a recording is older.
-- **Many files have an older configuration than red's own,** without Ctrl-w, Ctrl-u, Ctrl-r and Ctrl-c in Insert mode: `completions`, `dialogs`, `prompt`, `lookups`, `explores`, `servers`, `markdown` and others. `default_config()` in `tools/compare-keys` takes the one that most recordings have, and that changes with the pin. With the new one, 12 sessions in `completions` and 21 in `dialogs` get other answers, among others. No change since 881ac1915 is behind that, so the recorders have to name the old configuration. With it, `requests`, `typed`, `surfaces` and `twins` came out the same.
+- **Only `calm_blood` is no reason to record again.** It would rename the configuration in more than 3,000 rows without a new answer. So a recorder now leaves such a row as it is and says how many there were, and `record-red --check` plays it with red's default for the setting and says that too. With that, 3,222 of the 3,633 old sessions play the same in 0.18.1. The others are the ones with the version or the manuals, and `pictures`, `terminal_windows` and `flare_terminals`.
+- **Many files have an older configuration than red's own:** without Ctrl-w, Ctrl-u, Ctrl-r and Ctrl-c in Insert mode, and Alt-d, Alt-g, Alt-u and Ctrl-w t in Normal mode. Everything else is the same. Their recorders name it now, as `older_config` in `tools/compare-keys`. Before, they took the one that most recordings have, and with that, 12 sessions in `completions` and 21 in `dialogs` got other answers without a change in red.
+- **Tried with both changes:** 31 files of `record-dialogs`, `record-servers`, `record-editor-plugins`, `record-markdown`, `record-changes` and `record-flare` came out the same to the byte. In `copilot`, `flare`, `flare_terminals` and `terminal_windows` only the rows of the table changed. `rare` has one session (`composer`) with a configuration from before the last pin, and `dialogs` got a session that the recorder used to leave out (`shortcuts_random_10`). Neither is needed.
 
 **For whoever records:**
 
@@ -705,7 +708,7 @@ Question 9 (D and E) stays on its own. The pin doesn't wait for it with way b.
 
 ### 6. The order
 
-1. The tools read the version from one place. Changes nothing else.
+1. The tools read the version from one place (done, 6901ce42). Changes nothing else.
 2. The five small pieces.
 3. The pin, the recorder, the version and the texts.
 4. The recordings, one commit for each reason, then the new ones. If the port differs in a new one: first Neovim, then Rust red, and the list goes to the user.
