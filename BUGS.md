@@ -47,7 +47,7 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **How it happens:** it needs a key of your own in `[keys.insert]`, such as `"Ctrl-x" = "NextBuffer"` or `"NextWindow"`. Type `X` at the end of a line in one file, press the key, and type `abc` in front of `words` in the line `two words` of the other. Ctrl-U then leaves `words`: `two ` is gone as well.
 - **What's lost:** nothing for good, `u` brings it back.
 - **Status:** tried on 2026-12-30 with the finished fifteenth package and 881ac1915, both the same.
-- **Repaired in the port** on `edits-while-typing`: the insertion starts anew in the other file. Test: `red/editor/edit/outside_edits_tests.blood`.
+- **In the port,** `edits-while-typing` starts the insertion anew in the other file. Test: `red/editor/edit/outside_edits_tests.blood`.
 
 ### red 881ac1915 and the port: a completion that also edits lines above can empty a line that has only spaces
 
