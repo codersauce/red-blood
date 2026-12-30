@@ -7,7 +7,7 @@ In `~/code/red-port.plugins`. The first session owns `STATUS.md`, `main` and all
 **The second Mac's round for the fifteenth package is through, on 730763a0 and 9b1fc966** (`typing-bundle`). The two differ only in test code, a fixture and notes, and give the same program (d2878627). Everything passed. Ten recordings of `completions.jsonl` with an undo while typing count with the port's own values from the undo on. That exception waits for the user's yes, and Port core asks for it. The table is in `.jobs/typing-bundle/table.md`, and Port core has it.
 
 **The 16 new `compare-keys` seeds of that round are looked into,** and e352852d has them all in the same way.
-- **Open, Port core decides: 7327** (`--more`). A macro that reaches the limit of 10,000 keys while typing leaves Rust red in Insert mode and the port in Normal mode. `close_macro` in `red/editor/input/macro_play.blood` does that on purpose, but `PLAN.md` doesn't say so. The text is the same.
+- **7327** (`--more`) is repaired on `macro-limits`, see below.
 - **Bugs of Rust red in `BUGS.md`:** 7338, 7386, 7394, 7431, 7499 and 7581 (`q` and `@` lost after `gc`, `gq` or `gJ`), 7408 (no range after `gJ`), 7321, 7574 and 7557 (`gv` a column too far after `~` or `r`), 7476 (`.` after a macro that undoes).
 - **In `PLAN.md`:** 7424 and 7402, a last line about as tall as the window with a scroll margin. 7402 fits, but its cause isn't followed in the code.
 - **Only in the recorder:** 7347 and 7366. In a real terminal both show the same.
@@ -28,11 +28,17 @@ In `~/code/red-port.plugins`. The first session owns `STATUS.md`, `main` and all
 
 **Not in the branch: `gq-range` (fd6b4c8c).** After `gq` over several lines, `gv` takes a line too many, as in Rust red (`BUGS.md`). The repair finds the ends by comparing text, which can be wrong. Port core looks at it after the sixteenth package.
 
+**NOT READY TO MERGE: `macro-limits` (c56fe3a5, pushed),** for a bundle after the selections, on top of `marks-after-undo`. A macro that reaches the limit of 10,000 keys, nests too deep or meets an empty register only ends, as in Rust red. Port core has read it. The round on c56fe3a5: check, lint, all recordings, `crash-red` (200) and `check-recovery` as expected, the editor's tests except for the two block recordings, and `compare-keys` with 0 to 299 and 7300 to 7599. It runs again on top of the merged selections.
+
+**Three new `compare-keys` seeds in 7300 to 7599 come from `marks-after-undo`,** not from the macros: 313cc65e has them in the same way, and that branch hadn't played these numbers before. The keys and what Neovim does are with Port core, which hasn't answered yet.
+- **7497** (`--edit`) and **7493** (`--more`): `u` brings back the selection that belonged to the text, as in Neovim.
+- **7315** (`--more`): `:s` with `\r` splits the selected line. The port's range starts at the piece with the selected character, Rust red's and Neovim's at the first piece.
+
 **`compare-selections`** (a643c467, pushed, with 33296dd4 in it): the new tool against Neovim, for the same package. Seeds 1 to 1400 are used, and the next run starts at 1401.
 
 **New differences from Rust red in `compare-keys`, all explained and accepted by Port core on 1a3f0465:** `--edit` 60, 67, 101, 125, 7128, 7130, 7131 and 7299, `--more` 90, 210 and 7192. The port has Neovim's lines and ends in all of them.
 
-**Seeds that `compare-keys` has used in rounds:** 0 to 299 in every round, and 7000 to 7299 for d0f009ee, b11f824f and e352852d, each with `--edit` and `--more`. 7300 to 7599 are used for 730763a0, and the next round takes 7600 to 7899. What differs in 7000 to 7299 is all known (`BUGS.md`): 7188 is `.` after `J` on a selection, 7242 is `gv` right after `gJ`, 7140 and 7274 are the lost `q`, and 7009 is a range that Rust red makes one line too long.
+**Seeds that `compare-keys` has used in rounds:** 0 to 299 in every round, and 7000 to 7299 for d0f009ee, b11f824f and e352852d, each with `--edit` and `--more`. 7300 to 7599 are used for 730763a0 and c56fe3a5, and the next round takes 7600 to 7899. What differs in 7000 to 7299 is all known (`BUGS.md`): 7188 is `.` after `J` on a selection, 7242 is `gv` right after `gJ`, 7140 and 7274 are the lost `q`, and 7009 is a range that Rust red makes one line too long.
 
 **The second Mac's round for `count-bundle` is through, on e352852d.** Everything passed. The only change from d0f009ee, the same without the repair, is seed 7197, which agrees with Rust red now. The table is in `.jobs/count-bundle-e352852d/table.md`, and Port core has it. The start isn't slower than in the twelfth package: three runs each gave 69 to 75 ms there and 75 to 78 ms here.
 
