@@ -13,6 +13,8 @@ import termios
 import time
 from pathlib import Path
 
+from red_version import NOTHING_NEW
+
 from . import counters
 
 ROWS, COLUMNS = 50, 120
@@ -67,7 +69,7 @@ class Editor:
         folder.mkdir(parents=True)
         (folder.parent / "red-blood").symlink_to("red")  # the port's own folder until the release
         (folder / "config.toml").write_text(CONFIG.format(top="" if plugins else f"disabled_plugins = {ALL_PLUGINS}"))
-        (folder / "preferences.json").write_text('{"last_seen_version":"0.17.0","welcome_completed":true}')
+        (folder / "preferences.json").write_text(NOTHING_NEW)
 
     def run(self, arguments):
         self.seen = b""
