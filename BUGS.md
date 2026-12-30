@@ -1525,7 +1525,7 @@ Read in `src/editor/terminal_windows.rs` and `src/editor/agent_watch.rs` by the 
 
 ## Blood
 
-Found in 0.0.19. Issues #917, #717 and #1610 are still open. Tried again with 0.0.25 on 2026-12-28: #917 and #717 still give the wrong result there, and #1610 is still refused. #403 and the loop over pairs are fixed.
+Found in 0.0.19. Issues #917, #717 and #1610 are still open. Tried again with 0.0.25 on 2026-12-28 and with 0.0.28 on 2026-12-30: #917 and #717 still give the wrong result there, and #1610 is still refused. #403 and the loop over pairs are fixed.
 
 ### A call can change its own earlier argument (issue #917)
 
@@ -1540,7 +1540,7 @@ Found in 0.0.19. Issues #917, #717 and #1610 are still open. Tried again with 0.
 - **Where:** the compiler
 - **What happens:** a local `Vec` or `Bytes` is freed after its last use in Blood, even if C still has a pointer to it. The guide says it lives until the end of the scope.
 - **Shortest test:** give a C function the `view_of()` of a 64-byte `Bytes` of `A`, and let it keep the pointer. Don't use the `Bytes` again. Then fill 50 other `Bytes` with `B`, and let C read the first one: it finds a `B`.
-- **Status:** confirmed, in debug and release builds, also in 0.0.25. The issue is open.
+- **Status:** confirmed, in debug and release builds, also in 0.0.25 and 0.0.28. The issue is open.
 - **The port** works around it: use the buffer again after the C call (`PORTING.md`).
 
 ### `blood test` passes when the tested code ends the program with 0 (issue #403)
@@ -1598,14 +1598,22 @@ Found in 0.0.19. Issues #917, #717 and #1610 are still open. Tried again with 0.
 - **Where:** package `regex`, `RequiredLiteral` in `parse.blood`
 - **What happens:** its documentation says that each literal is "guaranteed to appear inside every match". When the list has several, they can be alternatives, so a match has only one of them. A search that skips lines without the first one loses matches.
 - **Shortest test:** `regex.parse_runtime_bytes("foo|bar")?.info().required_literals` has both `foo` and `bar`.
-- **Status:** confirmed, also in 0.0.25. Found by Ada in the job `search-bodies`.
+- **Status:** confirmed, also in 0.0.25 and 0.0.28. Found by Ada in the job `search-bodies`.
 - **The port** uses the list only when it has a single entry.
+
+### `regex`: a repeat ends too early if something in it can be empty
+
+- **Where:** package `regex` of 0.0.25, in `find_first_bytes` and `captures_bytes`
+- **What happens:** if one of several choices inside of a repeat can be empty, the search may stop at the first choice. The match is then too short.
+- **Shortest test:** `(?:a?|b)*` in `ab` finds only `a`. Rust's `regex` finds `ab`.
+- **Status:** confirmed on 2026-12-30, and fixed in 0.0.28. Of 13,916 pairs of a small pattern and a text, 0.0.25 finds something else than Rust in 485, and 0.0.28 in none.
+- **The port** has the mistake as long as it stays on 0.0.25: a search in the text or in the project can then mark too little. Such patterns are rare, and nobody has reported one.
 
 ### `regex` refuses `[[:foo:]]`, which Rust accepts
 
 - **Where:** package `regex`, named classes inside of brackets
 - **What happens:** a name that doesn't exist, as in `[[:foo:]]`, is an error. Rust's `regex` reads it as a class of the letters `:`, `f` and `o` in a class.
-- **Status:** still so in 0.0.25. Confirmed by the recording `red/search/fixtures/refusals.jsonl`. The other 56 patterns there agree.
+- **Status:** still so in 0.0.25 and 0.0.28. Confirmed by the recording `red/search/fixtures/refusals.jsonl`. The other 56 patterns there agree.
 - **The port** shows an error for such a pattern in the search, where Rust red searches.
 
 ### `blood check` accepts a lock inside a lock that a native test refuses
@@ -1667,7 +1675,7 @@ Found in 0.0.19. Issues #917, #717 and #1610 are still open. Tried again with 0.
 - **Where:** the package `walk`, `Ignore.add_line_range`
 - **What happens:** `!{public/a.key,b.key}` allows a `b.key` in any folder. In the crate that Rust red uses, a slash anywhere ties the whole pattern to the top folder, so only the topmost `b.key` is allowed. `private\/` excludes nothing, where Rust's crate reads it as `private/`.
 - **Shortest test:** the rules `*.key` and `!{public/a.key,b.key}`, and the file `private/b.key`.
-- **Status:** confirmed for Copilot's `excluded_patterns`, found by Ada. Git itself knows no braces. Still so in 0.0.25. No issue filed.
+- **Status:** confirmed for Copilot's `excluded_patterns`, found by Ada. Git itself knows no braces. Still so in 0.0.25 and 0.0.28, both the braces and `private\/`. No issue filed.
 - **The port** matches Copilot's patterns and the ignore files for agents with code of its own (`red/search/exclusions.blood`), which agrees with Rust red on 34,000 random lists and 36,000 paths. Project search, the file picker and an agent's file list still use `walk`.
 
 ### New in 0.0.25: a value that has JSON in it counts as borrowed in generic code
@@ -1685,7 +1693,7 @@ Found in 0.0.19. Issues #917, #717 and #1610 are still open. Tried again with 0.
   }
   ```
 
-- **Status:** confirmed in 0.0.25. No issue filed.
+- **Status:** confirmed in 0.0.25, still so in 0.0.28. No issue filed.
 - **The port** works around it: `T: Storable` says that `T` borrows nothing (`red/lsp`, `red/providers/shared/tools.blood`).
 
 ### New in 0.0.25: a map inside a map can't be changed through `values_view_mut`
@@ -1693,7 +1701,7 @@ Found in 0.0.19. Issues #917, #717 and #1610 are still open. Tried again with 0.
 - **Where:** the compiler, error `live_view`
 - **What happens:** `insert` into a `Map` that `values_view_mut` lent for writing is refused. `push` into a `Vec` is fine there, and so is passing the inner map to a function with `mut`.
 - **Shortest test:** `fn put(mut outer: Map<u64, Map<u64, u64>>, key: u64) { let slot = outer.ensure_default(key); let values = outer.values_view_mut(); values[slot].insert(1, 2) }`
-- **Status:** confirmed in 0.0.25, and accepted by 0.0.22. No issue filed.
+- **Status:** confirmed in 0.0.25, still so in 0.0.28, and accepted by 0.0.22. No issue filed.
 - **The port** works around it with a small function (`set_mark` in `red/editor/marks.blood`, `set_layout` in `red/onboarding/preferences/store.blood`).
 
 ### New in 0.0.25: a cursor can't move its own borrowed text, in a trait's function or a closure
@@ -1710,14 +1718,14 @@ Found in 0.0.19. Issues #917, #717 and #1610 are still open. Tried again with 0.
   }
   ```
 
-- **Status:** confirmed in 0.0.25, and accepted by 0.0.22. No issue filed. The closure is a case of its own, but probably has the same cause.
+- **Status:** confirmed in 0.0.25, still so in 0.0.28, and accepted by 0.0.22. No issue filed. The closure is a case of its own, but probably has the same cause.
 - **The port** works around it: `rope.Chars` has a plain `next`, so a loop is `while chars.next() is .Some(c)` instead of `for c in chars`. `red/syntax/syntax_indent/events.blood` makes its `KeySource` inside the closure.
 
 ### New in 0.0.25: `blood check` accepts a loop that `blood build` refuses with `LenderKilled`
 
 - **Where:** the compiler, error `unsupported ownership: BIR ownership rule LenderKilled`
 - **What happens:** `rule` in `red/filetype/config.blood` used one `scratch` for two searches in a loop. `blood check` passes, and then the build refuses the second search.
-- **Status:** seen in 0.0.25 with the commit before the workaround, no small test yet. 0.0.22 builds it.
+- **Status:** seen in 0.0.25 with the commit before the workaround, no small test yet. Still so in 0.0.28: without `matched_groups`, 8 of the 22 tests of `red/filetype` are refused. 0.0.22 builds it.
 - **The port** works around it: the second search has a function with a scratch of its own (`matched_groups`).
 
 ### New in 0.0.25: a big buffer that grows keeps the memory that it grew out of
@@ -1740,7 +1748,7 @@ Found in 0.0.19. Issues #917, #717 and #1610 are still open. Tried again with 0.
 
   The difference is 48 MB, the two sizes that it grew out of: 16 and 32 MB.
 - **In red:** starting with 60 MB of text took 271 MB at most with 0.0.22 and 321 with 0.0.25, and 3.4% more instructions, in the same time (M3 Max, 5 rounds in turns).
-- **Status:** confirmed in 0.0.25 on 2026-12-28. No issue filed.
+- **Status:** confirmed in 0.0.25 on 2026-12-28, still so in 0.0.28 (112 MB). No issue filed.
 - **The port** works around it where it reads files: `FIRST_ROOM` in `red/system/file_io.blood` gives files up to 256 MB all their room from the start. Unused room takes no memory. With that, the start with 60 MB is at 271 MB again. Bigger files still grow.
 
 ### Not a bug: since 0.0.23, an error that leaves `main` is printed without its values
@@ -1793,7 +1801,7 @@ Read, but not run: signals, suspending with Ctrl-Z, and the waiting of threads. 
   }
   ```
 
-- **Status:** confirmed in 0.0.26 on 2026-12-28. No issue filed.
+- **Status:** confirmed in 0.0.26 on 2026-12-28, still so in 0.0.28. No issue filed.
 - **The way around** is the one for 0.0.25's mistake above: `T: Storable`. Four functions need it (`read_record`, `read_record_map` and `read_optional` in `red/config`, and a test in `red/ui`).
 
 ### New in 0.0.26: a call inside of another call's closure can't pass the same text
@@ -1801,7 +1809,7 @@ Read, but not run: signals, suspending with Ctrl-Z, and the waiting of threads. 
 - **Where:** the compiler, error `call_aliases`
 - **What happens:** `transaction(root) { … transaction(root) { … } … }` is refused, although both only read `root`. `transaction` is `@inline` and has a type parameter.
 - **Shortest test:** `red/system/publication_tests.blood`, "a competing publisher cannot enter until rollback completes", with `root` in both calls.
-- **Status:** confirmed in 0.0.26 with a program of 20 lines. 0.0.25 accepts it. No issue filed.
+- **Status:** confirmed in 0.0.26 with a program of 20 lines, still so in 0.0.28. 0.0.25 accepts it. No issue filed.
 - **The way around:** a copy of the text for the inner call.
 
 ### New in 0.0.26: a loop can't change a list if something borrowed lies next to it
@@ -1809,7 +1817,7 @@ Read, but not run: signals, suspending with Ctrl-Z, and the waiting of threads. 
 - **Where:** the compiler, error `cannot_mutate_immutable_borrow`
 - **What happens:** `for query in mut desk.editor.agents.servers.queries { query.number = 1 }` is refused if `desk` also has a field with the editor's `Services`, which borrows its hosts. Without that field it's accepted, and so is `desk.editor.agents.servers.queries[i].number = 1`.
 - **Shortest test:** `struct ProbeA { editor: Editor, services: Services }` in `red/editor`, with that loop. Small structs with the same kinds of fields are accepted, so something about the editor's type matters too.
-- **Status:** confirmed in 0.0.26, in two tests of `red/editor`. 0.0.25 accepts them. No issue filed.
+- **Status:** confirmed in 0.0.26, in two tests of `red/editor`, still so in 0.0.28. 0.0.25 accepts them. No issue filed.
 - **The way around:** a loop over the numbers of the entries.
 
 ### `blood test` can repeat the whole check at each run
