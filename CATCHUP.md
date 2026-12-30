@@ -669,7 +669,15 @@ At each turn, red 0.18.1 asks Claude Code for its settings. The port doesn't. Th
 | c. The port's test skips the request | – | It would be a weaker check. No |
 | d. Wait for D and E | The pin waits for the user's yes, the work and a review | Nothing |
 
-**I recommend b, without waiting. Tried:** all 320 sessions recorded, 267 the same to the byte and 53 with only the version changed. All 27 of `claude_starts` are the same. None of these sessions asks about a command for a terminal, so they can't show what red does with the rules there. That it goes on as with empty settings follows from the code: the patch puts in what `Rules::from_settings` makes of them.
+**I recommend b, without waiting. Tried:** all 320 sessions recorded, 267 the same to the byte and 53 with only the version changed. All 27 of `claude_starts` are the same. None of these sessions asks about a command for a terminal, so they can't show what red does with the rules there. So it was tried apart from them, on 2026-12-30.
+
+**Red asks the same as with empty settings.** A trial in a copy, with the stand-in of red's own tests (`src/claude/tests/cli.py`), which reports empty settings. In seven turns it wants to run a command in a terminal: four times in a new one, with a no, a yes and once more after the yes, and three times in `@shell`, which the user handed over. Everything that the editor was asked, word for word:
+
+| red 0.18.1 | Result |
+|---|---|
+| as published, which asks for the settings | asks before a new terminal until there's a yes, and never for these commands in `@shell` |
+| with `red-rules.patch` | the same |
+| with the first version of the patch (f2db31fc), which only left out the request | "Red could not check this against your Claude Code rules." in each question, and a question for each command in `@shell` |
 
 **The texts the same way:** the port gets its own `AGENT_WORKFLOW.md` without the section and the sentences about the rules, and its own `campaign.toml`. The recorder builds red with these two, so the recordings show what the port shows. Then most of the 72 rows in `flare_terminals` should stay as they are (not tried): they change because of one sentence about the rules. d is cleaner, but it only saves this patch and the two texts.
 
