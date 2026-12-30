@@ -1,26 +1,14 @@
 # The fourth port session: phase 10, "Agents"
 
-**Ready to merge: `undo-in-open-step` 48fa0dc8,** on `main` 8ddab395, for the fifteenth package. Port core has it in `typing-bundle` 9b1fc966, together with `undo-recordings-list` f852c7ae. The user has to say yes to that exception before the merge.
-- **Ten recordings differ on purpose:** all of `completions.jsonl` with an undo while typing. Checked one by one on 2026-12-29: the port has the text and cursor that Rust red has after Escape and `u`. The table with all texts is `.jobs/undo-recordings.md`, not in Git. The code that writes the list is on `undo-recordings` d432d08d.
-- **What it does:** `--resume` copies a newest snapshot that it can't read, or that it passes over, before anything replaces it. Undo, redo and a revert in Insert mode end the open step first, so the history stays sound, and Ctrl-U deletes only what is typed from there. The card of an agent's change doesn't offer `u` while there are newer letters.
-- **Shown on 48fa0dc8, finished program:** `check-unsaved` 22 of 22, 14 of 14 crashes after undo, 24 of 24 cases of damage, the revert while typing, the cases from Ada's first review, and 14 of 14 moments of a crash around the first save after a damaged journal.
-- **Shown on 48fa0dc8, tests:** 18 of 18 undo tests, 11 of 11 resume tests, 111 of 111 existing tests around them. With each of 16 parts of the repair taken out, at least one test fails.
-- **Ada's reviews:** `red-port/.jobs/open-step-review/01-reply.md` and `open-step-review-2/01-reply.md`. Each finding is repaired or in `BUGS.md`.
-- **Confirmed in Rust red 881ac1915:** the undo key, a plugin's undo, and the agent's note with a stand-in for the agent. "red bug fixes" knows and repairs it there.
-- **Scripts of these trials:** `.jobs/undo-trials` in `red-port.agents`, not in Git.
+**Merged: `undo-in-open-step` and the list for ten recordings,** with the fifteenth package (fbf1b8b0, pull request 56). The user said yes to the ten.
 
-**In progress for the sixteenth package: `edits-while-typing` d3944a9a,** on 48fa0dc8. Nothing new starts here until the fifteenth package is through.
-- **Tests, 2026-12-29:** 146 of 146 on the second Mac: its own 11 and 135 around them. 4 of the 11 failed at first, because they wanted a temporary folder in a file system that only exists in memory. That was a mistake in the tests. `edits_while_typing_tests` has 8 tests, so Blood builds the whole folder and goes over 24 GB. In three groups with `-k` it needs 12.5 GB (`typing-tests5.sh` in `.jobs/undo-trials`).
-- **All recordings, on bd6f24b5,** which has the same editor code: `--all` differs from the last package only in the ten with an undo while typing, at the same steps and values as in the round on 730763a0. `--plugins` is the same as before. The player stops at the first difference, so the steps after the undo in those ten haven't been compared here yet.
-- **Read by Port core at d3944a9a, no mistake found.** Pull request 56 with the fifteenth package waits for the user's yes.
-- **Still to do after the merge, in this order:**
-  1. Take in `main` with the exception list.
-  2. Try an agent's edit and a changed file, one line added above, while something else is open: a snippet with its places, several cursors, a completion list, and `3i`. The text has to be right after the next letters and after Escape.
-  3. Try a formatter that takes away what was just typed, such as spaces at the end of the line. The cursor stays in the line, and the next letter goes to its end.
-  4. A test for the fallback in `replace_whole_text`, with hunks that don't lead to the text, if it costs little.
-  5. Undo, redo and the revert use `go_on_typing`. That repairs the cursor at Escape and the letters after a revert (`BUGS.md`), and changes the list for `random_completions_15` and `_46`.
-  6. **Only once the move to Blood 0.0.28 is in `main`** (branch `blood-0.0.28`, another session): all recordings with `--all` and `--plugins`, then the trials with the finished program and the 60 MB times for `SPEED.md`, then a review by Ada. Until then, only small tests on 0.0.25.
-- **Please leave alone until then:** `red/editor/agent/service.blood`, `red/editor/inline/popup.blood` and `red/program.blood`. The move changes them, and `edits-while-typing` doesn't.
+**Written and tested, not finished: `edits-while-typing` 0a2667a2** for the sixteenth package, with `main` d7fdd85e in it.
+- **Undo, redo and a revert use `go_on_typing`,** as edits by others do. That repairs the cursor at Escape and the letters after a revert (63086d7c).
+- **The list for recordings 15 and 46 has new values** (0a2667a2): Escape goes one place further left, as in Rust red after Escape and `u`. The other eight are unchanged. The port wrote them, on the trial branch `typing-write`.
+- **Port core's three cases:** something else open (snippet, several cursors, suggestions, `3i`), a formatter that takes away what was just typed, and the way out in `replace_whole_text`. The text is right in all of them. Several cursors and the count end, as in Rust red (`BUGS.md`).
+- **Tests, 2026-12-30, side lane:** 34 of 34 of its own, and all recordings in `completions`, `reloads`, `formatters` and `server_edits`: 263 with 8,246 steps.
+- **Still to do once Blood 0.0.28 is in `main`** (branch `blood-0.0.28`, another session): take in `main`, all recordings with `--all` and `--plugins`, the tests around it, the trials with the finished program, the 60 MB times for `SPEED.md`, and a review by Ada.
+- **Please leave alone until then:** `red/editor/agent/service.blood`, `red/editor/inline/popup.blood` and `red/program.blood`. Nothing goes into the big lane before Port core says that the fifteenth package is built.
 - **What it does:** if somebody else edits the text while the user types, that's an undo step of its own, and typing goes on in the right place. In Insert mode, the cursor stays with its text after a changed file and after an external formatter. Outside of Insert mode, all is as in Rust red.
 - **Still open:** the time of the whole reload with 60 MB for `SPEED.md`, `reload_crash.py`, `agent_typing.py`, `others_typing.py` and `servers_typing.py` with a finished program, and moving undo, redo and the revert to the same helper after the fifteenth package is merged.
 - **Replacing 60 MB on the second Mac:** with one more line 30 ms by lines, 9 to 24 ms at once. If every line changed, 284 ms by lines, 9 ms at once. Only in Insert mode.
