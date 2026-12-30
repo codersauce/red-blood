@@ -595,11 +595,16 @@ For the user, in one list. Smaller differences are in `PLAN.md`.
 3. Record `apart` and `together` on the second Mac, compare without the version and `calm_blood`, and look at whatever is left.
 4. The changed recordings need the user's yes, one commit for each reason. The new ones come in a commit of their own.
 
-## Red 0.18.1 so far
+## Red 0.18.1
 
-**The next pin is 0.18.1.** The user said yes to that on 2026-12-28. It's planned for 2026-12-29, once the release is out and Port core says so. As of 2026-12-28, 18:00, it's still an open pull request (#659, `release/v0.18.1`, 62d0e1565), and its code is that of `main` at 69f0af6e4. It only adds the version, the changelog, the README and `release/campaign.toml`, so these texts can still change.
+**Released on 2026-12-30: tag `v0.18.1`, 624916cf1105fa60df03de9b2a464e29b9ca3895.** It's the next pin (the user's yes of 2026-12-28), as soon as Port core says so. Compared with what was read before, nothing changed:
 
-By Port catch-up on 2026-12-27 and 28: the commits after 0.18.0 up to 69f0af6e4, read in the code. "Tried" means the finished port 77acd65e and Rust red 0.18.0, each in a home of its own. More can come until it's out. No library changes, and vimlet stays.
+- **Code:** that of 69f0af6e4 (#662). The one commit after it (#659) only changes the version, the changelog, the README and `release/campaign.toml`.
+- **Claude Code's rules:** `src/claude` is the same as at ac77eb881, from which `newer-bash-rules` was recorded. So A to C are done.
+- **vimlet** stays at 0.2.2.
+- **Texts:** the same as in 62d0e1565, read once more, see below.
+
+By Port catch-up on 2026-12-27 and 28: the commits after 0.18.0 up to 69f0af6e4, read in the code. "Tried" means the finished port 77acd65e and Rust red 0.18.0, each in a home of its own. No library changes, and vimlet stays.
 
 | Commit | What | In the port |
 |---|---|---|
@@ -667,18 +672,29 @@ Compared by Port catch-up on 2026-12-28 with red's own `rules.rs` from both comm
 - **Files inside a word:** `dd if=one`, `grep -fone x`, `--file=one`, `curl -d @one` and `HEAD:one` are "can't tell" (`values`).
 - **Still "clear" in red:** `grep -r x`, `git grep x`, `tar cf - sub`, `perl -e`, `python3 -c` and `awk` with a command inside, `PROMPT_COMMAND='git push x'` and `GIT_PAGER='git push x' git log`. Red's manual now says that a rule can't see which files a program opens that the line doesn't name. The port follows red. These verdicts belong into `recorded.jsonl`, too.
 
-**Done on `newer-bash-rules`** (dc03138a, on top of `destructive-capitals`), without a review so far. The recording is from ac77eb881, in a commit of its own (0d59621a) with every changed row. It also has how much work red needs for each of 6,017 lines, and the port needs exactly the same. Three more rounds with other random inputs had no difference either. When 0.18.1 is out, compare its `rules.rs` with ac77eb881 once more. If it's the same file, nothing is left to do for A to C.
+**Done, and in `main` with the twelfth package** (dc03138a, on top of `destructive-capitals`). The recording is from ac77eb881, in a commit of its own (0d59621a) with every changed row. It also has how much work red needs for each of 6,017 lines, and the port needs exactly the same. Three more rounds with other random inputs had no difference either. When 0.18.1 is out, compare its `rules.rs` with ac77eb881 once more. If it's the same file, nothing is left to do for A to C.
 
 ### Texts of 0.18.1
 
 - **Six bundled files change** from the pin to 0.18.1, two more than with 0.18.0: `manual/DETACH.md` (#652) and `manual/SESSION_RECOVERY.md` (#648). Copy all six from the release and run `make-embed`.
 - **`DETACH.md` has one more paragraph** since #662, about a session that can't be stopped. It's true for the port once the message names `kill`, see below.
-- **"What's new" has other stories** than 0.18.0. The first five for the editor are Claude Code's rules, unsaved text after a crash, Revide on Linux, the folder listing, and when the agent sees a terminal. **There's no Mermaid story any more,** so that question to the user is gone. Instead, the port has no Revide, so the third one is a question: I'd leave it out and list it under the differences.
-- **The first story is only true with D and E.** Without them, the port must not say that Claude Code's rules apply.
+- **"What's new" has six stories, and other ones than 0.18.0.** There's no Mermaid story any more, so that question to the user is gone. Each one against the port:
+
+| Story | In the port |
+|---|---|
+| Claude Code's rules (#650, #653, #660, #661) | **Not true without D and E.** Leave it out until then |
+| Unsaved text after a crash (#648, #655) | True, except for the sentence about `revide --resume` |
+| Revide on Linux (#657) | Leave it out, there's no Revide |
+| The folder listing (#649) | The first half is true. The second, the language server's problem after "No definition found", **has to be ported first** |
+| When the agent sees a terminal (#651, #653, #654) | True. The key Ctrl-w Tab in frozen output comes with the pin, but the story doesn't mention that |
+| Detached sessions (#637, #652, #662) | True |
+
+- **The headline and the summary, too:** "Your rules apply, and your unsaved text comes back" and "Claude Code now follows your Bash rules in Red's terminals too" are only true with D and E, and the summary also names Revide. If the port shows them, it needs its own.
+- What's left out goes into `PLAN.md` (Port core, 2026-12-28).
 
 ### What #662 does differently
 
-Merged on 2026-12-28 as 69f0af6e4, the same code as 3e7c74ce3, and in 0.18.1. Read against `main` at e703b840, nothing tried. Both refuse in the same case: there's unsaved text, and it can't be written for `--resume`. After a yes, neither lets anything change the text any more.
+Merged on 2026-12-28 as 69f0af6e4 and in 0.18.1. Read against `main` at e703b840, nothing tried. Both refuse in the same case: there's unsaved text, and it can't be written for `--resume`. After a yes, neither lets anything change the text any more.
 
 - **The message, to change with the pin.** Red's says: "the session was not stopped, because its unsaved text can't be kept for `red --resume`: REASON. Fix that and try again, or attach and save the text somewhere else. To end the session without the text, run `kill PID`". The port's names the texts, but no `kill`. The new `DETACH.md` says that the message names the command, so that sentence would be wrong for the port. I'd take red's message and keep the names of the texts in it. The command itself works in the port: the owner of a detached session ends at once then (`PLAN.md`, "Ending from outside"; only a red with a window of its own saves first). Its language servers and plugins' programs aren't stopped in order by that, so try that once when the message changes.
 - **When a snapshot is written:** red always tries one before it answers. The port doesn't need to if its journal has everything, so it also stops on a full disk if no text is lost by that. This stays, and is a line for `PLAN.md`.
