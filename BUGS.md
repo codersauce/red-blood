@@ -36,9 +36,18 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **How it happens:** open a file with `file one two`, press `A`, and let another program add the line `above` before it. Then type `two`: the file says `abovetwo`. It needs neither a key of your own nor a plugin, only Insert mode without unsaved letters, for example after `A` while an agent or a formatter works on the same file. Ctrl-U there deletes the old text of that line.
 - **Way out:** press `u`, or look where the cursor is before you type.
 - **An external formatter on save does the same** (`replace_document_text` in `red/editor/save/before_format.blood`, `format_current_buffer_with_external` in `src/editor/save.rs`): with `on_save = true` and a key for saving in Insert mode, a formatter that adds or removes lines above sends the next letters into another line. With `"Ctrl-x" = "Save"` in `[keys.insert]`, a file with the line `file`, and a formatter that puts `above` in front: `Aone`, Ctrl-x, `two` gives `abovetwo` and `fileone`. One that a language server runs doesn't, because the cursor follows that.
+- **Ctrl-U, Ctrl-W and Backspace go on in that other line:** right after the change, they delete old text there. `u` brings it back. Tried on 2026-12-30 with the finished fifteenth package and 881ac1915, both the same.
 - **Ctrl-U after an edit by a language server,** by a formatter, or by a completion that adds a line above: it deletes the whole line, also the old text in it. `u` brings that back.
 - **Status:** tried on 2026-12-29 with the finished fourteenth package and 881ac1915, both the same.
-- **Repaired in the port** on `edits-while-typing`: in Insert mode, the cursor stays with its text, and Ctrl-U deletes only what was typed after such an edit. A completed word still goes together with the letters before it. Outside of Insert mode it keeps its line number, as in Rust red. Test: `red/editor/edit/edits_while_typing_tests.blood`.
+- **Repaired in the port** on `edits-while-typing`: in Insert mode, the cursor stays with its text, and so does the start of the insertion. Ctrl-U then deletes what was typed, before and after such an edit, and nothing older. Outside of Insert mode, the cursor keeps its line number, as in Rust red. Tests: `outside_edits_tests.blood`, `outside_edits_random_tests.blood` and `edits_while_typing_tests.blood` in `red/editor/edit`.
+
+### red 881ac1915 and the port: a completion that also edits lines above can empty a line that has only spaces
+
+- **Where:** `generated_indent` in `src/editor.rs` and `red/editor/completion/apply.blood`. It remembers the line whose indent nobody has touched by its number, and a completion doesn't change it.
+- **How it happens:** a line with only spaces, an indented line below it, and `o` there. Take a suggestion before you type a letter, one that adds two lines above, such as an import. When you leave Insert mode or the line, the old line with the spaces is now at that number and loses them. The same happens if the completion removes lines above.
+- **What's lost:** only spaces, never a line with letters. `u` brings them back. It's easy to miss, because the line looks the same.
+- **Status:** tried on 2026-12-30 with the finished fifteenth package and 881ac1915: Escape, an arrow and a click, all the same.
+- **Repaired in the port** on `edits-while-typing`. Test: `red/editor/edit/outside_edits_tests.blood`.
 
 ### red 881ac1915 and the port: an agent's edit or a forced reload while you type lands in your own undo step
 
@@ -48,7 +57,9 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **A plugin's edit above a new line with an indent:** if you open a line with `o` above a line that has only whitespace, a plugin deletes a line above both, and you press Escape, then red can delete the whitespace of the old line instead of the new one's. `u` brings it back. Read in the code, in the port.
 - **An external program that undoes its own edit in the file you're typing in:** Ctrl-U still counts from where you started typing before, so it can delete old text. Read in the code, in the port.
 - **Way out:** press Escape before a reload, or when you see that the agent edits the same file.
-- **Repaired in the port** on `edits-while-typing`: each of these edits ends the open step first and gets one of its own. Test: `red/editor/edit/edits_while_typing_tests.blood`.
+- **Formatting by hand while you type** does the same: one `u` takes back the letters and the formatting. The text is right. Tried on 2026-12-30 with the finished fifteenth package and 881ac1915.
+- **After an arrow key and such an edit,** each letter is an undo step of its own.
+- **Repaired in the port** on `edits-while-typing`: `edit_while_typing` in `red/editor/edit/outside.blood` ends the open step, gives the edit one of its own and lets the typing go on in a new one. An edit that changes nothing leaves everything as it was. A plugin's edit still behaves as in Rust red (question 7 in QUESTIONS.md). Tests: `outside_edits_tests.blood` and `edits_while_typing_tests.blood` in `red/editor/edit`.
 
 ### The port up to the thirteenth package: after `J`, a replacement over the selection also changes the line below
 
