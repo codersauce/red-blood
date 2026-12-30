@@ -665,11 +665,11 @@ At each turn, red 0.18.1 asks Claude Code for its settings. The port doesn't. Th
 | Way | What it costs | What it hides |
 |---|---|---|
 | a. Keep both files at the old pin | 53 sessions fail, because they name the version | Every other change in red's sessions with Claude Code |
-| **b. The recorder leaves out that one request** | A patch of four statements, in `PLAN.md` until D and E come. Then all 320 change once more | Only that request |
+| **b. The recorder leaves out that one request**, and red goes on as with empty settings | A small patch, in `PLAN.md` until D and E come. Then all 320 change once more | Only that request |
 | c. The port's test skips the request | – | It would be a weaker check. No |
 | d. Wait for D and E | The pin waits for the user's yes, the work and a review | Nothing |
 
-**I recommend b, without waiting. Tried:** all 320 sessions recorded, 267 the same to the byte and 53 with only the version changed. All 27 of `claude_starts` are the same.
+**I recommend b, without waiting. Tried:** all 320 sessions recorded, 267 the same to the byte and 53 with only the version changed. All 27 of `claude_starts` are the same. None of these sessions asks about a command for a terminal, so they can't show what red does with the rules there. That it goes on as with empty settings follows from the code: the patch puts in what `Rules::from_settings` makes of them.
 
 **The texts the same way:** the port gets its own `AGENT_WORKFLOW.md` without the section and the sentences about the rules, and its own `campaign.toml`. The recorder builds red with these two, so the recordings show what the port shows. Then most of the 72 rows in `flare_terminals` should stay as they are (not tried): they change because of one sentence about the rules. d is cleaner, but it only saves this patch and the two texts.
 
