@@ -30,9 +30,9 @@ In `~/code/red-port.plugins`. The first session owns `STATUS.md`, `main` and all
 
 **NOT READY TO MERGE: `macro-limits` (c56fe3a5, pushed),** for a bundle after the selections, on top of `marks-after-undo`. A macro that reaches the limit of 10,000 keys, nests too deep or meets an empty register only ends, as in Rust red. Port core has read it. The round on c56fe3a5: check, lint, all recordings, `crash-red` (200) and `check-recovery` as expected, the editor's tests except for the two block recordings, and `compare-keys` with 0 to 299 and 7300 to 7599. It runs again on top of the merged selections.
 
-**Three new `compare-keys` seeds in 7300 to 7599 come from `marks-after-undo`,** not from the macros: 313cc65e has them in the same way, and that branch hadn't played these numbers before. The keys and what Neovim does are with Port core, which hasn't answered yet.
+**Three new `compare-keys` seeds in 7300 to 7599 come from `marks-after-undo`,** not from the macros: 313cc65e has them in the same way, and that branch hadn't played these numbers before. Port core has accepted 7497 and 7493, and has the four results that it asked for about 7315.
 - **7497** (`--edit`) and **7493** (`--more`): `u` brings back the selection that belonged to the text, as in Neovim.
-- **7315** (`--more`): `:s` with `\r` splits the selected line. The port's range starts at the piece with the selected character, Rust red's and Neovim's at the first piece.
+- **7315** (`--more`): after `J`, Rust red has moved the start of the selection to the start of the line (`BUGS.md`), the port and Neovim keep it on its character. The `:s` that splits the line afterwards moves the start along in Rust red and in the port alike.
 
 **`compare-selections`** (a643c467, pushed, with 33296dd4 in it): the new tool against Neovim, for the same package. Seeds 1 to 1400 are used, and the next run starts at 1401.
 
