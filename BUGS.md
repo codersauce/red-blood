@@ -116,6 +116,24 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **Seen:** once on 2026-12-28 with the ninth package, on a loaded Mac. The files of that run show the corrected session with all values. After that it passed 20 of 20, and 20 of 20 with the eighth package, which has the same code.
 - **Status:** explained from the code and those files. The 100 ms weren't measured in that run.
 
+### The check `crash-files --replaced` read the file too early on a busy computer
+
+- **Where:** `run` in `tools/crash_replaced.py`, up to the fifteenth package.
+- **What happened:** after `:w!`, the check waited until red had drawn nothing for 0.4 seconds, read the file, and only then asked red whether the text is saved. If red stalled for longer than that, it saved in between. The check then said "red counts user-7-end as saved, but it was never in the file at that path".
+- **Seen:** once in 60 runs on 2026-12-29 with 730763a0 (seed 22). The line is in the file of that run, with the 43 bytes that red reported. Red wrote it 0.4 seconds before it answered the check. Nothing was lost.
+- **Shown:** with red stopped for 1.2 seconds right after `:w!`, the check fails with this message in 4 of 4 runs, two with 730763a0 and two with the fourteenth package.
+- **Status:** repaired in the check. It asks red first and then reads the file. It also compares the times: if red counts the text as saved, the file must not be newer than red's answer. A slow red passes now. Tried with a red that really counts a text as saved a second before it's in the file: found in 20 of 20 runs. In 6 of them the check read the file 1.5 seconds after the answer, and only the times gave it away. The fifteenth package's program passes 12 of 12 there, and all 60 runs of the check on a Mac and on Linux.
+
+### The port up to the fifteenth package: quitting sometimes takes up to a second on a busy Mac, and `quits_by_key` can fail then
+
+- **Where:** `DarwinWatch.close` in Blood's package `watch` (`darwin.blood`), which red calls for its file watcher when it quits. The check is `quits_by_key` in `tools/check-editor`.
+- **What happens:** closing stops the streams of FSEvents and then waits for their queue with `dispatch_sync`. On that queue, macOS signs the stream off with its own service for file events (`f2d_unregister_rpc`). If that service answers late, red waits, with everything saved already. The check waits 0.7 seconds after the key, then changes the size of the window and reports that red ended with that.
+- **Measured** on 2026-12-29 with 730763a0 and the fourteenth package in turn, on a Mac with other work, eight at once. Three cases that quit, 200 runs each per program: normally 0.04 to 0.14 seconds, at most 1.15, over 0.7 seconds 4 times with 730763a0 and once with the fourteenth. 200 more runs per program of the repeated change alone: 9 times over 0.7 seconds with each. Every run ended with the right status. The cases that have to go on did so in all 600 runs per program.
+- **Shown by** `sample`, started when red was still there 0.3 seconds after the key. It caught red waiting in 5 runs, 3 with 730763a0 and 2 with the fourteenth, and all 5 wait in that place. In the other 4 samples red was gone too soon to tell.
+- **Seen in the check:** once on 2026-12-29 with 730763a0. That run left an orderly quit behind, with nothing lost. It took 0.87 seconds between the last snapshot and the end. That fits, but there's no sample of that run.
+- **Not looked at:** whether Rust red waits in the same way, and Linux.
+- **Status:** open. The check stays as it is for now. Its message could name the case, the status and the time. When red quits, the system cleans up the watcher anyway, so red might not have to wait for it at all. That needs a look at what else relies on the wait.
+
 ### The port up to the ninth package: letters typed within milliseconds before the window closes are lost
 
 - **Where:** `run_turns` in `red/editor/interactive_turns.blood` and `drain_input` in `red/editor/run_loop.blood`. Red reads many keys at once, handles them for a few milliseconds and draws. If drawing fails because the terminal is gone, red ends, and the keys that it has read but not handled are gone. After SIGHUP it's the same.
