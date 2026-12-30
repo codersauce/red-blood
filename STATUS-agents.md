@@ -19,7 +19,8 @@
   3. Try a formatter that takes away what was just typed, such as spaces at the end of the line. The cursor stays in the line, and the next letter goes to its end.
   4. A test for the fallback in `replace_whole_text`, with hunks that don't lead to the text, if it costs little.
   5. Undo, redo and the revert use `go_on_typing`. That repairs the cursor at Escape and the letters after a revert (`BUGS.md`), and changes the list for `random_completions_15` and `_46`.
-  6. All recordings with `--all` and `--plugins`, then the trials with the finished program and the 60 MB times for `SPEED.md`, then a review by Ada.
+  6. **Only once the move to Blood 0.0.28 is in `main`** (branch `blood-0.0.28`, another session): all recordings with `--all` and `--plugins`, then the trials with the finished program and the 60 MB times for `SPEED.md`, then a review by Ada. Until then, only small tests on 0.0.25.
+- **Please leave alone until then:** `red/editor/agent/service.blood`, `red/editor/inline/popup.blood` and `red/program.blood`. The move changes them, and `edits-while-typing` doesn't.
 - **What it does:** if somebody else edits the text while the user types, that's an undo step of its own, and typing goes on in the right place. In Insert mode, the cursor stays with its text after a changed file and after an external formatter. Outside of Insert mode, all is as in Rust red.
 - **Still open:** the time of the whole reload with 60 MB for `SPEED.md`, `reload_crash.py`, `agent_typing.py`, `others_typing.py` and `servers_typing.py` with a finished program, and moving undo, redo and the revert to the same helper after the fifteenth package is merged.
 - **Replacing 60 MB on the second Mac:** with one more line 30 ms by lines, 9 to 24 ms at once. If every line changed, 284 ms by lines, 9 ms at once. Only in Insert mode.
