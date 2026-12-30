@@ -7,7 +7,7 @@ What we learned from each new version, so that the next evaluation can start her
 | State | moved on 2026-12-28 (PR 52) | tried on 2026-12-28 and skipped, the port stays on 0.0.25 | tried on 2026-12-30, and the user said yes to the move on the same day |
 | Refused by the first `blood check` | 170 definitions | 658 definitions, 692 of 695 messages about packages that aren't listed | 3 definitions |
 | Source changed by hand | about 32 files | 7 files, 15 lines | 3 files, about 15 lines, and one test helper moved |
-| Changes that nothing refuses, and that needed a repair | 3 | none found | none found |
+| Changes that nothing refuses, and that needed a repair | 3 | none found | 1, the completion scripts |
 
 ## How to try a version
 
@@ -16,7 +16,8 @@ What we learned from each new version, so that the next evaluation can start her
 3. Run `blood check --all-errors`. Before changing code, try whether the older version accepts the new form too. Then the change can go into main before the move.
 4. Look for changes that nothing refuses: read `UPGRADE.md` and `api-diff.txt` of the release, compare the sources of the parts of `std` and the packages that we use, and run the same program with both versions.
 5. Try the mistakes in `BUGS.md` again. Ways around them may be able to go.
-6. Build the finished program before anything long runs. `blood check` and `blood lint` don't notice if code outside of tests uses something from a test file.
+6. Run every test, also those right in `red/` (`blood test red/*_tests.blood`). `blood test` with each package's folder leaves them out.
+7. Build the finished program before anything long runs. `blood check` and `blood lint` don't notice if code outside of tests uses something from a test file.
 
 ## 0.0.28
 
@@ -48,7 +49,7 @@ What we learned from each new version, so that the next evaluation can start her
 | `blood test --list` for one file of `red/editor` | 4.4 s, 2.3 GB | 0.5 s, 0.1 GB |
 | The finished program | 45.3 MB | 42.6 MB |
 
-**It behaves the same:** 5,447 tests in 52 packages pass. The recordings give the same lines with both versions, also those that fail or wait for later work. `check-tty`, `check-editor`, `check-sessions` (also with an owner or a client from 0.0.25), `crash-red`, `crash-red --start` and `check-recovery` pass.
+**It behaves the same, but for one mistake that the trial missed:** 5,447 tests in 52 packages pass. The tests right in `red/` weren't among them. One of those failed in the complete Linux round before the move, and showed the change to the completion scripts below. The recordings give the same lines with both versions, also those that fail or wait for later work. `check-tty`, `check-editor`, `check-sessions` (also with an owner or a client from 0.0.25), `crash-red`, `crash-red --start` and `check-recovery` pass.
 
 **The finished program is about as fast.** `tools/time-red` played 32 scenarios with both builds in turns, 5 rounds each. The start, typing and scrolling differ by less than the spread. Pasting needs a quarter fewer instructions, but the same time. Typing in a Rust file looked slower in the first 5 rounds (0.87 in instructions), but over 15 rounds it's 1.02.
 
@@ -58,8 +59,9 @@ What we learned from each new version, so that the next evaluation can start her
 
 | Change | What it means for us |
 |---|---|
+| `std.cli` writes other completion scripts, and the release notes don't say so | bash, zsh and fish also offered red's own options after a command, where red refuses them. PowerShell and Elvish offered `--detach[=<SESSION>]`. Both are repaired in `red/cli/completions.blood`, with a test. Two things got better: hidden options no longer show, and fish knows commands inside of commands. The answers to 500 random command lines are the same with both versions. |
 | `regex` no longer ends a repeat too early if something in it can be empty | A mistake that we have today is gone (`BUGS.md`). In 13,916 small cases 0.0.28 agrees with Rust each time. In 13,032 lines of the older comparison, only two differ, both for this reason. |
-| `watch` looks up the real spelling of a name on the Mac | Read, not tried. After `a.txt` becomes `A.txt`, the old name counts as deleted. |
+| `watch` looks up the real spelling of a name on the Mac | After `a.txt` becomes `A.txt`, a language server hears that the old name was deleted, where 0.0.25 said "changed". red itself does the same with both, with saved and unsaved text. 180 quits each took as long as before. |
 | `walk` has new code for patterns | Nothing. Both versions give the same answers for 6,000 random lists of rules with 72,000 paths. The entry on braces and `private\/` in `BUGS.md` stays. |
 | `zip` accepts zeros after the end of a file, and `tar` ignores the size of a symbolic link | Read, not tried. They accept more files than before. |
 | C pointers with a type have to come from `std.ffi` | Nothing. Our C parts pass bytes, texts and numbers, and none uses `Ptr`, `MutPtr` or `CFn`. |
