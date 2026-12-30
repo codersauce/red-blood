@@ -13,14 +13,11 @@ Port core owns `STATUS.md`, `main` and all merges. Last updated 2026-12-30. What
 - **The plan:** `CATCHUP.md` on `next-pin-018` (0915dfc8), "The pin to 0.18.1: what it takes". It has the 40 commits, the recordings that change with the reason for each, the way without D and E, what goes with the pin, and what the user has to decide.
 - **The recorder:** `pin-red-0181`, tried in a copy. No recording in the project has changed.
 - **Read by Port core on `pin-red-0181` (up to 4a44e7a3), no mistake found:** the tools read the version from one place, the recorders name their own configuration, the reason after "No definition found" (#649), and both points of #662.
-- **Three tests in `red/detach/owner_tests.blood` haven't run yet:** "a wrong token or version…", "somebody who came back with the last revision…" and "the frame of a big window…". Their groups were stopped at 24 GB on the second Mac. They wait for Blood 0.0.28, which needs less (Port core).
 - **Waits for the user's yes (questions in `QUESTIONS.md`):** the recordings, and with them the color rule of #649 and Ctrl-w Tab. The text of "What's new" too.
-- **Once `main` with Blood 0.0.28 is in the branch, on that commit:**
-  - all 13 owner tests, `before_stop_tests`, `definition_tests` and `stderr_watch_tests`
-  - the new owner test about the refused stop against the old code, where it has to fail
-  - `check-sessions` with a release build
-  - in a terminal: a detached session with a full disk, `red --stop`, then the printed `kill` command word for word. The owner has to end, `--attach` has to say so clearly, and a new `--detach` with the same name has to work.
-- **Until then** nothing in the big lane of the second Mac, and no recording into the project (questions 10 and 11 are open).
+- **The round on Blood 0.0.28 is through** (`pin-red-0181` at 08b3ac91): all 13 owner tests, the 11 in `before_stop`, `definition` and `stderr_watch`, the release build, and 20 of 21 checks in `check-sessions`. Against the old code, the new tests fail, as they should.
+- **One failure, waits for Port core:** after the `kill` command that `--stop` prints, `--detach` with the same name doesn't start while the disk is still full. Rust red does. The cause is `claim_session` in `red/startup.blood`: without room for crash recovery, only a normal window goes on. No text gets lost.
+- **`no-browser` (bb289960) is ready for the pull request after the selections:** no tool of ours can open the browser any more. Mine did on 2026-12-30, with red's release page.
+- **Until Port core writes,** no recording into the project (questions 10 and 11 are open). The big lane only after asking Port plugins.
 - **Not to build:** D and E, until the user's yes (question 9).
 - **Files I'm changing on `pin-red-0181`:** `tools/recorder/{setup,save-patch,copy-terminals,record-terminals,shared_terminals.rs,red-rules.patch,red-removed.patch}` and two files in `red_parts/`.
 
