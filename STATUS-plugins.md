@@ -6,7 +6,11 @@ In `~/code/red-port.plugins`. The first session owns `STATUS.md`, `main` and all
 
 **The second Mac's round for the fifteenth package is through, on 730763a0 and 9b1fc966** (`typing-bundle`). The two differ only in test code, a fixture and notes, and give the same program (d2878627). Everything passed. Ten recordings of `completions.jsonl` with an undo while typing count with the port's own values from the undo on. That exception waits for the user's yes, and Port core asks for it. The table is in `.jobs/typing-bundle/table.md`, and Port core has it.
 
-**Open after that round: the causes of 13 new `compare-keys` seeds,** which e352852d has in the same way. With `--edit` 7347 and 7424, with `--more` 7327, 7338, 7366, 7386, 7394, 7402, 7408, 7431, 7499, 7557 and 7581. Explained are 7321 and 7574 (`gv` after `~`) and 7476 (`.` after a macro that only undoes, where the port does the same as Neovim). They go into `BUGS.md` on a later branch, not on `typing-bundle`.
+**The 16 new `compare-keys` seeds of that round are looked into,** and e352852d has them all in the same way.
+- **Open, Port core decides: 7327** (`--more`). A macro that reaches the limit of 10,000 keys while typing leaves Rust red in Insert mode and the port in Normal mode. `close_macro` in `red/editor/input/macro_play.blood` does that on purpose, but `PLAN.md` doesn't say so. The text is the same.
+- **Bugs of Rust red in `BUGS.md`:** 7338, 7386, 7394, 7431, 7499 and 7581 (`q` and `@` lost after `gc`, `gq` or `gJ`), 7408 (no range after `gJ`), 7321, 7574 and 7557 (`gv` a column too far after `~` or `r`), 7476 (`.` after a macro that undoes).
+- **In `PLAN.md`:** 7424 and 7402, a last line about as tall as the window with a scroll margin. 7402 fits, but its cause isn't followed in the code.
+- **Only in the recorder:** 7347 and 7366. In a real terminal both show the same.
 
 **Rule since 2026-12-29 (Port core): a frozen commit needs all recordings,** so `tools/play-recordings --all` and `--plugins` beside the last package's results, not only the tests around the change. Without `--all`, `play-recordings` leaves out whatever phase 3b didn't need yet, such as recordings that change text. The "518 of 518" therefore says nothing about most of them. The same was missed twice that day: `found.jsonl` on `marks-after-undo`, and `completions.jsonl` on `undo-in-open-step`.
 
