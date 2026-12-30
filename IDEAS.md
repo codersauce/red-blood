@@ -319,3 +319,11 @@ Built, and in `main` with the tenth package. The measured numbers are in `SPEED.
 - **Today:** if the journal is missing or `replaying.json` is damaged, `red --resume` leaves the session alone and names its folder. `latest.json` in there often still has most of the text.
 - **Better:** open that snapshot, and say clearly that the last changes may be missing.
 - **Costs:** nobody may take the older text for the whole one, so the damaged files have to stay as they are next to it. Found by Port core in the review of `resume-goes-on`.
+
+## Say that a detached session is gone
+
+- **Where:** Rust red and the port, `connect_session` (`src/headless/mod.rs`, `red/detach/client.blood`).
+- **Today:** if a session's process was ended from outside, for example with the `kill` command that `red --stop` prints on a full disk, `red --attach work` says "Error: Connection refused (os error 61)". The socket's file is still there, but nobody listens.
+- **Better:** "The session `work` is no longer running. `red --detach=work` starts a new one."
+- **Costs:** one more case where the connection is made. The port keeps red's words until Rust red has it, because nothing gets lost.
+- **Effort:** small. Found with `tools/check-sessions` on 2026-12-30.
