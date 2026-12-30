@@ -635,6 +635,14 @@ On a drive that doesn't number its files, red asks before it repairs a file that
 - **The port** does that. Found by Ada in the review `syntax-completion-review`.
 - **Text right beside a place counts as part of it, too:** if somebody inserts text exactly where the selected place starts or ends, such as a line above a place at the start of its line, your next letter replaces that text as well. `u` brings it back. Read in the code of both, and repaired in the port on `edits-while-typing`. Test: `red/editor/edit/outside_edits_snippet_tests.blood`. What changes inside a place still belongs to it.
 
+### red 881ac1915 and the port: after Enter inside a snippet, Tab and a letter replace the whole line
+
+- **Where:** Enter in Insert mode replaces the whole line with two, and `transform_snippet_anchors` in `src/editor/snippet.rs:384` (`follow_snippet` in `red/editor/snippet/session.blood`) then moves all places to the edges of that line.
+- **How it happens:** at the end of `head `, take a suggestion with places, so that the line is `head f(one, two)`. Press Enter, Tab and `b`: the line is `b`, and `head` is gone as well.
+- **Way out:** `u` brings it back.
+- **Status:** tried on 2026-12-30 with a stand-in for a server, the finished fifteenth package and 881ac1915, both the same.
+- **Fix:** let the places follow the line break that Enter adds, or end the snippet.
+
 ### red and the port: after a crash during "save as", the text can have the old name
 
 - **Where:** in the port `request_format_on_save` in `red/editor/save/format.blood`. While the formatter works, the buffer already has the new name, but the journal doesn't hear of it, because the save can still fail.
