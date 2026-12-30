@@ -1,0 +1,206 @@
+// Edits that nobody typed, in the text where the user is typing: by an agent, another program, a formatter, a language
+// server or a revert. In Rust red, such an edit joins the step of what is being typed, and the cursor and the start of the
+// insertion mostly stay at their old places, so Ctrl-U or the next letters hit other text (BUGS.md).
+namespace red.editor
+
+/// A replacement by somebody else. Its place counts in the text after the changes before it.
+priv struct OutsideChange {
+    priv start: u64
+    priv end: u64
+    priv text: str
+}
+
+/// What the typing depends on, counted in characters from the start of the text.
+priv struct TypingPlaces {
+    priv cursor: u64
+    /// Where the letters start that Escape goes back from.
+    priv entry: Option<u64>
+    priv start: Option<u64>
+    priv stop: Option<u64>
+    /// The line with an untouched indent, and its text.
+    priv indent: Option<(u64, str)>
+}
+
+/// Whether the user is typing in this document. While an agent writes another file, that one is active for a moment.
+priv fn types_in(editor: Editor, id: red.text.buffer.BufferId) -> bool {
+    if !is_insert(editor.input.mode) || current_buffer(editor.documents).id() != id { return false }
+    if editor.input.insertion_stop is .Some(insertion) { return insertion.buffer_id == id }
+    let .Some(session) = editor.multi_cursor else { return true }
+    session.buffer_id == id
+}
+
+/// Changes the text where the user is typing. The change is an undo step of its own, and the typing goes on at its text:
+/// the cursor, the start of the insertion and the untouched indent move along. Returns the step, or None if the text
+/// stays the same. Then nothing else changes either. `wanted` is the whole new text, if somebody gave one.
+priv fn edit_while_typing(
+    mut editor: Editor,
+    id: red.text.buffer.BufferId,
+    move label: str,
+    move origin: red.text.undo.EditOrigin,
+    changes: [OutsideChange],
+    wanted: Option<view str>
+) -> Option<str> needs { TextEditServices, std.sys.Fs } {
+    if !changes_anything(editor.documents.buffers[held_buffer_index(editor.documents, id)], changes) { return .None }
+    let metadata = Option.Some((move label, move origin))
+    with_document_edit(mut editor, id, .Siblings) { mut target =>
+        let index = held_buffer_index(target.documents, id)
+        let _ = pause_edit_transaction(mut target.documents.buffers[index], target.screen)
+        let places = typing_places(target.documents, target.screen, target.input)
+        let tabs = tab_stops_for_buffer_index(target.documents, target.settings, mut target.syntax, index)
+        let views = track_focused_view(
+            mut target.documents.buffers[index], target.screen, target.documents.window_bars, tabs
+        )
+        let hold = target.documents.buffers[index].hold_changes()
+        let assert .Some((name, source)) = metadata.take()
+        begin_transaction_with_origin(mut target.documents.buffers[index], target.screen, move name, move source)
+        for change in changes {
+            end_overwritten_snippet(mut target.marks, id, change.start, change.end)
+            let _ = replace_scalars(
+                mut target.documents.buffers[index], mut target.marks, mut target.screen,
+                change.start, change.end, change.text
+            )
+        }
+        // With another text than the file's or the formatter's, the next save would overwrite somebody's change.
+        if wanted is .Some(text) {
+            replace_other_text(mut target.documents.buffers[index], mut target.marks, mut target.screen, text)
+        }
+        let moves = red.editing.window.text_moves(target.documents.buffers[index].held_changes(hold))
+        target.documents.buffers[index].release_changes(move hold)
+        adjust_views(mut target.documents.buffers[index], mut target.screen, move views)
+        move_typing(mut target, places, moves)
+        // Redo goes back to where the cursor is now.
+        let step = commit_transaction_id(mut target.documents.buffers[index], target.screen)
+        // Also after an arrow, when none was open. Otherwise each of the next letters would be a step of its own.
+        resume_insert_transaction(mut target.documents.buffers[index], target.screen, target.input.mode, true)
+        move step
+    }
+}
+
+priv fn track_focused_view(
+    mut buffer: red.text.buffer.Buffer,
+    screen: Screen,
+    bars: red.plugin.WindowBarManager,
+    tabs: red.text.tab_stops.TabStops
+) -> Option<red.editing.window.TrackedViews> {
+    track_views(mut buffer, screen, .Focused, tabs) { pane =>
+        pane.inner_height().saturating_sub(bars.reserved_top_height(pane.id))
+    }
+}
+
+/// The same for somebody who gives a whole new text. Only the lines that differ change.
+priv fn replace_text_while_typing(
+    mut editor: Editor,
+    id: red.text.buffer.BufferId,
+    move label: str,
+    move origin: red.text.undo.EditOrigin,
+    text: str
+) -> Option<str> needs { TextEditServices, std.sys.Fs } {
+    let before = editor.documents.buffers[held_buffer_index(editor.documents, id)].contents()
+    let changes = line_changes(red.editing.line_hunks(before, text))
+    edit_while_typing(mut editor, id, move label, move origin, changes, .Some(text))
+}
+
+/// Makes this the whole text, unless it is already.
+priv fn replace_other_text(mut buffer: red.text.buffer.Buffer, mut marks: Marks, mut screen: Screen, contents: str) {
+    if buffer.contents_snapshot().eq_str(contents) { return }
+    let end = buffer.char_idx_to_position(std.u64.MAX)
+    let whole = red.text.undo.TextRange.new(red.text.undo.TextPosition.new(0, 0), end)
+    let _ = replace_range(mut buffer, mut marks, mut screen, whole, contents)
+}
+
+/// The changed lines, last first, so that each place still counts in the old text.
+priv fn line_changes(hunks: [red.editing.LineHunk]) -> Vec<OutsideChange> {
+    let changes: Vec<OutsideChange> = Vec.with_capacity(hunks.len())
+    let at = hunks.len()
+    while at > 0 {
+        at -= 1
+        let hunk: view red.editing.LineHunk = hunks[at]
+        changes.push(OutsideChange {
+            start: hunk.old_chars.start, end: hunk.old_chars.end, text: hunk.new_text.clone()
+        })
+    }
+    changes
+}
+
+/// Changes that leave their text the same don't move the places of the next ones.
+priv fn changes_anything(buffer: red.text.buffer.Buffer, changes: [OutsideChange]) -> bool {
+    changes.any { change =>
+        let range = red.text.undo.TextRange.new(
+            buffer.char_idx_to_position(change.start), buffer.char_idx_to_position(change.end)
+        )
+        buffer.text_in_range(range) != change.text
+    }
+}
+
+/// Runs `act` while no step is open, as a save has to. An open one ends before it, and the typing goes on in a new one.
+priv fn between_steps(mut editor: Editor, index: u64, act: (mut Editor) -> ()) needs { TransactionServices } {
+    let was_active = pause_edit_transaction(mut editor.documents.buffers[index], editor.screen)
+    act(mut editor)
+    resume_insert_transaction(
+        mut editor.documents.buffers[index], editor.screen, editor.input.mode, was_active
+    )
+}
+
+priv fn typing_places(documents: Documents, screen: Screen, input: Input) -> TypingPlaces {
+    let buffer = current_buffer(documents)
+    let entry: Option<u64> = if typed_text_start(documents, input) is .Some(place) {
+        .Some(buffer.position_to_char_idx(place))
+    } else { .None }
+    let start: Option<u64> = .None
+    let stop: Option<u64> = .None
+    if input.insertion_stop is .Some(insertion) {
+        start = .Some(buffer.position_to_char_idx(insertion.start))
+        stop = .Some(buffer.position_to_char_idx(insertion.stop))
+    }
+    let indent: Option<(u64, str)> = .None
+    if input.generated_indent is .Some(generated) && generated.buffer_id == buffer.id()
+        && buffer.line_text(generated.line) is .Some(line) {
+        let place = red.text.undo.TextPosition.new(generated.line, 0)
+        indent = .Some((buffer.position_to_char_idx(place), line.as_str().to_owned()))
+    }
+    TypingPlaces {
+        cursor: buffer.position_to_char_idx(cursor_text_position(documents, screen)), entry, start, stop, indent: move indent
+    }
+}
+
+/// Text that arrives exactly here goes in front, as when another window follows an edit. Where the text right behind is
+/// replaced, typing goes on in front of the new one.
+priv fn moved_place(place: u64, moves: [red.text.undo.AppliedTextEdit]) -> u64 {
+    let at = place
+    for edit in moves {
+        at = edit.transform(at, if edit.start_char == at && edit.end_char > at { .Left } else { .Right })
+    }
+    at
+}
+
+priv fn move_typing(
+    mut editor: Editor,
+    places: TypingPlaces,
+    moves: [red.text.undo.AppliedTextEdit]
+) needs { red.filetype.Callback } {
+    let cursor = current_buffer(editor.documents).char_idx_to_position(moved_place(places.cursor, moves))
+    go_to_text_position(mut editor, cursor, true)
+    let _ = check_editor_bounds(mut editor)
+    let buffer = current_buffer(editor.documents)
+    if places.entry is .Some(entry) {
+        let place = buffer.char_idx_to_position(moved_place(entry, moves))
+        let column = char_to_grapheme_on_line(editor.documents, place.character, place.line)
+        editor.input.insert_entry_cursor = .Some(
+            red.text.undo.CursorSnapshot.new(column, place.line, window(editor.screen).vtop)
+        )
+    }
+    if editor.input.insertion_stop is .Some(insertion) && places.start is .Some(start) && places.stop is .Some(stop) {
+        editor.input.insertion_stop = .Some(InsertionStop {
+            start: buffer.char_idx_to_position(moved_place(start, moves)),
+            stop: buffer.char_idx_to_position(moved_place(stop, moves)), ..insertion
+        })
+    }
+    if places.indent is .Some((start, text)) {
+        // Any other line has to keep its spaces.
+        let place = buffer.char_idx_to_position(moved_place(start, moves))
+        let same = place.character == 0 && buffer.line_text(place.line) is .Some(line) && line.as_str() == text
+        editor.input.generated_indent = if same {
+            .Some(GeneratedIndent { buffer_id: buffer.id(), line: place.line })
+        } else { .None }
+    }
+}
