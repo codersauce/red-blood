@@ -2,8 +2,8 @@
 """A small Codex app-server for `tools/check-editor`, which lets red run it as a real program.
 
 It answers what red needs for a conversation. In each turn it reads the file "text", writes it back in capitals, and says
-what it did. An inline request gets the comment "Too quiet." on its first line. A line of the user's message can ask for
-something else:
+what it did. An inline request gets the comment "Too quiet." on its first line, or the new line X if it says "make it X".
+A line of the user's message can ask for something else:
 - "run: COMMAND" runs that in red's terminal.
 - "call: TOOL ARGUMENTS" calls that tool of red's, with its arguments as JSON. A % stands for @, because a name of a
   terminal with @ would share that terminal.
@@ -19,6 +19,7 @@ import fcntl
 import json
 import os
 import pty
+import re
 import signal
 import struct
 import sys
@@ -124,7 +125,10 @@ def answer(message):
         else:
             send(id=message["id"], error={"code": -32601, "message": "the stand-in doesn't know this"})
         if method == "turn/start" and inline:
-            tool(3, "submit_comments", thread="inline", comments=[{"start_line": 1, "message": "Too quiet."}])
+            if wanted := re.search(r"make it (\w+)", json.dumps(params["input"])):
+                tool(3, "submit_replacement", thread="inline", replacement=f"{wanted[1]}\n")
+            else:
+                tool(3, "submit_comments", thread="inline", comments=[{"start_line": 1, "message": "Too quiet."}])
         elif method == "turn/start" and (command := wish_in(message, "run: ")):
             tool(2, "run_in_terminal", command=command, terminal="job", wait_seconds=2)
         elif method == "turn/start" and (call := wish_in(message, "call: ")):
