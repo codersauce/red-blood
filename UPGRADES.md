@@ -33,7 +33,7 @@ What we learned from each new version, so that the next evaluation can start her
 
 `blood lint` now also looks at `pkg`. It found two functions that only tests use, `parse_keys` and `StringHost.keys` in `pkg/vimlet_host`. They're in test files now. The 58 entries for packages were all there already.
 
-**Faster and smaller,** measured on the second Mac (M3 Pro) with the same source, one version after the other. Most are single runs, `n` says how many:
+**Faster and smaller,** measured on the second Mac (M3 Max) with the same source, one version after the other. Most are single runs, `n` says how many:
 
 | | 0.0.25 | 0.0.28 |
 |---|---|---|
