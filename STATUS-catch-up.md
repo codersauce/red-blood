@@ -1,20 +1,22 @@
 # The fifth port session: catching up with red
 
-Port core owns `STATUS.md`, `main` and all merges. Last updated 2026-12-28. What each change of red means for the port is in `CATCHUP.md`. Older notes are in this file's history.
+Port core owns `STATUS.md`, `main` and all merges. Last updated 2026-12-30. What each change of red means for the port is in `CATCHUP.md`. Older notes are in this file's history.
 
 **The pin is in `main`** (62c2b3f3, PR 34): red 881ac1915 and vimlet 0.2.2, with all recordings. 
 
 **`macro-quit` is in `main`** (PR 38). A macro and `.` could end the port after a plugin's command or a suspend.
 
-## Now: both branches are in the next bundle, on Blood 0.0.25
+## Now: the pin to red 0.18.1 is planned, and waits for Port core
 
-**The tenth package is in `main`** (PR 51), with `unsaved-after-crash`, `stop-waits`, `stop-keeps-text`, `claude-bash-rules` and `destructive-capitals`. `main` is on Blood 0.0.25 since e703b840.
+**Red 0.18.1 is out** (2026-12-30, tag `v0.18.1`, 624916cf), and it's the next pin, separate from any Blood change. Port core decides when it goes to `main`, after PR 56 and the selections.
 
-**`resume-goes-on` 483b7919 and `newer-bash-rules` c12ead13** (on top of it) are in `next-bundle`. `EPERM` is `.NotPermitted` in 0.0.25, so `stays_refused` has both now. Its test failed before that.
+- **The plan:** `CATCHUP.md` on `next-pin-018` (0915dfc8), "The pin to 0.18.1: what it takes". It has the 40 commits, the recordings that change with the reason for each, the way without D and E, what goes with the pin, and what the user has to decide.
+- **The recorder:** `pin-red-0181`, tried in a copy. No recording in the project has changed.
+- **Next, once Port core agrees:** the tools read the version from one place, then the five small pieces (#649 twice, #662 twice, Ctrl-w Tab).
+- **Not to build:** D and E, until the user's yes (question 9).
+- **Files I'm changing on `pin-red-0181`:** `tools/recorder/{setup,save-patch,copy-terminals,record-terminals,shared_terminals.rs,red-rules.patch,red-removed.patch}` and two files in `red_parts/`.
 
-**Tried at `next-bundle` 2b950731 on the second Mac:** 422 of 422 tests of the sessions, the start and the rules, a release build, and `check-unsaved` 16 of 16. Not yet: `check-sessions`, the crash checks, `check-older` and Linux. They come with the complete round.
-
-**Red #662 is merged and will be in 0.18.1.** The comparison with `stop-keeps-text` is in `CATCHUP.md` on `next-pin-018` (15755dd0), with two small points for the pin.
+**Everything before that is in `main`,** `resume-goes-on` and `newer-bash-rules` with the twelfth package (PR 53).
 
 ## Claude Code's rules for Bash (red #650), and the next pin
 
