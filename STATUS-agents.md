@@ -2,16 +2,27 @@
 
 **Merged: `undo-in-open-step` and the list for ten recordings,** with the fifteenth package (fbf1b8b0, pull request 56). The user said yes to the ten.
 
-**Ready for the second review, not to merge yet: `edits-while-typing` f76c9c58,** for the sixteenth package. Ada found eight mistakes in b617f819 on 2026-12-30, two of them serious (`/Users/fcoury/code/red-port/.jobs/while-typing-review/01-reply.md`). They are repaired, and `main` 89119c76 with Blood 0.0.28 is in it.
-- **Each finding was confirmed first:** seven tests and a random one, all failing on b617f819 (`outside_edits_tests.blood`, `outside_edits_random_tests.blood` in `red/editor/edit`).
-- **The repair:** one function, `edit_while_typing` in `red/editor/edit/outside.blood`, for an agent, a changed file, a forced reload, formatters, language servers and a revert. It does nothing if the text stays the same. Otherwise it ends the open step, gives the edit its own, moves the cursor, the start of the insertion and the untouched indent along with their text, and opens a new step. It only works for the document that the user types in. Outside of Insert mode, each caller does what it does in `main`.
-- **A change against b617f819:** the insertion keeps its start. Ctrl-U deletes everything typed on that line, also from before the edit, as in Neovim after an undo break, and nothing older. Five expectations in my own tests changed for that. No ported test did.
-- **Ada's two suspicions:** letters after an arrow and such an edit were single undo steps. That's repaired. `.` doesn't repeat a forced reload in another file, tried in the fifteenth package and in 881ac1915.
-- **Sent to Port core:** which of the eight also exist in the installed fifteenth package and in Rust red. All losses there come back with `u`, except the letters typed just before a forced reload in Insert mode.
-- **Together with the selections** (`block-start-exception` f6d718fb, on the old b617f819): 67 of 67 tests that ran and all 136 recordings in `completions` pass. One group of five stopped at the memory limit of the side lane.
-- **Tests on f76c9c58,** side lane, 2026-12-30: 163 of 163 of its own and around it, and 263 of 263 recordings in `completions`, `reloads`, `formatters` and `server_edits` (8,246 steps). `blood check` is fine for the whole branch, and lint has nothing in the changed files.
-- **Merging with the selections** (b29ddfb5) conflicts in `BUGS.md` and `red/editor/edit_history.blood`.
-- **Still to do:** a second review by Ada, then `main` with the selections in it, all recordings with `--all` and `--plugins`, the tests around it, the trials with the finished program, and the 60 MB times for `SPEED.md`. Side lane only until Port core writes.
+**Second round of the review is being repaired: `edits-while-typing`,** for the sixteenth package, with `main` 89119c76 and Blood 0.0.28 in it. Not to merge yet.
+- **The shape:** one function, `edit_while_typing` in `red/editor/edit/outside.blood`, for an agent, a changed file, a forced reload, formatters, language servers and a revert. It does nothing if the text stays the same. It only works for the document that the user types in. Outside of Insert mode, each caller does what it does in `main`, but first ends a step that's still open behind the command line.
+- **First round (Ada, eight findings):** repaired in f76c9c58.
+- **Second round on f76c9c58:** seven findings by a fresh Claude and one by Port core, each with a failing test first. OpenAI stopped Ada's second round, and nobody starts it again.
+
+| Finding | Result |
+|---|---|
+| Another file without leaving Insert mode | Repaired: the insertion starts anew there. Both reds have it (`BUGS.md`) |
+| 1. A line break that arrives at the cursor | Repaired: it goes behind the cursor |
+| 2. A revert with several edits at one place | Repaired: the order of Rust red again. With two Backspaces, both reds are wrong (`BUGS.md`) |
+| 3. Text beside a snippet's selected place | Repaired: it isn't part of the place. A change inside a place still is |
+| 4. An open list after an agent's edit | Repaired: the list is stale |
+| 5. `I` over several rows in Visual mode | Repaired: only the row with the cursor gets letters. Both reds have it (`BUGS.md`) |
+| 6. A revert that only takes out `\r` | Repaired |
+| 7. A save that waits for a formatter | No mistake found, nothing changed. A test replays the journal, with undo and redo |
+
+- **Found on the way:** a formatter that adds an empty line above the changed line of the cursor, with an old empty line below, sent the next letters into the new empty line. Repaired.
+- **Not mistakes, tried in the fifteenth package and 881ac1915:** a filter that ends while somebody types (no key reaches the text while it runs), `.` after `dd`, `i`, Escape (the same without an edit from outside), and an inline result in the user's step (four ways, never happens).
+- **New in `BUGS.md`, both reds:** Enter inside a snippet, then Tab and a letter, replaces the whole line.
+- **The second random test** has no model, only rules: nobody's text gets lost, undo and redo give the same texts, and `--resume` would bring back what's on the screen. It notices findings 1 and 3 if their repairs are taken out.
+- **Still to do:** a fresh reading, then `main` with the selections in it (conflicts in `BUGS.md` and `red/editor/edit_history.blood`), all recordings with `--all` and `--plugins`, the tests around it, the trials with the finished program, and the 60 MB times for `SPEED.md`. Side lane only until Port core writes.
 - **What it does:** if somebody else edits the text while the user types, that's an undo step of its own, and typing goes on in the right place. In Insert mode, the cursor stays with its text after a changed file and after an external formatter. Outside of Insert mode, all is as in Rust red.
 - **Still open:** the time of the whole reload with 60 MB for `SPEED.md`, `reload_crash.py`, `agent_typing.py`, `others_typing.py` and `servers_typing.py` with a finished program, and moving undo, redo and the revert to the same helper after the fifteenth package is merged.
 - **Replacing 60 MB on the second Mac:** with one more line 30 ms by lines, 9 to 24 ms at once. If every line changed, 284 ms by lines, 9 ms at once. Only in Insert mode.
