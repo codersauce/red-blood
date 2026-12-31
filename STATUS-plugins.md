@@ -11,7 +11,16 @@ In `~/code/red-port.plugins`. The first session owns `STATUS.md`, `main` and all
 - Recordings of 700 ordinary diagrams and 131 rare options from merman 0.13.1. No old recording changed.
 - The licence texts of what merman and dugong contain of others.
 
-**NOT READY TO MERGE: `mermaid-routing` (329e257e, pushed),** merman's layout and routing, on top of `with-helix`. Of the nine steps, the recorded numbers, the rows and columns, and the frames are done: all 1,412 recorded graphs of merman get the same places, and flowcharts, states, classes and ER diagrams are read into the same graphs. Nested frames, notes beside states, namespaces and entity groups come with it. Of 2,800 ordinary diagrams, 1,174 look like merman's (1,163 before), 1,079 differ, 542 are refused (629 before), and 5 are special cases. Three recordings of a state with parallel parts fail until the lines find their way as in merman. Next: the parts of a line, what's taken, and the search. Six parsers (flowchart, class, state, block, architecture, C4) still draw many invalid diagrams that merman refuses.
+**NOT READY TO MERGE: `mermaid-routing` (ac2ea7ed, pushed),** merman's layout and routing, planned for the twenty-first package. It has `with-helix` 8add11ce. All nine steps are written, and the old routing is gone.
+- **Open: `a_review` in `explores.jsonl`.** On f921dba0 all recordings were played, except the ones with terminals. This one ran into the player's time limit at step 74, once. It gets played three times alone after the twentieth package's round. If it's slow again, the time gets measured first.
+- **Three recordings in `flare.jsonl`** failed there too (`no_line_numbers`, `other_sizes`, `the_model_is_gone_while_it_answers`). They come from new words in the manual, and are repaired in `with-helix`. The merge has that repair, but they haven't been played on it here yet. The only other failure is the known `indent_guides_dashboard_lua`.
+- **For reading:** `.jobs/mermaid/reading.md` says which file comes from which of merman's, what's left out or different on purpose, where the budget is paid, and the licences (nothing new).
+- **The 2,800 ordinary diagrams** at a width of 100: 2,779 look exactly like merman's (1,163 before), 5 are refused by both, and 16 only by the port (629 before). None is drawn differently. Of merman's own 429 examples, 428 are the same and one is refused by both.
+- **The 16:** a label stands right behind an end sign, such as `o│oplaces` or `◆error`. The stricter rule for this stays, as decided.
+- **600 random flowcharts** with all shapes and directions, at widths of 60 and 200: all that merman draws are the same.
+- All 1,412 recorded graphs get merman's places and lines. No old recording changed. 18 new ones are in a commit of their own (f921dba0).
+- The slowest diagrams take about a quarter to half of the original's time. One case in the cost test is shorter now, 700 boxes in a row instead of 1,100, because merman's own limit refuses the longer one.
+- **Still different:** some states with several descriptions, and six parsers (flowchart, class, state, block, architecture, C4) that draw many invalid diagrams which merman refuses.
 
 **The seventeenth package is merged,** with `block-start-exception` and `marks-after-undo` from below.
 
