@@ -1,0 +1,192 @@
+// Gives the boxes of frames with a direction of their own new places in the grid, and keeps all others out of the way.
+// Ported from merman-ascii-graph-0.13.1/src/graph/layout/groups/placement.rs.
+namespace merman_ascii
+
+/// What stays the same while several ways to place the frames are tried.
+priv struct GroupPlacementContext {
+    priv directions: Vec<Option<GraphDirection>>
+    priv original_placements: Vec<GridCoord>
+    priv original_root_axis: Vec<u64>
+    priv ends: GroupEndpointIndex
+    priv constraints: SideConstraintIndex
+}
+
+/// Returns the direction inside each frame, or None where its boxes stay in the ranks of the whole graph.
+pub fn apply_group_placement_adjustments(
+    graph: AsciiGraph,
+    mut placements: Vec<GridCoord>,
+    topology: GraphGroupTopology,
+    policy: merman_model.GraphLayoutPolicy,
+    mut ledger: merman_model.ResourceLedger
+) -> Vec<Option<GraphDirection>> fails { merman_model.AsciiError } {
+    ledger.charge_layout_work(placements.len() * 2)?
+    let root_axis: Vec<u64> = []
+    for at in placements { root_axis.push(root_axis_position(graph.direction, at)) }
+    let context = GroupPlacementContext {
+        directions: plan_group_direction_overrides(graph, topology, mut ledger)?,
+        original_placements: placements.clone(),
+        ends: GroupEndpointIndex.try_new(graph, topology, root_axis, mut ledger)?,
+        original_root_axis: move root_axis,
+        constraints: SideConstraintIndex.try_new(graph, topology, mut ledger)?,
+    }
+    let disabled: Vec<bool> = []
+    for _ in graph.groups { disabled.push(false) }
+    let valid = place_groups(graph, topology, policy, context, mut placements, mut disabled, mut ledger)?
+    if !valid {
+        disable_all(mut disabled)
+        valid = place_groups(graph, topology, policy, context, mut placements, mut disabled, mut ledger)?
+    }
+    if !valid {
+        placements = context.original_placements.clone()
+        separate_external_nodes_from_groups(graph, mut placements, topology, mut ledger)?
+        disable_all(mut disabled)
+    }
+    let directions: Vec<Option<GraphDirection>> = []
+    for group in 0..graph.groups.len() {
+        directions.push(if disabled[group] { .None } else { context.directions[group] })
+    }
+    move directions
+}
+
+priv fn disable_all(mut disabled: Vec<bool>) {
+    for group in 0..disabled.len() { disabled[group] = true }
+}
+
+/// Whether every line still goes forward and no two boxes lie on each other.
+priv fn place_groups(
+    graph: AsciiGraph,
+    topology: GraphGroupTopology,
+    policy: merman_model.GraphLayoutPolicy,
+    context: GroupPlacementContext,
+    mut placements: Vec<GridCoord>,
+    mut disabled: Vec<bool>,
+    mut ledger: merman_model.ResourceLedger
+) -> bool fails { merman_model.AsciiError } {
+    let (blocks, invariants) = solve_group_placement_constraints(
+        graph,
+        topology,
+        context,
+        mut placements,
+        mut disabled,
+        mut ledger,
+    )?
+    separate_placement_blocks_on_cross_axis(graph.direction, mut placements, blocks, mut ledger)?
+    reserve_group_left_constraint_space(graph, mut placements, topology, policy, context.constraints, mut ledger)?
+    separate_external_nodes_from_groups(graph, mut placements, topology, mut ledger)?
+    ledger.charge_layout_work(invariants.len())?
+    for invariant in invariants {
+        let from = root_axis_position(graph.direction, placements[invariant.from]).to_i64()
+        let to = root_axis_position(graph.direction, placements[invariant.to]).to_i64()
+        if to < from + invariant.minimum_gap { return false }
+    }
+    placements_are_disjoint(placements, mut ledger)?
+}
+
+/// Starts from Dagre's places each time. If frames get into each other's way, only those lose their own direction.
+priv fn solve_group_placement_constraints(
+    graph: AsciiGraph,
+    topology: GraphGroupTopology,
+    context: GroupPlacementContext,
+    mut placements: Vec<GridCoord>,
+    mut disabled: Vec<bool>,
+    mut ledger: merman_model.ResourceLedger
+) -> (PlacementBlocks, Vec<RankInvariant>) fails { merman_model.AsciiError } {
+    for _ in 0..(graph.groups.len() + 1) {
+        ledger.charge_layout_work(placements.len() + 1)?
+        placements = context.original_placements.clone()
+        for group in 0..graph.groups.len() {
+            if disabled[group] { continue }
+            let .Some(direction) = context.directions[group] else { continue }
+            let followers = context.constraints.followers[group]
+            apply_subgraph_direction_override(graph, topology, group, direction, followers, mut placements, mut ledger)?
+        }
+        stack_divider_sections(graph, mut placements, topology, mut ledger)?
+        let blocks = PlacementBlocks.try_new(graph, topology, context.directions, disabled, mut ledger)?
+        let invariants =
+            build_rank_invariants(graph, topology, context.original_root_axis, context.ends, blocks, mut ledger)?
+        match solve_block_offsets(graph.direction, placements, blocks, invariants, mut ledger)? {
+            .Offsets(offsets) => {
+                apply_block_offsets(graph.direction, mut placements, blocks, offsets)
+                return (move blocks, move invariants)
+            },
+            .PositiveCycle(cycle) => {
+                let changed = false
+                for block in cycle {
+                    let .Some(group) = blocks.blocks[block].group else { continue }
+                    if !disabled[group] { changed = true }
+                    disabled[group] = true
+                }
+                if !changed { disable_all(mut disabled) }
+            },
+        }
+    }
+    placements = context.original_placements.clone()
+    (PlacementBlocks.try_new(graph, topology, context.directions, disabled, mut ledger)?, [])
+}
+
+priv fn apply_block_offsets(
+    direction: GraphDirection,
+    mut placements: Vec<GridCoord>,
+    blocks: PlacementBlocks,
+    offsets: Vec<u64>
+) {
+    for block in 0..offsets.len() {
+        if offsets[block] == 0 { continue }
+        for member in blocks.blocks[block].members {
+            if direction.canonical() == .LeftRight {
+                placements[member].x += offsets[block]
+            } else {
+                placements[member].y += offsets[block]
+            }
+        }
+    }
+}
+
+priv fn placements_are_disjoint(
+    placements: Vec<GridCoord>,
+    mut ledger: merman_model.ResourceLedger
+) -> bool fails { merman_model.AsciiError } {
+    let taken: Set<(u64, u64)> = Set.new()
+    for at in placements {
+        ledger.charge_layout_work(25)?
+        for x in at.x.saturating_sub(2)..(at.x + 3) {
+            for y in at.y.saturating_sub(2)..(at.y + 3) {
+                if taken.contains((x, y)) { return false }
+            }
+        }
+        taken.insert((at.x, at.y))
+    }
+    true
+}
+
+/// Puts the parts of a state below each other, with the same first column.
+priv fn stack_divider_sections(
+    graph: AsciiGraph,
+    mut placements: Vec<GridCoord>,
+    topology: GraphGroupTopology,
+    mut ledger: merman_model.ResourceLedger
+) fails { merman_model.AsciiError } {
+    let sections_by_parent: Vec<Vec<Vec<u64>>> = []
+    for _ in graph.groups { sections_by_parent.push([]) }
+    for group in 0..graph.groups.len() {
+        if graph.groups[group].kind != .Divider { continue }
+        let .Some(parent) = topology.parent_group_index(group) else { continue }
+        let members = topology.group_member_node_indices(graph, group, mut ledger)?
+        if !members.is_empty() { sections_by_parent[parent].push(move members) }
+    }
+    for sections in sections_by_parent {
+        if sections.len() < 2 { continue }
+        let left = std.i64.MAX
+        for members in sections {
+            if member_grid_bounds(members, placements) is .Some(bounds) { left = std.num.min(left, bounds.x) }
+        }
+        let next_top: i64 = 0
+        for members in sections {
+            ledger.charge_layout_work(members.len() * 2)?
+            let .Some(bounds) = member_grid_bounds(members, placements) else { continue }
+            let down = std.num.max(next_top - bounds.y, 0)
+            shift_member_indices(mut placements, members, left - bounds.x, down)
+            next_top = bounds.bottom + down + 4
+        }
+    }
+}
