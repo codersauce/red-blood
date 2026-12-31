@@ -11,7 +11,7 @@ In `~/code/red-port.plugins`. The first session owns `STATUS.md`, `main` and all
 - Recordings of 700 ordinary diagrams and 131 rare options from merman 0.13.1. No old recording changed.
 - The licence texts of what merman and dugong contain of others.
 
-**Ready to merge: `mermaid-last` (a6d435e1, pushed),** a small repair for the twentieth package, on top of `with-helix` de5c17b2. Its Mermaid tests pass on Linux x86-64 too, and the slowest diagram there is at 10.4 times the median (limit 20).
+**Merged: `mermaid-last` (a6d435e1),** a small repair, is in the twentieth package (`with-helix` c30d6ef6). Its Mermaid tests pass on Linux x86-64 too, and the slowest diagram there is at 10.4 times the median (limit 20).
 - A Gantt chart with letters such as 年 in its `dateFormat` can't end the program any more.
 - Three costs are counted that weren't: the digits of very small and very large axis numbers, a mind map node that stays open over many lines, and each token of a sequence diagram.
 - The test of the steps has five parts now, each far below the time limit. All diagrams, all widths and the factor of 20 are as before.
@@ -22,7 +22,7 @@ In `~/code/red-port.plugins`. The first session owns `STATUS.md`, `main` and all
 - A new random test covers settings with letters from many scripts, in every kind of diagram.
 - **No recordings of the editor have been played on this state yet.**
 - All nine steps are written, and the old routing is gone.
-- **Open: `a_review` in `explores.jsonl`.** On f921dba0 all recordings were played, except the ones with terminals. This one ran into the player's time limit at step 74, once. It gets played three times alone after the twentieth package's round. If it's slow again, the time gets measured first.
+- **Open: `a_review` in `explores.jsonl`.** On f921dba0 all recordings were played, except the ones with terminals. This one ran into the player's time limit at step 74, once. The twentieth package's round is through, so it gets played three times alone as soon as the lane is free. If it's slow again, the time gets measured first.
 - **Three recordings in `flare.jsonl`** failed there too (`no_line_numbers`, `other_sizes`, `the_model_is_gone_while_it_answers`). They come from new words in the manual, and are repaired in `with-helix`. The merge has that repair, but they haven't been played on it here yet. The only other failure is the known `indent_guides_dashboard_lua`.
 - **For reading:** `.jobs/mermaid/reading.md` says which file comes from which of merman's, what's left out or different on purpose, where the budget is paid, and the licences (nothing new).
 - **The 2,800 ordinary diagrams** at a width of 100: 2,779 look exactly like merman's (1,163 before), 5 are refused by both, and 16 only by the port (629 before). None is drawn differently. Of merman's own 429 examples, 428 are the same and one is refused by both.
