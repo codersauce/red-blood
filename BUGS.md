@@ -861,12 +861,24 @@ Nothing gets lost in any of these, and only the last one was tried.
 - **What happens:** the `--resume` after that opens the last snapshot and moves the journal to `failed-journals`. This is on purpose, because a text that ends red would otherwise do it again each time (`PLAN.md`, "If repeating the journal goes wrong"). A message says that later edits are missing and where the journal is. Later starts don't say it again.
 - **What's missing on the screen:** what was typed after the last snapshot. Red saves one every five seconds, and in the trial up to 4.8 seconds were missing. Nothing gets lost on the disk.
 - **Rust red** has no journal, so after every crash it brings back the last snapshot only, not just after a second one. In the same trial, up to 4.8 seconds were missing there too, and they weren't on the disk either.
-- **How to get the text back:** tried four times, each time complete.
+- **Which ends do this:** a crash or `kill -9`, also right at the first picture. After Ctrl-C, `kill` or a closed terminal, the next `--resume` shows everything.
+- **The simplest way out, before the next try:** delete `replaying.json` in the session's folder, then `red --resume`. Tried after one and after two early ends, each time complete. If it was the text itself that ended red, it does so again.
+- **How to get the text back after the next try:** complete in all eight trials.
   1. Close red. In red's folder, copy the session's folder `sessions/editor-…` to another place, because these steps replace what's in it.
   2. Delete `previous.json` in the session's folder. The folder must not have a `replaying.json` any more.
   3. Copy `base.json` from `failed-journals/failed-…` over `latest.json`, and `journal` from there over `journal`.
   4. Start `red --resume` and save the text. If it was the text itself that ended red, it does so again.
-- **Status:** tried on 2026-12-31 with the eighteenth package, stopped with `kill -9` while `replaying.json` was there, and with Rust red 881ac1915.
+- **Status:** tried on 2026-12-31 with the eighteenth, the nineteenth and a build of the twentieth package (8add11ce), stopped with `kill -9` while `replaying.json` was there, and with Rust red 881ac1915.
+- **Planned:** one more try before the journal goes into the archive (`QUESTIONS.md`, question 19). `tools/check-early-end` shows what happens today.
+
+### The port: a text that ends red when it's drawn can end every `red --resume`
+
+- **When:** the last snapshot already has everything, and red ends while it draws the first picture. Then there's nothing to repeat from the journal, so red leaves no marker, and the next `--resume` does the same again. The one after that, too.
+- **Also with newer edits in the journal,** if the snapshot before them has such a text. The first `--resume` ends, the second puts the journal into the archive, and still ends.
+- **What's lost:** nothing on the disk. But nobody sees the text, and red doesn't say why it ends.
+- **Way out:** switch off what ends red, if you know it, then `red --resume`. In the trial that was `markdown_mermaid`, and all the text came back. If there's a `replaying.json` in the session's folder, delete it first.
+- **Status:** tried on 2026-12-31 with a build of the twentieth package (8add11ce), diagrams switched on and the `gantt` chart from the entry about Mermaid: four of four starts ended. For the nineteenth it's only read in the code, because no text is known that ends it. Rust red has no marker at all, so it probably does the same, but that hasn't been tried.
+- **Planned:** after two early ends in a row, a start without diagrams, pictures, colors and plugins (`QUESTIONS.md`, question 19). `PLAN.md` says that the marker "also helps when the restored text crashes the drawing". That's only true if the older snapshot doesn't have that text.
 
 ### The port: `red --resume` can name a session that it can't read only once
 
