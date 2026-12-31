@@ -13,7 +13,8 @@ use uuid::Uuid;
 use super::{pick, Buffer, Config, Editor, Random, Theme};
 use crate::{
     agent_backend::{events::{Event, InlineEvent}, ids::SessionId, testing::{open_scripted, Call, Script}},
-    editor::{inline_comments::InlineCommentOrigin, recorder::Input as Recorded, RenderBuffer},
+    config::KeyAction,
+    editor::{inline_comments::InlineCommentOrigin, Action, recorder::Input as Recorded, RenderBuffer},
     inline_assist::{ExpandedInlineScope, InlineAssistResult, InlineCommentInput},
     inline_history::{InlineHistoryTurn, InlineLocation, InlineTurnState},
     plugin::Runtime,
@@ -48,6 +49,11 @@ const TOLD: &[&[&str]] = &[
         "3 G", "Space i", "w h y Enter", r#"["created", 0, "s0"]"#, r#"["result", 0, "s0", {"comments": [{"start_line": 1, "message": "Older."}]}]"#,
         "r", "a g a i n Enter", r#"["result", 1, "s0", {"comments": [{"start_line": 1, "message": "Newer."}]}]"#, "Enter",
         "Space H", "l", "k", "p", "Esc", "Space H", "G", "Enter", "u", "g g", "x", "u", "Ctrl-r",
+    ],
+    // The change arrives while the user types, and is a step of its own. Needs red 51d669179 or newer.
+    &[
+        "2 G", "i a b c Ctrl-g", "f i x Enter", r#"["created", 0, "s0"]"#, r#"["result", 0, "s0", {"replacement": "one line\n"}]"#,
+        "Enter", "Esc", "u", "u", "Ctrl-r", "Ctrl-r", "u", "u",
     ],
 ];
 
@@ -104,6 +110,7 @@ impl Walk {
         let mut random = Random(41_000 + number as u64);
         let mut config: Config = toml::from_str(include_str!("../../../../default_config.toml"))?;
         config.lsp.enabled = false;
+        if number > WALKS { config.keys.insert.insert("Ctrl-g".into(), KeyAction::Single(Action::InlineAssist)); }
         // So that it leaves the clipboard of this Mac alone.
         config.clipboard.enabled = false;
         config.agent.auto_apply_inline_edits = random.below(2) == 0;
