@@ -2,16 +2,16 @@
 
 In `~/code/red-port.plugins`. The first session owns `STATUS.md`, `main` and all merges. Last updated 2026-12-31.
 
-**Files I'm changing** (`mermaid-limits`): `pkg/merman`, `pkg/merman_ascii`, `pkg/merman_model`, `pkg/merman_parse`, `pkg/dugong/licenses`, `red/ui/mermaid`, `red/plugin/panel/text_panel` and `tools/recorder/merman`.
+**Files I'm changing** (`mermaid-routing`): `pkg/merman`, `pkg/merman_ascii`, `pkg/merman_model`, `pkg/merman_parse` and `tools/recorder/merman`.
 
-**READY TO READ: `mermaid-limits` (24de6fbf, pushed), for the twentieth package.** All recordings and the editor's Markdown tests on this commit are still running. In it:
+**Closed: `mermaid-limits` (24de6fbf),** merged into `with-helix`. In it:
 - Limits for the steps and the memory of a diagram, and the drawing runs beside the typing.
 - **Nothing gets lost silently:** a drawing in which an edge, a label, an end sign or a frame would be missing or wrong is refused with the reason, and the source stays visible. Of 2,800 ordinary diagrams this refuses 629, all of them drawn by merman. 1,163 are the same as merman's, and 1,003 are complete but look different.
 - The ER parser is ported anew, and names, titles and arrows are read as in merman.
 - Recordings of 700 ordinary diagrams and 131 rare options from merman 0.13.1. No old recording changed.
 - The licence texts of what merman and dugong contain of others.
 
-**Next: merman's layout and routing,** on a branch of its own, about 30,500 lines of Rust in nine steps. The list went to Port core. Notes beside a state, nested frames and a direction inside a frame come with it. Six parsers (flowchart, class, state, block, architecture, C4) still draw many invalid diagrams that merman refuses.
+**NOT READY TO MERGE: `mermaid-routing` (329e257e, pushed),** merman's layout and routing, on top of `with-helix`. Of the nine steps, the recorded numbers, the rows and columns, and the frames are done: all 1,412 recorded graphs of merman get the same places, and flowcharts, states, classes and ER diagrams are read into the same graphs. Nested frames, notes beside states, namespaces and entity groups come with it. Of 2,800 ordinary diagrams, 1,174 look like merman's (1,163 before), 1,079 differ, 542 are refused (629 before), and 5 are special cases. Three recordings of a state with parallel parts fail until the lines find their way as in merman. Next: the parts of a line, what's taken, and the search. Six parsers (flowchart, class, state, block, architecture, C4) still draw many invalid diagrams that merman refuses.
 
 **The seventeenth package is merged,** with `block-start-exception` and `marks-after-undo` from below.
 
