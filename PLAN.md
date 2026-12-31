@@ -926,7 +926,6 @@ From phase 7:
 - **The file name above the text** stays after a lesson of Learn Red (`BUGS.md`).
 - **"What's new" for 0.18.1** has a headline and a summary of its own, and leaves out Revide, because the port doesn't have it: the story about Linux and the sentence on `revide --resume` (the user, 2026-12-31, question 11). Everything else is red's. The recorder builds red with the port's `campaign.toml`.
 - **Commands in messages** start with `red-blood` until the release, for example `red-blood --resume` after a crash. `red` starts Rust red, which looks in its own folder and doesn't find the unsaved work.
-- **Blood mode is newer than the pin** (red #630, #635 and #636, up to 519f91520): deleted text, new errors and saved files bleed while it's on, `calm_blood = true` makes all of it calmer, and the first `.blood` file bleeds once by itself. The pinned red only has the spill and the way back, and no setting `calm_blood`.
 
 From phase 10, the user's terminals and agents:
 
