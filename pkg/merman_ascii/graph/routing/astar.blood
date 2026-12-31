@@ -1,0 +1,486 @@
+// Multi-port occupancy-aware orthogonal Dijkstra/A* edge router.
+// Ported from merman-ascii-graph-0.13.1/src/graph/routing/{terminal,path}.rs.
+namespace merman_ascii
+
+/// Occupancy metadata recorded per routed cell to prevent port collisions and allow shared stems.
+pub struct OccupiedCellInfo {
+    pub from_id: str
+    pub stroke: GraphEdgeStroke
+    pub start_marker: GraphEdgeMarker
+    pub is_marker: bool
+    pub is_vertical: bool
+    pub is_horizontal: bool
+}
+
+pub fn record_route_occupancy(
+    mut occupied: Map<u64, OccupiedCellInfo>,
+    edge: AsciiGraphEdge,
+    route: RoutedEdge
+) {
+    let npts = route.points.len()
+    for i in 0..npts {
+        let pt = route.points[i]
+        let is_m = (i == 0 && !edge.start_marker.is_open()) || (i + 1 == npts && !edge.end_marker.is_open())
+        let is_v = (i > 0 && route.points[i - 1].x == pt.x) || (i + 1 < npts && route.points[i + 1].x == pt.x)
+        let is_h = (i > 0 && route.points[i - 1].y == pt.y) || (i + 1 < npts && route.points[i + 1].y == pt.y)
+        let key = pack_coord(pt.x, pt.y)
+        let _ = occupied.insert(key, OccupiedCellInfo {
+            from_id: edge.from.clone(),
+            stroke: edge.stroke,
+            start_marker: edge.start_marker.clone(),
+            is_marker: is_m,
+            is_vertical: is_v,
+            is_horizontal: is_h,
+        })
+    }
+}
+
+@derive(Copy)
+priv struct PortCandidate {
+    priv side: GraphNodeSide
+    priv pt: CanvasCoord
+    priv intercept: u64
+    priv dir: u8
+}
+
+priv fn route_with_astar(
+    ei: u64,
+    edge: AsciiGraphEdge,
+    from_n: NodeLayout,
+    to_n: NodeLayout,
+    layout: GraphLayout,
+    occupied_cells: Map<u64, OccupiedCellInfo>,
+    charset: GraphCharset,
+    horizontal: bool,
+    scene_w: u64,
+    scene_h: u64,
+    mut ledger: merman_model.ResourceLedger
+) -> RoutedEdge fails { merman_model.AsciiError } {
+    let gw = scene_w + 6
+    let gh = scene_h + 6
+    let grid_len = gw * gh
+
+    let dir_work = grid_len * (layout.nodes.len() + 1)
+    ledger.charge_layout_work(dir_work)?
+
+    let blocked: Vec<bool> = []
+    for _ in 0..grid_len { blocked.push(false) }
+    for n in layout.nodes {
+        let y_end = std.num.min(n.bottom() + 1, gh)
+        let x_end = std.num.min(n.right() + 1, gw)
+        for y in n.y..y_end {
+            let row = y * gw
+            for x in n.x..x_end {
+                blocked[row + x] = true
+            }
+        }
+    }
+
+    let starts = candidate_exit_ports(from_n, to_n, occupied_cells, edge, horizontal, gw, gh)
+    let ends = candidate_entry_ports(from_n, to_n, occupied_cells, horizontal, gw, gh)
+
+    let dist: Vec<u64> = []
+    let parent: Vec<u64> = []
+    let dir_of: Vec<u8> = []
+    let seen_gen: Vec<u64> = []
+    for _ in 0..grid_len {
+        dist.push(std.u64.MAX)
+        parent.push(0)
+        dir_of.push(0)
+        seen_gen.push(0)
+    }
+
+    let best_cost = std.u64.MAX
+    let best_start = starts[0]
+    let best_end = ends[0]
+    let best_pts: Vec<CanvasCoord> = []
+    let gen: u64 = 0
+
+    for sp in starts {
+        for ep in ends {
+            gen += 1
+            if find_orthogonal_path(
+                sp,
+                ep,
+                edge,
+                blocked,
+                occupied_cells,
+                gw,
+                gh,
+                best_cost,
+                gen,
+                mut dist,
+                mut parent,
+                mut dir_of,
+                mut seen_gen,
+                mut ledger,
+            )? is .Some((cost, pts)) {
+                if cost < best_cost {
+                    best_cost = cost
+                    best_start = sp
+                    best_end = ep
+                    best_pts = move pts
+                }
+            }
+        }
+    }
+
+    if best_pts.is_empty() {
+        best_pts.push(best_start.pt)
+        let x = best_start.pt.x
+        let y = best_start.pt.y
+        while x != best_end.pt.x {
+            x = if x < best_end.pt.x { x + 1 } else { x - 1 }
+            best_pts.push(CanvasCoord { x, y })
+        }
+        while y != best_end.pt.y {
+            y = if y < best_end.pt.y { y + 1 } else { y - 1 }
+            best_pts.push(CanvasCoord { x, y })
+        }
+    }
+
+    let has_ep = edge.start_label.is_some() || edge.end_label.is_some()
+    let lbl = place_bent_edge_label(edge.label, best_pts, layout, has_ep)
+    let slbl = place_endpoint_label(edge.start_label, best_pts, true, !edge.start_marker.is_open())
+    let elbl = place_endpoint_label(edge.end_label, best_pts, false, !edge.end_marker.is_open())
+    RoutedEdge {
+        edge_index: ei,
+        stroke: edge.stroke,
+        start_marker: edge.start_marker.clone(),
+        end_marker: edge.end_marker.clone(),
+        start_contact: make_contact(from_n, best_start.side, best_start.intercept, edge.stroke, charset),
+        end_contact: make_contact(to_n, best_end.side, best_end.intercept, edge.stroke, charset),
+        points: move best_pts,
+        label: move lbl,
+        start_label: move slbl,
+        end_label: move elbl,
+    }
+}
+
+priv fn candidate_exit_ports(
+    from_n: NodeLayout,
+    to_n: NodeLayout,
+    occupied: Map<u64, OccupiedCellInfo>,
+    edge: AsciiGraphEdge,
+    horizontal: bool,
+    gw: u64,
+    gh: u64
+) -> Vec<PortCandidate> {
+    let out: Vec<PortCandidate> = []
+    let (p_side, p_pt, p_ic) = pick_exit_port(from_n, to_n, horizontal)
+    add_exit_candidate(mut out, p_side, p_pt, p_ic, occupied, edge, gw, gh)
+
+    if to_n.x > from_n.right() && from_n.y <= to_n.bottom() && to_n.y <= from_n.bottom() {
+        let ry = from_n.center_y()
+        add_exit_candidate(mut out, .Right, CanvasCoord { x: from_n.right() + 1, y: ry }, ry, occupied, edge, gw, gh)
+        if from_n.width >= 3 {
+            let bx = from_n.right() - 1
+            add_exit_candidate(mut out, .Bottom, CanvasCoord { x: bx, y: from_n.bottom() + 1 }, bx, occupied, edge, gw, gh)
+        }
+    }
+    if from_n.x > to_n.right() && from_n.y <= to_n.bottom() && to_n.y <= from_n.bottom() {
+        let ly = from_n.center_y()
+        if from_n.x > 0 {
+            add_exit_candidate(mut out, .Left, CanvasCoord { x: from_n.x - 1, y: ly }, ly, occupied, edge, gw, gh)
+        }
+        if from_n.width >= 3 {
+            let bx = from_n.x + 1
+            add_exit_candidate(mut out, .Bottom, CanvasCoord { x: bx, y: from_n.bottom() + 1 }, bx, occupied, edge, gw, gh)
+        }
+    }
+    if !horizontal && to_n.y > from_n.bottom() {
+        let ry = from_n.center_y()
+        add_exit_candidate(mut out, .Right, CanvasCoord { x: from_n.right() + 1, y: ry }, ry, occupied, edge, gw, gh)
+        if from_n.x > 0 {
+            add_exit_candidate(mut out, .Left, CanvasCoord { x: from_n.x - 1, y: ry }, ry, occupied, edge, gw, gh)
+        }
+    }
+    if !horizontal && from_n.y > to_n.bottom() {
+        let ry = from_n.center_y()
+        if from_n.x > 0 {
+            add_exit_candidate(mut out, .Left, CanvasCoord { x: from_n.x - 1, y: ry }, ry, occupied, edge, gw, gh)
+        }
+        add_exit_candidate(mut out, .Right, CanvasCoord { x: from_n.right() + 1, y: ry }, ry, occupied, edge, gw, gh)
+    }
+    if out.is_empty() {
+        out.push(PortCandidate { side: p_side, pt: p_pt, intercept: p_ic, dir: outward_dir(p_side) })
+    }
+    move out
+}
+
+priv fn add_exit_candidate(
+    mut out: Vec<PortCandidate>,
+    side: GraphNodeSide,
+    pt: CanvasCoord,
+    intercept: u64,
+    occupied: Map<u64, OccupiedCellInfo>,
+    edge: AsciiGraphEdge,
+    gw: u64,
+    gh: u64
+) {
+    if pt.x >= gw || pt.y >= gh { return }
+    let key = pack_coord(pt.x, pt.y)
+    if occupied.get_view(key) is .Some(info) {
+        if info.is_marker || info.from_id != edge.from || info.stroke != edge.stroke || !edge.start_marker.is_open() {
+            return
+        }
+    }
+    for prev in out {
+        if prev.pt.x == pt.x && prev.pt.y == pt.y && prev.side == side { return }
+    }
+    out.push(PortCandidate { side, pt, intercept, dir: outward_dir(side) })
+}
+
+priv fn candidate_entry_ports(
+    from_n: NodeLayout,
+    to_n: NodeLayout,
+    occupied: Map<u64, OccupiedCellInfo>,
+    horizontal: bool,
+    gw: u64,
+    gh: u64
+) -> Vec<PortCandidate> {
+    let out: Vec<PortCandidate> = []
+    let (p_side, p_pt, p_ic) = pick_entry_port(from_n, to_n, horizontal)
+    if to_n.y > from_n.bottom() && from_n.center_x() > to_n.right() {
+        let ry = to_n.center_y()
+        add_entry_candidate(mut out, .Right, CanvasCoord { x: to_n.right() + 1, y: ry }, ry, occupied, gw, gh)
+    }
+    if to_n.y > from_n.bottom() && from_n.center_x() < to_n.x && to_n.x > 0 {
+        let ly = to_n.center_y()
+        add_entry_candidate(mut out, .Left, CanvasCoord { x: to_n.x - 1, y: ly }, ly, occupied, gw, gh)
+    }
+    if to_n.x > from_n.right() && from_n.y <= to_n.bottom() && to_n.y <= from_n.bottom() {
+        if to_n.x > 0 {
+            let ly = to_n.center_y()
+            add_entry_candidate(mut out, .Left, CanvasCoord { x: to_n.x - 1, y: ly }, ly, occupied, gw, gh)
+        }
+        if to_n.width >= 3 {
+            let bx = to_n.x + 1
+            add_entry_candidate(mut out, .Bottom, CanvasCoord { x: bx, y: to_n.bottom() + 1 }, bx, occupied, gw, gh)
+        }
+    }
+    add_entry_candidate(mut out, p_side, p_pt, p_ic, occupied, gw, gh)
+    if !horizontal && to_n.y > from_n.bottom() {
+        let ry = to_n.center_y()
+        add_entry_candidate(mut out, .Right, CanvasCoord { x: to_n.right() + 1, y: ry }, ry, occupied, gw, gh)
+        if to_n.x > 0 {
+            add_entry_candidate(mut out, .Left, CanvasCoord { x: to_n.x - 1, y: ry }, ry, occupied, gw, gh)
+        }
+    }
+    if !horizontal && from_n.y > to_n.bottom() {
+        let ry = to_n.center_y()
+        add_entry_candidate(mut out, .Right, CanvasCoord { x: to_n.right() + 1, y: ry }, ry, occupied, gw, gh)
+        if to_n.x > 0 {
+            add_entry_candidate(mut out, .Left, CanvasCoord { x: to_n.x - 1, y: ry }, ry, occupied, gw, gh)
+        }
+        if to_n.width >= 3 {
+            let bx = to_n.right() - 1
+            add_entry_candidate(mut out, .Bottom, CanvasCoord { x: bx, y: to_n.bottom() + 1 }, bx, occupied, gw, gh)
+        }
+    }
+    if out.is_empty() {
+        out.push(PortCandidate { side: p_side, pt: p_pt, intercept: p_ic, dir: outward_dir(p_side) })
+    }
+    move out
+}
+
+priv fn add_entry_candidate(
+    mut out: Vec<PortCandidate>,
+    side: GraphNodeSide,
+    pt: CanvasCoord,
+    intercept: u64,
+    occupied: Map<u64, OccupiedCellInfo>,
+    gw: u64,
+    gh: u64
+) {
+    if pt.x >= gw || pt.y >= gh { return }
+    if occupied.get_view(pack_coord(pt.x, pt.y)).is_some() { return }
+    for prev in out {
+        if prev.pt.x == pt.x && prev.pt.y == pt.y && prev.side == side { return }
+    }
+    out.push(PortCandidate { side, pt, intercept, dir: outward_dir(side) })
+}
+
+priv fn outward_dir(side: GraphNodeSide) -> u8 {
+    match side {
+        .Top => DIR_UP,
+        .Bottom => DIR_DOWN,
+        .Left => DIR_LEFT,
+        .Right => DIR_RIGHT,
+    }
+}
+
+priv fn manhattan_h(x: u64, y: u64, ex: u64, ey: u64, weight: u64) -> u64 {
+    let dx = if x >= ex { x - ex } else { ex - x }
+    let dy = if y >= ey { y - ey } else { ey - y }
+    (dx + dy) * weight
+}
+
+priv fn heap_push(mut heap_f: Vec<u64>, mut heap_idx: Vec<u64>, f: u64, idx: u64) {
+    let i = heap_f.len()
+    heap_f.push(f)
+    heap_idx.push(idx)
+    while i > 0 {
+        let p = (i - 1) / 2
+        if heap_f[p] <= heap_f[i] { break }
+        let tf = heap_f[p]
+        let ti = heap_idx[p]
+        heap_f[p] = heap_f[i]
+        heap_idx[p] = heap_idx[i]
+        heap_f[i] = tf
+        heap_idx[i] = ti
+        i = p
+    }
+}
+
+priv fn heap_pop(mut heap_f: Vec<u64>, mut heap_idx: Vec<u64>) -> (u64, u64) {
+    let top_f = heap_f[0]
+    let top_i = heap_idx[0]
+    let last = heap_f.len() - 1
+    heap_f[0] = heap_f[last]
+    heap_idx[0] = heap_idx[last]
+    let _ = heap_f.pop() catch { std.NotFound => 0 }
+    let _ = heap_idx.pop() catch { std.NotFound => 0 }
+    let n = heap_f.len()
+    let i: u64 = 0
+    while true {
+        let l = i * 2 + 1
+        if l >= n { break }
+        let r = l + 1
+        let smallest = if r < n && heap_f[r] < heap_f[l] { r } else { l }
+        if heap_f[i] <= heap_f[smallest] { break }
+        let tf = heap_f[i]
+        let ti = heap_idx[i]
+        heap_f[i] = heap_f[smallest]
+        heap_idx[i] = heap_idx[smallest]
+        heap_f[smallest] = tf
+        heap_idx[smallest] = ti
+        i = smallest
+    }
+    (top_f, top_i)
+}
+
+priv fn find_orthogonal_path(
+    sp: PortCandidate,
+    ep: PortCandidate,
+    edge: AsciiGraphEdge,
+    blocked: Vec<bool>,
+    occupied: Map<u64, OccupiedCellInfo>,
+    gw: u64,
+    gh: u64,
+    cost_cutoff: u64,
+    gen: u64,
+    mut dist: Vec<u64>,
+    mut parent: Vec<u64>,
+    mut dir_of: Vec<u8>,
+    mut seen_gen: Vec<u64>,
+    mut ledger: merman_model.ResourceLedger
+) -> Option<(u64, Vec<CanvasCoord>)> fails { merman_model.AsciiError } {
+    let start_idx = sp.pt.y * gw + sp.pt.x
+    let end_idx = ep.pt.y * gw + ep.pt.x
+    if start_idx == end_idx {
+        let min_c: u64 = 1
+            + (if !edge.start_marker.is_open() { 1 } else { 0 })
+            + (if !edge.end_marker.is_open() { 1 } else { 0 })
+        if min_c > 1 { return .None }
+        return .Some((1, [sp.pt]))
+    }
+
+    let has_occ = !occupied.is_empty()
+    let h_weight: u64 = if !has_occ || !edge.start_marker.is_open() { 10 } else { 2 }
+    let heap_f: Vec<u64> = []
+    let heap_idx: Vec<u64> = []
+    seen_gen[start_idx] = gen
+    dist[start_idx] = 0
+    dir_of[start_idx] = sp.dir
+    heap_push(mut heap_f, mut heap_idx, manhattan_h(sp.pt.x, sp.pt.y, ep.pt.x, ep.pt.y, h_weight), start_idx)
+
+    let found = false
+    let best_end_cost = std.u64.MAX
+    let end_opp = opposite_dir(ep.dir)
+    let dirs: [(i64, i64, u8)] = [
+        (0, 1, DIR_DOWN),
+        (0, -1, DIR_UP),
+        (1, 0, DIR_RIGHT),
+        (-1, 0, DIR_LEFT),
+    ]
+    while !heap_f.is_empty() {
+        let (cur_f, cur_idx) = heap_pop(mut heap_f, mut heap_idx)
+        if cur_f >= cost_cutoff { break }
+        let cur_d = dist[cur_idx]
+        let cx = cur_idx % gw
+        let cy = cur_idx / gw
+        if cur_f > cur_d + manhattan_h(cx, cy, ep.pt.x, ep.pt.y, h_weight) { continue }
+        if cur_idx == end_idx {
+            found = true
+            best_end_cost = cur_d
+            break
+        }
+        let prev_dir = dir_of[cur_idx]
+        ledger.charge_layout_work(4)?
+
+        for (dx, dy, ndir) in dirs {
+            if cur_idx == start_idx && ndir != sp.dir { continue }
+            let nx_i = cx.to_i64() + dx
+            let ny_i = cy.to_i64() + dy
+            if nx_i < 0 || ny_i < 0 { continue }
+            let nx = nx_i.to_u64()
+            let ny = ny_i.to_u64()
+            if nx >= gw || ny >= gh { continue }
+            let nidx = ny * gw + nx
+            if nidx == end_idx && ndir != end_opp { continue }
+            if nidx != end_idx && blocked[nidx] { continue }
+            let step_cost: u64 = 10
+            if ndir != prev_dir { step_cost += 12 }
+            if has_occ {
+                if occupied.get_view(pack_coord(nx, ny)) is .Some(info) {
+                    if info.is_marker || nidx == end_idx { continue }
+                    let is_corner = info.is_vertical && info.is_horizontal
+                    let same_source = info.from_id == edge.from
+                        && info.stroke == edge.stroke
+                        && edge.start_marker.is_open()
+                        && info.start_marker.is_open()
+                    let is_vert_step = ndir == DIR_UP || ndir == DIR_DOWN
+                    let on_start_stem = ndir == sp.dir && (cx == sp.pt.x || cy == sp.pt.y)
+                    if same_source && on_start_stem && ((is_vert_step && info.is_vertical) || (!is_vert_step && info.is_horizontal)) {
+                        step_cost = 2
+                    } else if !is_corner && ((is_vert_step && info.is_horizontal && !info.is_vertical)
+                        || (!is_vert_step && info.is_vertical && !info.is_horizontal))
+                    {
+                        step_cost += 40
+                    } else {
+                        continue
+                    }
+                }
+            }
+            let new_cost = cur_d + step_cost
+            let new_f = new_cost + manhattan_h(nx, ny, ep.pt.x, ep.pt.y, h_weight)
+            if new_f >= cost_cutoff { continue }
+            let old_cost = if seen_gen[nidx] == gen { dist[nidx] } else { std.u64.MAX }
+            if new_cost < old_cost {
+                seen_gen[nidx] = gen
+                dist[nidx] = new_cost
+                parent[nidx] = cur_idx
+                dir_of[nidx] = ndir
+                heap_push(mut heap_f, mut heap_idx, new_f, nidx)
+            }
+        }
+    }
+
+    if !found { return .None }
+    let rev: Vec<CanvasCoord> = [ep.pt]
+    let k = end_idx
+    while k != start_idx {
+        let pk = parent[k]
+        rev.push(CanvasCoord { x: pk % gw, y: pk / gw })
+        k = pk
+    }
+    let pts: Vec<CanvasCoord> = []
+    let i = rev.len()
+    while i > 0 {
+        i -= 1
+        pts.push(rev[i])
+    }
+    let total_cost = best_end_cost + pts.len()
+    .Some((total_cost, move pts))
+}

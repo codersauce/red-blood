@@ -29,6 +29,10 @@ priv struct MarkdownRenderer {
     priv items: Vec<ItemState> = []
     priv quote_depth: u64 = 0
     priv code: Option<(str, str)> = .None
+    priv mermaid: red.ui.mermaid.MermaidDrawing = .Off
+    /// The current code block has its closing fence.
+    priv code_closed: bool = false
+    priv diagrams: u64 = 0
     priv code_block_chrome: CodeBlockChrome
     priv table: Option<TableState> = .None
     /// Only conversations show pictures.
@@ -55,17 +59,31 @@ pub fn render_markdown_lines_with_highlighter(
 ) -> Vec<RenderedTextLine> needs { red.syntax.highlighter.Queries } {
     if width == 0 || text.is_empty() { return [] }
     let renderer = MarkdownRenderer.new(width, .Framed)
-    provide { SyntaxColors } { MarkdownRenderer.render(move renderer, text, mut highlighter) }
+    let budget = red.ui.mermaid.Budget.unlimited()
+    let cache = red.ui.mermaid.MermaidCache.new()
+    provide { SyntaxColors } {
+        MarkdownRenderer.render(move renderer, text, mut highlighter, mut budget, mut cache)
+    }
 }
 
-/// Markdown of a conversation, with room for local pictures.
+/// Markdown of a conversation, with complete Mermaid blocks as diagrams and room
+/// for local pictures. All messages of one layout share the budget.
 pub fn render_conversation_markdown(
-    text: str, width: u64, pictures: Pictures
+    text: str,
+    width: u64,
+    mermaid: red.ui.mermaid.MermaidDrawing,
+    pictures: Pictures,
+    mut budget: red.ui.mermaid.Budget,
+    mut cache: red.ui.mermaid.MermaidCache
 ) -> Vec<RenderedTextLine> needs { red.syntax.highlighter.Queries } {
     if width == 0 || text.is_empty() { return [] }
     let highlighter = Highlighting.none()
-    let renderer = MarkdownRenderer { width, code_block_chrome: .Framed, pictures: .Some(pictures) }
-    provide { SyntaxColors } { MarkdownRenderer.render(move renderer, text, mut highlighter) }
+    let renderer = MarkdownRenderer {
+        width, code_block_chrome: .Framed, mermaid, pictures: .Some(pictures)
+    }
+    provide { SyntaxColors } {
+        MarkdownRenderer.render(move renderer, text, mut highlighter, mut budget, mut cache)
+    }
 }
 
 /// Panel Markdown without the colors of code. They never move text, so `color_markdown` can add them later.
@@ -76,7 +94,11 @@ pub fn lay_out_markdown(text: str, width: u64) -> Vec<RenderedTextLine> {
 pub fn color_markdown(text: str, width: u64) -> Vec<RenderedTextLine> needs { CodeColors } {
     if width == 0 || text.is_empty() { return [] }
     let highlighter = Highlighting.none()
-    MarkdownRenderer.render(MarkdownRenderer.new(width, .Framed), text, mut highlighter)
+    let budget = red.ui.mermaid.Budget.unlimited()
+    let cache = red.ui.mermaid.MermaidCache.new()
+    MarkdownRenderer.render(
+        MarkdownRenderer.new(width, .Framed), text, mut highlighter, mut budget, mut cache
+    )
 }
 
 /// Leave code blocks bare in hover documentation.
@@ -86,7 +108,11 @@ pub fn render_hover_markdown_lines_with_highlighter(
     mut highlighter: Highlighting
 ) -> Vec<RenderedTextLine> needs { CodeColors } {
     if width == 0 || text.is_empty() { return [] }
-    MarkdownRenderer.render(MarkdownRenderer.new(width, .Bare), text, mut highlighter)
+    let budget = red.ui.mermaid.Budget.unlimited()
+    let cache = red.ui.mermaid.MermaidCache.new()
+    MarkdownRenderer.render(
+        MarkdownRenderer.new(width, .Bare), text, mut highlighter, mut budget, mut cache
+    )
 }
 
 /// The same lines without the colors of code.
@@ -98,7 +124,11 @@ pub fn lay_out_hover_markdown(text: str, width: u64) -> Vec<RenderedTextLine> {
 pub fn render_hover_markdown_lines(text: str, width: u64) -> Vec<RenderedTextLine> needs { CodeColors } {
     if width == 0 || text.is_empty() { return [] }
     let highlighter = Highlighting.none()
-    MarkdownRenderer.render(MarkdownRenderer.new(width, .Bare), text, mut highlighter)
+    let budget = red.ui.mermaid.Budget.unlimited()
+    let cache = red.ui.mermaid.MermaidCache.new()
+    MarkdownRenderer.render(
+        MarkdownRenderer.new(width, .Bare), text, mut highlighter, mut budget, mut cache
+    )
 }
 
 priv fn MarkdownRenderer.new(
@@ -113,11 +143,16 @@ priv fn markdown_options() -> cmark.Options { cmark.Options { tables: true, task
 priv fn MarkdownRenderer.render(
     move renderer: MarkdownRenderer,
     text: str,
-    mut highlighter: Highlighting
+    mut highlighter: Highlighting,
+    mut budget: red.ui.mermaid.Budget,
+    mut cache: red.ui.mermaid.MermaidCache
 ) -> Vec<RenderedTextLine> needs { CodeColors } {
     let parser = cmark.Parser.new(text, markdown_options())
     while parser.next() is .Some(item) {
-        renderer.event(item.event, text, mut highlighter)
+        if item.event is .Start(.CodeBlock(_)) {
+            renderer.code_closed = has_closing_fence(text[item.span.start..item.span.end])
+        }
+        renderer.event(item.event, text, mut highlighter, mut budget, mut cache)
     }
     flush_current(mut renderer)
     let lines = move renderer.lines
@@ -132,11 +167,13 @@ priv fn MarkdownRenderer.event(
     mut renderer: MarkdownRenderer,
     event: cmark.Event,
     source: str,
-    mut highlighter: Highlighting
+    mut highlighter: Highlighting,
+    mut budget: red.ui.mermaid.Budget,
+    mut cache: red.ui.mermaid.MermaidCache
 ) needs { CodeColors } {
     match event {
         .Start(tag) => renderer.start(tag, source)
-        .End(tag) => renderer.end(tag, mut highlighter)
+        .End(tag) => renderer.end(tag, mut highlighter, mut budget, mut cache)
         .Text(text) | .Html(text) | .InlineHtml(text) => append_text(mut renderer, text.as_str(source))
         .Code(text) | .InlineMath(text) => {
             append_linkified(mut renderer, text.as_str(source), .InlineCode)
@@ -203,7 +240,9 @@ priv fn MarkdownRenderer.start(
 priv fn MarkdownRenderer.end(
     mut renderer: MarkdownRenderer,
     tag: cmark.TagEnd,
-    mut highlighter: Highlighting
+    mut highlighter: Highlighting,
+    mut budget: red.ui.mermaid.Budget,
+    mut cache: red.ui.mermaid.MermaidCache
 ) needs { CodeColors } {
     match tag {
         .Paragraph => {
@@ -223,7 +262,7 @@ priv fn MarkdownRenderer.end(
             let _ = renderer.styles.try_pop()
             if renderer.quote_depth == 0 { blank_line(mut renderer) }
         }
-        .CodeBlock => end_code_block(mut renderer, mut highlighter)
+        .CodeBlock => end_code_block(mut renderer, mut highlighter, mut budget, mut cache)
         .List(_) => {
             flush_current(mut renderer)
             let _ = renderer.lists.try_pop()
@@ -301,22 +340,28 @@ priv fn start_item(mut renderer: MarkdownRenderer) {
 
 priv fn end_code_block(
     mut renderer: MarkdownRenderer,
-    mut highlighter: Highlighting
+    mut highlighter: Highlighting,
+    mut budget: red.ui.mermaid.Budget,
+    mut cache: red.ui.mermaid.MermaidCache
 ) needs { CodeColors } {
     let .Some((language, code)) = renderer.code.take() else { return }
-    let code_lines = highlighted_code_lines(language, code, mut highlighter)
     let (_, code_prefix) = take_prefixes(mut renderer)
     if renderer.code_block_chrome == .Framed {
         push_chrome_span(mut code_prefix, "│ ", .Muted)
     }
-    for spans in code_lines {
-        // An empty source line stays selectable even when only the frame is visible.
-        let semantic_blank = spans.all { span => span.text.is_empty() }
-        let wrapped = wrap_verbatim(spans, renderer.width, code_prefix, code_prefix)
-        if semantic_blank {
-            for line in mut wrapped { line.selection = .Semantic }
+    if diagram_lines(mut renderer, language, code, code_prefix, mut budget, mut cache) is .Some(diagram) {
+        renderer.lines.append_move(move diagram)
+    } else {
+        let code_lines = highlighted_code_lines(language, code, mut highlighter)
+        for spans in code_lines {
+            // An empty source line stays selectable even when only the frame is visible.
+            let semantic_blank = spans.all { span => span.text.is_empty() }
+            let wrapped = wrap_verbatim(spans, renderer.width, code_prefix, code_prefix)
+            if semantic_blank {
+                for line in mut wrapped { line.selection = .Semantic }
+            }
+            renderer.lines.append_move(move wrapped)
         }
-        renderer.lines.append_move(move wrapped)
     }
 
     if renderer.code_block_chrome == .Framed {
@@ -325,4 +370,79 @@ priv fn end_code_block(
         renderer.lines.append_move(wrap_verbatim(bottom, renderer.width, continuation, continuation))
     }
     blank_line(mut renderer)
+}
+
+/// Rows for a complete Mermaid block, or None if it stays as source.
+priv fn diagram_lines(
+    mut renderer: MarkdownRenderer,
+    language: str,
+    code: str,
+    prefix: [RenderedTextSpan],
+    mut budget: red.ui.mermaid.Budget,
+    mut cache: red.ui.mermaid.MermaidCache
+) -> Option<Vec<RenderedTextLine>> {
+    let ascii = match renderer.mermaid {
+        .Off => return .None,
+        .Unicode => false,
+        .Ascii => true,
+    }
+    if !renderer.code_closed
+        || !red.ui.mermaid.is_mermaid(language)
+        || renderer.diagrams == red.ui.mermaid.MAX_DIAGRAMS {
+        return .None
+    }
+    renderer.diagrams += 1
+    let diagram_id = renderer.diagrams
+    let width = renderer.width.saturating_sub(spans_width(prefix))
+    let source = red.ui.mermaid.Source.new(code)?
+    let .Ok(diagram) = (try source.text(width, ascii, mut budget, mut cache)) else { return .None }
+    let raw = trim_trailing_newlines(code).to_owned()
+    let split_ascii = ascii && !diagram.listed
+    let rows: Vec<RenderedTextLine> = Vec.with_capacity(diagram.lines.len())
+    for line in diagram.lines {
+        let spans = [span.clone() for span in prefix]
+        for (part, text) in red.ui.mermaid.parts(line, split_ascii) {
+            let style: TextPanelSpanStyle = match part {
+                .Label => .Agent,
+                .Border | .Arrow => .Muted,
+            }
+            push_span(mut spans, text.to_owned(), style)
+        }
+        rows.push(RenderedTextLine {
+            spans: move spans,
+            break_after: .Hard,
+            selection: .Semantic,
+            copy_source: .Some(CopySource { id: diagram_id, text: raw.clone() }),
+            pictures: []
+        })
+    }
+    .Some(move rows)
+}
+
+/// Whether a code block ends with its closing fence. While a reply is streaming, the
+/// parser ends an open block at the end of the text.
+priv fn has_closing_fence(block: str) -> bool {
+    if block.is_empty() { return false }
+    let marker = block.byte(0)
+    if marker != '`' && marker != '~' { return false }
+    let opening: u64 = 0
+    while opening < block.len() && block.byte(opening) == marker { opening += 1 }
+    let trimmed = red.text.unicode_utils.trim_text_end(block).to_owned()
+    let lines = red.text.unicode_utils.text_lines(trimmed)
+    if lines.len() < 2 { return false }
+    let last = lines[lines.len() - 1]
+    let start: u64 = 0
+    while start < last.len() && (last.byte(start) is ' ' | '\t' | '>') { start += 1 }
+    let fence: view str = last[start..]
+    if fence.len() < opening { return false }
+    for i in 0..fence.len() {
+        if fence.byte(i) != marker { return false }
+    }
+    true
+}
+
+priv fn trim_trailing_newlines(text: str) -> view str from { text } {
+    let end = text.len()
+    while end > 0 && text.byte(end - 1) == '\n' { end -= 1 }
+    text[..end]
 }

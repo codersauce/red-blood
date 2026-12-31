@@ -15,10 +15,10 @@ The user decided on 2026-12-25 how the port gets finished: first a beta without 
 
 - **Port speed** finishes `speed-typing`, and then only runs the comparisons on the second Mac.
 - **Codex workers write most of the terminals and Flare:** small tasks, each with a check, side by side.
-- **The second Mac, `m3pro`** (M3 Max, 16 cores, 48 GB), gets all big runs: `check-editor`, `check-sessions`, `crash-red`, release builds and measurements. 
+- **The second Mac** (its name is in the local Git setting `port.secondmac`) gets all big runs: `check-editor`, `check-sessions`, `crash-red`, release builds and measurements. 
   - **Since the night of 2026-12-26 the first Mac takes big runs too,** because the user freed it. All sessions together stay under 80 GB of memory and 14 cores, with only one part above 40 GB at a time. While the user makes a film there it's 8 cores, and 12 since 03:00 on 2026-12-26, always with `nice`. The second Mac has 340 GB of disk again since that night, and one run may use 38 GB there. Ask Port core for a lane above 10 GB. No speed measurements there meanwhile.
-  - **How:** push the branch with `tools/push BRANCH` (without a PR that starts no CI), then `ssh m3pro port/run BRANCH COMMAND`. It queues. `--side` is for small runs beside a big one (up to 12 GB), `--alone` for measurements, and `--list` shows what runs. The limit is 90 minutes.
-  - **Build and check in one command,** because all sessions share the checkout: `ssh m3pro port/run BRANCH sh -c "'blood build red.main --release --lto thin -o .jobs/red && tools/limited --gb 26 --seconds 900 tools/check-editor .jobs/red'"`.
+  - **How:** push the branch with `tools/push BRANCH` (without a PR that starts no CI), then `ssh $(git config port.secondmac) port/run BRANCH COMMAND`. It queues. `--side` is for small runs beside a big one (up to 12 GB), `--alone` for measurements, and `--list` shows what runs. The limit is 90 minutes.
+  - **Build and check in one command,** because all sessions share the checkout: `ssh $(git config port.secondmac) port/run BRANCH sh -c "'blood build red.main --release --lto thin -o .jobs/red && tools/limited --gb 26 --seconds 900 tools/check-editor .jobs/red'"`.
   - **Only `~/port` is ours there.** No logins, settings or installs without asking. Rust red and the recorder aren't there yet: `tools/recorder/setup` in a lane.
   - **Speed numbers** say which Mac they come from.
 - **Terminals use `libghostty-vt` 1.0.1,** Ghostty's own C library. The user's conditions are in `QUESTIONS.md` under "Decided".

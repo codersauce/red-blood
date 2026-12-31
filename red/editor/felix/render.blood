@@ -1,0 +1,434 @@
+// Helix multi-selection overlays and completion preview rendering, from src/editor/felix.rs & rendering.rs.
+namespace red.editor
+
+/// Prepared completion preview payload for pure frame painting.
+priv struct FelixPreviewFrame {
+    priv window_id: red.editing.window.WindowId
+    priv layout: DisplayLayout
+    priv lines: Vec<str>
+    priv vtop: u64
+    priv spans: Vec<red.syntax.highlighter.HighlightSpan>
+    priv carets: Vec<u64>
+    priv primary: u64
+    priv tables: Option<TableLayout> = .None
+}
+
+/// Active completion preview matching `window`'s document and current Helix owner.
+priv fn felix_preview(
+    editor: Editor,
+    window: red.editing.window.Window
+) -> Option<view FelixCompletionPreview> from { editor } {
+    if !(editor.dialogs.current_dialog is .Some(.Completion(popup)) && popup.selected_item().is_some()) {
+        return .None
+    }
+    let owner = felix_owner(editor)?
+    match editor.felix.preview {
+        .Some(preview) if window.buffer_id == preview.owner.doc && owner == preview.owner => .Some(preview),
+        _ => .None,
+    }
+}
+
+/// Recompute the projected completion preview for the currently selected completion item.
+priv fn refresh_felix_preview(mut editor: Editor) needs { std.sys.Env, std.sys.Fs } {
+    editor.felix.preview = projected_felix_completion(mut editor)
+}
+
+priv fn projected_felix_completion(
+    mut editor: Editor
+) -> Option<FelixCompletionPreview> needs { std.sys.Env, std.sys.Fs } {
+    let item: red.lsp.CompletionResponseItem = match editor.dialogs.current_dialog {
+        .Some(.Completion(popup)) => popup.selected_item()?.to_owned(),
+        _ => return .None,
+    }
+    let snapshot = editor.completion.snapshot.clone()?
+    if !completion_snapshot_is_current(mut editor, snapshot) { return .None }
+    let edit = completion_main_edit(editor, item, .Some(snapshot.clone()))?
+    let buffer = current_buffer(editor.documents)
+    let (text, selections) = match snapshot.felix_filter {
+        .Some(savepoint) => (savepoint.text.clone(), savepoint.selections.clone()),
+        .None => (buffer.contents_snapshot().to_owned(), felix_active_selection(editor)?.to_owned()),
+    }
+    let slice = text.slice(0, text.len_chars())
+    let start = felix_utf16_offset(slice, edit.range.start)?
+    let end = felix_utf16_offset(slice, edit.range.end)?
+    if start > end { return .None }
+    let (ranges, state) = selections.completion_ranges(slice, felix_core.CharRange { start, end })
+    let parsed: Option<ParsedSnippet> = if item.insert_text_format == .Some(.Snippet) {
+        .Some(parse_felix_snippet(edit.new_text))
+    } else { .None }
+    let value = if parsed is .Some(s) { s.text.clone() } else { edit.new_text.clone() }
+    let length = value.char_count()
+    let cursor: u64 = if parsed is .Some(s) {
+        if !s.placeholders.is_empty() {
+            let p = s.placeholders[0]
+            std.num.max(p.end.saturating_sub(1), p.start)
+        } else { s.final_cursor ?? length }
+    } else { length }
+    let removed: u64 = 0
+    let carets: Vec<u64> = Vec.with_capacity(ranges.len())
+    for i in 0..ranges.len() {
+        let r = ranges[i]
+        carets.push(r.start - removed + i * length + cursor)
+        removed += r.end - r.start
+    }
+    let original = text.clone()
+    let j = ranges.len()
+    while j > 0 {
+        j -= 1
+        let r = ranges[j]
+        text.remove(r.start, r.end)
+        text.insert(r.start, value)
+    }
+    let doc_id = buffer.id()
+    let has_tables = false
+    let has_conceal = false
+    let extended_marks = false
+    for pane in editor.screen.window_manager.windows() {
+        if pane.buffer_id != doc_id { continue }
+        if markdown_tables_enabled(editor, pane) { has_tables = true }
+        if markdown_conceal_enabled(editor, pane) { has_conceal = true }
+        if markdown_extended_marks_enabled(editor, pane) { extended_marks = true }
+    }
+    let source: Option<str> = if (has_tables || has_conceal) && text.len_bytes() <= MAX_MARKDOWN_DOCUMENT_BYTES {
+        .Some(text.to_str())
+    } else { .None }
+    let tables: Option<MarkdownTables> = if has_tables && source is .Some(s) {
+        .Some(MarkdownTables.parse(s))
+    } else { .None }
+    let concealments: Option<LineConcealments> = if has_conceal && source is .Some(s) {
+        .Some(conceal_preview(s, extended_marks))
+    } else { .None }
+    .Some(FelixCompletionPreview {
+        owner: felix_owner(editor)?,
+        text: move text,
+        tables: move tables,
+        concealments: move concealments,
+        original: move original,
+        replacements: move ranges,
+        replacement_len: length,
+        carets: move carets,
+        primary: state.primary_index(),
+    })
+}
+
+/// Prepare Helix completion preview layout and syntax spans for the active window.
+priv fn prepare_felix_preview(
+    mut editor: Editor,
+    mut frame: Frame
+) needs { red.filetype.Callback, red.syntax.Trees } {
+    frame.felix_preview = .None
+    let .Some(active) = editor.screen.window_manager.active_window() else { return }
+    let pane = active.to_owned()
+    let height = window_content_height(editor.documents, pane)
+    let buf_index = pane_buffer_index(editor.documents, pane)
+    let content_width = window_content_width(editor.documents, pane)
+    let (count, vtop, lines, carets, primary, preview_tables) = {
+        let .Some(preview) = felix_preview(editor, pane) else { return }
+        let count = preview.text.len_lines()
+        let .Some(vtop) = felix_preview_projected_line(preview, pane.vtop) else { return }
+        let end = std.num.min(count, vtop.saturating_add(height))
+        let lines: Vec<str> = []
+        for line in vtop..end { lines.push(preview.text.line(line).to_str()) }
+        let tables_copy: Option<MarkdownTables> = if markdown_tables_enabled(editor, pane)
+            && preview.tables is .Some(tables) {
+            .Some(tables.clone())
+        } else { .None }
+        (count, vtop, move lines, preview.carets.clone(), preview.primary, move tables_copy)
+    }
+    let break_indent = break_indent_options_for_buffer_index(
+        editor.documents, editor.settings, mut editor.syntax, buf_index
+    )
+    let config = LayoutConfig {
+        content_width, height, wrap: pane.wrap, vtop, vleft: pane.vleft, skipcol: pane.skipcol,
+        break_indent: move break_indent,
+    }
+    let tables_opt: Option<TableLayout> = if preview_tables is .Some(tables) {
+        let key = TableLayoutKey {
+            width: content_width,
+            tab_width: config.break_indent.tab_width.clone(),
+            wrap: pane.wrap,
+            ascii: editor.settings.config.window_borders_ascii,
+            model: editor.settings.config.editing_model,
+        }
+        .Some(MarkdownTables.layout(tables, key))
+    } else { .None }
+    let layout = layout_lines(lines.view_of(), count, config)
+    let code = std.text.join(lines, "")
+    let spans: Vec<red.syntax.highlighter.HighlightSpan> = []
+    if code.len() <= MAX_HIGHLIGHT_SLICE_BYTES {
+        if highlight_language_id_for_buffer_index(editor.documents, mut editor.syntax, buf_index) is .Some(lang) {
+            let styles = red.syntax.Trees.code_styles(lang, code, editor.themes.theme, editor.themes.theme_generation)
+            for i in 0..styles.len() {
+                let s = styles[i]
+                spans.push(red.syntax.highlighter.HighlightSpan {
+                    start: s.start, end: s.end, order: i, priority: 0, style: s.style
+                })
+            }
+        }
+    }
+    frame.felix_preview = .Some(FelixPreviewFrame {
+        window_id: pane.id,
+        layout: move layout,
+        lines: move lines,
+        vtop,
+        spans: move spans,
+        carets: move carets,
+        primary,
+        tables: move tables_opt,
+    })
+}
+
+/// Terminal coordinates for a char offset inside the prepared Helix completion preview.
+priv fn felix_preview_caret(
+    editor: Editor,
+    window: red.editing.window.Window,
+    preview: FelixCompletionPreview,
+    layout: DisplayLayout,
+    offset: u64
+) -> Option<(u64, u64)> {
+    let clamped = std.num.min(offset, preview.text.len_chars())
+    let row = preview.text.char_to_line(clamped)
+    let prefix = preview.text.slice(preview.text.line_to_char(row), clamped).to_str()
+    let tab_width = felix_tab_width_for_window(editor, window)
+    let col = editor.settings.config.editing_model.source_width(prefix) { c => tab_width - (c % tab_width) }
+    let segment = layout.segment_for_cursor(row, col)?
+    let width = window_content_width(editor.documents, window)
+    if col < segment.start_col || col - segment.start_col >= width { return .None }
+    let x = window.position.x + gutter_width_for_window(editor.documents, window) + 1
+        + segment.screen_col_for_display_col(col, width)
+    let y = editor.window_to_terminal_y(window, segment.row)
+    .Some((x, y))
+}
+
+priv fn felix_tab_width_for_window(editor: Editor, window: red.editing.window.Window) -> u64 {
+    let buffer: view red.text.buffer.Buffer = editor.documents.buffers[pane_buffer_index(editor.documents, window)]
+    let selected = indentation_rule(editor.settings.indentation, .None, buffer.file_type())
+    std.num.max(selected.rule.tab_width, 1)
+}
+
+/// Paint the prepared completion preview rows and synthetic carets over `window`.
+priv fn render_felix_preview(
+    editor: Editor,
+    frame: Frame,
+    mut buffer: red.ui.RenderBuffer,
+    window: red.editing.window.Window
+) {
+    let .Some(prepared) = frame.felix_preview else { return }
+    if prepared.window_id != window.id { return }
+    let .Some(preview) = felix_preview(editor, window) else { return }
+    let .Some(source_viewport) = frame.windows.get_view(window.id) else { return }
+    let width = window_content_width(editor.documents, window)
+    let x = window.position.x + gutter_width_for_window(editor.documents, window) + 1
+    let styles = style_cursor(prepared.spans)
+    let theme = editor.theme()
+    let source_buf: view red.text.buffer.Buffer = editor.documents.buffers[pane_buffer_index(editor.documents, window)]
+    for segment in prepared.layout.rows {
+        let line_idx = segment.line.saturating_sub(prepared.vtop)
+        if line_idx >= prepared.lines.len() { continue }
+        let line: view str = prepared.lines[line_idx]
+        if source_viewport.layout.row(segment.row) is .Some(source)
+            && source.line == segment.line && source.kind == .Text
+            && source.start_byte == segment.start_byte && source.end_byte == segment.end_byte
+            && source_buf.get(segment.line) == .Some(line.to_owned()) {
+            continue
+        }
+        let geometry = SourceSegmentGeometry {
+            model: editor.settings.config.editing_model,
+            x,
+            y: editor.window_to_terminal_y(window, segment.row),
+            width,
+            tab_width: source_viewport.key.break_indent.tab_width,
+        }
+        render_source_segment(
+            mut buffer, segment, red.text.unicode_utils.trim_line_ending(line),
+            geometry, mut styles, theme.style, theme
+        )
+    }
+    let start_clear = prepared.layout.screen_height()
+    let end_clear = source_viewport.layout.screen_height()
+    for row in start_clear..end_clear {
+        fill_line_in_window(theme, mut buffer, x, editor.window_to_terminal_y(window, row), width, theme.style)
+    }
+    if !window.active { return }
+    for caret in prepared.carets {
+        if felix_preview_caret(editor, window, preview, prepared.layout, caret) is .Some((cx, cy)) {
+            let idx = cy * buffer.width + cx
+            if idx < buffer.cells.len() {
+                buffer.cells[idx].style = theme.synthetic_cursor_style(buffer.cells[idx].style)
+            }
+        }
+    }
+}
+
+/// Render Helix word-jump labels, selection highlights, and carets inside `window`.
+priv fn render_felix_selections(
+    editor: Editor,
+    mut buffer: red.ui.RenderBuffer,
+    window: red.editing.window.Window,
+    viewport: WindowFrame,
+    rows: PaintRows
+) {
+    if !is_helix_model(editor.settings) { return }
+    let buf: view red.text.buffer.Buffer = editor.documents.buffers[pane_buffer_index(editor.documents, window)]
+    let key = FelixViewKey { doc: buf.id(), view: window.id }
+    let .Some(sel) = editor.felix.selections.get_view(key) else { return }
+    let layout: view DisplayLayout = viewport.layout
+    if layout.rows.is_empty() { return }
+    let first_line = layout.rows[0].line
+    let last_line = layout.rows[layout.rows.len() - 1].line
+    let rope = buf.contents_snapshot()
+    let text = rope.slice(0, rope.len_chars())
+    let visible_start = rope.line_to_char(first_line)
+    let visible_end = rope.line_to_char(std.num.min(last_line + 1, rope.len_lines()))
+    let tabs = viewport.key.break_indent.tab_width
+    let markdown = painted_rows(editor, window)
+    let theme = editor.theme()
+    if window.active {
+        render_felix_word_labels(editor, mut buffer, window, buf, text, layout, tabs, markdown, rows)
+    }
+
+    let ranges = sel.ranges()
+    let first_range = ranges.partition_point { r => r.end() < visible_start }
+    let area = text_area(editor.documents, window)
+    let points: Vec<red.ui.Point> = []
+    for i in first_range..ranges.len() {
+        let range = ranges[i]
+        if range.start() > visible_end { break }
+        if range.end() > rope.len_chars() { continue }
+        render_felix_range(
+            editor.documents, mut buffer, window, buf, text, range, layout, tabs, markdown, area, rows, theme, mut points
+        )
+    }
+}
+
+priv fn render_felix_word_labels(
+    editor: Editor,
+    mut buffer: red.ui.RenderBuffer,
+    window: red.editing.window.Window,
+    buf: red.text.buffer.Buffer,
+    text: rope.Slice,
+    layout: DisplayLayout,
+    tabs: red.text.tab_stops.TabStops,
+    markdown: Option<MarkdownRows>,
+    rows: PaintRows
+) {
+    let labels = editor.felix.session.word_labels()
+    if labels.is_empty() { return }
+    let area = text_area(editor.documents, window)
+    let theme = editor.theme()
+    for index in 0..labels.len() {
+        let start = labels[index].start()
+        if start >= text.len_chars() { continue }
+        let pairs: [(u64, u64); 2] = [
+            (start, index / 26),
+            (felix_core.boundary(text, start, true), index % 26),
+        ]
+        for (offset, letter) in pairs {
+            let pos = buf.char_idx_to_position(offset)
+            let .Some(line_text) = buf.line_text(pos.line) else { continue }
+            let col = scalar_column(.Helix, line_text.as_str(), pos.character, tabs)
+            if felix_point_at_col(area, layout, markdown, window.vleft, pos.line, col) is .Some(pt) {
+                if !paints_row(rows, pt.y) { continue }
+                let idx = pt.y * buffer.width + pt.x
+                if idx < buffer.cells.len() {
+                    let ch = std.text.Char(97u32 + (letter % 26).to_u32())
+                    buffer.cells[idx].c = ch
+                    buffer.cells[idx].text = std.text.from_scalar(ch)
+                    buffer.cells[idx].style = theme.synthetic_cursor_style(buffer.cells[idx].style)
+                }
+            }
+        }
+    }
+}
+
+priv fn render_felix_range(
+    documents: Documents,
+    mut buffer: red.ui.RenderBuffer,
+    window: red.editing.window.Window,
+    buf: red.text.buffer.Buffer,
+    text: rope.Slice,
+    range: felix_core.Range,
+    layout: DisplayLayout,
+    tabs: red.text.tab_stops.TabStops,
+    markdown: Option<MarkdownRows>,
+    area: TextArea,
+    rows: PaintRows,
+    theme: red.theme.Theme,
+    mut points: Vec<red.ui.Point>
+) {
+    let cursor = range.cursor(text)
+    let caret = buf.char_idx_to_position(cursor)
+    let start = buf.char_idx_to_position(range.start())
+    let end = buf.char_idx_to_position(range.end())
+    let first = std.num.max(start.line, window.vtop)
+    let last = std.num.min(end.line, window.vtop.saturating_add(window.size.1))
+    for row in first..last + 1 {
+        let .Some(line_text) = buf.line_text(row) else { continue }
+        let line = line_text.as_str()
+        let eol = red.config.EditingModel.Helix.source_width(line) { col => tabs.advance(col) }
+        let left = if row == start.line { scalar_column(.Helix, line, start.character, tabs) } else { 0 }
+        let right = if row == end.line { scalar_column(.Helix, line, end.character, tabs) } else { eol + 1 }
+        if left < right {
+            collect_felix_row_points(area, layout, markdown, window.vleft, row, left, right, eol, rows, mut points)
+            buffer.apply_selection_for_points(points, theme.editor_selection_style(), theme, .Selection)
+        }
+        if row == caret.line {
+            let x = scalar_column(.Helix, line, caret.character, tabs)
+            let next = felix_core.boundary(text, cursor, true)
+            let to = buf.char_idx_to_position(next)
+            let w: u64 = if to.line == row {
+                std.num.max(scalar_column(.Helix, line, to.character, tabs).saturating_sub(x), 1)
+            } else { 1 }
+            collect_felix_row_points(area, layout, markdown, window.vleft, row, x, x + w, eol, rows, mut points)
+            for pt in points {
+                let idx = pt.y * buffer.width + pt.x
+                if idx < buffer.cells.len() {
+                    buffer.cells[idx].style = theme.synthetic_cursor_style(buffer.cells[idx].style)
+                }
+            }
+        }
+    }
+}
+
+priv fn collect_felix_row_points(
+    area: TextArea,
+    layout: DisplayLayout,
+    markdown: Option<MarkdownRows>,
+    vleft: u64,
+    line: u64,
+    left: u64,
+    right: u64,
+    eol: u64,
+    rows: PaintRows,
+    mut points: Vec<red.ui.Point>
+) {
+    points.clear()
+    for segment in segments_for_line(layout, line) {
+        if paints_row(rows, area.y + segment.row) {
+            let resolved = painted_row(segment, layout, markdown, vleft)
+            append_painted_points(area, resolved, left, right, mut points)
+        }
+    }
+    // Source glyph spans exclude the cell after the last glyph.
+    // Helix can select a newline and can place a cursor at EOF.
+    if left <= eol && right > eol {
+        if felix_point_at_col(area, layout, markdown, vleft, line, eol) is .Some(pt) {
+            if paints_row(rows, pt.y) && !points.contains(pt) { points.push(pt) }
+        }
+    }
+}
+
+priv fn felix_point_at_col(
+    area: TextArea,
+    layout: DisplayLayout,
+    markdown: Option<MarkdownRows>,
+    vleft: u64,
+    line: u64,
+    col: u64
+) -> Option<red.ui.Point> {
+    let segment = layout.segment_for_cursor(line, col, markdown)?
+    let resolved = painted_row(segment, layout, markdown, vleft)
+    let sx = ResolvedRow.screen_col_for_display_col(resolved, col, area.width)
+    if sx >= area.width { return .None }
+    .Some(red.ui.Point { x: area.x + sx, y: area.y + segment.row })
+}

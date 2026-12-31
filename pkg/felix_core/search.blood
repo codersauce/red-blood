@@ -1,0 +1,478 @@
+// Regex search queries and interactive prompt editing, from crates/felix-core/src/search.rs.
+// Uses Blood's regex.pike (ordered alternation) to match Rust regex-automata.
+namespace felix_core
+
+@derive(Copy, Eq, Show)
+priv enum Query {
+    Select
+    Split
+    Keep
+    Remove
+    Forward
+    Backward
+}
+
+/// Interactive regex or shell prompt state using UTF-8 byte offsets.
+@derive(Eq, Show)
+priv struct Prompt {
+    priv line: str
+    priv cursor: u64
+    priv history_index: Option<u64>
+    priv replacement_start: u64
+    priv await_register: bool
+    priv named_history: Option<Vec<str>>
+    priv history_candidates: Vec<str>
+    priv matches_start: u64
+    priv matches_end: u64
+    priv selected: Option<u64>
+}
+
+priv fn query_label(kind: Query) -> str {
+    match kind {
+        .Select => "select",
+        .Split => "split",
+        .Keep => "keep",
+        .Remove => "remove",
+        .Forward | .Backward => "search",
+    }
+}
+
+/// A pattern that's ready to search in a part of a text. The part ends the search, but `$`, `\b` and the like still see what
+/// comes behind it.
+priv struct QueryPattern {
+    priv prog: regex.Pike
+    /// Only for a pattern that can look behind its end: group 1 is the first match that ends in time.
+    priv in_time: Option<regex.Pike> = .None
+}
+
+priv struct QueryWork {
+    priv prog: regex.PikeWork
+    priv in_time: Option<regex.PikeWork>
+}
+
+priv fn query_compile(pattern: str) -> Option<QueryPattern> {
+    if pattern.is_empty() { return .None }
+    let ci = !pattern_has_uppercase(pattern)
+    let wrapped = if ci { "(?uim:$pattern)" } else { "(?um:$pattern)" }
+    let prog = query_program(wrapped)?
+    if !pattern_sees_its_end(pattern) { return .Some(QueryPattern { prog }) }
+    let in_time = query_program("(?us:.)*?($wrapped)(?us:.)*")?
+    .Some(QueryPattern { prog, in_time: .Some(move in_time) })
+}
+
+priv fn in_time_work(query: QueryPattern) -> Option<regex.PikeWork> {
+    let .Some(prog) = query.in_time else { return .None }
+    .Some(prog.work())
+}
+
+priv fn query_program(pattern: str) -> Option<regex.Pike> {
+    let .Ok(parsed) = try regex.parse_runtime_bytes(pattern) else { return .None }
+    // Rust regex-automata has no lookaround.
+    if parsed.info().has_lookaround { return .None }
+    let .Ok(prog) = try regex.pike_from_parsed(parsed) else { return .None }
+    .Some(prog)
+}
+
+/// A match can depend on what follows it. A wrong yes, as for `[$$]`, only costs time.
+priv fn pattern_sees_its_end(pattern: str) -> bool {
+    ["$$", "\\b", "\\B", "\\z", "\\<", "\\>"].any { sign => pattern.contains(sign) }
+}
+
+priv fn query_apply(
+    kind: Query,
+    text: rope.Slice,
+    initial: Selections,
+    query: QueryPattern,
+    extend: bool
+) -> Option<Selections> {
+    let owned = text.to_str()
+    let bytes: [u8] = owned
+    let work = QueryWork { prog: query.prog.work(), in_time: in_time_work(query) }
+    if kind is .Forward | .Backward {
+        return query_apply_directional(kind, text, bytes, initial, query, mut work, extend)
+    }
+    let ranges: Vec<Range> = []
+    for r in initial.ranges {
+        let start_b = text.char_to_byte(r.start())
+        let end_b = text.char_to_byte(r.end())
+        if kind is .Keep | .Remove {
+            let matched = find_in_span(query, mut work, bytes, start_b, end_b).is_some()
+            if matched != (kind == .Remove) { ranges.push(r) }
+            continue
+        }
+        let start = r.start()
+        let search = SpanSearch { from: start_b, end: end_b }
+        while search.next(query, mut work, bytes) is .Some(hit) {
+            let from = text.byte_to_char(hit.0)
+            let to = text.byte_to_char(hit.1)
+            if kind == .Split {
+                ranges.push(Range { anchor: start, head: from })
+                start = to
+            } else if from != r.end() || to != from {
+                ranges.push(Range { anchor: from, head: to })
+            }
+        }
+        if kind == .Split && (start < r.end() || r.start() == r.end()) {
+            ranges.push(Range { anchor: start, head: r.end() })
+        }
+    }
+    Selections.new(text, move ranges, 0)
+}
+
+priv fn query_apply_directional(
+    kind: Query,
+    text: rope.Slice,
+    bytes: [u8],
+    initial: Selections,
+    query: QueryPattern,
+    mut work: QueryWork,
+    extend: bool
+) -> Option<Selections> {
+    let primary = initial.primary()
+    let found = if kind == .Forward {
+        let from_b = text.char_to_byte(primary.end())
+        find_in_span(query, mut work, bytes, from_b, bytes.len())
+            ?? find_in_span(query, mut work, bytes, 0, bytes.len())?
+    } else {
+        let before = text.char_to_byte(primary.start())
+        find_last_in_span(query, mut work, bytes, 0, before)
+            ?? find_last_in_span(query, mut work, bytes, before, bytes.len())?
+    }
+    if found.1 == 0 { return .None }
+    let range = range_with_bounds(primary, text.byte_to_char(found.0), text.byte_to_char(found.1))
+    let ranges = initial.ranges.clone()
+    let index = if extend {
+        ranges.push(range)
+        ranges.len() - 1
+    } else {
+        ranges[initial.primary] = range
+        initial.primary
+    }
+    Selections.new(text, move ranges, index)
+}
+
+/// The first match in `from..end`.
+priv fn find_in_span(
+    query: QueryPattern, mut work: QueryWork, bytes: [u8], from: u64, end: u64
+) -> Option<(u64, u64)> {
+    let .Some(in_time) = query.in_time else {
+        let hit = regex.find_first_bytes(query.prog, mut work.prog, bytes[..end], from)?
+        return .Some((hit.lo, hit.hi))
+    }
+    // One more letter is all that `$$` and `\b` can see at the end.
+    let seen = if end < bytes.len() { next_scalar(bytes, end) } else { end }
+    let hit = regex.find_first_bytes(query.prog, mut work.prog, bytes[..seen], from)?
+    if hit.hi <= end { return .Some((hit.lo, hit.hi)) }
+    if hit.lo > end { return .None }
+    // The best match takes that letter, too. No match starts earlier, but a shorter one can end in time.
+    let shorter = work.in_time.take() ?? in_time.work()
+    let found = regex.captures_bytes_span(in_time, mut shorter, bytes[..seen], regex.Span { lo: hit.lo, hi: end })
+    work.in_time = .Some(move shorter)
+    let span = found?.get(1)?
+    .Some((span.lo, span.hi))
+}
+
+priv fn next_scalar(bytes: [u8], at: u64) -> u64 {
+    let next = at + 1
+    while next < bytes.len() && bytes[next] & 0xc0 == 0x80 { next += 1 }
+    next
+}
+
+/// One match after the other in `from..end`. As in Rust, an empty one right behind the last match doesn't count.
+@derive(Copy)
+priv struct SpanSearch {
+    priv from: u64
+    priv end: u64
+    priv last_end: Option<u64> = .None
+}
+
+priv fn SpanSearch.next(
+    mut search: SpanSearch, query: QueryPattern, mut work: QueryWork, bytes: [u8]
+) -> Option<(u64, u64)> {
+    while search.from <= search.end {
+        let (start, end) = find_in_span(query, mut work, bytes, search.from, search.end)?
+        search.from = if start == end { next_scalar(bytes, end) } else { end }
+        if start == end && search.last_end == .Some(end) { continue }
+        search.last_end = .Some(end)
+        return .Some((start, end))
+    }
+    .None
+}
+
+priv fn find_last_in_span(
+    query: QueryPattern, mut work: QueryWork, bytes: [u8], from: u64, end: u64
+) -> Option<(u64, u64)> {
+    let search = SpanSearch { from, end }
+    let last: Option<(u64, u64)> = .None
+    while search.next(query, mut work, bytes) is .Some(hit) { last = .Some(hit) }
+    last
+}
+
+priv fn regex_escape(text: str) -> str {
+    let out = ""
+    for c in text.chars() {
+        if is_regex_meta(c) { out.push("\\") }
+        out.push_char(std.text.Char(c))
+    }
+    move out
+}
+
+priv fn is_regex_meta(c: u32) -> bool {
+    c is '\\' | '.' | '+' | '*' | '?' | '(' | ')' | '|' | '[' | ']' | '{' | '}' | '^' | '$' | '#' | '&' | '-' | '~'
+}
+
+priv fn pattern_has_uppercase(pattern: str) -> bool {
+    for c in pattern.chars() {
+        if is_rust_uppercase(std.text.Char(c)) { return true }
+    }
+    false
+}
+
+priv fn is_rust_uppercase(c: std.text.Char) -> bool {
+    if c < 128 { return std.text.is_ascii_upper(c.to_u8()) }
+    regex.ucd.in_script("Uppercase", c)
+}
+
+priv fn is_rust_lowercase(c: std.text.Char) -> bool {
+    if c < 128 { return std.text.is_ascii_lower(c.to_u8()) }
+    regex.ucd.in_script("Lowercase", c)
+}
+
+priv fn prompt_new(kind: Query, history: [str]) -> Prompt {
+    let candidates = prompt_build_candidates(kind, history)
+    let len = candidates.len()
+    Prompt {
+        line: "",
+        cursor: 0,
+        history_index: .None,
+        replacement_start: 0,
+        await_register: false,
+        named_history: .None,
+        history_candidates: move candidates,
+        matches_start: 0,
+        matches_end: len,
+        selected: .None,
+    }
+}
+
+priv fn prompt_new_owned(kind: Query, move history: Vec<str>) -> Prompt {
+    let candidates = prompt_build_candidates(kind, history.view_of())
+    let len = candidates.len()
+    Prompt {
+        line: "",
+        cursor: 0,
+        history_index: .None,
+        replacement_start: 0,
+        await_register: false,
+        named_history: .Some(move history),
+        history_candidates: move candidates,
+        matches_start: 0,
+        matches_end: len,
+        selected: .None,
+    }
+}
+
+priv fn prompt_build_candidates(kind: Query, history: [str]) -> Vec<str> {
+    let candidates: Vec<str> = []
+    if kind is .Forward | .Backward {
+        let count = std.num.min(history.len(), 200)
+        let i = history.len()
+        for _ in 0..count {
+            i -= 1
+            candidates.push(history[i].clone())
+        }
+        sort_strings(mut candidates)
+        dedup_strings(mut candidates)
+    }
+    move candidates
+}
+
+priv fn prompt_history(prompt: Prompt, default_history: [str]) -> [str] from { prompt, default_history } {
+    if prompt.named_history is .Some(entries) { return entries.view_of() }
+    default_history
+}
+
+priv fn prompt_set_shell_candidates(mut prompt: Prompt, start: u64, move items: Vec<str>) {
+    let len = items.len()
+    prompt.replacement_start = start
+    prompt.matches_start = 0
+    prompt.matches_end = len
+    prompt.history_candidates = move items
+}
+
+priv fn prompt_candidates(prompt: Prompt) -> [str] from { prompt } {
+    prompt.history_candidates.view_of()[prompt.matches_start..prompt.matches_end]
+}
+
+priv fn prompt_refilter(mut prompt: Prompt) {
+    let entries = prompt.history_candidates.view_of()
+    let start = entries.partition_point { entry => entry < prompt.line }
+    let tail = entries[start..]
+    let count = tail.partition_point { entry => entry.starts_with(prompt.line) }
+    prompt.matches_start = start
+    prompt.matches_end = start + count
+    prompt.selected = .None
+}
+
+priv fn prompt_cycle(mut prompt: Prompt, backward: bool) {
+    let count = prompt.matches_end - prompt.matches_start
+    if count == 0 { return }
+    let index = if backward {
+        ((prompt.selected ?? 0) + count - 1) % count
+    } else {
+        match prompt.selected {
+            .Some(i) => (i + 1) % count,
+            .None => 0,
+        }
+    }
+    prompt.selected = .Some(index)
+    let prefix: view str = prompt.line[..prompt.replacement_start]
+    let next_line = prefix.to_owned()
+    next_line.push(prompt.history_candidates[prompt.matches_start + index])
+    prompt.line = move next_line
+    prompt.cursor = prompt.line.len()
+    if !backward && count == 1 && prompt.line.ends_with("/") {
+        prompt_refilter(mut prompt)
+    }
+}
+
+priv fn prompt_keep_directory_completion(mut prompt: Prompt) -> bool {
+    if prompt.selected.is_some() && prompt.line.ends_with("/") {
+        prompt_refilter(mut prompt)
+        return true
+    }
+    false
+}
+
+priv fn prompt_paste(mut prompt: Prompt, value: str) {
+    let out = ""
+    out.push(prompt.line[..prompt.cursor])
+    out.push(value)
+    out.push(prompt.line[prompt.cursor..])
+    prompt.line = move out
+    prompt.cursor += value.len()
+    prompt_refilter(mut prompt)
+}
+
+priv fn prompt_word(prompt: Prompt, forward: bool) -> u64 {
+    if forward {
+        let pos = prompt.cursor
+        while pos < prompt.line.len() {
+            let d = prompt.line.decode_char(pos)
+            if prompt_is_sep(d.c) { break }
+            pos += d.len
+        }
+        while pos < prompt.line.len() {
+            let d = prompt.line.decode_char(pos)
+            if !prompt_is_sep(d.c) { return pos }
+            pos += d.len
+        }
+        return prompt.line.len()
+    }
+    let pos = prompt.cursor
+    if pos == prompt.line.len() && pos > 0 {
+        pos = prompt.line.char_start_before(pos)
+    }
+    if pos > 0 {
+        pos = prompt.line.char_start_before(pos)
+    }
+    while pos > 0 {
+        let prev = prompt.line.char_start_before(pos)
+        let d = prompt.line.decode_char(prev)
+        if prompt_is_sep(d.c) { return prev + d.len }
+        pos = prev
+    }
+    0
+}
+
+priv fn prompt_is_sep(c: std.text.Char) -> bool {
+    c == '/' || std.text.is_whitespace(c)
+}
+
+priv fn prompt_recall(mut prompt: Prompt, history: [str], older: bool) {
+    if history.is_empty() { return }
+    let last = history.len() - 1
+    let index = if older {
+        (prompt.history_index ?? history.len()).saturating_sub(1)
+    } else {
+        let next = match prompt.history_index {
+            .Some(i) => i + 1,
+            .None => 0,
+        }
+        std.num.min(next, last)
+    }
+    prompt.line = history[index].clone()
+    prompt.cursor = prompt.line.len()
+    prompt.history_index = .Some(index)
+    prompt_refilter(mut prompt)
+}
+
+/// Returns whether the editor should refresh the live regex selection.
+priv fn prompt_edit(mut prompt: Prompt, key: str) -> bool {
+    if key == "<c-q>" {
+        prompt.selected = .None
+        return false
+    }
+    let (target, delete): (u64, bool) = match key {
+        "<left>" | "<c-b>" => (str_grapheme(prompt.line, prompt.cursor, false), false),
+        "<right>" | "<c-f>" => (str_grapheme(prompt.line, prompt.cursor, true), false),
+        "<backspace>" | "<c-h>" => (str_grapheme(prompt.line, prompt.cursor, false), true),
+        "<delete>" | "<c-d>" => (str_grapheme(prompt.line, prompt.cursor, true), true),
+        "<a-b>" | "<c-left>" => (prompt_word(prompt, false), false),
+        "<a-f>" | "<c-right>" => (prompt_word(prompt, true), false),
+        "<c-w>" | "<a-backspace>" | "<c-backspace>" => (prompt_word(prompt, false), true),
+        "<a-d>" | "<a-delete>" | "<c-delete>" => (prompt_word(prompt, true), true),
+        "<home>" | "<c-a>" => (0, false),
+        "<end>" | "<c-e>" => (prompt.line.len(), false),
+        "<c-u>" => (0, true),
+        "<c-k>" => (prompt.line.len(), true),
+        _ => {
+            if key.char_count() == 1 {
+                let out = ""
+                out.push(prompt.line[..prompt.cursor])
+                out.push(key)
+                out.push(prompt.line[prompt.cursor..])
+                prompt.line = move out
+                prompt.cursor = str_grapheme(prompt.line, prompt.cursor, true)
+                prompt_refilter(mut prompt)
+                return true
+            }
+            return false
+        },
+    }
+    if delete {
+        let lo = std.num.min(target, prompt.cursor)
+        let hi = std.num.max(target, prompt.cursor)
+        let out = ""
+        out.push(prompt.line[..lo])
+        out.push(prompt.line[hi..])
+        prompt.line = move out
+        prompt.cursor = lo
+        prompt_refilter(mut prompt)
+    } else {
+        prompt.cursor = target
+    }
+    delete
+}
+
+priv fn sort_strings(mut items: Vec<str>) {
+    for i in 1..items.len() {
+        let j = i
+        while j > 0 && items[j - 1] > items[j] {
+            items.swap(j - 1, j)
+            j -= 1
+        }
+    }
+}
+
+priv fn dedup_strings(mut items: Vec<str>) {
+    if items.len() <= 1 { return }
+    let write: u64 = 1
+    for read in 1..items.len() {
+        if items[read] != items[write - 1] {
+            if write != read { items[write] = items[read].clone() }
+            write += 1
+        }
+    }
+    items.truncate(write)
+}

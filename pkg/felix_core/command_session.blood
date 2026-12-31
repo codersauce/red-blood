@@ -1,0 +1,310 @@
+// Session state inspection, prompts, registers, and direct operations, from crates/felix-core/src/command.rs.
+namespace felix_core
+
+/// Maximum count accepted by Helix count prefixes.
+priv const MAX_COUNT: u64 = 100_000_000
+
+priv fn session_unchanged(session: Session, selections: Selections) -> Plan {
+    Plan {
+        next: session.clone(),
+        edits: [],
+        history: .None,
+        register: .None,
+        register_name: session.selected_register ?? std.text.Char('"'),
+        search: .None,
+        search_name: session.selected_register ?? std.text.Char('/'),
+        host: .None,
+        shell: .None,
+        record_macro: .None,
+        save_jump: .None,
+        history_selection: .None,
+        viewport_start: .None,
+        message: .None,
+        ranges: selections.ranges.clone(),
+        primary: selections.primary,
+    }
+}
+
+pub fn Session.replay_completion(
+    session: Session,
+    text: rope.Slice,
+    selections: Selections,
+    change: CompletionChange
+) -> Plan {
+    let plan = session_unchanged(session, selections)
+    let cursor = selections.primary().cursor(text)
+    if completion_destination(change, cursor, text.len_chars()) is .Some(range) {
+        let size = change.text.char_count()
+        for i in 0..plan.ranges.len() {
+            plan.ranges[i] = range_map_edit(plan.ranges[i], range.start, range.end, size)
+        }
+        plan.edits.push(Edit { start: range.start, end: range.end, insert: change.text.clone() })
+    }
+    plan
+}
+
+pub fn Session.bracketed_paste(
+    session: Session,
+    text: rope.Slice,
+    selections: Selections,
+    value: str
+) -> Plan {
+    if session.pending is .Regex { .. } | .Shell { .. } {
+        let plan = session_unchanged(session, selections)
+        let pending = std.mem.replace(mut plan.next.pending, .None)
+        plan.next.pending = match move pending {
+            .Regex { register, kind, input, original, viewport_start } => {
+                let input = move input
+                prompt_paste(mut input, value)
+                .Regex { register, kind, input: move input, original: move original, viewport_start }
+            },
+            .Shell { kind, input } => {
+                let input = move input
+                prompt_paste(mut input, value)
+                .Shell { kind, input: move input }
+            },
+            other => move other,
+        }
+        return plan
+    }
+    let placement = if session.mode == .Normal { Paste.Before } else { Paste.Cursor }
+    let items: [str; 1] = [value.clone()]
+    session.paste(text, selections, items, placement)
+}
+
+pub fn Session.paste(
+    session: Session,
+    text: rope.Slice,
+    selections: Selections,
+    values: [str],
+    placement: Paste
+) -> Plan {
+    let plan = session_unchanged(session, selections)
+    plan_paste(mut plan, text, selections, values, placement, session.count ?? 1)
+    plan.next.cancel_pending()
+    plan
+}
+
+/// Consume a decimal count digit while a document or host keymap awaits a command.
+/// A leading zero is available as a binding. Excess digits leave the count intact.
+pub fn Session.push_count_digit(mut session: Session, ch: std.text.Char) -> bool {
+    if ch < '0' || ch > '9' || (ch == '0' && session.count.is_none()) {
+        return false
+    }
+    let next = (session.count ?? 0) * 10 + (ch - '0').to_u64()
+    if next <= MAX_COUNT {
+        session.count = .Some(next)
+    }
+    true
+}
+
+pub fn Session.count(session: Session) -> Option<u64> {
+    session.count
+}
+
+pub fn Session.selected_register(session: Session) -> Option<std.text.Char> {
+    session.selected_register
+}
+
+pub fn Session.clear_selected_register(mut session: Session) {
+    session.selected_register = .None
+}
+
+pub fn Session.register_prompt(session: Session) -> Option<str> {
+    match session.pending {
+        .CopyFrom => .Some("Copy from register"),
+        .CopyInto { .. } => .Some("Copy into register"),
+        .SelectRegister => .Some("Select register"),
+        .InsertRegister { visible: true } => .Some("Insert register"),
+        _ => .None,
+    }
+}
+
+pub fn Session.awaiting_register_argument(session: Session) -> bool {
+    session.pending is .InsertRegister { .. } | .SelectRegister
+}
+
+/// Helix replays Insert keybindings directly. A register name is a separate
+/// physical-key callback and is absent from the recorded insert sequence.
+pub fn Session.replay_key<V: VisualLines, S: SyntaxPairs>(
+    session: Session,
+    text: rope.Slice,
+    selections: Selections,
+    key: str,
+    context: Context<V, S>
+) -> Plan {
+    let callback = session.pending is .InsertRegister { .. }
+    if !callback && session.selected_register.is_none() {
+        return session.plan(text, selections, key, context)
+    }
+    let direct = session.clone()
+    direct.selected_register = .None
+    if callback { direct.pending = .None }
+    let plan = direct.plan(text, selections, key, context)
+    plan.next.selected_register = session.selected_register
+    if callback { plan.next.pending = .InsertRegister { visible: false } }
+    plan
+}
+
+pub fn Session.last_search_register(session: Session) -> std.text.Char {
+    session.last_search_register ?? std.text.Char('/')
+}
+
+pub fn Session.prompt_history_hint(
+    session: Session,
+    history: [str]
+) -> Option<str> {
+    match session.pending {
+        .Regex { input, .. } | .Shell { input, .. } => {
+            let entries = prompt_history(input, history)
+            if entries.is_empty() { return .None }
+            .Some(entries[entries.len() - 1].clone())
+        },
+        _ => .None,
+    }
+}
+
+/// Ask the host for values only when the key consumes a register.
+pub fn Session.register_to_read(session: Session, key: str) -> Option<std.text.Char> {
+    if session.mode != .Insert && session.pending is .None
+        && (key is "|" | "<a-|>" | "!" | "<a-!>" | "$") {
+        return .Some(std.text.Char('|'))
+    }
+    match session.pending {
+        .CopyFrom | .InsertRegister { .. } => argument_character(key),
+        .Shell { input, .. } if input.await_register => argument_character(key),
+        .None if session.mode is .Normal | .Select => {
+            if key is "n" | "N" {
+                let name = session.selected_register ?? session.last_search_register()
+                if name != '/' { return .Some(name) }
+                return .None
+            }
+            if key is "/" | "?" | "s" | "S" | "K" | "<a-K>" {
+                if session.selected_register is .Some(name) && name != '/' { return .Some(name) }
+                return .None
+            }
+            if key is "p" | "P" | "R" {
+                return .Some(session.selected_register ?? std.text.Char('"'))
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+/// The active prompt label, text and UTF-8 byte offset of its caret.
+pub fn Session.prompt(session: Session) -> Option<(str, view str, u64)> from { session } {
+    match session.pending {
+        .Shell { kind, input } => .Some((kind.label(), input.line, input.cursor)),
+        .Regex { kind, input, .. } => .Some((query_label(kind), input.line, input.cursor)),
+        _ => .None,
+    }
+}
+
+/// Visible history completions and the highlighted index in the active prompt.
+pub fn Session.prompt_completions(session: Session) -> Option<(Vec<str>, Option<u64>)> {
+    match session.pending {
+        .Regex { input, .. } | .Shell { input, .. } => {
+            .Some((prompt_candidates(input).to_vec(), input.selected))
+        },
+        _ => .None,
+    }
+}
+
+/// Syntax-pair lookup kind required by the pending Helix command.
+@derive(Copy, Eq, Show)
+pub enum SyntaxPairQuery {
+    Matching
+    Closest(u64)
+}
+
+/// Skip tree preparation until a command actually requests a syntax-aware pair.
+pub fn Session.uses_syntax_pairs(session: Session, key: str) -> bool {
+    session.syntax_pair_query(key).is_some()
+}
+
+/// Which syntax-pair query `plan` will issue for `key`, if any.
+pub fn Session.syntax_pair_query(session: Session, key: str) -> Option<SyntaxPairQuery> {
+    if argument_character(key) is .Some('m') {
+        match session.pending {
+            .Match => return .Some(.Matching),
+            .Object { count, .. } => return .Some(.Closest(count)),
+            .Surround { action, count } if action == 'r' || action == 'd' => return .Some(.Closest(count)),
+            _ => {},
+        }
+    }
+    if key == "<a-.>" && session.pending is .None {
+        if session.last_motion is .Some(.Argument(.Object { ch: 'm', count, .. })) {
+            return .Some(.Closest(count))
+        }
+    }
+    .None
+}
+
+pub fn Session.awaiting_input(session: Session) -> bool {
+    session.sticky_view || !(session.pending is .None)
+}
+
+/// Give the document's input back to the host. A live search preview restores
+/// its pre-prompt selection and viewport just as Escape would.
+pub fn Session.leave_document_input(mut session: Session) -> Option<(Selections, u64)> {
+    session.sticky_view = false
+    session.count = .None
+    session.selected_register = .None
+    match std.mem.replace(mut session.pending, .None) {
+        .Regex { original, viewport_start, .. }
+        | .ReplacePair { original, viewport_start, .. } => .Some((move original, viewport_start)),
+        _ => .None,
+    }
+}
+
+pub fn Session.cancel_pending(mut session: Session) {
+    session.sticky_view = false
+    session.pending = .None
+    session.count = .None
+    session.selected_register = .None
+}
+
+pub fn Session.pending_keys(session: Session) -> Vec<str> {
+    match session.pending {
+        .Bracket { forward: true } => ["]"],
+        .Bracket { forward: false } => ["["],
+        .View if session.sticky_view => [],
+        .View => ["z"],
+        .Goto => ["g"],
+        .Match => ["m"],
+        _ => [],
+    }
+}
+
+/// Visible word ranges indexed by their two-letter jump labels.
+pub fn Session.word_labels(session: Session) -> Vec<Range> {
+    if session.pending is .WordLabels { words, .. } { return words.clone() }
+    []
+}
+
+/// Resolve suggestions only while a shell prompt is actually displayed.
+pub fn Session.update_shell_completions(
+    mut session: Session,
+    complete: str -> (u64, Vec<str>),
+    registers: () -> Vec<str>
+) {
+    let pending = std.mem.replace(mut session.pending, .None)
+    session.pending = match move pending {
+        .Shell { kind, input } => {
+            let input = move input
+            if input.selected.is_none() {
+                if input.await_register {
+                    prompt_set_shell_candidates(mut input, 0, registers())
+                } else if kind != .Keep {
+                    let (start, items) = complete(input.line)
+                    prompt_set_shell_candidates(mut input, start, move items)
+                } else {
+                    prompt_set_shell_candidates(mut input, 0, [])
+                }
+            }
+            .Shell { kind, input: move input }
+        },
+        other => move other,
+    }
+}

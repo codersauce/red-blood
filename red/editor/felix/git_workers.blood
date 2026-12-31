@@ -1,0 +1,157 @@
+// Background Git workers for Helix `Space g` changed files and `[g`/`]g` hunk diff base, from src/editor/felix/{native,navigation}.rs.
+namespace red.editor
+
+priv struct FelixChangedFilesRequest {
+    priv picker_id: i32
+    priv cwd: std.path.OsPath
+}
+
+priv struct FelixChangedFilesReply {
+    priv picker_id: i32
+    priv items: Result<Vec<red.config.PickerItem>, str>
+}
+
+priv struct FelixGitHeadRequest {
+    priv dir: std.path.OsPath
+    priv name: str
+}
+
+/// Worker loop servicing `Space g` (Changed files) Git status scans.
+priv fn run_felix_changed_files_worker(
+    host: ChildHost,
+    waker: tty.Waker
+) needs { red.system.children.Host, std.sys.Fs, tty.WakeSys } {
+    provide { red.system.children.Programs.Shared(host.service) } {
+        serve_felix_changed_files(host, waker)
+    }
+}
+
+priv fn serve_felix_changed_files(
+    host: ChildHost,
+    waker: tty.Waker
+) needs { GitDiscovery, GitProgram, tty.WakeSys } {
+    while (try host.felix.changed_requests.recv()) is .Ok(req) {
+        let picker_id = req.picker_id
+        let outcome = try felix_changed_files_scan(req.cwd)
+        let items: Result<Vec<red.config.PickerItem>, str> = match move outcome {
+            .Ok(list) => .Ok(move list),
+            .Err(Error { message }) => .Err(move message),
+        }
+        if host.felix.changed_replies.send(FelixChangedFilesReply { picker_id, items: move items }).is_err() {
+            break
+        }
+        waker.wake()
+    }
+}
+
+/// Worker loop servicing `git cat-file --filters HEAD:./name` for Helix `[g`/`]g` hunk jumps.
+priv fn run_felix_git_head_worker(
+    host: ChildHost
+) needs { red.system.children.Host } {
+    provide { red.system.children.Programs.Shared(host.service) } {
+        serve_felix_git_head(host)
+    }
+}
+
+priv fn serve_felix_git_head(host: ChildHost) needs { GitProgram } {
+    while (try host.felix.git_head_requests.recv()) is .Ok(req) {
+        let spec = red.system.children.Spec {
+            argv: [
+                program_argument("git"),
+                program_argument("cat-file"),
+                program_argument("--filters"),
+                program_argument("HEAD:./${req.name}"),
+            ],
+            cwd: .Some(req.dir),
+            timeout_ns: .Some(3_000_000_000),
+        }
+        let base: Option<str> = match (try red.system.children.run_captured(move spec, b"", std.u64.MAX)) {
+            .Ok(captured) if captured.completion.status == .Some(.Code(0)) =>
+                (try std.text.from_utf8(captured.stdout)).ok(),
+            _ => .None,
+        }
+        if host.felix.git_head_replies.send(move base).is_err() { break }
+    }
+}
+
+priv fn felix_changed_files_scan(
+    cwd: std.path.OsPath
+) -> Vec<red.config.PickerItem> needs { GitDiscovery, GitProgram } fails { Error } {
+    let .Some(root) = git_status_root(cwd.to_str_lossy()) else {
+        fail Error { message: "No Git repository for changed files" }
+    }
+    let spec = red.system.children.Spec {
+        argv: [
+            program_argument("git"),
+            program_argument("-C"),
+            program_argument(root),
+            program_argument("status"),
+            program_argument("--porcelain=v1"),
+            program_argument("-z"),
+            program_argument("--untracked-files=all"),
+        ],
+        env: .Inherit([git_without_locks()]),
+    }
+    let output = git_status_output(move spec, GIT_STATUS_TIMEOUT)?
+    if output.completion.status != .Some(.Code(0)) {
+        let err = std.text.from_utf8_lossy(output.stderr)
+        fail Error { message: ex_trim(err).to_owned() }
+    }
+    let items: Vec<red.config.PickerItem> = []
+    for row in parse_git_status_records(output.stdout, root) {
+        let .Some(abs) = row.get_view("absolute_path").and_then({ move v => v.as_str_view() }) else { continue }
+        let .Some(rel) = row.get_view("path").and_then({ move v => v.as_str_view() }) else { continue }
+        let .Some(status) = row.get_view("status").and_then({ move v => v.as_str_view() }) else { continue }
+        items.push(red.config.PickerItem {
+            id: abs.to_owned(),
+            label: rel.to_owned(),
+            annotation: .Some(status.to_owned()),
+            kind: .Some("FilePath"),
+            preview: .Some(.Location { path: abs.to_owned(), line: .None, column: .None, matches: [] }),
+        })
+    }
+    move items
+}
+
+priv fn start_felix_changed_files(cwd: std.path.OsPath, picker_id: i32, services: Services) {
+    let .Some(host) = services.children else { return }
+    let _ = host.felix.changed_requests.try_send(FelixChangedFilesRequest { picker_id, cwd: cwd.clone() })
+}
+
+priv fn cancel_felix_changed_files(services: Services) {
+    let .Some(host) = services.children else { return }
+    cancel_felix_changed_files_on(host)
+}
+
+priv fn cancel_felix_changed_files_on(host: ChildHost) {
+    if host.felix.changed_cancel.with({ slot => slot.take() }) is .Some(source) {
+        source.cancel()
+        std.tasks.CancelSource.close(move source)
+    }
+}
+
+/// Drain completed `Space g` changed-files scan replies and update the open picker.
+priv fn service_felix_changed_files(
+    mut editor: Editor,
+    host: ChildHost,
+    services: Services
+) -> bool needs { ActionServices } {
+    let changed = false
+    while host.felix.changed_replies.try_recv() is .Ok(reply) {
+        changed = true
+        if editor.felix.changed_files_job == .Some(reply.picker_id) {
+            editor.felix.changed_files_job = .None
+        }
+        let status: Option<str> = match move reply.items {
+            .Ok(items) => {
+                let texts = (try plugin_preview_texts(editor.documents, items)).ok()
+                update_plugin_picker(mut editor, reply.picker_id, .Items(move items), services, move texts)
+                .None
+            },
+            .Err(message) => .Some(move message),
+        }
+        update_plugin_picker(mut editor, reply.picker_id, .Status(move status), services)
+        update_plugin_picker(mut editor, reply.picker_id, .Busy(false), services)
+    }
+    changed
+}

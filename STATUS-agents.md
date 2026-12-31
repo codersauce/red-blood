@@ -273,7 +273,7 @@ Before each area I read the same list in `STATUS.md`, `STATUS-syntax.md` and `ST
 
 ## Where to continue
 
-The big runs happen on the second Mac now: `ssh m3pro port/run BRANCH COMMAND`, after `tools/push BRANCH`. On this Mac only `check`, `lint` and the tests of single files.
+The big runs happen on the second Mac now: `ssh $(git config port.secondmac) port/run BRANCH COMMAND`, after `tools/push BRANCH`. On this Mac only `check`, `lint` and the tests of single files.
 
 1. PR 32: one new test failed on Linux, because it counted files that the CI runner left open. Repaired in c4ab8b66, and `main` with PR 31 is merged in. The checks of that state run on the second Mac (branch `agents-check`, without a PR). Linux itself is only in the CI: the jail is a Mac too, and Docker is off here. **Don't push to PR 32 any more:** Port core merges 815be8c5 through `merge-32`, together with `plugin-purge` and `speed-next`, so that it costs one run. `pictures` in `check-sessions` failed because the check took `COLORTERM` from whoever started it. PR 31 has the repair (00b1aad4).
 2. Claude's real question was shown and cancelled. Never answer it with yes. For another try, take a new repository outside of the port's folders, send one key at a time, and look before Enter.

@@ -1,0 +1,360 @@
+// Within-rank barycenter ordering, grid coordinate placement, and flat-scene compaction.
+// Ported from merman-ascii-graph-0.13.1/src/graph/layout/grid/order.rs.
+namespace merman_ascii
+
+priv const NODE_PITCH: u64 = 4
+priv const ORDERING_SWEEPS: u64 = 4
+
+@derive(Copy, Eq)
+priv struct Barycenter {
+    priv total: u64
+    priv count: u64
+}
+
+priv fn barycenter_cmp(a: Barycenter, b: Barycenter) -> std.Ordering {
+    let lhs = a.total * b.count
+    let rhs = b.total * a.count
+    lhs.cmp(rhs)
+}
+
+@derive(Copy)
+priv struct AlignBlock {
+    priv end: u64
+    priv total: i64
+    priv weight: u64
+}
+
+/// Places ranked nodes onto discrete `(x, y)` grid coordinates using barycenter sweeps.
+pub fn place_ranked_nodes(
+    ranks: RankLevels,
+    direction: GraphDirection,
+    mut ledger: merman_model.ResourceLedger
+) -> Vec<GridCoord> fails { merman_model.AsciiError } {
+    let count = ranks.nodes.len()
+    ledger.charge_layout_work(count * 5)?
+    let order: Vec<u64> = []
+    for i in 0..count { order.push(i) }
+    order.sort_by { a, b =>
+        let c = ranks.nodes[a].cmp(ranks.nodes[b])
+        if c != .Equal { return c }
+        a.cmp(b)
+    }
+
+    let layers: Vec<(u64, u64)> = []
+    let positions: Vec<u64> = []
+    for _ in 0..count { positions.push(0) }
+    let start: u64 = 0
+    for end in 1..(count + 1) {
+        if end == count || ranks.nodes[order[end]] != ranks.nodes[order[start]] {
+            let lane: u64 = 0
+            for idx in start..end {
+                positions[order[idx]] = lane * NODE_PITCH
+                lane += 1
+            }
+            layers.push((start, end))
+            start = end
+        }
+    }
+
+    let has_wide = for (ls, le) in layers {
+        if le - ls > 1 { break true }
+    } else {
+        false
+    }
+
+    if has_wide {
+        let children = build_child_indices(ranks.parent_indices, count)
+        let offsets: Vec<u64> = []
+        for _ in 0..count { offsets.push(0) }
+        for (ls, le) in layers {
+            let lane: u64 = 0
+            for idx in ls..le {
+                offsets[order[idx]] = lane * NODE_PITCH
+                lane += 1
+            }
+        }
+        for _ in 0..ORDERING_SWEEPS {
+            let changed = false
+            for pass in 0..2 {
+                let forward = pass == 0
+                for li in 0..layers.len() {
+                    let layer_idx = if forward { li } else { layers.len() - 1 - li }
+                    let (ls, le) = layers[layer_idx]
+                    let slice: Vec<u64> = []
+                    for k in ls..le { slice.push(order[k]) }
+                    let scores: Vec<Barycenter> = []
+                    for _ in 0..count { scores.push(Barycenter { total: 0, count: 1 }) }
+                    if forward {
+                        compute_neighbor_scores(slice, ranks.parent_indices, positions, mut scores)
+                    } else {
+                        compute_neighbor_scores(slice, children, positions, mut scores)
+                    }
+                    slice.sort_by { a, b =>
+                        let c = barycenter_cmp(scores[a], scores[b])
+                        if c != .Equal { return c }
+                        a.cmp(b)
+                    }
+                    let lane: u64 = 0
+                    for k in 0..slice.len() {
+                        let node_i = slice[k]
+                        if order[ls + k] != node_i { changed = true }
+                        order[ls + k] = node_i
+                        offsets[node_i] = lane * NODE_PITCH
+                        lane += 1
+                    }
+                    if compact_layer_positions(slice, scores, offsets, mut positions) {
+                        changed = true
+                    }
+                }
+            }
+            let min_pos = std.u64.MAX
+            for p in positions { if p < min_pos { min_pos = p } }
+            if min_pos != std.u64.MAX && min_pos > 0 {
+                for i in 0..count { positions[i] -= min_pos }
+            }
+            if !changed { break }
+        }
+    }
+
+    let placements: Vec<GridCoord> = []
+    for i in 0..count {
+        let coord = match direction.canonical() {
+            .LeftRight => GridCoord { x: ranks.nodes[i], y: positions[i] },
+            _ => GridCoord { x: positions[i], y: ranks.nodes[i] },
+        }
+        placements.push(coord)
+    }
+    move placements
+}
+
+/// Compacts flat-graph node layouts along cross and main axes, centering each rank.
+pub fn compact_flat_nodes(
+    graph: AsciiGraph,
+    mut nodes: Vec<NodeLayout>,
+    sizes: Vec<GraphNodeShapeSize>,
+    policy: merman_model.GraphLayoutPolicy,
+    mut ledger: merman_model.ResourceLedger
+) fails { merman_model.AsciiError } {
+    let count = nodes.len()
+    if count == 0 { return }
+    ledger.charge_layout_work(count * 8)?
+    let horizontal = graph.direction.canonical() == .LeftRight
+
+    let order: Vec<u64> = []
+    for i in 0..count { order.push(i) }
+    order.sort_by { a, b =>
+        let ra = if horizontal { nodes[a].grid.x } else { nodes[a].grid.y }
+        let rb = if horizontal { nodes[b].grid.x } else { nodes[b].grid.y }
+        let c1 = ra.cmp(rb)
+        if c1 != .Equal { return c1 }
+        let ca = if horizontal { nodes[a].grid.y } else { nodes[a].grid.x }
+        let cb = if horizontal { nodes[b].grid.y } else { nodes[b].grid.x }
+        let c2 = ca.cmp(cb)
+        if c2 != .Equal { return c2 }
+        a.cmp(b)
+    }
+
+    let layers: Vec<(u64, u64)> = []
+    let start: u64 = 0
+    for end in 1..(count + 1) {
+        let r_start = if horizontal { nodes[order[start]].grid.x } else { nodes[order[start]].grid.y }
+        let same = end < count && (if horizontal { nodes[order[end]].grid.x } else { nodes[order[end]].grid.y }) == r_start
+        if !same {
+            layers.push((start, end))
+            start = end
+        }
+    }
+
+    let index_by_id: Map<str, u64> = Map.new()
+    for i in 0..count { let _ = index_by_id.insert(graph.nodes[i].id.clone(), i) }
+    let parents: Vec<Vec<u64>> = []
+    for _ in 0..count { parents.push([]) }
+    for e in graph.edges {
+        let .Some(fi) = index_by_id.get_view(e.from) else { continue }
+        let .Some(ti) = index_by_id.get_view(e.to) else { continue }
+        let rf = if horizontal { nodes[fi].grid.x } else { nodes[fi].grid.y }
+        let rt = if horizontal { nodes[ti].grid.x } else { nodes[ti].grid.y }
+        if rf < rt { parents[ti].push(fi) }
+    }
+    let children = build_child_indices(parents, count)
+
+    let positions: Vec<u64> = []
+    let offsets: Vec<u64> = []
+    for _ in 0..count { positions.push(0); offsets.push(0) }
+    let gap = if horizontal { policy.rank_gap_y } else { policy.rank_gap_x }
+    for (ls, le) in layers {
+        let cursor: u64 = 0
+        for idx in ls..le {
+            let ni = order[idx]
+            let extent = if horizontal { sizes[ni].height } else { sizes[ni].width }
+            let center = cursor + extent / 2
+            offsets[ni] = center * 2
+            positions[ni] = offsets[ni]
+            cursor += extent + gap
+        }
+    }
+
+    for _ in 0..ORDERING_SWEEPS {
+        let changed = false
+        for pass in 0..2 {
+            let forward = pass == 0
+            for li in 0..layers.len() {
+                let layer_idx = if forward { li } else { layers.len() - 1 - li }
+                let (ls, le) = layers[layer_idx]
+                let slice: Vec<u64> = []
+                for k in ls..le { slice.push(order[k]) }
+                let scores: Vec<Barycenter> = []
+                for _ in 0..count { scores.push(Barycenter { total: 0, count: 1 }) }
+                if forward {
+                    compute_neighbor_scores(slice, parents, positions, mut scores)
+                } else {
+                    compute_neighbor_scores(slice, children, positions, mut scores)
+                }
+                if compact_layer_positions(slice, scores, offsets, mut positions) {
+                    changed = true
+                }
+            }
+        }
+        if !changed { break }
+    }
+
+    // Main-axis alignment: each rank owns one center line.
+    let main: u64 = 0
+    let prev_end: Option<u64> = .None
+    for (ls, le) in layers {
+        let orig_start = std.u64.MAX
+        let orig_end: u64 = 0
+        let main_size: u64 = 0
+        for idx in ls..le {
+            let ni = order[idx]
+            let s = if horizontal { nodes[ni].x } else { nodes[ni].y }
+            let e = if horizontal { nodes[ni].right() } else { nodes[ni].bottom() }
+            let sz = if horizontal { sizes[ni].width } else { sizes[ni].height }
+            if s < orig_start { orig_start = s }
+            if e > orig_end { orig_end = e }
+            if sz > main_size { main_size = sz }
+        }
+        let step_gap = match prev_end {
+            .Some(pe) => orig_start.saturating_sub(pe + 1),
+            .None => orig_start,
+        }
+        main += step_gap
+        for idx in ls..le {
+            let ni = order[idx]
+            let sz = if horizontal { sizes[ni].width } else { sizes[ni].height }
+            let st = main + main_size / 2 - sz / 2
+            if horizontal { nodes[ni].x = st } else { nodes[ni].y = st }
+        }
+        main += main_size
+        prev_end = .Some(orig_end)
+    }
+
+    // Cross-axis placement from compacted centers, shifted so minimum coordinate is 0.
+    let cross_starts: Vec<u64> = []
+    let min_cross = std.u64.MAX
+    for i in 0..count {
+        let sz = if horizontal { sizes[i].height } else { sizes[i].width }
+        let center = positions[i] / 2
+        let st = center.saturating_sub(sz / 2)
+        cross_starts.push(st)
+        if st < min_cross { min_cross = st }
+    }
+    if min_cross == std.u64.MAX { min_cross = 0 }
+    for i in 0..count {
+        let shifted = cross_starts[i] - min_cross
+        if horizontal { nodes[i].y = shifted } else { nodes[i].x = shifted }
+        nodes[i].width = sizes[i].width
+        nodes[i].height = sizes[i].height
+    }
+}
+
+priv fn build_child_indices(parents: Vec<Vec<u64>>, count: u64) -> Vec<Vec<u64>> {
+    let children: Vec<Vec<u64>> = []
+    for _ in 0..count { children.push([]) }
+    for child in 0..parents.len() {
+        for p in parents[child] {
+            children[p].push(child)
+        }
+    }
+    move children
+}
+
+priv fn compute_neighbor_scores(
+    layer: Vec<u64>,
+    neighbors: Vec<Vec<u64>>,
+    positions: Vec<u64>,
+    mut scores: Vec<Barycenter>
+) {
+    for node in layer {
+        let adj = neighbors[node]
+        if adj.is_empty() {
+            scores[node] = Barycenter { total: positions[node], count: 1 }
+        } else {
+            let sum: u64 = 0
+            for nb in adj { sum += positions[nb] }
+            scores[node] = Barycenter { total: sum, count: adj.len() }
+        }
+    }
+}
+
+priv fn rounded_block_position(blk: AlignBlock) -> i64 {
+    let denom = blk.weight.to_i64() * 2
+    let q = blk.total / denom
+    let r = blk.total % denom
+    let floor_q = if r < 0 { q - 1 } else { q }
+    floor_q * 2
+}
+
+priv fn compact_layer_positions(
+    layer: Vec<u64>,
+    scores: Vec<Barycenter>,
+    offsets: Vec<u64>,
+    mut positions: Vec<u64>
+) -> bool {
+    let blocks: Vec<AlignBlock> = []
+    for k in 0..layer.len() {
+        let ni = layer[k]
+        let sc = scores[ni]
+        let off_scaled = offsets[ni].to_i64() * sc.count.to_i64()
+        blocks.push(AlignBlock {
+            end: k + 1,
+            total: sc.total.to_i64() - off_scaled,
+            weight: sc.count,
+        })
+        while blocks.len() >= 2 {
+            let last = blocks.len() - 1
+            let prev = last - 1
+            let a = blocks[prev]
+            let b = blocks[last]
+            if a.total * b.weight.to_i64() > b.total * a.weight.to_i64() {
+                blocks[prev] = AlignBlock {
+                    end: b.end,
+                    total: a.total + b.total,
+                    weight: a.weight + b.weight,
+                }
+                blocks.truncate(blocks.len() - 1)
+            } else {
+                break
+            }
+        }
+    }
+    let min_blk: i64 = if blocks.is_empty() { 0 } else {
+        let first_pos = rounded_block_position(blocks[0])
+        if first_pos < 0 { first_pos } else { 0 }
+    }
+    let changed = false
+    let start: u64 = 0
+    for blk in blocks {
+        let pos_shift = (rounded_block_position(blk) - min_blk).to_u64()
+        for k in start..blk.end {
+            let ni = layer[k]
+            let next = pos_shift + offsets[ni]
+            if positions[ni] != next {
+                positions[ni] = next
+                changed = true
+            }
+        }
+        start = blk.end
+    }
+    changed
+}

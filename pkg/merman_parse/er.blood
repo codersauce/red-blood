@@ -1,0 +1,350 @@
+// Entity-Relationship (`erDiagram`) parser.
+// Ported from merman-core-graph-0.13.1/src/er/{mod,lexer,parser}.rs.
+namespace merman_parse
+
+/// Parses an `erDiagram` Mermaid source string into a canonical `ErDiagramModel`.
+pub fn parse_er(input: str) -> merman_model.ErDiagramModel fails { merman_model.ParseError } {
+    let cleaned = normalize_crlf(strip_bom(input).to_owned())
+    let (_, after_fm) = strip_frontmatter(cleaned)
+    let after_dir = remove_directives(after_fm)
+    let source = strip_comments(after_dir)
+
+    let model = merman_model.ErDiagramModel {}
+    let entity_index: Map<str, u64> = Map.new()
+    let header_seen = false
+    let in_entity: Option<u64> = .None
+    let subgraph_depth: u64 = 0
+
+    let lines = split_er_lines(source)
+    for raw_line in lines {
+        let trimmed = merman_model.trim_unicode(raw_line)
+        if trimmed.is_empty() || trimmed.starts_with("%%") { continue }
+
+        if !header_seen {
+            if trimmed == "erDiagram" || trimmed.starts_with("erDiagram ") || trimmed.starts_with("erDiagram\t") {
+                header_seen = true
+                continue
+            }
+            fail merman_model.ParseError.DiagramParse {
+                diagram_type: "er",
+                message: "Expected erDiagram header",
+            }
+        }
+
+        if in_entity is .Some(eidx) {
+            if trimmed == "}" {
+                in_entity = .None
+                continue
+            }
+            if parse_er_attribute(trimmed.to_owned()) is .Some(attr) {
+                model.entities[eidx].attributes.push(move attr)
+            }
+            continue
+        }
+
+        if trimmed.starts_with("direction ") || trimmed.starts_with("direction\t") {
+            model.direction = merman_model.trim_unicode(trimmed[10..]).to_owned()
+            continue
+        }
+        if trimmed.starts_with("accTitle:") {
+            model.acc_title = .Some(merman_model.trim_unicode(trimmed[9..]).to_owned())
+            continue
+        }
+        if trimmed.starts_with("accDescr:") {
+            model.acc_descr = .Some(merman_model.trim_unicode(trimmed[9..]).to_owned())
+            continue
+        }
+        if trimmed.starts_with("classDef ") || trimmed.starts_with("classDef\t") {
+            let cd_rest = merman_model.trim_unicode(trimmed[9..]).to_owned()
+            let toks = split_er_ws(cd_rest)
+            if !toks.is_empty() && toks[0].contains(".") {
+                fail merman_model.ParseError.DiagramParse {
+                    diagram_type: "er",
+                    message: "Invalid ER style payload",
+                }
+            }
+            continue
+        }
+        if trimmed.starts_with("class ") || trimmed.starts_with("style ") {
+            continue
+        }
+        if trimmed == "subgraph" || trimmed.starts_with("subgraph ") || trimmed.starts_with("subgraph\t") {
+            // Check balanced quotes on subgraph header line.
+            let qcount: u64 = 0
+            for qi in 0..trimmed.len() {
+                if trimmed.byte(qi) == '"' { qcount += 1 }
+            }
+            if qcount % 2 != 0 {
+                fail merman_model.ParseError.DiagramParse {
+                    diagram_type: "er",
+                    message: "unexpected str; expected name, num",
+                }
+            }
+            subgraph_depth += 1
+            continue
+        }
+        if trimmed == "end" && subgraph_depth > 0 {
+            subgraph_depth -= 1
+            continue
+        }
+
+        if try_parse_er_relationship(trimmed.to_owned(), mut model, mut entity_index) {
+            continue
+        }
+
+        if trimmed.ends_with("{") {
+            let head = merman_model.trim_unicode(trimmed[0..trimmed.len() - 1]).to_owned()
+            let (name, alias) = parse_er_entity_header(head)
+            let idx = ensure_er_entity(mut model, mut entity_index, name, alias)
+            in_entity = .Some(idx)
+            continue
+        }
+
+        let (name, alias) = parse_er_entity_header(trimmed.to_owned())
+        if !name.is_empty() {
+            let _ = ensure_er_entity(mut model, mut entity_index, name, alias)
+        }
+    }
+
+    if !header_seen {
+        fail merman_model.ParseError.DiagramParse {
+            diagram_type: "er",
+            message: "Missing erDiagram header",
+        }
+    }
+    if subgraph_depth > 0 {
+        fail merman_model.ParseError.DiagramParse {
+            diagram_type: "er",
+            message: "unexpected end of input; expected newline, name, num, acc title, acc descr, acc descr multiline, diagram direction, \"style\", \"class def\", \"class\", \"subgraph\", \"end\"",
+        }
+    }
+    move model
+}
+
+priv fn split_er_lines(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0
+    for i in 0..s.len() {
+        if s.byte(i) == '\n' {
+            out.push(s[start..i].clone())
+            start = i + 1
+        }
+    }
+    out.push(s[start..].clone())
+    move out
+}
+
+priv fn ensure_er_entity(
+    mut model: merman_model.ErDiagramModel,
+    mut index: Map<str, u64>,
+    name: str,
+    alias: str
+) -> u64 {
+    if index.get_view(name) is .Some(existing) {
+        if !alias.is_empty() && model.entities[existing].alias.is_empty() {
+            model.entities[existing].alias = alias.clone()
+        }
+        return existing
+    }
+    let idx = model.entities.len()
+    let _ = index.insert(name.clone(), idx)
+    model.entity_names.push(name.clone())
+    model.entities.push(merman_model.ErEntity {
+        id: name.clone(),
+        label: name.clone(),
+        alias: alias.clone(),
+    })
+    idx
+}
+
+priv fn parse_er_entity_header(head: str) -> (str, str) {
+    let t = merman_model.trim_unicode(head).to_owned()
+    if find_er_byte(t, 0, '[') is .Some(lb) {
+        if find_er_byte(t, lb + 1, ']') is .Some(rb) {
+            let name = unquote_er_token(merman_model.trim_unicode(t[0..lb]).to_owned())
+            let alias = unquote_er_token(merman_model.trim_unicode(t[lb + 1..rb]).to_owned())
+            return (move name, move alias)
+        }
+    }
+    (unquote_er_token(t), "")
+}
+
+priv fn parse_er_attribute(line: str) -> Option<merman_model.ErAttribute> {
+    let comment = ""
+    let work = line.clone()
+    if find_er_byte(work, 0, '"') is .Some(q1) {
+        if find_er_byte(work, q1 + 1, '"') is .Some(q2) {
+            comment = work[q1 + 1..q2].clone()
+            work = merman_model.trim_unicode(work[0..q1]).to_owned()
+        }
+    }
+    let toks = split_er_ws(work)
+    if toks.len() < 2 { return .None }
+    let ty = toks[0].clone()
+    let name = toks[1].clone()
+    let keys: Vec<str> = []
+    for i in 2..toks.len() {
+        let raw = toks[i]
+        let start: u64 = 0
+        for j in 0..raw.len() {
+            if raw.byte(j) == ',' {
+                let part = merman_model.trim_unicode(raw[start..j]).to_owned()
+                if !part.is_empty() { keys.push(move part) }
+                start = j + 1
+            }
+        }
+        let tail = merman_model.trim_unicode(raw[start..]).to_owned()
+        if !tail.is_empty() { keys.push(move tail) }
+    }
+    .Some(merman_model.ErAttribute { ty, name, keys: move keys, comment })
+}
+
+priv fn try_parse_er_relationship(
+    line: str,
+    mut model: merman_model.ErDiagramModel,
+    mut entity_index: Map<str, u64>
+) -> bool {
+    let rel_part = line.clone()
+    let role = ""
+    if find_er_colon_outside_quotes(line) is .Some(colon) {
+        rel_part = merman_model.trim_unicode(line[0..colon]).to_owned()
+        role = unquote_er_token(merman_model.trim_unicode(line[colon + 1..]).to_owned())
+    }
+    let (lhs_tok, after_lhs) = take_er_entity_token(rel_part, 0)
+    if lhs_tok.is_empty() { return false }
+    let pos = skip_er_ws(rel_part, after_lhs)
+    let .Some((card_b, rel_type, card_a, after_op)) = parse_er_rel_spec(rel_part, pos) else {
+        return false
+    }
+    let pos2 = skip_er_ws(rel_part, after_op)
+    let (rhs_tok, _) = take_er_entity_token(rel_part, pos2)
+    if rhs_tok.is_empty() { return false }
+
+    let _ = ensure_er_entity(mut model, mut entity_index, lhs_tok, "")
+    let _ = ensure_er_entity(mut model, mut entity_index, rhs_tok, "")
+    model.relationships.push(merman_model.ErRelationship {
+        entity_a: move lhs_tok,
+        role_a: move role,
+        entity_b: move rhs_tok,
+        rel_spec: merman_model.ErRelSpec { card_a, card_b, rel_type },
+    })
+    true
+}
+
+priv fn parse_er_rel_spec(s: str, start: u64) -> Option<(str, str, str, u64)> {
+    let (card_b, p1) = match_er_left_card(s, start)?
+    let (rel_type, p2): (str, u64) = if s[p1..].starts_with("--") {
+        ("IDENTIFYING", p1 + 2)
+    } else if s[p1..].starts_with("..") {
+        ("NON_IDENTIFYING", p1 + 2)
+    } else {
+        return .None
+    }
+    let (card_a, p3) = match_er_right_card(s, p2)?
+    .Some((card_b, rel_type, card_a, p3))
+}
+
+priv fn match_er_left_card(s: str, pos: u64) -> Option<(str, u64)> {
+    let opts: [(str, str)] = [
+        ("|o", "ZERO_OR_ONE"),
+        ("o|", "ZERO_OR_ONE"),
+        ("||", "ONLY_ONE"),
+        ("}o", "ZERO_OR_MORE"),
+        ("o{", "ZERO_OR_MORE"),
+        ("}|", "ONE_OR_MORE"),
+        ("|{", "ONE_OR_MORE"),
+        ("1+", "ONE_OR_MORE"),
+        ("0+", "ZERO_OR_MORE"),
+        ("1", "ONLY_ONE"),
+    ]
+    for (pat, name) in opts {
+        if s[pos..].starts_with(pat) {
+            return .Some((name.clone(), pos + pat.len()))
+        }
+    }
+    .None
+}
+
+priv fn match_er_right_card(s: str, pos: u64) -> Option<(str, u64)> {
+    let opts: [(str, str)] = [
+        ("o|", "ZERO_OR_ONE"),
+        ("|o", "ZERO_OR_ONE"),
+        ("||", "ONLY_ONE"),
+        ("o{", "ZERO_OR_MORE"),
+        ("}o", "ZERO_OR_MORE"),
+        ("|{", "ONE_OR_MORE"),
+        ("}|", "ONE_OR_MORE"),
+        ("1+", "ONE_OR_MORE"),
+        ("0+", "ZERO_OR_MORE"),
+        ("1", "ONLY_ONE"),
+    ]
+    for (pat, name) in opts {
+        if s[pos..].starts_with(pat) {
+            return .Some((name.clone(), pos + pat.len()))
+        }
+    }
+    .None
+}
+
+priv fn take_er_entity_token(s: str, start: u64) -> (str, u64) {
+    let pos = skip_er_ws(s, start)
+    if pos >= s.len() { return ("", pos) }
+    if s.byte(pos) == '"' {
+        if find_er_byte(s, pos + 1, '"') is .Some(end) {
+            return (s[pos + 1..end].clone(), end + 1)
+        }
+    }
+    let end = pos
+    while end < s.len() {
+        let b = s.byte(end)
+        if b == ' ' || b == '\t' || b == '|' || b == '}' || b == '{' || b == ':' { break }
+        end += 1
+    }
+    (s[pos..end].clone(), end)
+}
+
+priv fn split_er_ws(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let pos: u64 = 0
+    let len = s.len()
+    while pos < len {
+        while pos < len && (s.byte(pos) == ' ' || s.byte(pos) == '\t') { pos += 1 }
+        if pos >= len { break }
+        let start = pos
+        while pos < len && s.byte(pos) != ' ' && s.byte(pos) != '\t' { pos += 1 }
+        out.push(s[start..pos].clone())
+    }
+    move out
+}
+
+priv fn skip_er_ws(s: str, start: u64) -> u64 {
+    let i = start
+    while i < s.len() && (s.byte(i) == ' ' || s.byte(i) == '\t') { i += 1 }
+    i
+}
+
+priv fn find_er_byte(s: str, start: u64, needle: u8) -> Option<u64> {
+    let i = start
+    while i < s.len() {
+        if s.byte(i) == needle { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+priv fn find_er_colon_outside_quotes(s: str) -> Option<u64> {
+    let in_q = false
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '"' { in_q = !in_q }
+        else if b == ':' && !in_q { return .Some(i) }
+    }
+    .None
+}
+
+priv fn unquote_er_token(s: str) -> str {
+    if s.len() >= 2 && s.byte(0) == '"' && s.byte(s.len() - 1) == '"' {
+        return s[1..s.len() - 1].clone()
+    }
+    s.clone()
+}

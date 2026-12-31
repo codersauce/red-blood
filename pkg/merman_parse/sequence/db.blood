@@ -1,0 +1,434 @@
+// Sequence diagram database replay and public parse_sequence entry point.
+// Ported from merman-core-sequence-0.13.1/src/sequence/{db,semantic}.rs.
+namespace merman_parse
+
+priv struct SeqParsedText {
+    priv text: str
+    priv wrap: Option<bool>
+}
+
+priv struct SeqDbActor {
+    priv name: str
+    priv description: str
+    priv wrap: bool
+    priv actor_type: str
+    priv box_index: Option<u64> = .None
+    priv links: Vec<(str, str)> = []
+    priv properties: Vec<(str, str)> = []
+    priv lifecycle: merman_model.SequenceActorLifecycle = merman_model.SequenceActorLifecycle {}
+}
+
+priv struct SeqDbBox {
+    priv name: Option<str>
+    priv fill: str
+    priv wrap: bool
+    priv actor_keys: Vec<str> = []
+}
+
+priv struct SeqDb {
+    priv actors: Map<str, SeqDbActor>
+    priv actor_order: Vec<str> = []
+    priv messages: Vec<merman_model.SequenceMessage> = []
+    priv activation_depths: Map<str, i64>
+    priv notes: Vec<merman_model.SequenceNote> = []
+    priv boxes: Vec<SeqDbBox> = []
+    priv current_box: Option<u64> = .None
+    priv wrap_enabled: Option<bool> = .None
+    priv created_actors: Map<str, u64>
+    priv destroyed_actors: Map<str, u64>
+    priv last_created: Option<str> = .None
+    priv last_destroyed: Option<str> = .None
+    priv title: Option<str> = .None
+    priv acc_title: Option<str> = .None
+    priv acc_descr: Option<str> = .None
+}
+
+/// Parses raw Mermaid Sequence diagram source into a canonical `SequenceDiagramModel`.
+pub fn parse_sequence(
+    input: str
+) -> merman_model.SequenceDiagramModel fails { merman_model.ParseError } {
+    let pre = preprocess_flowchart(input)?
+    let events = lex_sequence_tokens(pre.body)
+    let actions = parse_sequence_actions(move events) catch {
+        diag => fail merman_model.ParseError.DiagramParse {
+            diagram_type: "sequence",
+            message: format_seq_diagnostic(diag),
+        }
+    }
+    let db = SeqDb {
+        actors: Map.new(),
+        activation_depths: Map.new(),
+        created_actors: Map.new(),
+        destroyed_actors: Map.new(),
+    }
+    for action in actions {
+        apply_seq_action(mut db, action)?
+    }
+    let model = seq_db_into_model(move db)
+    if model.title.is_none() && pre.title is .Some(t) {
+        model.title = .Some(move t)
+    }
+    move model
+}
+
+priv fn db_auto_wrap(db: SeqDb) -> bool {
+    db.wrap_enabled ?? false
+}
+
+priv fn db_ensure_actor(mut db: SeqDb, id: str) {
+    if db.actors.contains(id) { return }
+    db.actor_order.push(id.clone())
+    db.actors.insert(id.clone(), SeqDbActor {
+        name: id.clone(),
+        description: id.clone(),
+        wrap: db_auto_wrap(db),
+        actor_type: "participant",
+    })
+}
+
+priv fn db_parse_message(raw: str) -> SeqParsedText {
+    let trimmed = seq_trim_ecmascript(raw)
+    if trimmed.starts_with(":wrap:") {
+        let rest = seq_trim_ecmascript(trimmed[6..]).to_owned()
+        return SeqParsedText { text: move rest, wrap: .Some(true) }
+    }
+    if trimmed.starts_with("wrap:") {
+        let rest = seq_trim_ecmascript(trimmed[5..]).to_owned()
+        return SeqParsedText { text: move rest, wrap: .Some(true) }
+    }
+    if trimmed.starts_with(":nowrap:") {
+        let rest = seq_trim_ecmascript(trimmed[8..]).to_owned()
+        return SeqParsedText { text: move rest, wrap: .Some(false) }
+    }
+    if trimmed.starts_with("nowrap:") {
+        let rest = seq_trim_ecmascript(trimmed[7..]).to_owned()
+        return SeqParsedText { text: move rest, wrap: .Some(false) }
+    }
+    SeqParsedText { text: trimmed.to_owned(), wrap: .None }
+}
+
+priv fn db_add_actor(
+    mut db: SeqDb,
+    id: str,
+    description_raw: Option<str>,
+    draw_type: str,
+    config: Option<str>
+) fails { merman_model.ParseError } {
+    let actor_type = draw_type.clone()
+    let config_alias: Option<str> = .None
+    if config is .Some(cfg) {
+        let (cfg_type, cfg_alias) = parse_inline_participant_config(cfg)
+        if cfg_type is .Some(t) { actor_type = move t }
+        config_alias = move cfg_alias
+    }
+
+    let parsed_desc: Option<SeqParsedText> = match description_raw {
+        .Some(raw) => .Some(db_parse_message(raw)),
+        .None => .None,
+    }
+    if config_alias is .Some(alias) && !alias.is_empty() {
+        let should_override = match parsed_desc {
+            .None => true,
+            .Some(d) => d.text == id,
+        }
+        if should_override {
+            let wrap_opt: Option<bool> = match parsed_desc {
+                .Some(d) => d.wrap,
+                .None => .None,
+            }
+            parsed_desc = .Some(SeqParsedText { text: move alias, wrap: wrap_opt })
+        }
+    }
+
+    let assigned_box = db.current_box
+    let lifecycle = merman_model.SequenceActorLifecycle {}
+    if db.actors.remove(id) is .Some(existing) {
+        if db.current_box is .Some(cur_box) && existing.box_index is .Some(old_box) && old_box != cur_box {
+            let old_name = db.boxes[old_box].name ?? "undefined"
+            let new_name = db.boxes[cur_box].name ?? "undefined"
+            let ename = existing.name.clone()
+            db.actors.insert(id.clone(), move existing)
+            fail merman_model.ParseError.DiagramParse {
+                diagram_type: "sequence",
+                message: "A same participant should only be defined in one Box: $ename can't be in '$old_name' and in '$new_name' at the same time.",
+            }
+        }
+        assigned_box = match existing.box_index {
+            .Some(v) => .Some(v),
+            .None => db.current_box,
+        }
+        if parsed_desc.is_none() {
+            existing.box_index = assigned_box
+            db.actors.insert(id.clone(), move existing)
+            return
+        }
+        lifecycle = existing.lifecycle
+    } else {
+        db.actor_order.push(id.clone())
+    }
+
+    let final_desc = match move parsed_desc {
+        .Some(d) => move d,
+        .None => SeqParsedText { text: id.clone(), wrap: .None },
+    }
+    let wrap = final_desc.wrap ?? db_auto_wrap(db)
+    db.actors.insert(id.clone(), SeqDbActor {
+        name: id.clone(),
+        description: move final_desc.text,
+        wrap,
+        actor_type: move actor_type,
+        box_index: assigned_box,
+        lifecycle,
+    })
+    if db.current_box is .Some(cur_box) {
+        let keys = std.mem.take(mut db.boxes[cur_box].actor_keys)
+        keys.push(id.clone())
+        db.boxes[cur_box].actor_keys = move keys
+    }
+}
+
+priv fn db_add_signal(
+    mut db: SeqDb,
+    move from: Option<str>,
+    move to: Option<str>,
+    move msg_opt: Option<SeqParsedText>,
+    message_type: i32,
+    activate: bool,
+    placement: Option<i32>,
+    central_connection: i32
+) {
+    let msg = match move msg_opt {
+        .Some(m) => move m,
+        .None => SeqParsedText { text: "", wrap: .None },
+    }
+    let wrap = msg.wrap ?? db_auto_wrap(db)
+    if (message_type == merman_model.SEQ_LINETYPE_ACTIVE_START
+        || message_type == merman_model.SEQ_LINETYPE_ACTIVE_END)
+        && from is .Some(actor)
+        && !actor.is_empty()
+    {
+        let delta: i64 = if message_type == merman_model.SEQ_LINETYPE_ACTIVE_START { 1 } else { -1 }
+        let prev: i64 = db.activation_depths.get(actor) ?? 0
+        db.activation_depths.insert(actor.clone(), prev + delta)
+    }
+    let id = "${db.messages.len()}"
+    db.messages.push(merman_model.SequenceMessage {
+        id: move id,
+        from: move from,
+        to: move to,
+        message_type,
+        message: .Text(move msg.text),
+        wrap,
+        activate,
+        placement,
+        central_connection,
+    })
+}
+
+priv fn db_add_note(mut db: SeqDb, actors: Vec<str>, placement: i32, raw_text: str) {
+    let parsed = db_parse_message(raw_text)
+    let wrap = parsed.wrap ?? db_auto_wrap(db)
+    let note_actors: Vec<str> = []
+    for a in actors { note_actors.push(a.clone()) }
+    db.notes.push(merman_model.SequenceNote {
+        actors: move note_actors,
+        placement,
+        message: parsed.text.clone(),
+        wrap,
+    })
+    let from: Option<str> = .None
+    let to: Option<str> = .None
+    if actors.len() == 1 {
+        from = .Some(actors[0].clone())
+        to = .Some(actors[0].clone())
+    } else if actors.len() >= 2 {
+        from = .Some(actors[0].clone())
+        to = .Some(actors[1].clone())
+    }
+    let id = "${db.messages.len()}"
+    db.messages.push(merman_model.SequenceMessage {
+        id: move id,
+        from: move from,
+        to: move to,
+        message_type: merman_model.SEQ_LINETYPE_NOTE,
+        message: .Text(move parsed.text),
+        wrap,
+        placement: .Some(placement),
+    })
+}
+
+priv fn apply_seq_action(
+    mut db: SeqDb,
+    action: SeqAction
+) fails { merman_model.ParseError } {
+    match action {
+        .SetTitle(t) => db.title = .Some(t.clone()),
+        .SetAccTitle(t) => db.acc_title = .Some(t.clone()),
+        .SetAccDescr(t) => db.acc_descr = .Some(t.clone()),
+        .EnsureParticipant { id } => db_ensure_actor(mut db, id),
+        .AddParticipant { id, description, draw, config } => {
+            db_add_actor(mut db, id, description, draw, config)?
+        },
+        .CreateParticipant { id, description, draw, config } => {
+            if db.actors.contains(id) {
+                fail merman_model.ParseError.DiagramParse {
+                    diagram_type: "sequence",
+                    message: "It is not possible to have actors with the same id, even if one is destroyed before the next is created. Use 'AS' aliases to simulate the behavior",
+                }
+            }
+            db.last_created = .Some(id.clone())
+            db_add_actor(mut db, id, description, draw, config)?
+            db.created_actors.insert(id.clone(), db.messages.len())
+        },
+        .DestroyParticipant { id } => {
+            db.last_destroyed = .Some(id.clone())
+            db.destroyed_actors.insert(id.clone(), db.messages.len())
+        },
+        .ControlSignal { signal_type, text } => {
+            let msg: Option<SeqParsedText> = match text {
+                .Some(t) => .Some(db_parse_message(t)),
+                .None => .None,
+            }
+            db_add_signal(mut db, .None, .None, move msg, signal_type, false, .None, 0)
+        },
+        .BoxStart { header } => db_add_box(mut db, header),
+        .BoxEnd => db.current_box = .None,
+        .AddLinks { actor: _, text: _ } => {},
+        .AddLink { actor: _, text: _ } => {},
+        .AddProperties { actor: _, text: _ } => {},
+        .AddDetails { actor: _, text: _ } => {},
+        .AddMessage { from, to, signal_type, text, activate, central_connection } => {
+            apply_seq_message(mut db, from.clone(), to.clone(), signal_type, text.clone(), activate, central_connection)?
+        },
+        .ActiveStart { actor } => {
+            db_add_signal(mut db, .Some(actor.clone()), .None, .None, merman_model.SEQ_LINETYPE_ACTIVE_START, false, .None, 0)
+        },
+        .ActiveEnd { actor } => {
+            let depth: i64 = db.activation_depths.get(actor) ?? 0
+            if depth < 1 {
+                fail merman_model.ParseError.DiagramParse {
+                    diagram_type: "sequence",
+                    message: "Trying to inactivate an inactive participant ($actor)",
+                }
+            }
+            db_add_signal(mut db, .Some(actor.clone()), .None, .None, merman_model.SEQ_LINETYPE_ACTIVE_END, false, .None, 0)
+        },
+        .CentralConnection { actor } => {
+            db_add_signal(mut db, .Some(actor.clone()), .None, .None, merman_model.SEQ_LINETYPE_CENTRAL_CONNECTION, false, .None, 0)
+        },
+        .CentralConnectionReverse { actor } => {
+            db_add_signal(mut db, .Some(actor.clone()), .None, .None, merman_model.SEQ_LINETYPE_CENTRAL_CONNECTION_REVERSE, false, .None, 0)
+        },
+        .AddNote { actors, placement, text } => db_add_note(mut db, actors, placement, text),
+        .Autonumber { start, step, visible } => {
+            let id = "${db.messages.len()}"
+            db.messages.push(merman_model.SequenceMessage {
+                id: move id,
+                message_type: merman_model.SEQ_LINETYPE_AUTONUMBER,
+                message: .Autonumber(merman_model.SequenceAutonumber { start, step, visible }),
+            })
+        },
+    }
+}
+
+priv fn apply_seq_message(
+    mut db: SeqDb,
+    move from: str,
+    move to: str,
+    signal_type: i32,
+    move text: str,
+    activate: bool,
+    central_connection: i32
+) fails { merman_model.ParseError } {
+    let msg_idx = db.messages.len()
+    let last_created = std.mem.take(mut db.last_created)
+    let last_destroyed = std.mem.take(mut db.last_destroyed)
+    if last_created is .Some(created_id) {
+        if to != created_id {
+            let msg = "The created participant $created_id does not have an associated creating message after its declaration. Please check the sequence diagram."
+            db.last_created = .Some(move created_id)
+            db.last_destroyed = move last_destroyed
+            fail merman_model.ParseError.DiagramParse {
+                diagram_type: "sequence",
+                message: move msg,
+            }
+        }
+        db.last_destroyed = move last_destroyed
+        if db.actors.remove(created_id) is .Some(actor) {
+            actor.lifecycle.created_at = .Some(msg_idx)
+            db.actors.insert(created_id.clone(), move actor)
+        }
+    } else if last_destroyed is .Some(destroyed_id) {
+        if from != destroyed_id && to != destroyed_id {
+            let msg = "The destroyed participant $destroyed_id does not have an associated destroying message after its declaration. Please check the sequence diagram."
+            db.last_destroyed = .Some(move destroyed_id)
+            fail merman_model.ParseError.DiagramParse {
+                diagram_type: "sequence",
+                message: move msg,
+            }
+        }
+        if db.actors.remove(destroyed_id) is .Some(actor) {
+            actor.lifecycle.destroyed_at = .Some(msg_idx)
+            db.actors.insert(destroyed_id.clone(), move actor)
+        }
+    }
+    let parsed = db_parse_message(text)
+    db_add_signal(mut db, .Some(move from), .Some(move to), .Some(move parsed), signal_type, activate, .None, central_connection)
+}
+
+priv fn db_add_box(mut db: SeqDb, raw: str) {
+    let (color, title) = seq_box_color_and_title(raw)
+    let parsed = db_parse_message(title)
+    let name: Option<str> = if parsed.text.is_empty() { .None } else { .Some(move parsed.text) }
+    let wrap = parsed.wrap ?? db_auto_wrap(db)
+    db.boxes.push(SeqDbBox { name: move name, fill: move color, wrap })
+    db.current_box = .Some(db.boxes.len() - 1)
+}
+
+priv fn seq_db_into_model(move db: SeqDb) -> merman_model.SequenceDiagramModel {
+    let actors: Map<str, merman_model.SequenceActor> = Map.new()
+    let lifecycles: Vec<merman_model.SequenceActorLifecycle> = []
+    for id in db.actor_order {
+        if db.actors.remove(id) is .Some(a) {
+            lifecycles.push(a.lifecycle)
+            actors.insert(id.clone(), merman_model.SequenceActor {
+                name: move a.name,
+                description: move a.description,
+                actor_type: move a.actor_type,
+                wrap: a.wrap,
+                links: move a.links,
+                properties: move a.properties,
+            })
+        } else {
+            lifecycles.push(merman_model.SequenceActorLifecycle {})
+        }
+    }
+    let boxes: Vec<merman_model.SequenceBox> = []
+    for b in db.boxes {
+        let keys: Vec<str> = []
+        for k in b.actor_keys { keys.push(k.clone()) }
+        let bname: Option<str> = match b.name {
+            .Some(n) => .Some(n.clone()),
+            .None => .None,
+        }
+        boxes.push(merman_model.SequenceBox {
+            actor_keys: move keys,
+            fill: b.fill.clone(),
+            name: move bname,
+            wrap: b.wrap,
+        })
+    }
+    merman_model.SequenceDiagramModel {
+        acc_title: move db.acc_title,
+        acc_descr: move db.acc_descr,
+        title: move db.title,
+        actor_order: move db.actor_order,
+        actors: move actors,
+        boxes: move boxes,
+        messages: move db.messages,
+        notes: move db.notes,
+        created_actors: move db.created_actors,
+        destroyed_actors: move db.destroyed_actors,
+        actor_lifecycles: .Some(move lifecycles),
+    }
+}
