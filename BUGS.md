@@ -85,6 +85,17 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **After an arrow key and such an edit,** each letter is an undo step of its own.
 - **Repaired in the port** on `edits-while-typing`: `edit_while_typing` in `red/editor/edit/outside.blood` ends the open step, gives the edit one of its own and lets the typing go on in a new one. An edit that changes nothing leaves everything as it was. A plugin's edit still behaves as in Rust red (question 7 in QUESTIONS.md). Tests: `outside_edits_tests.blood` and `edits_while_typing_tests.blood` in `red/editor/edit`.
 
+### red 881ac1915 and the port: after a formatter or another program has changed the file, `gv` and `:'<,'>` can cover all of it
+
+- **Where:** `src/undo.rs:157` and `update_mark_anchors` in `red/editor/edit/anchors.blood`. If an edit replaces the text around a selection, the start of the selection goes to the start of the new text, and its end behind it. A reload and a formatter program replace the whole text at once, also if only one line is different.
+- **What happens:** you select a line and leave Visual mode. Then the file changes on disk, you reload it with `:e!`, or a formatter program changes it on save. It doesn't matter which line it changes. After that, `:'<,'>s/…` works on the whole file, and `gv` selects all of it. If nothing in the file changes, the range stays right.
+- **Less far:** a language server that replaces the selected line, also when it formats on save, makes the range one line too long. If it changes another line, the range stays right. An agent's edit does the same in the port's tests. Rust red also replaces whole lines there (`src/editor.rs:9000`), but that's only read in the code.
+- **Mode:** the same in Normal and Insert mode.
+- **Shortest test:** a file with `one`, `two words`, `three`, `four` and `five`. Press `jV` and Escape, let another program turn `four` into `four more`, wait for the reload, and type `:'<,'>s/^/>/`. All five lines get a `>`. In Neovim 0.12.2 it's only the second line, after `:e`, with `autoread`, and if a script replaces the line.
+- **Way out:** select the lines again right before `gv` or `:'<,'>`. One `u` takes the replacement back. In the seventeenth package, a second `u` takes back the outside change too, and then the range is right again. In Rust red it stays too long.
+- **Only in the port:** if the new text has as many characters as the old one, the range stays right.
+- **Status:** tried on 2026-12-31 with the finished seventeenth package and 881ac1915 (`selection_ends.py` in `.jobs/undo-trials`), found by a test on `edits-while-typing`. Not repaired. That branch only makes it smaller, for edits that arrive while you type in the file: then all of them replace just the changed lines.
+
 ### The port up to the thirteenth package: after `J`, a replacement over the selection also changes the line below
 
 - **Where:** `update_mark_anchors` in `red/editor/edit/anchors.blood`, since 263d06e5 (2026-12-24), so in every package so far. The end of a selection stays on its character if an edit keeps the number of characters. `gv` needs that after `~` and `r`. `J` puts a space where a line break was, and that keeps the number too. Only the line of the mark wasn't worked out again, and the range `'<,'>` reads that line.
