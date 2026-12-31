@@ -10,7 +10,7 @@ Port core owns `STATUS.md`, `main` and all merges. Last updated 2026-12-31. What
 
 The user said yes to questions 9 to 14 and 16 in `QUESTIONS.md`. 18 is still open.
 
-0. **The complete round on the twentieth package,** 8add11ce, goes before everything else. It starts as soon as the package is built. New in it: the tests of all packages outside the editor, and the nineteenth as the first of the older packages. `crash-red`, `compare-sessions` and `check-unsaved` can't switch on Helix mode, so they only run in Vim mode.
+0. **The complete round on the twentieth package,** 8add11ce and then c30d6ef6, which only repairs Mermaid. Nearly through, nothing new is wrong. Left: `check-older` with three packages, `check-flare`, and `crash-red --start` alone.
 1. **The complete round on the nineteenth package is through,** 79dac629. One failure, the expected one: "a step of an agent, seen from two windows" (question 12, repaired by 03cc77e0). Everything else is as on the eighteenth or better. Port core has the table.
    - **The 750 ms of one check in `crash-red --start`** didn't come back: repeated alone, 278 checks, at most 203 ms, 79 in the middle.
 2. **Claude Code's rules for Bash** (question 9), a package of its own: `claude-rules-hold` 35a9a746, with `with-helix` merged. Notes in `CATCHUP.md` there.
@@ -32,9 +32,9 @@ The user said yes to questions 9 to 14 and 16 in `QUESTIONS.md`. 18 is still ope
    - **A program's last output** (#653) had a small gap in the port, too. Closed at a20738ab.
    - **For the user:** 6 of red's own new sessions end with `gv` after a join, where the port differs on purpose, as Neovim (`PLAN.md`). They're left out for now. Question 18 is whether they compare all steps before the last `gv` as usual, and only that one with Neovim's selection. Neovim's columns are known for all six, and the port has exactly those.
    - **The format of detached sessions changes:** the last picture has a new field, `stopped`, as in red (#637). Old and new packages understand each other. `check-sessions` has a new check for that, a running session with unsaved text across an update.
-   - **The editor's tests, first half,** at cd09ff4f: 912 run, 2 failed. Both only count recordings, of which there are more now. Corrected in f8a19c6b, not run again yet.
+   - **All of the editor's tests pass:** 912 at cd09ff4f, with two corrected counts in f8a19c6b, and 928 at f8a19c6b.
    - **Only on Linux:** the gap of #653 can't happen on macOS. A trial with a held up worker is ready for the Linux round.
-   - **Missing:** the second half of the editor's tests, the complete round, and `with-helix` once the twentieth package is through.
+   - **Missing:** the finished program, the complete round, and `with-helix` once the twentieth package is through.
 5. **The complete round on Linux arm64 with Flare,** after the pin.
 
 ## Files I'm changing
