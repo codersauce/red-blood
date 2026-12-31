@@ -792,6 +792,19 @@ Nothing gets lost in any of these, and only the last one was tried.
 - **Where:** the two `errdefer` lines with `clear_marker` in `begin_replay`, `red/session/journal/set_aside.blood`. They drop the second error. `recover_session_journal` already tells of it for the time after that.
 - **Status:** found by Ada in the review of `resume-goes-on`, only read, not tried. It was there before that branch. Rust red has no journal.
 
+### The port: if a `red --resume` ends early, the last seconds of typing are only in the archive, and red says so once
+
+- **When:** red ended with unsaved text, and the next `red --resume` ends too, before it has drawn the text and saved a new snapshot. That can be a crash or a `kill -9`. In the trial, this moment was about 0.1 seconds long.
+- **What happens:** the `--resume` after that opens the last snapshot and moves the journal to `failed-journals`. This is on purpose, because a text that ends red would otherwise do it again each time (`PLAN.md`, "If repeating the journal goes wrong"). A message says that later edits are missing and where the journal is. Later starts don't say it again.
+- **What's missing on the screen:** what was typed after the last snapshot. Red saves one every five seconds, and in the trial up to 4.8 seconds were missing. Nothing gets lost on the disk.
+- **Rust red** has no journal, so after every crash it brings back the last snapshot only, not just after a second one. In the same trial, up to 4.8 seconds were missing there too, and they weren't on the disk either.
+- **How to get the text back:** tried four times, each time complete.
+  1. Close red. In red's folder, copy the session's folder `sessions/editor-…` to another place, because these steps replace what's in it.
+  2. Delete `previous.json` in the session's folder. The folder must not have a `replaying.json` any more.
+  3. Copy `base.json` from `failed-journals/failed-…` over `latest.json`, and `journal` from there over `journal`.
+  4. Start `red --resume` and save the text. If it was the text itself that ended red, it does so again.
+- **Status:** tried on 2026-12-31 with an installed port, stopped with `kill -9` while `replaying.json` was there, and with Rust red 881ac1915.
+
 ### The port: `red --resume` can name a session that it can't read only once
 
 - **When:** several crashed sessions have unsaved text, and the journal of the newest one is missing although its snapshot needs it. `--resume` opens the next text and names the folder that it left alone. If that red ends without saving, for example in another crash, the next `--resume` opens the same text again and says nothing about the folder.
