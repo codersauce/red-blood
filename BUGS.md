@@ -1891,6 +1891,15 @@ Found in 0.0.19. Issues #917, #717 and #1610 are still open. Tried again with 0.
 - **Status:** confirmed in 0.0.25, still so in 0.0.28. No issue filed.
 - **The port** works around it: `T: Storable` says that `T` borrows nothing (`red/lsp`, `red/providers/shared/tools.blood`).
 
+### Seen with 0.0.28: a release build can depend on what's in the cache
+
+The same commit gives two different programs, depending on which commits were built before with the same cache. Both work, and both have the same size, strings and symbols. 340 instructions differ, only in the address of a C variable, and thread variables are stored in another order.
+
+- **Example:** `tools/package` at f08f0af4 on a Mac with an Apple processor. With an empty cache, the program is `57cad3e9…`, each time, also from another commit that differs only in documents, and with eight busy loops beside it. After `tools/package` at 34240f3b and `blood build red` at ae4233e4 with the same cache, it's `fae099e6…`. That happened in the round for the sixteenth package, and again when the three builds were repeated from an empty cache on 2026-12-31.
+- **Expected:** the same program from the same source.
+- **Status:** confirmed. It's not known which of the two earlier builds does it, or which part of Blood. It's rare: with the fifteenth and the seventeenth package, builds with a used cache and from the merge commit gave the same file. No issue filed.
+- **The port** gives the user the very file that passed the checks, not a new build. To compare a build with it, start from an empty cache (`BLOOD_CACHE_DIR`). If the sums differ then, look at the used cache first.
+
 ### New in 0.0.25: a map inside a map can't be changed through `values_view_mut`
 
 - **Where:** the compiler, error `live_view`

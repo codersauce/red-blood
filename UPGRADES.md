@@ -65,6 +65,8 @@ What we learned from each new version, so that the next evaluation can start her
 | `walk` has new code for patterns | Nothing. Both versions give the same answers for 6,000 random lists of rules with 72,000 paths. The entry on braces and `private\/` in `BUGS.md` stays. |
 | `zip` accepts zeros after the end of a file, and `tar` ignores the size of a symbolic link | Read, not tried. They accept more files than before. |
 | C pointers with a type have to come from `std.ffi` | Nothing. Our C parts pass bytes, texts and numbers, and none uses `Ptr`, `MutPtr` or `CFn`. |
+| Blood puts a folder `ffi-symbols` into the package folder (`BLOOD_PKG_CACHE`) | `tools/blood-packages` took each used copy for an incomplete one and made another, 12 MB with each run. Repaired. |
+| The finished program can depend on what was built with the same cache before. We don't know whether that's new: nobody has tried it with 0.0.25 | Seen once and repeated: f08f0af4 gives another file after builds of two older commits than with an empty cache. Only the places of some C variables and thread variables differ. Whoever compares checksums builds from an empty cache (`BUGS.md`). |
 
 The programs that compare numbers and texts (130,300 lines), Unicode characters and JSON that ends too early (5,483 lines) gave the same output.
 
