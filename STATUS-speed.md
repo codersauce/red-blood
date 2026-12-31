@@ -1,6 +1,6 @@
 # Where the speed work stands
 
-For a session that starts fresh. The worktree is `/Users/fcoury/code/red-port.audit/.jobs/speed/bundle`. `SPEED.md` has the goal, the table and what was tried. Last updated 2026-12-31, 13:45.
+For a session that starts fresh. The worktree is `.jobs/speed/bundle` in the audit's worktree. `SPEED.md` has the goal, the table and what was tried. Last updated 2026-12-31, 13:45.
 
 **In `main` since PR 51** (3681c84f, 2026-12-28): `smaller-snapshots`, the second step of improvement 35. Results are in `tasks/smaller-snapshots.md`.
 
@@ -93,7 +93,7 @@ Tried out for the point about linked folders: the settings folder moved while re
 | `big/.rust/red-plain/target` | 2.1 GB | The build of the old pin (a9af0d1f). Ask the others first, because it lies where tools look for Rust red. |
 | `big/.rust/red-plain` without `target` | 0.1 GB | **Needed.** The files that both editors open in every measurement. |
 
-**Where to go on** (big runs only on the second Mac, `ssh m3pro port/run BRANCH COMMAND`, and measurements there with `--alone`):
+**Where to go on** (big runs only on the second Mac, through its `port/run BRANCH COMMAND`, and measurements there with `--alone`):
 
 1. The complete table is in `SPEED.md` (2026-12-26, 9284ad1e, with everything up to PR 39).
 2. Slower than in Rust red are the starts, quitting, and with 60 MB the first key. The first key and quitting are about crash safety. Both have an entry in `IDEAS.md`, and need the user's approval and a review by Ada and Port core.
