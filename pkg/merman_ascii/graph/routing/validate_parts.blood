@@ -1,0 +1,178 @@
+// Whether a line hangs together, whether its labels can be read, and whether it keeps to its branch.
+// Ported from merman-ascii-graph-0.13.1/src/graph/routing/validate.rs.
+namespace merman_ascii
+
+priv const VALIDATED_HEADINGS: [StepDirection; 4] = [.Up, .Right, .Down, .Left]
+
+/// All drawn cells can be reached from the start. Only the border's sign may stand alone, before a sign that moved.
+pub fn RouteCheck.is_connected(
+    check: RouteCheck,
+    plan: RoutePlan,
+    ends: NodeAttachments,
+    mut ledger: merman_model.ResourceLedger
+) -> bool fails { merman_model.AsciiError } {
+    ledger.charge_layout_work_product(plan.cells.len(), 2)?
+    let visited: Vec<bool> = Vec.filled(plan.cells.len(), false)
+    let first = plan.terminal_candidate(.Start).cell
+    let pending: Vec<u64> = [first]
+    visited[first] = true
+    while !pending.is_empty() {
+        let index = pending[pending.len() - 1]
+        pending.truncate(pending.len() - 1)
+        ledger.charge_layout_work(1)?
+        let cell = plan.cells[index]
+        let directions = ends.directions_of(cell)
+        for heading in VALIDATED_HEADINGS {
+            ledger.charge_layout_work(1)?
+            if directions & direction_mask(heading) == 0 { continue }
+            let .Some(coord) = step_from(cell.coord, heading) else { continue }
+            let .Some(next) = check.cells.get_cloned(cell_key(coord)) else { continue }
+            if visited[next] || plan.is_suppressed(next) { continue }
+            if ends.directions_of(plan.cells[next]) & direction_mask(heading.opposite()) == 0 { continue }
+            visited[next] = true
+            pending.push(next)
+        }
+    }
+    if !visited[plan.terminal_candidate(.End).cell] { return false }
+    for index in 0..plan.cells.len() {
+        ledger.charge_layout_work(1)?
+        if visited[index] || plan.is_suppressed(index) { continue }
+        if !check.may_stand_alone(plan, index, ends) { return false }
+    }
+    true
+}
+
+/// The ways that a line goes on from a cell. At a box, that's only the way out.
+pub fn NodeAttachments.directions_of(ends: NodeAttachments, cell: PlannedRouteCell) -> u8 {
+    let directions: u8 = 0
+    if cell.coord == ends.start.contact { directions |= direction_mask(ends.start.outward) }
+    if cell.coord == ends.end.contact { directions |= direction_mask(ends.end.outward) }
+    if directions == 0 { cell.mask() } else { directions }
+}
+
+priv fn RouteCheck.may_stand_alone(check: RouteCheck, plan: RoutePlan, index: u64, ends: NodeAttachments) -> bool {
+    let cell = plan.cells[index]
+    for endpoint in MARKER_ENDPOINTS {
+        let attachment = if endpoint == .Start { ends.start } else { ends.end }
+        if cell.coord != attachment.contact || attachment.connector.is_none() || cell.kind != .EdgeLine { continue }
+        let .Some(next) = step_from(cell.coord, attachment.outward) else { continue }
+        if !attachment.is_before(plan.marker_coord(endpoint), next) { continue }
+        if check.cells.get_cloned(cell_key(next)) is .Some(hidden) && plan.is_suppressed(hidden) { return true }
+    }
+    false
+}
+
+pub fn RouteCheck.has_valid_labels(
+    check: RouteCheck,
+    route: PreparedRoute,
+    ends: NodeAttachments,
+    layout: RoutedLayout,
+    mut work: RoutingWork,
+    mut ledger: merman_model.ResourceLedger
+) -> bool fails { merman_model.AsciiError } {
+    if route.plan.labels.is_empty() { return true }
+    let guards = layout.label_reading_guards(route.plan, mut ledger)?
+    for index in 0..route.plan.labels.len() {
+        ledger.charge_layout_work(1)?
+        let label = route.plan.labels[index]
+        let .Some((start, end)) = label.anchor.host_cells(ends) else { return false }
+        if start.x != end.x && start.y != end.y { return false }
+        for coord in [start, end] {
+            ledger.charge_layout_work(1)?
+            if !check.cells.contains(cell_key(coord)) { return false }
+        }
+        let text = label.rect_at(label.placement)
+        if !label_keeps_guards(guards, text, mut ledger)? { return false }
+        let .Some(area) = label.anchor.reservation(text, std.u64.MAX) else { return false }
+        if !layout.label_region_is_clear(route.owner, text, mut work, mut ledger)? { return false }
+        let is_clear = check.obstacles.label_is_clear(
+            layout,
+            .None,
+            label.anchor,
+            text,
+            area,
+            mut work,
+            mut ledger,
+        )?
+        if !is_clear { return false }
+        for coord in area.coords() {
+            ledger.charge_layout_work(1)?
+            let cell = check.presentation.get_cloned(cell_key(coord)) ?? PresentationCell {}
+            let edge = route.owner.edge
+            let is_readable = cell.marker.is_none()
+                && !cell.has_other_label
+                && cell.label == .Some((edge, index))
+                && !cell.has_other_route
+                && (cell.route.is_none() || (cell.route == .Some(edge) && label.anchor.contains(coord)))
+            if !is_readable { return false }
+        }
+    }
+    true
+}
+
+/// The first and last cell of the part that the label belongs to. None for a place that no line has.
+pub fn LabelAnchor.host_cells(anchor: LabelAnchor, ends: NodeAttachments) -> Option<(CanvasCoord, CanvasCoord)> {
+    match anchor {
+        .Segment { start, end } => .Some((start, end)),
+        .Endpoint { endpoint, coord, direction } => {
+            let attachment = if endpoint == .Start { ends.start } else { ends.end }
+            let is_valid = coord != attachment.contact
+                && attachment.allows_escape(coord)
+                && direction == attachment.outward.opposite()
+            if is_valid { .Some((coord, coord)) } else { .None }
+        },
+        .PlacementHint(_) => .None,
+    }
+}
+
+/// A line that has a branch goes exactly its way. `has_leader` says whether the first line of the branch has its place.
+pub fn RouteCheck.keeps_branch(
+    check: RouteCheck,
+    route: PreparedRoute,
+    branch: AllocatedBranch,
+    has_leader: bool,
+    input: RoutingInput,
+    mut ledger: merman_model.ResourceLedger
+) -> bool fails { merman_model.AsciiError } {
+    ledger.charge_layout_work(1)?
+    if !has_leader { return false }
+    let leader = input.edges[branch.group]
+    let shared = if branch.shared_endpoint == .Start { leader.from } else { leader.to }
+    ledger.charge_layout_work(shared.len() * 2)?
+    for index in 1..4u64 {
+        ledger.charge_layout_work(1)?
+        let from = branch.points[index - 1]
+        let to = branch.points[index]
+        let distance = step_distance(from, to)
+        if distance > route.plan.cells.len() { return false }
+        let axis = axis_mask(step_between(from, to))
+        let coord = from
+        for step in 0..distance + 1 {
+            ledger.charge_layout_work(1)?
+            let .Some(cell) = check.cells.get_cloned(cell_key(coord)) else { return false }
+            let is_inside = step > 0 && step < distance
+            if is_inside && route.plan.cells[cell].mask() & axis != axis { return false }
+            if step < distance { coord = step_towards(coord, to) }
+        }
+    }
+    for index in 0..route.plan.cells.len() {
+        ledger.charge_layout_work(1)?
+        if route.plan.is_suppressed(index) { continue }
+        let coord = route.plan.cells[index].coord
+        let is_contact = coord == branch.attachments.start.contact || coord == branch.attachments.end.contact
+        if !is_contact && !branch.passes(coord) { return false }
+    }
+    for label in route.plan.labels {
+        ledger.charge_layout_work(1)?
+        let .Segment { start, end } = label.anchor else { return false }
+        if branch.label_host != .Some((start, end)) { return false }
+    }
+    true
+}
+
+pub fn AllocatedBranch.passes(branch: AllocatedBranch, coord: CanvasCoord) -> bool {
+    for index in 1..4u64 {
+        if corner_area(branch.points[index - 1], branch.points[index]).contains(coord) { return true }
+    }
+    false
+}

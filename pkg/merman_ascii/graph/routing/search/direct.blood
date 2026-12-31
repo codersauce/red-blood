@@ -1,0 +1,306 @@
+// Tries simple shapes first: straight lines, and lines with one or two turns between or around the boxes.
+// Ported from merman-ascii-graph-0.13.1/src/graph/routing/terminal/direct.rs.
+namespace merman_ascii
+
+/// At most this many pairs of ports that follow the diagram's direction.
+priv const PREFERRED_PORTS: u64 = 3
+
+/// One search among these shapes.
+priv struct DirectSearch {
+    priv geometry: CompoundRouteGeometry
+    priv forward: Option<StepDirection>
+    /// Lanes beyond everything that's there.
+    priv first: CanvasCoord
+    priv last: CanvasCoord
+    priv best: Option<ScoredPlan> = .None
+}
+
+/// How crowded a pair of ports is. Less is better.
+@derive(Copy, Eq, Ord)
+priv struct PairKey {
+    priv target_usage: u64
+    priv source_usage: u64
+    priv is_sideways: bool
+}
+
+pub fn SceneOccupancy.plan_direct_route(
+    scene: SceneOccupancy,
+    input: RoutingInput,
+    layout: RoutedLayout,
+    owner: RouteOwner,
+    mut work: RoutingWork,
+    mut ledger: merman_model.ResourceLedger
+) -> Option<ScoredPlan> fails { merman_model.AsciiError } {
+    if !layout.ends_have_borders(owner, mut ledger)? { return .None }
+    let from = EndpointGeometry.for_request(input, layout, owner, .Start, mut ledger)?
+    let to = EndpointGeometry.for_request(input, layout, owner, .End, mut ledger)?
+    let starts = central_ports(terminal_ports(from, layout, input.charset, mut ledger)?, mut ledger)?
+    let ends = central_ports(terminal_ports(to, layout, input.charset, mut ledger)?, mut ledger)?
+    let forward = input.forward_direction(layout, owner, mut ledger)?
+    let search = scene.direct_search(layout, owner, forward)
+    if forward is .Some(way) {
+        let start_marker = input.edges[owner.edge].start_marker
+        let from_ports = terminal_ports(from, layout, input.charset, mut ledger)?
+        let good_starts = scene.preferred_ports(from_ports, way, .Start, start_marker, mut ledger)?
+        let to_ports = terminal_ports(to, layout, input.charset, mut ledger)?
+        let good_ends = scene.preferred_ports(to_ports, way.opposite(), .End, start_marker, mut ledger)?
+        for start in good_starts {
+            for end in good_ends {
+                search.try_pair(true, start, end, scene, input, layout, owner, mut work, mut ledger)?
+                if search.best is .Some(found) && !found.score.has_congestion() { return .Some(found.clone()) }
+            }
+        }
+    }
+    for start in starts {
+        for end in ends { search.try_pair(false, start, end, scene, input, layout, owner, mut work, mut ledger)? }
+    }
+    move search.best
+}
+
+priv fn SceneOccupancy.direct_search(
+    scene: SceneOccupancy,
+    layout: RoutedLayout,
+    owner: RouteOwner,
+    forward: Option<StepDirection>
+) -> DirectSearch {
+    let from = layout.ends[owner.from]
+    let to = layout.ends[owner.to]
+    let least = layout.protected.min_extent
+    let most = scene.occupied_extent
+    DirectSearch {
+        geometry: CompoundRouteGeometry.new(layout.groups, from, to),
+        forward,
+        first: CanvasCoord {
+            x: std.num.min(least.x, std.num.min(from.x, to.x)).saturating_sub(2),
+            y: std.num.min(least.y, std.num.min(from.y, to.y)).saturating_sub(2),
+        },
+        last: CanvasCoord {
+            x: std.num.max(most.x, std.num.max(from.right(), to.right())) + 2,
+            y: std.num.max(most.y, std.num.max(from.bottom(), to.bottom())) + 2,
+        },
+    }
+}
+
+/// The middle of each side.
+priv fn central_ports(
+    ports: Vec<TerminalPort>,
+    mut ledger: merman_model.ResourceLedger
+) -> Vec<TerminalPort> fails { merman_model.AsciiError } {
+    ledger.charge_layout_work(ports.len())?
+    let central: Vec<TerminalPort> = []
+    for outward in STEP_DIRECTIONS {
+        // The middle of a side comes first.
+        for port in ports {
+            if port.attachment.outward != outward { continue }
+            central.push(port)
+            break
+        }
+    }
+    move central
+}
+
+/// Free ports on the right side, near the middle.
+priv fn SceneOccupancy.preferred_ports(
+    scene: SceneOccupancy,
+    ports: Vec<TerminalPort>,
+    outward: StepDirection,
+    endpoint: MarkerEndpoint,
+    start_marker: GraphEdgeMarker,
+    mut ledger: merman_model.ResourceLedger
+) -> Vec<TerminalPort> fails { merman_model.AsciiError } {
+    let selected: Vec<TerminalPort> = []
+    for port in ports {
+        ledger.charge_layout_work(1)?
+        if port.attachment.outward != outward { continue }
+        if scene.port_usage(port.attachment, endpoint, start_marker) != 0 { continue }
+        selected.push(port)
+        if selected.len() == PREFERRED_PORTS { break }
+    }
+    move selected
+}
+
+priv fn DirectSearch.best_key(search: DirectSearch) -> Option<PairKey> {
+    let .Some(found) = search.best else { return .None }
+    .Some(PairKey {
+        target_usage: found.score.target_port_reuse,
+        source_usage: found.score.source_port_reuse,
+        is_sideways: !follows_direction(found.plan.attachments, search.forward),
+    })
+}
+
+priv fn DirectSearch.try_pair(
+    mut search: DirectSearch,
+    is_preferred: bool,
+    start: TerminalPort,
+    end: TerminalPort,
+    scene: SceneOccupancy,
+    input: RoutingInput,
+    layout: RoutedLayout,
+    owner: RouteOwner,
+    mut work: RoutingWork,
+    mut ledger: merman_model.ResourceLedger
+) fails { merman_model.AsciiError } {
+    ledger.charge_layout_work(1)?
+    if owner.from == owner.to && start.attachment.contact == end.attachment.contact { return }
+    let ends = NodeAttachments { start: start.attachment, end: end.attachment }
+    let key = PairKey {
+        target_usage: scene.port_usage(end.attachment, .End, .Open),
+        source_usage: scene.port_usage(start.attachment, .Start, input.edges[owner.edge].start_marker),
+        is_sideways: !follows_direction(.Some(ends), search.forward),
+    }
+    if !work.is_collecting && search.best_key() is .Some(least) && key > least { return }
+    let tried_straight = false
+    for points in search.shapes(is_preferred, start, end) {
+        ledger.charge_layout_work(1)?
+        let .Some(length) = direct_length(points, ends) else { continue }
+        if is_straight(points) {
+            if tried_straight && !work.is_collecting { continue }
+            tried_straight = true
+        }
+        if !work.is_collecting && search.cannot_be_better(key, length) { continue }
+        if !search.frames_allow(points, ends, layout, mut ledger)? { continue }
+        let .Some(path) = direct_path(points, ends, mut ledger)? else { continue }
+        for host in terminal_label_hosts(path, owner.labels.middle, mut ledger)? {
+            let edge = input.edges[owner.edge]
+            let planned = plan_terminal_path(path, ends, edge, host, input.charset, mut ledger)?
+            let .Some(plan) = planned else { continue }
+            let admitted = scene.admit_candidate(input, layout, move plan, owner, mut work, mut ledger)?
+            let .Some(found) = admitted else { continue }
+            let is_better = match search.best {
+                .Some(best) => RouteRank.of(found, search.forward).is_better(RouteRank.of(best, search.forward)),
+                .None => true,
+            }
+            if is_better { search.best = .Some(move found) }
+        }
+    }
+}
+
+/// The length alone says that the shape can't win.
+priv fn DirectSearch.cannot_be_better(search: DirectSearch, key: PairKey, length: u64) -> bool {
+    let .Some(found) = search.best else { return false }
+    if search.best_key() != .Some(key) { return false }
+    let total = found.score.total_cost
+    length > total || (length == total && found.score.has_no_tie_breaker_penalties())
+}
+
+priv fn DirectSearch.frames_allow(
+    search: DirectSearch,
+    points: Vec<CanvasCoord>,
+    ends: NodeAttachments,
+    layout: RoutedLayout,
+    mut ledger: merman_model.ResourceLedger
+) -> bool fails { merman_model.AsciiError } {
+    let from = ends.start.contact
+    for point in points {
+        if !search.geometry.allows_segment(layout.groups, .Some(ends), from, point, mut ledger)? { return false }
+        from = point
+    }
+    search.geometry.allows_segment(layout.groups, .Some(ends), from, ends.end.contact, mut ledger)?
+}
+
+/// The turns of every shape between two ports.
+priv fn DirectSearch.shapes(
+    search: DirectSearch,
+    is_preferred: bool,
+    start: TerminalPort,
+    end: TerminalPort
+) -> Vec<Vec<CanvasCoord>> {
+    let s = start.berth
+    let e = end.berth
+    let middle_x = std.num.min(s.x, e.x) + abs_diff(s.x, e.x) / 2
+    let middle_y = std.num.min(s.y, e.y) + abs_diff(s.y, e.y) / 2
+    let shapes: Vec<Vec<CanvasCoord>> = [
+        [s, CanvasCoord { x: e.x, y: s.y }, e, e],
+        [s, CanvasCoord { x: s.x, y: e.y }, e, e],
+        over_column(s, e, middle_x),
+        over_row(s, e, middle_y),
+        over_column(s, e, search.last.x),
+        over_row(s, e, search.last.y),
+        over_column(s, e, search.first.x),
+        over_row(s, e, search.first.y),
+    ]
+    if !is_preferred { return move shapes }
+    // Turns right beside a box as well, because another line can have the middle already.
+    let turns: [Option<CanvasCoord>; 2] = [
+        step_within(s, start.attachment.outward, search.last),
+        step_within(e, end.attachment.outward, search.last),
+    ]
+    for turn in turns {
+        let .Some(at) = turn else { continue }
+        let is_horizontal = start.attachment.outward.is_horizontal()
+        shapes.push(if is_horizontal { over_column(s, e, at.x) } else { over_row(s, e, at.y) })
+    }
+    move shapes
+}
+
+priv fn over_column(s: CanvasCoord, e: CanvasCoord, x: u64) -> Vec<CanvasCoord> {
+    [s, CanvasCoord { x, y: s.y }, CanvasCoord { x, y: e.y }, e]
+}
+
+priv fn over_row(s: CanvasCoord, e: CanvasCoord, y: u64) -> Vec<CanvasCoord> {
+    [s, CanvasCoord { x: s.x, y }, CanvasCoord { x: e.x, y }, e]
+}
+
+priv fn is_straight(points: Vec<CanvasCoord>) -> bool {
+    let first = points[0]
+    !points.any { point => point.x != first.x } || !points.any { point => point.y != first.y }
+}
+
+/// How many cells the way has. None if it goes askew or back, or if it doesn't fit the ends.
+priv fn direct_length(points: Vec<CanvasCoord>, ends: NodeAttachments) -> Option<u64> {
+    let arrival = ends.end.outward.opposite()
+    let length: u64 = 1
+    let last: Option<StepDirection> = .None
+    for index in 1..points.len() {
+        let from = points[index - 1]
+        let to = points[index]
+        if from == to { continue }
+        if from.x != to.x && from.y != to.y { return .None }
+        let heading = step_between(from, to)
+        let is_allowed = match last {
+            .Some(previous) => heading != previous.opposite(),
+            .None => heading == ends.start.outward,
+        }
+        if !is_allowed { return .None }
+        last = .Some(heading)
+        length += step_distance(from, to)
+    }
+    let is_arriving = if last is .Some(heading) { heading == arrival } else { ends.start.outward == arrival }
+    if is_arriving { .Some(length) } else { .None }
+}
+
+/// All cells of the way. None also if it crosses itself.
+pub fn direct_path(
+    points: Vec<CanvasCoord>,
+    ends: NodeAttachments,
+    mut ledger: merman_model.ResourceLedger
+) -> Option<Vec<CanvasCoord>> fails { merman_model.AsciiError } {
+    let .Some(length) = direct_length(points, ends) else { return .None }
+    let corners: Vec<CanvasCoord> = [points[0]]
+    for point in points { if point != corners[corners.len() - 1] { corners.push(point) } }
+    for first in 1..corners.len() {
+        for other in first + 2..corners.len() {
+            let own = corner_area(corners[first - 1], corners[first])
+            if own.intersects(corner_area(corners[other - 1], corners[other])) { return .None }
+        }
+    }
+    ledger.charge_layout_work(length)?
+    let cursor = points[0]
+    let path: Vec<CanvasCoord> = [cursor]
+    for corner in corners {
+        while cursor != corner {
+            cursor = step_towards(cursor, corner)
+            path.push(cursor)
+        }
+    }
+    .Some(move path)
+}
+
+priv fn corner_area(from: CanvasCoord, to: CanvasCoord) -> OccupiedRect {
+    OccupiedRect {
+        x: std.num.min(from.x, to.x),
+        y: std.num.min(from.y, to.y),
+        right: std.num.max(from.x, to.x) + 1,
+        bottom: std.num.max(from.y, to.y) + 1,
+    }
+}
