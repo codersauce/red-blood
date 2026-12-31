@@ -27,6 +27,7 @@ As of 2026-12-31. Eight are open. Question 15 is needed as soon as the nineteent
 - **Mermaid diagrams: count the work instead of the time.** Rust red stops drawing after 200 ms. The port would count its steps and stop after a fixed number of them, chosen so that it takes less than 200 ms on this Mac. Then the same file looks the same on every computer. A diagram that needs more stays visible as source text, as in Rust red.
 - **Helix mode: `:earlier 3` goes back three steps.** Rust red only goes back one, whatever the number is.
 - **Helix mode: a click into another window while typing.** Rust red ends there. In the port, you go on typing in the other file, and each file gets its own undo step.
+- **Searches: `.*foo|.*bar` finds the first half first.** In `a foo bar`, `s` in Helix mode selects `a foo` and ` bar` in the port, as Perl's rules say. Rust red selects the whole line, because of a mistake in Rust's regex library. It takes two halves with the same start, and a start that can have several lengths.
 
 **The beta**
 - It comes as a package, not as a build on your Mac as `PLAN.md` says.
