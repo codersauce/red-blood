@@ -1,6 +1,6 @@
 # Questions for the next stop
 
-As of 2026-12-31. Six are open, and none is urgent. Everything else is below as "I'd do it like this unless you object".
+As of 2026-12-31. Eight are open. Question 15 is needed as soon as the nineteenth package is tested, and question 16 for the package with the Bash rules. The others aren't urgent. Everything else is below as "I'd do it like this unless you object".
 
 ## Please decide
 
@@ -18,6 +18,8 @@ As of 2026-12-31. Six are open, and none is urgent. Everything else is below as 
 12. *Answered: yes, see "Decided" below.*
 13. *Answered: yes, see "Decided" below.*
 14. *Answered: yes, see "Decided" below.*
+15. **May you get the nineteenth package exactly as it was tested, although it isn't in `main` in that form?** `main` has had Helix mode and Mermaid diagrams since 2026-12-31, 13:16 (b878aac4), and the nineteenth was tested without them. Joined, the two need a full review and a complete round of their own, which is planned for the twentieth package. My advice is yes: you'd get the repairs sooner, in the state that was tested. If you say no, the nineteenth and the twentieth become one package.
+16. **May 321 recorded conversations with Claude Code change before the move to red 0.18.1?** With your Bash rules, the port asks Claude Code for its settings at each turn, as 0.18.1 does. 320 recordings in `claude_sessions.jsonl` and one in `claude_starts.jsonl` then need exactly this one request more. They'd be recorded with red 0.18.1 and the old version number, so that nothing else changes, in a commit of its own with the list of rows. Your yes to question 10 is for the move itself, and this comes earlier. My advice is yes.
 
 ## I'd do it like this unless you object
 

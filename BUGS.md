@@ -30,6 +30,15 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **Known gap:** if the newest snapshot has both a journal block of a newer red and a damaged undo history, the port treats it as damaged. It makes the copy and then replaces the file, so the text isn't lost. Read in the code.
 - **Another known gap:** if `--resume` has set a journal aside and red crashes again during its first save, the next `--resume` can stop with "missing journal". That takes two different snapshots with the same number, which only a made-up test has. The journal is in `failed-journals`, with a copy of the newest snapshot, so no text is lost. Read in the code. The ordinary way goes on: tried on 2026-12-29 with the finished fourteenth package, with a crash at 14 moments around that save.
 
+### The port with Helix mode (`main` since b878aac4): after a formatter, the next letters go into the first line
+
+- **Where:** `rebase_felix_views_for` in `red/editor/felix/input.blood`, called by `finish_document_edit` in `red/editor/documents/changes.blood`. A formatter replaces the whole text, and Helix's selection goes to the start of what was replaced.
+- **How it happens:** in Helix mode, with `one`, `two` and `six`, press `j`, and let a formatter add a line, by hand or on save. The cursor is still drawn further down, but `iZ` types into the first line.
+- **After a reload,** the letters go to the right place, but the cursor is drawn at its old one until the next key. **While you type,** a reload that changes your own line moves the insertion to the end of that line.
+- **What's lost:** nothing, `u` brings everything back.
+- **Status:** tried on 2026-12-31 in a test with 36 cases, on the nineteenth package joined with `main`. For `main` itself, only read in the code: it replaces the text there in the same way. In Rust red 881ac1915, a formatter replaces the whole text, too (read, not tried).
+- **Repaired** on `with-helix`, for the twentieth package. Test: `red/editor/felix/outside_edits_tests.blood`. No installed package has Helix mode yet.
+
 ### red 881ac1915 and the port: after `VjI`, a click into another file in Insert mode types into that file
 
 - **Where:** `pending_select_action`, the actions that Escape repeats in the other lines of the selection. It doesn't know which file it belongs to. In the port, `follow_insertion` in `red/editor/insert_keys/stop.blood` could end it.
