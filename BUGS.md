@@ -37,14 +37,14 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 
 ### The port with Mermaid diagrams (`main` since b878aac4): a short diagram in a Markdown file can end red or fill the memory
 
-- **Where:** `pkg/merman_parse` and `pkg/merman_ascii`, called by `Source.text` in `red/ui/mermaid`. Red draws diagrams while it lays out the window, and `markdown_mermaid` is on by default. Answers from an agent take the same way.
+- **Where:** `pkg/merman_parse` and `pkg/merman_ascii`, called by `Source.text` in `red/ui/mermaid`. Red draws diagrams while it lays out the window, and Rust red has `markdown_mermaid` on by default. Answers from an agent take the same way.
 - **These end the program at once** (`integer_overflow`): in `block-beta`, `columns 99999999999999999999999` or `a:4000000000000000000 b`. In `gantt`, a duration such as `99999999999999999d`, the start date `9223372036854775807-01-01`, or the same number with `dateFormat X`.
 - **An ordinary class diagram ends it, too,** if a name has a letter outside ASCII, such as `class Größe` (`utf8_boundary` in `merman_parse/class_relations.blood`, `match_class_rel_at`). Umlauts in flowcharts, gantt charts and ER diagrams are fine.
 - **This fills the memory:** `space:99999999999` in `block-beta`. It passed 4 GB within 4 seconds. The original stops at 200,000 entries.
 - **This keeps red from answering keys for 2 seconds:** a `gantt` chart of 6.7 KB with 300 excluded days and 120 tasks.
 - **Why:** numbers from the diagram are used without a check. Rust red gives each drawing a deadline that can stop it in the middle (`OperationControl::with_deadline` in `src/mermaid.rs`), but the port has no such limit. `Source.text_timed` would at least measure the time afterwards, but only tests call it. The editor and the conversations call `Source.text`, which doesn't.
 - **Status:** tried on 2026-12-31 with a small program that draws one diagram, as red does (6409fdd7). Not tried in the whole editor yet, so it's open what happens to unsaved text, and whether red ends again when it restores the session.
-- **Way out:** `markdown_mermaid = false` in the settings switches the diagrams off, in Markdown files and in conversations.
+- **Off by default** since 2026-12-31, in Markdown files and in conversations, until this is repaired. A build of `main` from before needs `markdown_mermaid = false` in the settings.
 - **No installed package draws diagrams yet.** This has to be repaired before the twentieth package.
 
 ### The port up to the fourteenth package, and red 881ac1915: after undo in Insert mode, a crash loses what comes after it

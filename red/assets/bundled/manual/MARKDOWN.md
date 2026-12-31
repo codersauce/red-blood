@@ -280,13 +280,14 @@ Drawing never holds up the editor for more than about 0.2 seconds at a time.
 If a file or conversation needs longer, the remaining diagrams stay as source
 until the next change to the text or the window.
 
-`:markdown-mermaid` toggles diagrams in the current split. Set
-`markdown_mermaid = false` to keep every fence as source.
+Diagrams are off by default for now, because some can still end red, and
+others lose an arrow or a label. `:markdown-mermaid` toggles them in the
+current split. Set `markdown_mermaid = true` to draw every diagram.
 
 The agent's conversation draws Mermaid blocks too, as soon as a block is
 complete. Copying rows of a diagram gives its Mermaid source. A selection
 inside a single row copies the visible text, for example one label.
-`markdown_mermaid = false` also applies here.
+This needs `markdown_mermaid = true`, too.
 
 ## Frontmatter
 
@@ -322,7 +323,7 @@ The buffer and undo history stay unchanged.
 | `markdown_tables` | `true` | Draw pipe tables as grids |
 | `markdown_conceal` | `true` | Hide inline markup while wrapping, including GitHub alert markers and balanced inline HTML tags |
 | `markdown_extended_marks` | `true` | Hide `==highlight==` markers and paint the text like `<mark>` |
-| `markdown_mermaid` | `true` | Draw `mermaid` fences as text diagrams |
+| `markdown_mermaid` | `false` | Draw `mermaid` fences as text diagrams |
 | `markdown_frontmatter` | `true` | Draw leading YAML frontmatter as a table |
 | `markdown_math` | `false` | Draw `$...$` and `$$...$$` math as Unicode |
 | `markdown_images` | `"auto"` | How to draw images: `auto`, `kitty`, `iterm2`, `sixel`, `halfblocks`, `off` |
