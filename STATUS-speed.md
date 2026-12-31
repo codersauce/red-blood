@@ -1,6 +1,6 @@
 # Where the speed work stands
 
-For a session that starts fresh. The worktree is `/Users/fcoury/code/red-port.audit/.jobs/speed/bundle`. `SPEED.md` has the goal, the table and what was tried. Last updated 2026-12-31, 03:00.
+For a session that starts fresh. The worktree is `/Users/fcoury/code/red-port.audit/.jobs/speed/bundle`. `SPEED.md` has the goal, the table and what was tried. Last updated 2026-12-31, 13:45.
 
 **In `main` since PR 51** (3681c84f, 2026-12-28): `smaller-snapshots`, the second step of improvement 35. Results are in `tasks/smaller-snapshots.md`.
 
@@ -11,6 +11,8 @@ For a session that starts fresh. The worktree is `/Users/fcoury/code/red-port.au
 **`count-in-groups`** is in `main` since PR 55 (db9f2998, 2026-12-29). The complete table of 2026-12-29 has the fourteenth package's program next to Rust red.
 
 **Pasting:** the 15% more instructions since PR 48 come from the compiler, which builds `parse_csi` as a function of its own (`SPEED.md`, "What the table says"). `@inline` was tried (`inline-paste-check`, 774daf36, not for merging) and changes nothing. "Look only for the end of a paste" in `IDEAS.md` would help. Port core asks the user.
+
+**`walk-pieces-once`** (from `nineteenth-bundle` 03cc77e0) makes counting in very long lines faster, with the user's yes of 2026-12-31, for the twentieth package. Built, and its tests, `blood check` and the linter are fine. **Still to do:** two release builds, `tools/time-red` before and after and against Rust red, the recordings, and then `SPEED.md` and `IDEAS.md`. All of that waits until the nineteenth package's round is through on the second Mac. After that package is merged, the branch moves to `main`.
 
 **`count-to-cursor`** (from 9152f89e) has the two repairs that the user said yes to on 2026-12-30: counting a line only up to the cursor, and the common letters without the table. Measured, the tests and the recordings for motions, selections and wrapped lines pass. Port core merges it for the nineteenth package, with the complete round. The next idea for such text is in `IDEAS.md` and waits for the user.
 
