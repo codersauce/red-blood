@@ -44,6 +44,8 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **This keeps red from answering keys for 2 seconds:** a `gantt` chart of 6.7 KB with 300 excluded days and 120 tasks.
 - **Why:** numbers from the diagram are used without a check. Rust red gives each drawing a deadline that can stop it in the middle (`OperationControl::with_deadline` in `src/mermaid.rs`), but the port has no such limit. `Source.text_timed` would at least measure the time afterwards, but only tests call it. The editor and the conversations call `Source.text`, which doesn't.
 - **Repaired on 2026-12-31** for the twentieth package (d3d68b2d and the commits before it). Numbers are checked, one budget of steps covers all diagrams of a layout, and a drawing that would lose an edge, a label or a frame shows its source instead. 100,000 broken diagrams from random changes didn't end the program.
+- **One way to end red is left in the twentieth package,** found on 2026-12-31 after it was built: a `gantt` chart whose `dateFormat` has letters outside ASCII, such as `YYYY年MM月DD日`, with a date that fits it. `parse_dayjs_strict` in `pkg/merman_parse/gantt_date.blood` cuts such a letter in the middle. It only happens if diagrams are switched on. The repair comes with the twenty-first.
+- **After such an end,** take `markdown_mermaid = true` out of `config.toml` first, and only then run `red --resume`. Then everything is back. With diagrams still on, red can end again while it restores the window. The next `--resume` opens an older snapshot then, and the newest edits are only in the archived journal that red names. Tried with the finished program. Whether every end during a restore does that is still open.
 - **Still off by default,** in Markdown files and in conversations, because some ordinary diagrams stay source text and others are drawn less tidily than by the original. Builds of `main` from before PR 60 need `markdown_mermaid = false` in the settings.
 - **No installed package has had this mistake.**
 
@@ -918,6 +920,13 @@ Both found by Ada in `red/editor/session/before_stop.blood` and only read, not t
 ## red and vimlet
 
 - **The other seven of the 12 problems** are in the same table.
+
+### red 881ac1915, in Helix mode: a click behind the end of a wrapped line can put the cursor on its last letter
+
+- **When:** the window starts inside a wrapped line, a row above the visible ones has a tab, and the click goes behind the end of the line's last row. Anywhere else, the cursor goes behind the last letter.
+- **What happens:** `i` and `X` make `enXd` out of `end`. The port gives `endX`, and so does red without the tab. Tried in eight small cases, with one line of 306 letters in a window 57 columns wide.
+- **Where:** `src/editor/display_layout.rs`, lines 1228 to 1246. The changes of columns of the hidden rows stay in the list for the first visible one.
+- **The port** stays as it is. A click there is the only difference.
 
 ### red after 0.18 (881ac1915): after your first message to the agent, the focus jumps back to the pane while you type in the file
 
