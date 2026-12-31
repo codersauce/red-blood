@@ -10,6 +10,8 @@ from pathlib import Path
 
 RECORDER = Path(__file__).resolve().parent
 ROOT = RECORDER.parents[1]
+sys.path.append(str(ROOT / "tools"))
+import no_browser  # Whoever asks for a copy of red starts it.
 MADE_FROM = ROOT / ".rust/red/target/made-from"  # `setup` replaces everything in there but target
 START = time.time()
 

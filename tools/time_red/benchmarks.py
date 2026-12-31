@@ -15,6 +15,8 @@ import termios
 import time
 from pathlib import Path
 
+import no_browser  # The program of this file runs with our PATH.
+
 from .files import RED
 
 ROOT = Path(__file__).resolve().parents[2]
