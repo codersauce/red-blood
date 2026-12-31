@@ -77,6 +77,24 @@ CASES = {
         "container": ['Container(a, "A", "Go", "Text")\nContainerDb(b, "B", "SQL")\nRel(a, b, "Reads")',
                       'Container_Ext(a, "A", "Go")\nContainer_Boundary(c, "C") {\nContainerQueue(b, "B", "MQ")\n}'],
     },
+    # Kinds that the first cases left out. They stand at the end, so the older ones keep their place.
+    ("state", "stateDiagram-v2\n "): {
+        "descriptions": ["s1 : one\n s1 : two\n s1 --> s2", "s1 : one\n s1 : two\n s1 : three", 'state "T" as s1\n s1 : one\n s1 : two',
+                         "s1 : one<br>x\n s1 : two", "s1 : one\n s1 --> s2 : go\n s1 : two\n note right of s1 : n",
+                         "direction LR\n s1 : one\n s1 : a much longer second\n s1 --> s2 : x\n s2 : q\n s2 : w",
+                         "direction RL\n s1 : one\n s1 : a much longer second\n s1 --> s2 : x\n s2 : q\n s2 : w",
+                         "direction BT\n s1 : one\n s1 : a much longer second\n s1 --> s2 : x\n s2 : q\n s2 : w"],
+    },
+    ("flowchart", "flowchart BT\n"): {
+        "routing_up": ["A --> B\nA -.-> B", "A --> B\nB --> C\nC --> A\nA --> C", "subgraph s[one<br>two]\nsubgraph t[three<br>four]\nA\nend\nend\nA --> B",
+                    "A ==> B\nA -.-> C\nB -.-> D\nC ==> D", "A[/x/] --> B[\\y\\]\nB --x C\nC o--o A"],
+    },
+    ("flowchart", "flowchart RL\n"): {
+        "routing_left": ["A --> B\nB --> C\nC --> A", "A -->|yes| B\nA -->|no| C\nB & C --> D", "A[/x/] --> B[\\y\\]\nB --x C\nC o--o A", "A --> A\nA --> B"],
+    },
+    ("class", "classDiagram\n "): {
+        "nested": ['namespace P["Long Layer"] {\nnamespace F {\nclass D\nclass Q\n}\nnamespace C {\nclass R\n}\n}\nP.F.D --> P.C.R : calls\nP.F.Q --> P.C.R : calls'],
+    },
 }
 
 for (family, head), options in CASES.items():
