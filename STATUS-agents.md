@@ -18,6 +18,9 @@
 - **Split and joined lines** (red's pull request 677 gets a repair for them), tried on 79dac629 with 560 cases, nothing repaired: marks, the last selection and typed text are right. In Normal and Visual mode, a reload and a formatter leave the cursor and the selection's start in the first half's line. In Insert mode, a cursor right at the break stays at the end of the first half. The trial is in `.jobs/undo-trials/split`. The repair waits for red's finished version. **For the later branch:** a BUGS.md entry with the numbers (15 of 112 in Insert mode, 50 in Normal, 70 in Visual) and the example, and the test as the check for the repair.
 - **After the merge:** tell Port catch-up about `follow_insertion` in `red/editor/events/process.blood` and about the wait for emptied files.
 
+**`with-helix` (6409fdd7), read and tried on `helix-outside`, 2026-12-31:** Port core joined the nineteenth package with Helix mode and Mermaid. No mistake found in how my code was joined. Eight new tests in `red/editor/felix/outside_selections_tests.blood`: several selections, Select mode, typing at several places, a revert, a second window, a file that isn't in front, a snippet with two cursors, and that an edit of the user's own never counts as one from outside.
+- **In a snippet:** if somebody replaces the snippet's own line, the snippet ends, as in Vim mode. In Helix mode, the next letters then go into the middle of the old default text (`aXY1`), where the cursor is. No text is lost. Nothing changed.
+
 **Before that, up to 5da9dbaa:**
 - **Speed, asked for by Port core:** a whole new text is compared once (311c4d1b), the window uses that comparison (c962e552), and all comparisons of an edit share 250 ms (d3bb174f). While typing, 2 MB with every line changed take 256 ms instead of 1,047, and an added line in 60 MB takes 11 instead of 442. Three runs each on this Mac. The final numbers come from the second Mac.
 - **`kept_line`:** in a long file whose every line changes, the cursor went to the end of the text (line 80 to 199 in 90 KB), also before the speed steps. Now it keeps its line (7d604468). Port core found two mistakes in that, both repaired in d5affe76: deleted lines, and a block that gets shorter.
@@ -373,7 +376,7 @@ Before each area I read the same list in `STATUS.md`, `STATUS-syntax.md` and `ST
 
 ## Where to continue
 
-The big runs happen on the second Mac now: `ssh m3pro port/run BRANCH COMMAND`, after `tools/push BRANCH`. On this Mac only `check`, `lint` and the tests of single files.
+The big runs happen on the second Mac now: `port/run BRANCH COMMAND` over there, after `tools/push BRANCH`. On this Mac only `check`, `lint` and the tests of single files.
 
 1. PR 32: one new test failed on Linux, because it counted files that the CI runner left open. Repaired in c4ab8b66, and `main` with PR 31 is merged in. The checks of that state run on the second Mac (branch `agents-check`, without a PR). Linux itself is only in the CI: the jail is a Mac too, and Docker is off here. **Don't push to PR 32 any more:** Port core merges 815be8c5 through `merge-32`, together with `plugin-purge` and `speed-next`, so that it costs one run. `pictures` in `check-sessions` failed because the check took `COLORTERM` from whoever started it. PR 31 has the repair (00b1aad4).
 2. Claude's real question was shown and cancelled. Never answer it with yes. For another try, take a new repository outside of the port's folders, send one key at a time, and look before Enter.
