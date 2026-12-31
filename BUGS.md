@@ -6,6 +6,35 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 
 ## Can lose work, hang or crash the installed red
 
+### The port with Helix mode (`main` since b878aac4): after going to another undo branch, a crash loses what was typed since the last snapshot
+
+- **Where:** `Buffer.choose_redo_node` in `red/text/buffer/history.blood`, called by `navigate_felix_history` in `red/editor/felix/navigation.blood`. It chooses the branch for the next redo, but the journal doesn't learn of the choice.
+- **How it happens:** in Helix mode, with `base ba`, type `i`, `A`, Escape, `u`, `i`, `B`, Escape and Alt-u. Alt-U, `:earlier` and `:later` do the same if they lead into another branch.
+- **What's lost:** after a crash, everything typed since the last snapshot, in all open files. The recovery redoes the wrong branch, notices it (`wrong history target`) and sets the journal aside. A copy stays in `failed-journals`, but red doesn't bring anything back from it.
+- **Status:** tried on 2026-12-31 with `kill -9` and `red --resume` (a6a37622). Rust red has no journal, so only the last snapshot counts there. Vim mode doesn't use this function, and no installed package has Helix mode yet.
+- **Repair:** written on `undo-branch-steps`, for the twentieth package. Its test, random actions in `red/editor/session/replay_journal_tests.blood`, hasn't run yet.
+
+### The port with Helix mode (`main` since b878aac4): after a completion, the next letters land inside the word
+
+- **Where:** `apply_felix_completion` in `red/editor/felix/completion.blood`. It puts the old selection back after the edits, so the selection doesn't move along with them. Rust red sets it before the edits (`src/editor/felix.rs:2251`).
+- **How it happens:** in Helix mode, with `foobar` in the first line, type `fo` in the second, accept `foobar` and type `(`. That gives `fo(obar` instead of `foobar(`. Words from open files are affected too, and they're on by default. Snippets aren't.
+- **It can end red:** if the completion makes the last line shorter, the selection is behind the end of the text, and the next step stops at an assert in `pkg/rope/convert.blood`.
+- **Status:** tried on 2026-12-31 in the finished program against Rust red (a6a37622). The end of red was only tried in a small test (6409fdd7). Vim mode doesn't use this function, and no installed package has Helix mode yet.
+- **To be repaired** before the twentieth package.
+
+### red 881ac1915 and the port, in Helix mode: a click into another window while typing ends red
+
+- **How it happens:** in Helix mode, open two files side by side, type `i` and a letter, click into the other file and type another letter.
+- **Where:** the click changes the window, but not the mode, and no undo step is open in the other file. Rust red panics in `src/buffer/history.rs:42`, and the port stops at the assert in `red/editor/edit/replace_range.blood:65`. The cause is only read.
+- **Status:** tried on 2026-12-31 in both finished programs (port a6a37622). What `--resume` brings back after it is still open. Way out: Escape before the click.
+- **To be repaired** in the port before the twentieth package. No installed package has Helix mode yet.
+
+### The port with Helix mode (`main` since b878aac4): `s`, `K` and `*` find wrong places, and `:earlier` with a huge number hangs
+
+- **`$`, `\b`, `\B` and `\z`** match at the end of each selection, as if the text ended there (`query_apply` in `pkg/felix_core/search.blood`). With `foo` and `foobar` in two lines, `%`, `s`, `foo`, Enter, `K`, `^foo$`, Enter and `d` also delete the `foo` of `foobar`. In Rust red, only the first line gets deleted.
+- **`:earlier 99999999999`** goes through each of these steps, although nothing is left to undo (`red/editor/felix/dispatch.blood:171`). Rust red stops at once.
+- **Status:** tried on 2026-12-31 in the finished program (a6a37622) against Rust red. **To be repaired** before the twentieth package.
+
 ### The port with Mermaid diagrams (`main` since b878aac4): a short diagram in a Markdown file can end red or fill the memory
 
 - **Where:** `pkg/merman_parse` and `pkg/merman_ascii`, called by `Source.text` in `red/ui/mermaid`. Red draws diagrams while it lays out the window, and `markdown_mermaid` is on by default. Answers from an agent take the same way.
