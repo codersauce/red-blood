@@ -30,6 +30,14 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **Known gap:** if the newest snapshot has both a journal block of a newer red and a damaged undo history, the port treats it as damaged. It makes the copy and then replaces the file, so the text isn't lost. Read in the code.
 - **Another known gap:** if `--resume` has set a journal aside and red crashes again during its first save, the next `--resume` can stop with "missing journal". That takes two different snapshots with the same number, which only a made-up test has. The journal is in `failed-journals`, with a copy of the newest snapshot, so no text is lost. Read in the code. The ordinary way goes on: tried on 2026-12-29 with the finished fourteenth package, with a crash at 14 moments around that save.
 
+### The port up to the eighteenth package: a change from outside moves a selection off its text, and Ctrl-U with several cursors deletes older text
+
+- **A running selection** (`v`, `V`, Ctrl-V) keeps its line numbers when a reload, a formatter, an agent or a language server changes the file. In a file with the lines a, b, c and d, `jVj` selects b and c. If a line arrives above them after that, `d` deletes a and b after a reload, and one line too many after an agent's or a server's edit. In Normal mode, the cursor keeps its line number after a reload or a formatter, so `dd` hits another line.
+- **Several cursors in Insert mode:** if the file changes while you type, only one cursor goes on, and the others are dropped without a word. It has also lost the place where the typing started, so Ctrl-U deletes back to the start of the line and Ctrl-W to the start of the word. With aa, bb and cc, cursors in column 1 of the first two lines, `i`, a new line above, `XY` and Ctrl-U, the old `a` in front is gone, too. Without a change from outside, both keys stop at the right place.
+- **What's lost:** nothing for good, `u` brings it back.
+- **Way out:** press Escape and select again if the file changed. With several cursors, no Ctrl-U or Ctrl-W after such a change.
+- **Status:** tried on 2026-12-31 in tests. The several cursors on 56ba4f75, whose program is the eighteenth package's, after a reload and an agent's edit; a formatter and a server weren't tried. The selection on the branch `selection-after-reload`, with all six ways that a file can change. Rust red repairs both in its pull request 677. The port's repair is meant for the nineteenth package.
+
 ### red 881ac1915 and the port: an agent's edit or a forced reload while you type lands in your own undo step
 
 - **Where:** `begin_transaction_with_origin` does nothing while a step is open (`src/undo.rs:351`, `red/text/undo/history.blood`). An agent's edit (`src/editor.rs:9102`, `red/editor/agent/write.blood`) and `ReloadFile(true)` (`src/editor.rs:21753`, `red/editor/actions/files.blood`) then go on in the user's open step and end it.
