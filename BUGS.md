@@ -921,6 +921,13 @@ Both found by Ada in `red/editor/session/before_stop.blood` and only read, not t
 
 - **The other seven of the 12 problems** are in the same table.
 
+### red 881ac1915, in Helix mode: a click behind the end of a wrapped line can put the cursor on its last letter
+
+- **When:** the window starts inside a wrapped line, a row above the visible ones has a tab, and the click goes behind the end of the line's last row. Anywhere else, the cursor goes behind the last letter.
+- **What happens:** `i` and `X` make `enXd` out of `end`. The port gives `endX`, and so does red without the tab. Tried in eight small cases, with one line of 306 letters in a window 57 columns wide.
+- **Where:** `src/editor/display_layout.rs`, lines 1228 to 1246. The changes of columns of the hidden rows stay in the list for the first visible one.
+- **The port** stays as it is. A click there is the only difference.
+
 ### red after 0.18 (881ac1915): after your first message to the agent, the focus jumps back to the pane while you type in the file
 
 - **Where:** `commit_sent_prompt` in the bundled agent plugin's `pane.lua:67`. After the first message in a new pane, it focuses the message field once the message has reached the agent, even if you have left the pane by then.
