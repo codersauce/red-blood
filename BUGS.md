@@ -75,6 +75,17 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **The same behind the command line:** open it with a key of your own in Insert mode, right after `o` on an indented line. If an agent, another program, a forced reload, a formatter or a language server adds or removes a line above in the meantime, another line with only spaces can lose them as soon as you type somewhere else in Insert mode. Tried on 2026-12-31 for a changed file, with the finished seventeenth package and 881ac1915, both the same (`behind_command_line.py` in `.jobs/undo-trials`).
 - **Repaired in the port** on `edits-while-typing`, both. Tests: `outside_edits_tests.blood` and `outside_edits_endings_tests.blood` in `red/editor/edit`.
 
+### The port up to the eighteenth package: a change from outside moves a selection off its text, and Ctrl-U with several cursors deletes older text
+
+- **A running selection** (`v`, `V`, Ctrl-V) keeps its line numbers when a reload, a formatter, an agent or a language server changes the file. In a file with the lines a, b, c and d, `jVj` selects b and c. If a line arrives above them after that, `d` deletes a and b after a reload, and one line too many after an agent's or a server's edit. In Normal mode, the cursor keeps its line number after a reload or a formatter, so `dd` hits another line.
+- **Several cursors in Insert mode:** if the file changes while you type, only one cursor goes on, and the others are dropped without a word. It has also lost the place where the typing started, so Ctrl-U deletes back to the start of the line and Ctrl-W to the start of the word. With aa, bb and cc, cursors in column 1 of the first two lines, `i`, a new line above, `XY` and Ctrl-U, the old `a` in front is gone, too. Without a change from outside, both keys stop at the right place.
+- **What's lost:** nothing for good, `u` brings it back.
+- **Way out:** press Escape and select again if the file changed. With several cursors, no Ctrl-U or Ctrl-W after such a change.
+- **Status:** tried on 2026-12-31 in tests. The several cursors on 56ba4f75, whose program is the eighteenth package's, after a reload and an agent's edit. The selection on the branch `selection-after-reload`, with all six: an agent, a changed file, a forced reload, a formatter by hand and on save, and a language server. Rust red's pull request 677 repairs both, but for a running selection I only found a new text from a file, a formatter or an agent there, no server's edit (read, not run).
+- **Repaired in the port** for the nineteenth package, on `selection-after-reload`, for all six:
+  - Cursor, running selection and window stay with their text (`red/editor/edit/front_places.blood`). The selection always ends at the cursor, also if a line got shorter. A window at the start of the file goes on showing it while the cursor is visible, as Rust red's recording `a_program_moves_the_lines` wants it. An agent's or a server's edit leaves the window as before. Tests: `front_places_tests.blood` and "the cursor, marks and selections stay at their text" in `outside_cases_tests.blood`.
+  - All cursors go on, and Ctrl-U and Ctrl-W stop where the typing started (`move_inserting_cursors` in `red/editor/multi_cursor/insert_keys.blood`). Tests: "every cursor stays at its text" and "cursors in lines that become one line delete no older text" in `outside_cases_tests.blood`.
+
 ### red 881ac1915 and the port: an agent's edit or a forced reload while you type lands in your own undo step
 
 - **Where:** `begin_transaction_with_origin` does nothing while a step is open (`src/undo.rs:351`, `red/text/undo/history.blood`). An agent's edit (`src/editor.rs:9102`, `red/editor/agent/write.blood`) and `ReloadFile(true)` (`src/editor.rs:21753`, `red/editor/actions/files.blood`) then go on in the user's open step and end it.
@@ -100,25 +111,18 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **Marks and the jump list, too:** `'a`, `` `a ``, `'A` and Ctrl-O go to the last line after a changed file, a forced reload or a formatter program, and `` `. `` to the first one. `d'a` then deletes everything between. After a server has replaced the marked line, they are one line too low. Tried in the same way (`places_after.py`).
 - **Repaired in the port** on `selection-after-reload`: `red/editor/edit/kept_places.blood` compares the old and the new text of such a replacement, and the selection, marks and jumps stay with their lines, also after undo, redo and a revert. Tests: `places_after_outside_edits_tests.blood` in the same folder. The expected lines come from Neovim 0.12.2.
 
-### The port up to the eighteenth package: after a reload during a selection, `d` deletes lines that you didn't select
-
-- **Where:** `replace_reloaded_contents` and its neighbors. Outside of Insert mode, the cursor and a running selection kept their line numbers.
-- **How it happens:** in a, b, c, d, press `jVj` to select b and c. Another program adds a line above. `d` now deletes a and b. In Normal mode, `dd` deletes the line above yours in the same way.
-- **What's lost:** nothing for good, `u` brings the lines back.
-- **Status:** tried in the port with an agent, a changed file, a forced reload, both ways to format, and a server. An agent or a server only moved the cursor, so the selection was too long. Rust red's pull request 677 repairs the same for files and formatters. Not tried in Rust red.
-- **Repaired** in `red/editor/edit/front_places.blood`: cursor, selection and window stay with their text. A window at the start of the file goes on showing it while the cursor is visible, as Rust red's recording `a_program_moves_the_lines` wants it. Tests: `front_places_tests.blood` and `outside_cases_tests.blood`.
-
 ### The port: after an edit from outside that changes nearly every line of a long file, a second window can be off by a line
 
 - **Where:** `paired_lines` in `red/editing/paired_lines.blood`. If comparing the texts takes longer than 250 ms, the changed lines pair by their place. If lines were also added or removed, a place is off by as many.
 - **What happens:** with 2 MB, every line changed and two lines added above, the other window went along by one line instead of two. The text is right. Before `selection-after-reload`, the window jumped to the end of the file.
 - **Status:** measured on 2026-12-31, in one run each. Not tried in Rust red.
 
-### The port and red's pull request 677: a mark whose line is gone from the end of the file shows the next line that's added there
+### The port: a mark whose line is gone from the end of the file shows the next line that's added there
 
 - **What happens:** delete the last two lines from outside, one with the mark `a`. `'a` goes to the last line that's left. If somebody then adds a line at the end, `'a` goes to that one. `u` brings the mark back to its old line with the text.
 - **Way out:** set the mark again.
-- **Status:** found on 2026-12-31 by red's random test (`lines_random_tests.blood`) with other seeds, such as 210, 565 and 938. For red it's only read in the code. Not repaired: moving the mark to a line that's still there would make undo lose its old place.
+- **Status:** found on 2026-12-31 by red's random test (`lines_random_tests.blood`) with other seeds, such as 210, 565 and 938. Not repaired: moving the mark to a line that's still there would make undo lose its old place. Neovim 0.12.2 keeps the line number after a reload, so its mark also ends up on new lines, and `u` brings it back, too.
+- **Red's pull request 677** does it the other way (read, not run): `move_marks` puts such a mark on the last line that's left, with its place and its fallback. It stays there when a line is added, but `u` probably can't bring it back to its old line.
 
 ### red 881ac1915 and the port: a file that another program empties and writes again is shown empty in between
 
