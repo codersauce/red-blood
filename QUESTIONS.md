@@ -1,6 +1,6 @@
 # Questions for the next stop
 
-As of 2026-12-31. Nine are open. Question 15 is needed as soon as the nineteenth package is tested, and question 16 for the package with the Bash rules. The others aren't urgent. Everything else is below as "I'd do it like this unless you object".
+As of 2026-12-31. Six are open: 1, 2, 3, 4, 6 and 7. None of them is urgent. Everything else is below as "I'd do it like this unless you object".
 
 ## Please decide
 
@@ -18,9 +18,9 @@ As of 2026-12-31. Nine are open. Question 15 is needed as soon as the nineteenth
 12. *Answered: yes, see "Decided" below.*
 13. *Answered: yes, see "Decided" below.*
 14. *Answered: yes, see "Decided" below.*
-15. **May you get the nineteenth package exactly as it was tested, although it isn't in `main` in that form?** `main` has had Helix mode and Mermaid diagrams since 2026-12-31, 13:16 (b878aac4), and the nineteenth was tested without them. Joined, the two need a full review and a complete round of their own, which is planned for the twentieth package. My advice is yes: you'd get the repairs sooner, in the state that was tested. If you say no, the nineteenth and the twentieth become one package.
-16. **May 320 recorded conversations with Claude Code change before the move to red 0.18.1?** With your Bash rules, the port asks Claude Code for its settings before each message, as 0.18.1 does. In all 320 rows of `claude_sessions.jsonl`, this request gets added once before each message, 1,473 times in all, and the numbers of the later requests move on. Nothing else changes: a script compared all rows, and the old red still writes the old rows byte for byte with the changed recorder. They'd be a commit of their own with the reason. At the move, the version number changes in 53 of them. My advice is yes.
-17. **Should the port get merman's own way of drawing arrows?** Of 2,800 ordinary Mermaid diagrams, sequence and Git diagrams look exactly as in Rust red. Of the flowcharts, only 35 of 400 do, of the state diagrams 69 and of the ER and class diagrams about 120 each. Some lose something: two arrows between the same two boxes become one, and their labels get written over each other. The part that finds the arrows' ways has about 2,200 lines here and 18,700 in merman. Port plugins could port it properly, with the layout up to 32,000 lines of Rust. Or it repairs only what gets lost, and most flowcharts keep looking different. My advice is the first. Until then, a diagram that would lose something stays visible as source text.
+15. *Answered: yes, see "Decided" below.*
+16. *Answered: yes, see "Decided" below.*
+17. *Answered: yes, see "Decided" below.*
 
 ## I'd do it like this unless you object
 
@@ -29,6 +29,7 @@ As of 2026-12-31. Nine are open. Question 15 is needed as soon as the nineteenth
 - **Helix mode: `:earlier 3` goes back three steps.** Rust red only goes back one, whatever the number is.
 - **Helix mode: a click into another window while typing.** Rust red ends there. In the port, you go on typing in the other file, and each file gets its own undo step.
 - **Searches: `.*foo|.*bar` finds the first half first.** In `a foo bar`, `s` in Helix mode selects `a foo` and ` bar` in the port, as Perl's rules say. Rust red selects the whole line, because of a mistake in Rust's regex library. It takes two halves with the same start, and a start that can have several lengths.
+- **`:!` and filters: Ctrl-c also stops a program that the command left behind,** as long as it still holds the output. Rust red ignores Ctrl-c then, and only quitting ends the wait. The port has always done it this way.
 
 **The beta**
 - It comes as a package, not as a build on your Mac as `PLAN.md` says.
@@ -60,6 +61,14 @@ As of 2026-12-31. Nine are open. Question 15 is needed as soon as the nineteenth
 - Quitting keeps saving the settings and then the session. Doing both at once would save up to 10 of 65 ms (estimate) and touches crash safety.
 
 ## Decided
+
+On 2026-12-31, in the afternoon, by you directly:
+
+- **The nineteenth package goes to you exactly as it was tested: yes** (question 15), without Helix mode and Mermaid diagrams, although it isn't in `main` in that form. The twentieth joins them.
+- **320 recorded conversations with Claude Code change: yes** (question 16). In `claude_sessions.jsonl`, one settings request gets added before each message, 1,473 in all, and the later request numbers move on. Nothing else changes, and a script checks that.
+- **The port gets merman's own way of drawing arrows: yes** (question 17), and its layout where the comparison needs it. Port plugins builds it on a branch of its own, and no package waits for it.
+- **Mermaid diagrams are off by default in `main`: yes,** until they're right. `markdown_mermaid = true` or `:markdown-mermaid` still switches them on.
+- **The repairs for the Mermaid crashes and for Helix's `]g` get pushed before a package has them: yes.**
 
 On 2026-12-31, through your other Claude session:
 
