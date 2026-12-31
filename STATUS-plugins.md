@@ -11,14 +11,15 @@ In `~/code/red-port.plugins`. The first session owns `STATUS.md`, `main` and all
 - Recordings of 700 ordinary diagrams and 131 rare options from merman 0.13.1. No old recording changed.
 - The licence texts of what merman and dugong contain of others.
 
-**Ready to merge: `mermaid-last` (a6d435e1, pushed),** a small repair for the twentieth package, on top of `with-helix` de5c17b2. The last run of its tests on Linux x86-64 is still to come; the commit before it passed there.
+**Ready to merge: `mermaid-last` (a6d435e1, pushed),** a small repair for the twentieth package, on top of `with-helix` de5c17b2. Its Mermaid tests pass on Linux x86-64 too, and the slowest diagram there is at 10.4 times the median (limit 20).
 - A Gantt chart with letters such as 年 in its `dateFormat` can't end the program any more.
 - Three costs are counted that weren't: the digits of very small and very large axis numbers, a mind map node that stays open over many lines, and each token of a sequence diagram.
 - The test of the steps has five parts now, each far below the time limit. All diagrams, all widths and the factor of 20 are as before.
 - 303,229 diagrams look the same as before the repair. 1.8 million random ones with unusual letters in the settings: none ended the program.
 
-**NOT READY TO MERGE: `mermaid-routing` (3a61e46f, pushed),** merman's layout and routing, planned for the twenty-first package. It has `mermaid-last` a6d435e1.
+**NOT READY TO MERGE: `mermaid-routing` (d2a8f1c7, pushed),** merman's layout and routing, planned for the twenty-first package. It has `mermaid-last` a6d435e1.
 - **New since ac2ea7ed:** merman's date formats are ported completely (names of months, AM and PM, offsets, excluded days in the chart's own format), with 14 new recordings in a commit of their own. Before, 02:30 PM was drawn as 02:30. No old recording changed.
+- A new random test covers settings with letters from many scripts, in every kind of diagram.
 - **No recordings of the editor have been played on this state yet.**
 - All nine steps are written, and the old routing is gone.
 - **Open: `a_review` in `explores.jsonl`.** On f921dba0 all recordings were played, except the ones with terminals. This one ran into the player's time limit at step 74, once. It gets played three times alone after the twentieth package's round. If it's slow again, the time gets measured first.
