@@ -1802,6 +1802,14 @@ Read in `src/editor/terminal_windows.rs` and `src/editor/agent_watch.rs` by the 
 - **Status:** confirmed by the recorded folds in `pkg/cmark/fixtures/tables.json`. Found by Astra in the job `cmark-scan-words`.
 - **The port** keeps it.
 
+### regex-syntax 0.8.10: two halves that start the same can find another match
+
+- **Where:** `src/hir/mod.rs:3027`, `lift_common_prefix`. It turns `.*foo|.*bar` into `.*(?:foo|bar)`. That isn't the same: now `.*` takes as much as it can before the two halves get their turn, so the first half no longer comes first.
+- **What happens:** in `a foo bar`, `.*foo|.*bar` finds all of it. The first half matches, so it should find `a foo`, as in Perl. With a group around each half, `(.*foo)|(.*bar)`, Rust finds that as well. It takes a common start that can have several lengths, such as `.*`, `a?` or `\w+`.
+- **Shortest test:** `a?a|a?b` in `ab` finds `ab` instead of `a`.
+- **Status:** confirmed with `regex` 1.12.3 and `regex-automata` 0.4.14. All their engines get the same changed pattern.
+- **The port** finds `a foo` and stays that way. In Helix mode with `s`, Rust red then selects the whole line, and the port selects `a foo` and ` bar`. Found with 60,000 random searches in selections, where this was the only difference: `.*\A|[^\n]*.+?` and `n` in `foobar_fooéfoofoobarfoobarab`, with characters 4 to 28 selected backwards. Rust red goes to 0–28, and the port finds nothing, because the first half matches the empty text at the start.
+
 ## Blood
 
 Found in 0.0.19. Issues #917, #717 and #1610 are still open. Tried again with 0.0.25 on 2026-12-28 and with 0.0.28 on 2026-12-30: #917 and #717 still give the wrong result there, and #1610 is still refused. #403 and the loop over pairs are fixed.
