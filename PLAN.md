@@ -797,7 +797,7 @@ Each phase adds what it finds.
   - If nearly all lines of a long file change at once and lines are also added or removed, or if comparing them takes more than 250 ms, the typing keeps its line number, as in Rust red after a reload.
   - If all line endings change and a line is added in the same step, typing on an empty line can go on in another empty line.
 - After a reload, a formatter, a language server's edit or an agent's edit, `'<,'>`, `gv`, marks and the jump list stay with their lines, in every mode. Rust red takes them to the start or the end of the new text, so `:'<,'>s` can change the whole file (`BUGS.md`).
-  - If all lines of the selection are gone, the range is the next line, as in Neovim. If they were at the end of the file, it changes nothing, or the last line if the file doesn't end with a line break. Neovim changes nothing then. The port does the same after your own `d`.
+  - If all lines of the selection are gone, the range is the next line, as in Neovim. If they were at the end of the file, it changes nothing, or the last line if the file doesn't end with a line break. Neovim changes nothing then. After your own `d` at the end of the file, it's always the last line, as before.
   - A mark on a deleted line goes to the next line, or to the last one, as after your own `dd`. Neovim removes it.
 - Ranges with marks, such as `:'a,'bs/x/y/`, don't exist, as in Rust red. There are only `%`, numbers and `'<,'>`.
 - After a forced reload on a key of your own in Insert mode, `u` brings back the letters you just typed. In Rust red they're gone (`BUGS.md`).
