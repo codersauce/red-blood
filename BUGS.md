@@ -68,7 +68,7 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **In Neovim 0.12.2,** with `vim.lsp.util.apply_text_edits` and the same edits, the cursor stays in front of the word: `x` gives `xrenamed`.
 - **What's lost:** nothing.
 - **Status:** read from the recording (row 239, step 12 in `red/editor/fixtures/agent_servers.jsonl`), not tried in 881ac1915. Whether red's pull request 677 changes it isn't known. With the pin that contains it, the row gets recorded again.
-- **In the port,** the cursor stays in front of the word since `edits-while-typing`. For that, the recording has to change in this one place, which waits for the user's yes (`QUESTIONS.md`, question 13).
+- **In the port,** the cursor stays in front of the word since `edits-while-typing`. For that, the recording changed in this one place, with the user's yes (`QUESTIONS.md`, "Decided").
 
 ### red 881ac1915 and the port: reverting a step with several Backspaces puts the letters back in the wrong order
 
