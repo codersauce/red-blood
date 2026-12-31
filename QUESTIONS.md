@@ -1,6 +1,6 @@
 # Questions for the next stop
 
-As of 2026-12-31. Ten are open, and none is urgent. Question 12 is needed for the nineteenth package. Everything else is below as "I'd do it like this unless you object".
+As of 2026-12-31. Eleven are open. The merge of the nineteenth package needs questions 12 and 13, and the others aren't urgent. Everything else is below as "I'd do it like this unless you object".
 
 ## Please decide
 
@@ -16,6 +16,7 @@ As of 2026-12-31. Ten are open, and none is urgent. Question 12 is needed for th
 10. **For the move to red 0.18.1: may the recordings change that red itself changed since the last pin?** The table is in `CATCHUP.md` on the branch `next-pin-018`, "The recordings that change". Each group gets a commit of its own with its reason, such as the new version number, the new stories and the manuals. **One thing in it isn't plain Rust red:** at each turn, 0.18.1 asks Claude Code for its settings, and the port only does that once question 9 has a yes. Until then, a small patch would leave out that one request when 321 sessions with Claude Code are recorded. In a trial, 268 of them stayed the same, and in 53 only the version changed. My advice is yes to both.
 11. **May "What's new" have a headline and a summary of the port's own?** Red's name the Claude Code rules and Revide, and the port has neither. The proposal: "Your unsaved text comes back", and "After a crash, Red tells you about unsaved text. Agents see a terminal only when you share it, and detached sessions end in order."
 12. **May one of our own tests expect another range after an agent's edit?** You select line 3 and leave Visual mode. An agent then puts two new lines right above it and removes the first line. Today `:'<,'>` reaches the two new lines and yours (2 to 4). The nineteenth package would only reach yours (4), as Neovim does. The test "a step of an agent, seen from two windows" expects 2 to 4, because Rust red does that, and `BUGS.md` already has it as a mistake in Rust red. It would change in the two places that say 2 to 4, in a commit of its own. With your own keys, such as `O` right above a selection, the new line still belongs to the range, until that gets repaired later. My advice is yes.
+13. **May one recording of Rust red get another cursor position?** It's row 239, step 12 in `red/editor/fixtures/agent_servers.jsonl`, column 0 instead of 6. You press `i` in front of `old`, and an agent has it renamed to `renamed` through a language server. In Rust red, the cursor is then on the last letter of the new word, so an `x` would give `renamexd`. In the port and in Neovim 0.12.2, it's still in front of the word, so `x` gives `xrenamed`. Of all 278 rows, only this one number changes, and with the pin that contains red's pull request 677, the row gets recorded again. The change is ready as b7716b2f on `nineteenth-bundle`. Without your yes, the row goes back to 6. Then either the port does here what Rust red does, or the test stays listed as open. My advice is yes.
 
 ## I'd do it like this unless you object
 
