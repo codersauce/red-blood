@@ -28,6 +28,7 @@ As of 2026-12-31. Twelve are open. The merge of the nineteenth package needs que
 - The first start says "Install plugins and packs again". Rust red has nothing like it. The longer text was cut off in a window of 80 columns.
 
 **New differences from Rust red that would stay**
+- **After `I` or `A` on several lines and a change to another file in Insert mode,** Escape types nothing into the other file any more. Today both reds put the text for the other lines there (`BUGS.md`). The other lines of the first file stay without the text, as they do now. It comes after the nineteenth package.
 - **Suggestions that arrive while the window changes its size** appear right below the cursor. Rust red leaves the list three rows away.
 - **`]f` after an edit in code with syntax errors** can go to a slightly different place. The port updates one syntax tree per file (improvement 15), and Rust red parses the whole file again for each jump. In a file that was just opened, both agree. You accepted the same for colors and indents.
 - **Linux: a file on another drive where you may not create a trash folder** stays, with "Permission denied". Rust red now copies it to the trash in your home folder, and a change made meanwhile can get lost.
