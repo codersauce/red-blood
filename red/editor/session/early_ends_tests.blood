@@ -1,0 +1,130 @@
+// What `red --resume` does after it ended early, from PLAN.md, Crash safety. Red itself has no journal.
+namespace red.editor
+
+@derive(Copy, Eq)
+priv enum EndsWhile { Repeating, Showing }
+
+/// The text and what the user would see: whether it's plain, and whether the journal was set aside. Nothing is taken
+/// back, as after a crash.
+priv fn resume_that_ends(
+    config: std.path.OsPath,
+    how: EndsWhile
+) -> (str, bool, bool) needs { RestartHost } fails { Error } {
+    let root = config.join_str("sessions")
+    let (claim, base, _) = red.session.SessionStore.resume_for_editor(root) catch { error => fail session_error(error) }
+    defer red.session.EditorClaim.release(move claim) ?? ()
+    let ids = red.text.buffer.BufferIds.new()
+    let result: Result<(red.session.SessionSnapshot, FirstSnapshot, bool), red.session.Error> = try {
+        if how == .Repeating {
+            let attempt = claim.begin_attempt()?
+            let (snapshot, first) = recover_session_journal(
+                claim, config, ids, move base, { _ => () }, attempt.may_repeat_journal()
+            )?
+            (move snapshot, move first, attempt.is_careful())
+        } else { resume_session(claim, config, ids, move base)? }
+    }
+    if result is .Err(error) { fail session_error(error) }
+    let assert .Ok((snapshot, first, is_plain)) = move result
+    (snapshot.buffers[0].contents.clone(), is_plain, first is .Archived { .. })
+}
+
+test "session early ends at the first picture never cost the newest text, and then it's shown plainly" {
+    provide { RestartHost } {
+        std.sys.Env.Test.set("HOME", "/home/user")
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let config = std.path.OsPath.from_str(dir.path())
+        let _ = live_once(config, EditorLife { resumes: false, typed: "one " })?
+        for is_plain in [false, false, true, true] {
+            assert resume_that_ends(config, .Showing)? == ("one value\n", is_plain, false)
+        }
+        // Even plainly, this text ends red. Now the older snapshot is all that's left to try.
+        for _ in 0..2 { assert resume_that_ends(config, .Showing)? == ("value\n", true, true) }
+        let assert .Err(refused) = try resume_that_ends(config, .Showing)
+        assert refused.message.contains("even plainly")
+    }
+}
+
+test "session a journal that ends red twice gives way to the last snapshot" {
+    provide { RestartHost } {
+        std.sys.Env.Test.set("HOME", "/home/user")
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let config = std.path.OsPath.from_str(dir.path())
+        let _ = live_once(config, EditorLife { resumes: false, typed: "one " })?
+        for _ in 0..2 { assert resume_that_ends(config, .Repeating)? == ("one value\n", false, false) }
+        assert resume_that_ends(config, .Repeating)? == ("value\n", false, true)
+    }
+}
+
+test "session the note about early ends goes after ten seconds of work, or with an orderly end" {
+    provide { RestartHost } {
+        std.sys.Env.Test.set("HOME", "/home/user")
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let config = std.path.OsPath.from_str(dir.path())
+        let _ = live_once(config, EditorLife { resumes: false, typed: "one " })?
+        let note = config.join_str("sessions/editor-twice/early-ends.json")
+        for works in [true, false] {
+            let _ = resume_that_ends(config, .Showing)?
+            assert std.sys.Fs.exists_os(note)?
+            let host = SessionHost.new()
+            let checked = try check_proof(host, config, note, works)
+            SessionHost.close(move host)?
+            (move checked)?
+            assert !std.sys.Fs.exists_os(note)?
+        }
+    }
+}
+
+priv fn check_proof(
+    host: SessionHost,
+    config: std.path.OsPath,
+    note: std.path.OsPath,
+    works: bool
+) needs { RestartHost, std.r#test.Asserts } fails { Error } {
+    let services = input_services()
+    services.session = .Some(host)
+    let editor = proving_editor(services, config)?
+    assert proof_deadline(editor) == LONGEST_PROVEN_TURN
+    if !works { return }
+    // Asleep for an hour. That only counts as one second.
+    services.now.monotonic = seconds(3600)
+    prove_resume(mut editor, services)
+    for _ in 0..8 {
+        services.now.monotonic += seconds(1)
+        prove_resume(mut editor, services)
+    }
+    assert std.sys.Fs.exists_os(note) ?? false
+    services.now.monotonic += seconds(1)
+    prove_resume(mut editor, services)
+    assert !(std.sys.Fs.exists_os(note) ?? true) && proof_deadline(editor) == std.u64.MAX
+}
+
+priv fn proving_editor(
+    services: Services,
+    config: std.path.OsPath
+) -> Editor needs { RestartHost, std.r#test.Asserts } fails { Error } {
+    let editor = resumed_editor(services, config, true)?
+    editor.watch_resume(services, true)
+    let assert .Some(shown) = editor.notifications.last_error
+    assert shown.contains("ended early twice")
+    move editor
+}
+
+test "session a plain start leaves out what red works out from a text" {
+    let config = red.config.Config.default()
+    config.plugins.insert("one", "one.lua")
+    let ids = red.text.buffer.BufferIds.new()
+    let buffers: Vec<red.text.buffer.Buffer> = provide { std.sys.MemFs } {
+        [red.text.buffer.Buffer.new(ids, .Some("note.md"), "# text"), red.text.buffer.Buffer.new(ids, .None, "")]
+    }
+    show_plainly(mut config, mut buffers)
+    assert config.plugins.is_empty() && config.markdown_images == .Off
+    for drawn in [
+        config.markdown_tables, config.markdown_conceal, config.markdown_extended_marks, config.markdown_mermaid,
+        config.markdown_frontmatter, config.markdown_math
+    ] { assert drawn == .Some(false) }
+    for buffer in buffers { assert buffer.syntax_selection() is .Off }
+    assert buffers[0].contents() == "# text"
+}

@@ -1,0 +1,111 @@
+// Counts how often `red --resume` ended early, from PLAN.md, Crash safety. There is no Rust counterpart.
+// The note is written before anything that could end red, so whoever finds it knows how the last ones ended. Only the
+// holder of the session's claim touches it. An older red doesn't know it, and never deletes a folder that has it.
+namespace red.session
+
+priv const EARLY_ENDS: str = "early-ends.json"
+priv const EARLY_ENDS_VERSION: u32 = 1
+/// The first end can have any reason. After a second one at the same place, trying again doesn't help.
+priv const ENDS_BEFORE_CHANGE: u64 = 2
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+priv struct EarlyEnds {
+    priv version: u32
+    /// While red repeated the journal.
+    priv repeating: u64
+    /// After that, while it restored and showed the text.
+    priv showing: u64
+}
+
+/// One `--resume`, and what it knows about the ones before it.
+pub struct ResumeAttempt {
+    priv before: EarlyEnds
+    /// The next `--resume` will hear about it if this one ends early.
+    priv is_noted: bool
+}
+
+/// Call first with the claim. Without a note, for example on a full disk, the attempt goes on as if there were none.
+/// Fails if there's nothing left to try. Then nothing here has changed, so whoever asks again hears the same.
+pub fn EditorClaim.begin_attempt(
+    claim: EditorClaim
+) -> ResumeAttempt needs { std.sys.Fs, std.os.Libc, red.system.file_io.RenameSys } fails { Error } {
+    let found = try read_early_ends(claim.directory)
+    let before = if found is .Ok(.Some(ends)) { ends.clone() }
+        else { EarlyEnds { version: EARLY_ENDS_VERSION, repeating: 0, showing: 0 } }
+    let tries = if goes_back(claim.directory)? { 3 } else { 2 }
+    if before.showing >= tries * ENDS_BEFORE_CHANGE {
+        let message = "showing this session ended red every time, even plainly."
+        message.push(" Nothing in it was changed, and $LATEST has its texts. To try again, delete $EARLY_ENDS")
+        fail .Invalid(move message)
+    }
+    let next = before.clone()
+    next.repeating = next.repeating.saturating_add(1)
+    let written = try write_early_ends(claim, next)
+    ResumeAttempt { before: move before, is_noted: found.is_ok() && written.is_ok() }
+}
+
+/// A marker means that there's a journal to put away, or that it's put away already, so an older snapshot gets its turn.
+priv fn goes_back(directory: SnapshotWriteDirectory) -> bool needs { std.sys.Fs, std.os.Libc } fails { Error } {
+    entry_metadata(directory, REPLAY_MARKER)?.is_some()
+}
+
+/// From here on, an early end is no reason to go without the journal. If this can't be noted, it counts as one.
+pub fn ResumeAttempt.journal_is_done(
+    attempt: ResumeAttempt,
+    claim: EditorClaim
+) needs { std.sys.Fs, std.os.Libc, red.system.file_io.RenameSys } {
+    if !attempt.is_noted { return }
+    let next = attempt.before.clone()
+    next.showing = next.showing.saturating_add(1)
+    let _ = try write_early_ends(claim, next)
+}
+
+/// Whether the journal gets another try although a marker says that the last one didn't finish. A careful start gets two
+/// as well. After that, only the older snapshot is left, if there is one.
+pub fn ResumeAttempt.may_repeat_journal(attempt: ResumeAttempt) -> bool {
+    attempt.is_noted && attempt.before.repeating < ENDS_BEFORE_CHANGE && attempt.before.showing < 2 * ENDS_BEFORE_CHANGE
+}
+
+/// Whether to show the text plainly, because showing it as always has ended red.
+pub fn ResumeAttempt.is_careful(attempt: ResumeAttempt) -> bool { attempt.before.showing >= ENDS_BEFORE_CHANGE }
+
+/// Red works, or it ended in order. Nothing gets synced: after a power cut, an old note only makes the next start careful.
+pub fn EditorClaim.forget_early_ends(claim: EditorClaim) needs { std.sys.Fs, std.os.Libc } fails { Error } {
+    if entry_metadata(claim.directory, EARLY_ENDS)?.is_none() { return }
+    verify_claim(claim)?
+    let st = private_metadata(claim.directory, EARLY_ENDS)?
+    remove_if_exists(claim.directory, EARLY_ENDS, file_identity(st)?)?
+}
+
+priv fn read_early_ends(
+    directory: SnapshotWriteDirectory
+) -> Option<EarlyEnds> needs { std.sys.Fs, std.os.Libc } fails { Error } {
+    if entry_metadata(directory, EARLY_ENDS)?.is_none() { return .None }
+    let file = private_file(directory, EARLY_ENDS)?
+    defer std.sys.Fs.close_quiet(move file)
+    let st = session_metadata(file)?
+    if st.len > MAX_MARKER_BYTES { fail .Invalid("$EARLY_ENDS is too large") }
+    let bytes = std.bytes.Bytes.new()
+    read_exact(file, 0, st.len, mut bytes)?
+    let ends = std.json.decode_bytes<EarlyEnds>(bytes) ?? fail .Invalid("$EARLY_ENDS can't be read")
+    if ends.version != EARLY_ENDS_VERSION { fail .Unsupported("$EARLY_ENDS is from another red") }
+    .Some(move ends)
+}
+
+priv fn write_early_ends(
+    claim: EditorClaim,
+    ends: EarlyEnds
+) needs { std.sys.Fs, std.os.Libc, red.system.file_io.RenameSys } fails { Error } {
+    let expected = entry_stamp(claim.directory, EARLY_ENDS)?
+    let options = red.system.save.Options {
+        permissions: .Exact(0o600), replace: expected.is_some(), max_bytes: .Some(MAX_MARKER_BYTES)
+    }
+    red.system.save.write_observed(.Some(claim.directory.directory), std.path.OsPath.from_str(EARLY_ENDS),
+        std.json.encode(ends), options, { _ =>
+            if (try verify_claim(claim)).is_err() ||
+                (try check_entry_stamp(claim.directory, EARLY_ENDS, expected)).is_err() {
+                .Err(rejected_rotation("$EARLY_ENDS changed"))
+            } else { .Ok(()) }
+        }, { _ => () }) catch { error => fail .Write(error) }
+}

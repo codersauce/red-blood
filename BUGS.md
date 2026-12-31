@@ -869,7 +869,7 @@ Nothing gets lost in any of these, and only the last one was tried.
   3. Copy `base.json` from `failed-journals/failed-…` over `latest.json`, and `journal` from there over `journal`.
   4. Start `red --resume` and save the text. If it was the text itself that ended red, it does so again.
 - **Status:** tried on 2026-12-31 with the eighteenth, the nineteenth and a build of the twentieth package (8add11ce), stopped with `kill -9` while `replaying.json` was there, and with Rust red 881ac1915.
-- **Planned:** one more try before the journal goes into the archive (`QUESTIONS.md`, question 19). `tools/check-early-end` shows what happens today.
+- **Repair:** one more try before the journal goes into the archive (question 19, the user said yes). It's written on `resume-ends-early` for the twenty-second package. `tools/check-early-end` tries it with the real program.
 
 ### The port: a text that ends red when it's drawn can end every `red --resume`
 
@@ -878,7 +878,7 @@ Nothing gets lost in any of these, and only the last one was tried.
 - **What's lost:** nothing on the disk. But nobody sees the text, and red doesn't say why it ends.
 - **Way out:** switch off what ends red, if you know it, then `red --resume`. In the trial that was `markdown_mermaid`, and all the text came back. If there's a `replaying.json` in the session's folder, delete it first.
 - **Status:** tried on 2026-12-31 with a build of the twentieth package (8add11ce), diagrams switched on and the `gantt` chart from the entry about Mermaid: four of four starts ended. For the nineteenth it's only read in the code, because no text is known that ends it. Rust red has no marker at all, so it probably does the same, but that hasn't been tried.
-- **Planned:** after two early ends in a row, a start without diagrams, pictures, colors and plugins (`QUESTIONS.md`, question 19). `PLAN.md` says that the marker "also helps when the restored text crashes the drawing". That's only true if the older snapshot doesn't have that text.
+- **Repair:** after two early ends in a row, a start without diagrams, pictures, colors and plugins, on the same branch (`PLAN.md`, "If repeating the journal goes wrong").
 
 ### The port: `red --resume` can name a session that it can't read only once
 
