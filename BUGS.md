@@ -129,7 +129,7 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **Way out:** `u` takes the revert back. Undo itself always gives the right text, so press `u` instead if the step is the newest one.
 - **Status:** tried on 2026-12-30 with the finished fifteenth package and 881ac1915, both the same.
 - **In red:** Red's `main` has a repair since 51d669179 (#673), later than 0.18.1. Read in its change on 2026-12-31, not tried. It puts the edits of a step together first, in the order of the text. Its text also says that a step that deletes and then types at the same place couldn't be reverted at all.
-- **Fix:** work out each place in the text as it is after the reverts before it, newest first, as undo does. The port still does the same as Rust red.
+- **In the port,** repaired on `later-edits` in red's way. Tests: `red/text/buffer/revert_tests.blood`, `red/text/undo/revert_hunks_tests.blood` and `red/editor/edit/compound_edits_tests.blood`.
 
 ### red 881ac1915 and the port: after `I` in Visual mode, a line added above sends the letters into the wrong rows
 
