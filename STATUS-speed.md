@@ -1,6 +1,6 @@
 # Where the speed work stands
 
-For a session that starts fresh. The worktree is `/Users/fcoury/code/red-port.audit/.jobs/speed/bundle`. `SPEED.md` has the goal, the table and what was tried. Last updated 2026-12-29, 10:20.
+For a session that starts fresh. The worktree is `/Users/fcoury/code/red-port.audit/.jobs/speed/bundle`. `SPEED.md` has the goal, the table and what was tried. Last updated 2026-12-31, 03:00.
 
 **In `main` since PR 51** (3681c84f, 2026-12-28): `smaller-snapshots`, the second step of improvement 35. Results are in `tasks/smaller-snapshots.md`.
 
@@ -12,11 +12,13 @@ For a session that starts fresh. The worktree is `/Users/fcoury/code/red-port.au
 
 **Pasting:** the 15% more instructions since PR 48 come from the compiler, which builds `parse_csi` as a function of its own (`SPEED.md`, "What the table says"). `@inline` was tried (`inline-paste-check`, 774daf36, not for merging) and changes nothing. "Look only for the end of a paste" in `IDEAS.md` would help. Port core asks the user.
 
-**The three slowest scenarios** (starting with 60 MB, long lines with `é`, quitting) are taken apart, on `slowest-three`, only documents. Causes and steps are in `SPEED.md`, "The three slowest scenarios, step by step", and four ideas in `IDEAS.md`. Nothing is built. Port core takes the best ones to the user.
+**`count-to-cursor`** (from 9152f89e) has the two repairs that the user said yes to on 2026-12-30: counting a line only up to the cursor, and the common letters without the table. Measured, the tests and the recordings for motions, selections and wrapped lines pass. Port core merges it for the nineteenth package, with the complete round. The next idea for such text is in `IDEAS.md` and waits for the user.
+
+**The three slowest scenarios** (starting with 60 MB, long lines with `é`, quitting) are taken apart, in `main` since 2026-12-29, only documents. Causes and steps are in `SPEED.md`, "The three slowest scenarios, step by step", and four ideas in `IDEAS.md`. Nothing is built. Port core takes the best ones to the user.
 
 **The test files:** `tools/time-red` copies them from `.rust/red-plain`. On the second Mac that's red at the pin, and on the user's Mac an older version. So compare instructions of Rust files only between runs on the same Mac.
 
-**Not before the user has said yes:** sending a detached session's answer before the background work, and what's left for text outside ASCII (`IDEAS.md`).
+**Not before the user has said yes:** sending a detached session's answer before the background work, and walking through the text's pieces once while counting (`IDEAS.md`).
 
 **Measurements** on the second Mac only while nothing else runs in either lane.
 
