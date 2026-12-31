@@ -1,6 +1,6 @@
 # Questions for the next stop
 
-As of 2026-12-31. Six are open: 1, 2, 3, 4, 6 and 7. None of them is urgent. Everything else is below as "I'd do it like this unless you object".
+As of 2026-12-31. Seven are open: 1, 2, 3, 4, 6, 7 and 18. None of them is urgent. Everything else is below as "I'd do it like this unless you object".
 
 ## Please decide
 
@@ -21,11 +21,14 @@ As of 2026-12-31. Six are open: 1, 2, 3, 4, 6 and 7. None of them is urgent. Eve
 15. *Answered: yes, see "Decided" below.*
 16. *Answered: yes, see "Decided" below.*
 17. *Answered: yes, see "Decided" below.*
+18. **May six of red 0.18.1's own recordings expect something else at their last step?** They're the ones named `a_key_that_only_joins_lines_ends_visual_mode_too`, and they end with `gv` after lines were joined. Rust red then selects the whole joined line, the port only the text that was selected before, as Neovim does (`PLAN.md`). It's the difference that the port already has today. My advice is yes: all steps before the `gv` get compared as usual, and the last one with Neovim's selection. If you say no, the port selects the whole line, as Rust red does. It's only needed for the move to 0.18.1.
 
 ## I'd do it like this unless you object
 
 **The twentieth package**
 - **Mermaid diagrams: count the work instead of the time.** Rust red stops drawing after 200 ms. The port would count its steps and stop after a fixed number of them, chosen so that it takes less than 200 ms on this Mac. Then the same file looks the same on every computer. A diagram that needs more stays visible as source text, as in Rust red.
+- **A Mermaid diagram that would lose something stays source text,** and red says what would be missing. Of 2,800 ordinary diagrams, that's 629: none of the sequence and Git diagrams, but about every third flowchart, class, state or ER diagram. It goes away as merman's own way of drawing arrows comes in.
+- **Six of the readers for Mermaid stay simpler than merman's for now:** flowchart, class, state, block, architecture and C4. The valid diagrams that we tried are read right, but of the invalid ones, the port draws some that Rust red refuses. Porting them exactly is about 13,000 lines of Rust more, and I'd decide that after the arrows.
 - **Helix mode: `:earlier 3` goes back three steps.** Rust red only goes back one, whatever the number is.
 - **Helix mode: a click into another window while typing.** Rust red ends there. In the port, you go on typing in the other file, and each file gets its own undo step.
 - **Searches: `.*foo|.*bar` finds the first half first.** In `a foo bar`, `s` in Helix mode selects `a foo` and ` bar` in the port, as Perl's rules say. Rust red selects the whole line, because of a mistake in Rust's regex library. It takes two halves with the same start, and a start that can have several lengths.
