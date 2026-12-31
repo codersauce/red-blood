@@ -1,0 +1,469 @@
+// Predictive Flowchart parser constructing canonical merman_model.FlowchartModel.
+// Ported from merman-core-flow-0.13.1/src/flowchart/{parser,source/build,source/subgraph}.rs.
+namespace merman_parse
+
+
+priv struct SubgraphFrame {
+    priv header: FlowSubgraphHeader
+    priv items: Vec<str>
+    priv dir: Option<str>
+    priv has_explicit_dir: bool
+}
+
+priv struct FlowBuilder {
+    priv model: merman_model.FlowchartModel
+    priv node_index: Map<str, u64>
+    priv subgraph_index: Map<str, u64>
+    priv claimed_members: Map<str, u64>
+    priv sub_count: u64 = 0
+    priv edge_counter: u64 = 0
+    priv stack: Vec<SubgraphFrame> = []
+}
+
+/// Parses raw Mermaid flowchart/graph source into a `merman_model.FlowchartModel`.
+pub fn parse_flowchart(input: str) -> merman_model.FlowchartModel fails { merman_model.ParseError } {
+    let pre = preprocess_flowchart(input)?
+    let tokens = lex_flowchart(pre.body)?
+    let pos: u64 = 0
+    if pos >= tokens.len() { fail merman_model.ParseError.DetectType }
+    while pos < tokens.len() && tokens[pos] is .Sep { pos += 1 }
+    if pos >= tokens.len() { fail merman_model.ParseError.DetectType }
+
+    let keyword = match tokens[pos] {
+        .KwGraph => "graph",
+        .KwFlowchart => "flowchart",
+        .KwFlowchartElk => "flowchart-elk",
+        _ => fail merman_model.ParseError.DetectType,
+    }
+    pos += 1
+    let builder = FlowBuilder {
+        model: merman_model.FlowchartModel.new(keyword),
+        node_index: Map.new(),
+        subgraph_index: Map.new(),
+        claimed_members: Map.new(),
+    }
+    builder.model.title = move pre.title
+    if pos < tokens.len() {
+        if tokens[pos] is .Direction(dir) {
+            builder.model.direction = .Some(dir.clone())
+            pos += 1
+        }
+    }
+    parse_body(tokens, mut pos, mut builder, false)?
+    move builder.model
+}
+
+priv fn parse_body(
+    tokens: Vec<FlowTok>,
+    mut pos: u64,
+    mut builder: FlowBuilder,
+    nested: bool
+) fails { merman_model.ParseError } {
+    while pos < tokens.len() {
+        if tokens[pos] is .Sep {
+            pos += 1
+            continue
+        }
+        if tokens[pos] is .KwEnd {
+            if !nested {
+                fail merman_model.ParseError.DiagramParse {
+                    diagram_type: "flowchart-v2",
+                    message: "unexpected `end`",
+                }
+            }
+            pos += 1
+            return
+        }
+        if tokens[pos] is .IgnoredStmt {
+            pos += 1
+            continue
+        }
+        if tokens[pos] is .DirectionStmt(dir) {
+            if builder.stack.len() > 0 {
+                let top_idx = builder.stack.len() - 1
+                builder.stack[top_idx].dir = .Some(dir.clone())
+                builder.stack[top_idx].has_explicit_dir = true
+            } else {
+                builder.model.direction = .Some(dir.clone())
+            }
+            pos += 1
+            continue
+        }
+        if tokens[pos] is .KwSubgraph {
+            pos += 1
+            let hdr = if pos < tokens.len() && tokens[pos] is .SubgraphHeader(_) {
+                let h = extract_subgraph_header(tokens, pos)
+                pos += 1
+                move h
+            } else {
+                FlowSubgraphHeader { raw_id: "", raw_title: "", title_kind: .Text, id_equals_title: true }
+            }
+            builder.stack.push(SubgraphFrame {
+                header: move hdr,
+                items: [],
+                dir: .None,
+                has_explicit_dir: false,
+            })
+            parse_body(tokens, mut pos, mut builder, true)?
+            let .Ok(frame) = try builder.stack.pop() else { continue }
+            let sg_id = builder.finish_subgraph(move frame)
+            builder.record_subgraph_member(sg_id)
+            continue
+        }
+        parse_chain_stmt(tokens, mut pos, mut builder)?
+    }
+    if nested {
+        fail merman_model.ParseError.DiagramParse {
+            diagram_type: "flowchart-v2",
+            message: "unexpected end of input; expected `end`",
+        }
+    }
+}
+
+priv fn extract_subgraph_header(tokens: Vec<FlowTok>, idx: u64) -> FlowSubgraphHeader {
+    match tokens[idx] {
+        .SubgraphHeader(h) => FlowSubgraphHeader {
+            raw_id: h.raw_id.clone(),
+            raw_title: h.raw_title.clone(),
+            title_kind: h.title_kind,
+            id_equals_title: h.id_equals_title,
+        },
+        _ => FlowSubgraphHeader { raw_id: "", raw_title: "", title_kind: .Text, id_equals_title: true },
+    }
+}
+
+priv fn parse_chain_stmt(
+    tokens: Vec<FlowTok>,
+    mut pos: u64,
+    mut builder: FlowBuilder
+) fails { merman_model.ParseError } {
+    let groups: Vec<Vec<str>> = []
+    let first_group = parse_node_group(tokens, mut pos, mut builder)?
+    groups.push(move first_group)
+    let has_edges = false
+
+    while pos < tokens.len() {
+        let user_edge_id: Option<str> = .None
+        if tokens[pos] is .EdgeId(eid) {
+            user_edge_id = .Some(eid.clone())
+            pos += 1
+        }
+        if pos >= tokens.len() || !(tokens[pos] is .Arrow(_)) {
+            if user_edge_id.is_some() {
+                fail merman_model.ParseError.DiagramParse {
+                    diagram_type: "flowchart-v2",
+                    message: "unexpected end of input; expected edge operator",
+                }
+            }
+            break
+        }
+        has_edges = true
+        let link = clone_link_token(tokens, pos)
+        pos += 1
+        if pos < tokens.len() {
+            if tokens[pos] is .EdgeLabel { label, kind } {
+                link.label = .Some(label.clone())
+                link.label_kind = kind
+                pos += 1
+            }
+        }
+        if pos >= tokens.len() || tokens[pos] is .Sep || tokens[pos] is .KwEnd {
+            let msg = if link.label.is_none() {
+                "unexpected end of input; expected node identifier, edge label"
+            } else {
+                "unexpected end of input; expected node identifier"
+            }
+            fail merman_model.ParseError.DiagramParse { diagram_type: "flowchart-v2", message: msg }
+        }
+        let next_group = parse_node_group(tokens, mut pos, mut builder)?
+        let prev_idx = groups.len() - 1
+        for from_id in groups[prev_idx] {
+            for to_id in next_group {
+                builder.add_edge(from_id, to_id, link, user_edge_id)
+            }
+        }
+        groups.push(move next_group)
+    }
+
+    // Subgraph membership order matches FlowDB: edge chains prepend later groups.
+    if builder.stack.len() > 0 {
+        if has_edges {
+            let gi = groups.len()
+            while gi > 0 {
+                gi -= 1
+                for nid in groups[gi] {
+                    builder.record_subgraph_member(nid)
+                }
+            }
+        } else {
+            for g in groups {
+                for nid in g {
+                    builder.record_subgraph_member(nid)
+                }
+            }
+        }
+    }
+}
+
+priv fn parse_node_group(
+    tokens: Vec<FlowTok>,
+    mut pos: u64,
+    mut builder: FlowBuilder
+) -> Vec<str> fails { merman_model.ParseError } {
+    let group: Vec<str> = []
+    let first = parse_single_node(tokens, mut pos, mut builder)?
+    group.push(move first)
+    while pos < tokens.len() && tokens[pos] is .Amp {
+        pos += 1
+        if pos >= tokens.len() {
+            fail merman_model.ParseError.DiagramParse {
+                diagram_type: "flowchart-v2",
+                message: "unexpected end of input; expected node identifier",
+            }
+        }
+        let next = parse_single_node(tokens, mut pos, mut builder)?
+        group.push(move next)
+    }
+    move group
+}
+
+priv fn parse_single_node(
+    tokens: Vec<FlowTok>,
+    mut pos: u64,
+    mut builder: FlowBuilder
+) -> str fails { merman_model.ParseError } {
+    if pos >= tokens.len() {
+        fail merman_model.ParseError.DiagramParse {
+            diagram_type: "flowchart-v2",
+            message: "unexpected end of input; expected node identifier",
+        }
+    }
+    let id = match tokens[pos] {
+        .Id(s) => s.clone(),
+        _ => fail merman_model.ParseError.DiagramParse {
+            diagram_type: "flowchart-v2",
+            message: "unexpected token; expected node identifier",
+        },
+    }
+    pos += 1
+    let shape: Option<str> = .None
+    let label: Option<str> = .None
+    let label_kind = FlowTitleKind.Text
+    let classes: Vec<str> = []
+
+    while pos < tokens.len() {
+        match tokens[pos] {
+            .NodeLabel { shape: sh, label: lbl, kind } => {
+                shape = .Some(sh.clone())
+                label = .Some(lbl.clone())
+                label_kind = kind
+                pos += 1
+            },
+            .ShapeData { shape: sh, label: lbl } => {
+                if sh is .Some(s) { shape = .Some(s.clone()) }
+                if lbl is .Some(l) { label = .Some(l.clone()) }
+                pos += 1
+            },
+            .ClassShorthand(cls) => {
+                classes.push(cls.clone())
+                pos += 1
+            },
+            _ => break,
+        }
+    }
+    builder.upsert_node(id, shape, label, label_kind, move classes)
+    move id
+}
+
+priv fn clone_link_token(tokens: Vec<FlowTok>, idx: u64) -> FlowLinkToken {
+    match tokens[idx] {
+        .Arrow(t) => FlowLinkToken {
+            arrow: t.arrow.clone(),
+            label: match t.label { .Some(l) => .Some(l.clone()), .None => .None },
+            label_kind: t.label_kind,
+            start_marker: t.start_marker,
+            end_marker: t.end_marker,
+            stroke_kind: t.stroke_kind,
+            visibility: t.visibility,
+            length: t.length,
+        },
+        _ => FlowLinkToken {
+            arrow: "-->",
+            label: .None,
+            label_kind: .Text,
+            start_marker: .None,
+            end_marker: .Point,
+            stroke_kind: .Normal,
+            visibility: .Visible,
+            length: 1,
+        },
+    }
+}
+
+priv fn FlowBuilder.upsert_node(
+    mut builder: FlowBuilder,
+    id: str,
+    shape: Option<str>,
+    raw_label: Option<str>,
+    label_kind: FlowTitleKind,
+    move classes: Vec<str>
+) {
+    let layout_shape: Option<str> = match shape {
+        .Some(sh) => .Some(map_layout_shape(sh)),
+        .None => .None,
+    }
+    let decoded_label: Option<str> = .None
+    if raw_label is .Some(raw) {
+        let restored = merman_model.decode_mermaid_entity_placeholders(raw)
+        let had_placeholder = raw.contains("ﬂ") || raw.contains("¶")
+        let decoded = merman_model.decode_mermaid_entities_to_unicode(restored)
+        if had_placeholder || decoded != restored {
+            let _ = builder.model.label_sources.nodes.insert(id.clone(), restored.clone())
+        }
+        decoded_label = .Some(move decoded)
+    }
+    let label_type: Option<str> = match label_kind {
+        .Markdown => .Some("markdown"),
+        .String => .Some("string"),
+        .Text => if raw_label.is_some() { .Some("text") } else { .None },
+    }
+
+    if builder.node_index.get_view(id) is .Some(idx) {
+        if decoded_label is .Some(lbl) {
+            builder.model.nodes[idx].label = .Some(move lbl)
+        }
+        if label_type is .Some(lt) {
+            builder.model.nodes[idx].label_type = .Some(move lt)
+        }
+        if shape is .Some(sh) {
+            builder.model.nodes[idx].shape = .Some(sh.clone())
+        }
+        if layout_shape is .Some(ls) {
+            builder.model.nodes[idx].layout_shape = .Some(move ls)
+        }
+        for c in classes {
+            builder.model.nodes[idx].classes.push(c.clone())
+        }
+        return
+    }
+    let idx = builder.model.nodes.len()
+    let _ = builder.node_index.insert(id.clone(), idx)
+    builder.model.nodes.push(merman_model.FlowNode {
+        id: id.clone(),
+        label: move decoded_label,
+        label_type: move label_type,
+        layout_shape: move layout_shape,
+        shape: match shape { .Some(s) => .Some(s.clone()), .None => .None },
+        classes: move classes,
+    })
+}
+
+priv fn FlowBuilder.add_edge(
+    mut builder: FlowBuilder,
+    from: str,
+    to: str,
+    link: FlowLinkToken,
+    user_edge_id: Option<str>
+) {
+    let edge_index = builder.model.edges.len()
+    let (id, is_user_defined_id) = match user_edge_id {
+        .Some(eid) => (eid.clone(), true),
+        .None => {
+            let gen = "L_${from}_${to}_${builder.edge_counter}"
+            builder.edge_counter += 1
+            (move gen, false)
+        },
+    }
+    let decoded_label: Option<str> = .None
+    if link.label is .Some(raw) {
+        let restored = merman_model.decode_mermaid_entity_placeholders(raw)
+        let decoded = merman_model.decode_mermaid_entities_to_unicode(restored)
+        if raw.contains("ﬂ") || raw.contains("¶") || decoded != restored {
+            let _ = builder.model.label_sources.edges.insert(edge_index, restored.clone())
+        }
+        decoded_label = .Some(move decoded)
+    }
+    let label_type: Option<str> = match link.label_kind {
+        .Markdown => .Some("markdown"),
+        .String => .Some("string"),
+        .Text => if link.label.is_some() { .Some("text") } else { .None },
+    }
+    builder.model.edges.push(merman_model.FlowEdge {
+        id: move id,
+        from: from.clone(),
+        to: to.clone(),
+        label: move decoded_label,
+        label_type: move label_type,
+        arrow: link.arrow.clone(),
+        start_marker: link.start_marker,
+        end_marker: link.end_marker,
+        is_user_defined_id,
+        stroke_kind: link.stroke_kind,
+        visibility: link.visibility,
+        length: link.length,
+    })
+}
+
+priv fn FlowBuilder.record_subgraph_member(mut builder: FlowBuilder, id: str) {
+    if builder.stack.is_empty() { return }
+    let top = builder.stack.len() - 1
+    builder.stack[top].items.push(id.clone())
+}
+
+priv fn FlowBuilder.finish_subgraph(mut builder: FlowBuilder, move frame: SubgraphFrame) -> str {
+    let sg_id = if frame.header.raw_id.is_empty()
+        || (frame.header.id_equals_title && has_whitespace(frame.header.raw_title))
+    {
+        let gen = "subGraph${builder.sub_count}"
+        builder.sub_count += 1
+        move gen
+    } else {
+        frame.header.raw_id.clone()
+    }
+    let ordinal = builder.model.subgraphs.len()
+    let restored_title = merman_model.decode_mermaid_entity_placeholders(frame.header.raw_title)
+    let title = merman_model.decode_mermaid_entities_to_unicode(restored_title)
+    if frame.header.raw_title.contains("ﬂ") || frame.header.raw_title.contains("¶") || title != restored_title {
+        let _ = builder.model.label_sources.subgraphs.insert(ordinal, restored_title.clone())
+    }
+    let seen: Map<str, bool> = Map.new()
+    let members: Vec<str> = []
+    for item in frame.items {
+        if item == sg_id { continue }
+        if seen.get_view(item).is_some() { continue }
+        if builder.claimed_members.get_view(item).is_some() { continue }
+        let _ = seen.insert(item.clone(), true)
+        let _ = builder.claimed_members.insert(item.clone(), ordinal)
+        members.push(item.clone())
+    }
+    let label_type: Option<str> = match frame.header.title_kind {
+        .Markdown => .Some("markdown"),
+        .String => .Some("string"),
+        .Text => .Some("text"),
+    }
+    let _ = builder.subgraph_index.insert(sg_id.clone(), ordinal)
+    builder.model.subgraphs.push(merman_model.FlowSubgraph {
+        id: sg_id.clone(),
+        title: move title,
+        label_type: move label_type,
+        dir: move frame.dir,
+        has_explicit_dir: frame.has_explicit_dir,
+        nodes: move members,
+    })
+    move sg_id
+}
+
+priv fn map_layout_shape(shape: str) -> str {
+    match shape {
+        "square" => "squareRect",
+        "round" => "roundedRect",
+        _ => shape.clone(),
+    }
+}
+
+priv fn has_whitespace(s: str) -> bool {
+    for c in s.chars() {
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' { return true }
+    }
+    false
+}

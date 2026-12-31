@@ -1,0 +1,415 @@
+// C4 ASCII/Unicode renderer (primary overview via PositionedGraph + structured-text fallback).
+// Ported from merman-ascii-graph-0.13.1/src/c4/{mod,pack,validate}.rs and merman-ascii-0.13.1/src/output/c4.rs.
+namespace merman_ascii
+
+priv const C4_LABEL_WIDTH: u64 = 18
+priv const C4_COLUMN_GAP: u64 = 7
+priv const C4_ROW_GAP: u64 = 5
+
+priv struct C4Hierarchy {
+    priv children: Vec<Vec<u64>>
+    priv preorder: Vec<u64>
+    priv hidden: Vec<bool>
+    priv endpoints: Vec<(u64, u64)>
+    priv shape_columns: u64
+    priv boundary_columns: u64
+}
+
+/// Renders a parsed `C4DiagramModel` under `options`, `viewport`, and `control`.
+pub fn render_c4_ascii(
+    model: merman_model.C4DiagramModel,
+    options: merman_model.AsciiRenderOptions,
+    viewport: merman_model.AsciiViewportPolicy,
+    control: merman_model.OperationControl
+) -> merman_model.AsciiOutput fails { merman_model.AsciiError } {
+    options.validate()?
+    validate_viewport_for_profile(options.layout_profile, viewport)?
+    if !merman_model.DiagramFamily.C4.supports_layout_profile(options.layout_profile) {
+        fail merman_model.AsciiError.InvalidOption {
+            field: "layout_profile",
+            message: "is not admitted for this diagram family",
+        }
+    }
+    if !merman_model.DiagramFamily.C4.supports_graph_presentation(options.graph_presentation) {
+        fail merman_model.AsciiError.InvalidOption {
+            field: "graph_presentation",
+            message: "is not admitted for this diagram family",
+        }
+    }
+    let family = "c4"
+    let ledger = merman_model.ResourceLedger.from_control(control)
+    let profile = options.terminal_width_profile
+
+    let primary_opt = render_c4_primary_overview(model, options, viewport, mut ledger)?
+    let text = match primary_opt {
+        .Some(t) => move t,
+        .None => {
+            let fb = render_c4_fallback(model, options, viewport.max_width ?? 80, mut ledger)?
+            let ext = measure_text_extent(fb, profile)
+            let out = build_primary_output(family, fb, ext, options.layout_profile, options, viewport, false)
+            out.projection = .StructuredText
+            return move out
+        },
+    }
+    let ext = measure_text_extent(text, profile)
+    let overflowed = match viewport.max_width {
+        .Some(limit) => ext.width > limit,
+        .None => false,
+    }
+    if !overflowed || viewport.overflow == .Allow {
+        return build_primary_output(family, text, ext, options.layout_profile, options, viewport, false)
+    }
+    if viewport.overflow == .Error {
+        fail merman_model.AsciiError.WidthOverflow {
+            max_width: viewport.max_width ?? 0,
+            actual_width: ext.width,
+            profile,
+        }
+    }
+    let max_w = viewport.max_width ?? 80
+    let fb = render_c4_fallback(model, options, max_w, mut ledger)?
+    build_fallback_output(family, fb, .Some(ext), .WidthOverflow, options, viewport, false)
+}
+
+priv fn render_c4_primary_overview(
+    model: merman_model.C4DiagramModel,
+    options: merman_model.AsciiRenderOptions,
+    viewport: merman_model.AsciiViewportPolicy,
+    mut ledger: merman_model.ResourceLedger
+) -> Option<str> fails { merman_model.AsciiError } {
+    let .Some(hier) = prepare_c4_hierarchy(model, mut ledger)? else { return .None }
+    let diagram = render_c4_topology(model, hier, options, viewport, mut ledger)?
+    if model.title is .Some(t) {
+        if !t.is_empty() {
+            let out = "${merman_model.normalize_terminal_line_text(t)}\n$diagram"
+            return .Some(move out)
+        }
+    }
+    .Some(move diagram)
+}
+
+priv fn c4_role_name(value: str) -> Option<str> {
+    match value {
+        "person" => .Some("Person"),
+        "external_person" => .Some("External person"),
+        "system" => .Some("Software System"),
+        "external_system" => .Some("External system"),
+        "system_db" => .Some("System DB"),
+        "external_system_db" => .Some("External system DB"),
+        "system_queue" => .Some("System queue"),
+        "external_system_queue" => .Some("External system queue"),
+        "container" => .Some("Container"),
+        "external_container" => .Some("External container"),
+        "container_db" => .Some("Container DB"),
+        "external_container_db" => .Some("External container DB"),
+        "container_queue" => .Some("Container queue"),
+        "external_container_queue" => .Some("External container queue"),
+        "component" => .Some("Component"),
+        "external_component" => .Some("External component"),
+        "component_db" => .Some("Component DB"),
+        "external_component_db" => .Some("External component DB"),
+        "component_queue" => .Some("Component queue"),
+        "external_component_queue" => .Some("External component queue"),
+        _ => .None,
+    }
+}
+
+priv fn prepare_c4_hierarchy(
+    model: merman_model.C4DiagramModel,
+    mut ledger: merman_model.ResourceLedger
+) -> Option<C4Hierarchy> fails { merman_model.AsciiError } {
+    let count = model.shapes.len() + model.boundaries.len()
+    if count == 0 { return .None }
+    if !(model.c4_type is "C4Context" | "C4Container" | "C4Component" | "C4Dynamic" | "C4Deployment") {
+        return .None
+    }
+    let hcount = count + 1
+    let shape_cols = std.num.min(std.num.max(model.shape_in_row, 1), std.num.max(count, 1))
+    let boundary_cols = std.num.min(std.num.max(model.boundary_in_row, 1), std.num.max(count, 1))
+
+    let shape_map: Map<str, u64> = Map.new()
+    let boundary_map: Map<str, u64> = Map.new()
+    let hidden: Vec<bool> = []
+    for _ in 0..hcount { hidden.push(false) }
+    hidden[count] = true
+
+    for i in 0..model.shapes.len() {
+        let s = model.shapes[i]
+        if s.alias.is_empty() || shape_map.get_view(s.alias).is_some() || c4_role_name(s.type_c4_shape).is_none() {
+            return .None
+        }
+        let _ = shape_map.insert(s.alias.clone(), i)
+    }
+    for i in 0..model.boundaries.len() {
+        let b = model.boundaries[i]
+        let idx = model.shapes.len() + i
+        if b.alias.is_empty() || boundary_map.get_view(b.alias).is_some() { return .None }
+        let _ = boundary_map.insert(b.alias.clone(), idx)
+        hidden[idx] = b.alias == "global"
+        if b.alias == "global" && !b.parent_boundary.is_empty() { return .None }
+    }
+    let all_hidden = for i in 0..count {
+        if !hidden[i] { break false }
+    } else {
+        true
+    }
+    if all_hidden { return .None }
+
+    let children: Vec<Vec<u64>> = []
+    for _ in 0..hcount { children.push([]) }
+    for i in 0..model.shapes.len() {
+        let p = model.shapes[i].parent_boundary
+        let owner = if p.is_empty() {
+            count
+        } else {
+            let .Some(o) = boundary_map.get_view(p) else { return .None }
+            o
+        }
+        children[owner].push(i)
+    }
+    for i in 0..model.boundaries.len() {
+        let p = model.boundaries[i].parent_boundary
+        let owner = if p.is_empty() {
+            count
+        } else {
+            let .Some(o) = boundary_map.get_view(p) else { return .None }
+            o
+        }
+        children[owner].push(model.shapes.len() + i)
+    }
+
+    let .Some(preorder) = collect_virtual_root_preorder(children, count, mut ledger)? else {
+        return .None
+    }
+
+    let endpoints: Vec<(u64, u64)> = []
+    for r in model.rels {
+        let from_idx: Option<u64> = match shape_map.get_view(r.from_alias) {
+            .Some(v) => .Some(v),
+            .None => match boundary_map.get_view(r.from_alias) {
+                .Some(v) => .Some(v),
+                .None => .None,
+            },
+        }
+        let to_idx: Option<u64> = match shape_map.get_view(r.to_alias) {
+            .Some(v) => .Some(v),
+            .None => match boundary_map.get_view(r.to_alias) {
+                .Some(v) => .Some(v),
+                .None => .None,
+            },
+        }
+        let (.Some(fi), .Some(ti)) = (from_idx, to_idx) else { return .None }
+        if hidden[fi] || hidden[ti] { return .None }
+        endpoints.push((fi, ti))
+    }
+
+    .Some(C4Hierarchy {
+        children: move children,
+        preorder: move preorder,
+        hidden: move hidden,
+        endpoints: move endpoints,
+        shape_columns: shape_cols,
+        boundary_columns: boundary_cols,
+    })
+}
+
+priv fn render_c4_topology(
+    model: merman_model.C4DiagramModel,
+    hier: C4Hierarchy,
+    options: merman_model.AsciiRenderOptions,
+    viewport: merman_model.AsciiViewportPolicy,
+    mut ledger: merman_model.ResourceLedger
+) -> str fails { merman_model.AsciiError } {
+    let count = model.shapes.len() + model.boundaries.len()
+    let profile = options.terminal_width_profile
+    let ids: Vec<str> = []
+    for i in 0..model.shapes.len() { ids.push("S${i + 1}") }
+    for i in 0..model.boundaries.len() { ids.push("B${i + 1}") }
+
+    let captions = EdgeCaptions.new(viewport.max_width ?? 80, profile)
+    let col_gap = C4_COLUMN_GAP
+    for i in 0..model.rels.len() {
+        let rel = model.rels[i]
+        let cap = ""
+        if model.c4_type == "C4Dynamic" {
+            cap.push("${i + 1}. ")
+        }
+        let parts: Vec<str> = []
+        if !rel.label.is_empty() { parts.push(rel.label.clone()) }
+        if rel.techn is .Some(t) && !t.is_empty() { parts.push(t.clone()) }
+        if rel.descr is .Some(d) && !d.is_empty() { parts.push(d.clone()) }
+        for pi in 0..parts.len() {
+            if pi > 0 { cap.push(" / ") }
+            cap.push(merman_model.normalize_terminal_line_text(parts[pi]))
+        }
+        captions.push(cap, 32)
+        let cw = line_display_width(captions.labels[i], profile) + 5
+        if cw > col_gap { col_gap = cw }
+    }
+
+    let label_counts: Map<str, u64> = Map.new()
+    for s in model.shapes {
+        let prev = match label_counts.get_view(s.label) { .Some(v) => v, .None => 0 }
+        let _ = label_counts.insert(s.label.clone(), prev + 1)
+    }
+
+    let policy = merman_model.GraphLayoutPolicy {
+        routing_space: .Expand,
+        node_padding_x: options.node_padding_x ?? options.box_border_padding,
+        node_padding_y: options.node_padding_y ?? 0,
+        rank_gap_x: C4_COLUMN_GAP,
+        rank_gap_y: C4_ROW_GAP,
+        group_padding_x: 2,
+        group_padding_y: 2,
+        group_title_clearance: 3,
+        edge_label_lane_radius: 4,
+        structural_charset: options.structural_charset(),
+        terminal_width_profile: profile,
+    }
+    let pg = PositionedGraph.new("c4", policy)
+    let items: Vec<HierarchyPackItem> = []
+    for _ in 0..(count + 1) { items.push(HierarchyPackItem {}) }
+
+    for idx in hier.preorder {
+        if hier.hidden[idx] { continue }
+        if idx < model.shapes.len() {
+            let s = model.shapes[idx]
+            let role = c4_role_name(s.type_c4_shape) ?? s.type_c4_shape
+            let raw_lines: Vec<str> = []
+            if !s.label.is_empty() { append_split_lines(mut raw_lines, s.label) }
+            raw_lines.push("[$role]")
+            if s.techn is .Some(t) && !t.is_empty() { append_split_lines(mut raw_lines, t) }
+            if s.descr is .Some(d) && !d.is_empty() { append_split_lines(mut raw_lines, d) }
+            let cnt = match label_counts.get_view(s.label) { .Some(v) => v, .None => 0 }
+            if cnt > 1 && !s.alias.is_empty() { raw_lines.push(s.alias.clone()) }
+            let wrapped = wrap_node_label_lines(raw_lines, .Some(C4_LABEL_WIDTH), profile)
+            let gl = GraphLabel.from_lines(move wrapped, profile)
+            let (elem, min_sz) = pg.add_node(ids[idx], move gl, .Rect)
+            items[idx].element = .Some(elem)
+            items[idx].minimum = min_sz
+        } else {
+            let b = model.boundaries[idx - model.shapes.len()]
+            let raw_lines: Vec<str> = []
+            if !b.label.is_empty() { append_split_lines(mut raw_lines, b.label) }
+            if b.descr is .Some(d) && !d.is_empty() { append_split_lines(mut raw_lines, d) }
+            let wrapped = wrap_node_label_lines(raw_lines, .Some(C4_LABEL_WIDTH), profile)
+            let gl = GraphLabel.from_lines(move wrapped, profile)
+            let members: Vec<str> = []
+            for ch in hier.children[idx] { members.push(ids[ch].clone()) }
+            let (elem, min_sz) = pg.add_frame(ids[idx], move gl, move members)
+            items[idx].element = .Some(elem)
+            items[idx].minimum = min_sz
+            items[idx].inset = PositionedSize { width: 2, height: min_sz.height - 2 }
+        }
+    }
+
+    for i in 0..model.rels.len() {
+        let (fi, ti) = hier.endpoints[i]
+        let rel = model.rels[i]
+        let (sm, em): (GraphEdgeMarker, GraphEdgeMarker) = match rel.rel_type {
+            "rel_b" => (.Point, .Open),
+            "birel" => (.Point, .Point),
+            _ => (.Open, .Point),
+        }
+        pg.add_edge(ids[fi], ids[ti], captions.labels[i], .Normal, sm, em, .None, .None)
+    }
+
+    pack_c4_hierarchy(hier, model.shapes.len(), col_gap, mut items)
+    place_hierarchy(hier.preorder, hier.children, mut items, mut pg)?
+    let diagram = pg.render(true, mut ledger)?
+    captions.finish(diagram, "c4", mut ledger)?
+}
+
+priv fn pack_c4_hierarchy(
+    hier: C4Hierarchy,
+    shape_count: u64,
+    col_gap: u64,
+    mut items: Vec<HierarchyPackItem>
+) {
+    let pi = hier.preorder.len()
+    while pi > 0 {
+        pi -= 1
+        let idx = hier.preorder[pi]
+        let kids = hier.children[idx]
+        let shapes_batch: Vec<u64> = []
+        let bounds_batch: Vec<u64> = []
+        for ch in kids {
+            if ch < shape_count { shapes_batch.push(ch) } else { bounds_batch.push(ch) }
+        }
+        let width: u64 = 0
+        let height: u64 = 0
+        pack_c4_batch(shapes_batch, hier.shape_columns, col_gap, mut items, mut width, mut height)
+        pack_c4_batch(bounds_batch, hier.boundary_columns, col_gap, mut items, mut width, mut height)
+        finish_container_size(mut items[idx], width, height)
+    }
+}
+
+priv fn pack_c4_batch(
+    batch: Vec<u64>,
+    columns: u64,
+    col_gap: u64,
+    mut items: Vec<HierarchyPackItem>,
+    mut width: u64,
+    mut height: u64
+) {
+    let cols = std.num.max(columns, 1)
+    let start: u64 = 0
+    while start < batch.len() {
+        let end = std.num.min(start + cols, batch.len())
+        if height > 0 { height += C4_ROW_GAP }
+        let x: u64 = 0
+        let row_h: u64 = 0
+        for i in start..end {
+            let child = batch[i]
+            if i > start { x += col_gap }
+            items[child].local.x = x
+            items[child].local.y = height
+            x += items[child].size.width
+            if items[child].size.height > row_h { row_h = items[child].size.height }
+        }
+        if x > width { width = x }
+        height += row_h
+        start = end
+    }
+}
+
+priv fn append_split_lines(mut out: Vec<str>, text: str) {
+    let parts = merman_parse.split_mermaid_label_lines(text)
+    for p in parts { out.push(p.clone()) }
+}
+
+/// Renders a C4 diagram as structured text fallback matching `merman-ascii/src/output/c4.rs`.
+pub fn render_c4_fallback(
+    model: merman_model.C4DiagramModel,
+    options: merman_model.AsciiRenderOptions,
+    max_width: u64,
+    mut ledger: merman_model.ResourceLedger
+) -> str fails { merman_model.AsciiError } {
+    let doc = ReadingDoc.new(max_width, options.terminal_width_profile)?
+    let family = "c4"
+    if model.title is .Some(t) {
+        doc.line(t, family, mut ledger)?
+    }
+    let arrow = glyphs_solid_arrow(options)
+    for b in model.boundaries {
+        if b.alias != "global" {
+            doc.line("${b.label} [${b.alias}]", family, mut ledger)?
+        }
+    }
+    for s in model.shapes {
+        doc.line("${s.alias}: ${s.label} [${s.type_c4_shape}]", family, mut ledger)?
+        if s.techn is .Some(t) { doc.indented(1, t, family, mut ledger)? }
+        if s.descr is .Some(d) { doc.indented(1, d, family, mut ledger)? }
+    }
+    for r in model.rels {
+        let line = match r.rel_type {
+            "rel_b" => "${r.from_alias} <- ${r.to_alias}: ${r.label}",
+            "birel" => "${r.from_alias} <-> ${r.to_alias}: ${r.label}",
+            _ => "${r.from_alias} $arrow ${r.to_alias}: ${r.label}",
+        }
+        doc.line(line, family, mut ledger)?
+        if r.techn is .Some(t) { doc.indented(1, t, family, mut ledger)? }
+        if r.descr is .Some(d) { doc.indented(1, d, family, mut ledger)? }
+    }
+    doc.finish()
+}

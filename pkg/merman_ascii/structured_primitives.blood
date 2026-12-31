@@ -1,0 +1,395 @@
+// Shared structured-diagram drawing primitives: Bar, Scale, TimeScale, Table, and label truncation.
+// Ported from merman-ascii-core-0.13.1/src/primitives/{bar,scale,table,label}.rs.
+namespace merman_ascii
+
+pub fn div_ceil_u64(a: u64, b: u64) -> u64 {
+    if a == 0 { 0 } else { (a - 1) / b + 1 }
+}
+
+/// Truncates raw text to at most `cols` terminal cells, appending the charset's ellipsis.
+pub fn truncate_label(
+    raw: str,
+    cols: u64,
+    options: merman_model.AsciiRenderOptions
+) -> str {
+    if cols == 0 { return "" }
+    let profile = options.terminal_width_profile
+    let safe = merman_model.normalize_terminal_line_text(raw)
+    if line_display_width(safe, profile) <= cols {
+        return move safe
+    }
+    let marker = Glyphs.from_options(options).ellipsis
+    let marker_w = line_display_width(marker, profile)
+    let use_marker = if cols < marker_w {
+        marker[0..cols].clone()
+    } else {
+        marker.clone()
+    }
+    let use_marker_w = line_display_width(use_marker, profile)
+    let remaining = cols.saturating_sub(use_marker_w)
+    let out = ""
+    let pos: u64 = 0
+    while pos < safe.len() {
+        let end = merman_model.next_grapheme_end(safe, pos)
+        let g = safe[pos..end]
+        let gw = grapheme_display_width(g, profile)
+        if gw > remaining { break }
+        out.push(g)
+        remaining -= gw
+        pos = end
+    }
+    out.push(use_marker)
+    move out
+}
+
+/// Orientation of a fractional or solid bar primitive.
+@derive(Copy, Eq, Show)
+pub enum BarDirection {
+    Horizontal
+    Vertical
+}
+
+/// Draws a horizontal or vertical bar onto `canvas` starting at `(ox, oy)`, returning cells drawn.
+pub fn draw_bar(
+    mut canvas: Canvas,
+    direction: BarDirection,
+    capacity: u64,
+    maximum: f64,
+    fractional: bool,
+    ox: u64,
+    oy: u64,
+    value: f64,
+    options: merman_model.AsciiRenderOptions,
+    mut ledger: merman_model.ResourceLedger
+) -> u64 fails { merman_model.AsciiError } {
+    if !value.is_finite() || value == 0.0 || maximum == 0.0 || !maximum.is_finite() || capacity == 0 {
+        return 0
+    }
+    let glyphs = Glyphs.from_options(options)
+    let blocks = match direction {
+        .Horizontal => glyphs.horizontal_blocks,
+        .Vertical => glyphs.vertical_blocks,
+    }
+    let units: u64 = if fractional && blocks[7] == '█' && value > 0.0 { 8 } else { 1 }
+    let total = capacity * units
+    let abs_val = if value < 0.0 { -value } else { value }
+    let abs_max = if maximum < 0.0 { -maximum } else { maximum }
+    let raw_filled = (abs_val / abs_max * total.to_f64()).round()
+    let filled = if raw_filled < 1.0 {
+        1
+    } else if raw_filled > total.to_f64() {
+        total
+    } else {
+        raw_filled.to_u64()
+    }
+    let cells = div_ceil_u64(filled, units)
+    ledger.charge_layout_work(cells)?
+    let horizontal = direction == .Horizontal
+    let positive = (value.to_bits() >> 63) == 0
+    let forward = horizontal == positive
+    for idx in 0..cells {
+        let col: u64 = if horizontal {
+            if forward { ox + idx } else { ox.saturating_sub(idx) }
+        } else {
+            ox
+        }
+        let row: u64 = if horizontal {
+            oy
+        } else {
+            if forward { oy + idx } else { oy.saturating_sub(idx) }
+        }
+        let block_idx: u64 = if units == 1 {
+            7
+        } else {
+            let rem = filled - idx * units
+            std.num.min(rem, 8) - 1
+        }
+        canvas.set_scalar(col, row, blocks[block_idx])
+    }
+    cells
+}
+
+/// Linear numeric scale mapping `[min, max]` to cell positions and nice tick values.
+@derive(Copy)
+pub struct NumericScale {
+    pub min: f64
+    pub max: f64
+}
+
+pub fn NumericScale.new(first: f64, last: f64) -> NumericScale {
+    let a = if first.is_finite() { first } else { 0.0 }
+    let b = if last.is_finite() { last } else { 0.0 }
+    if a <= b {
+        NumericScale { min: a, max: b }
+    } else {
+        NumericScale { min: b, max: a }
+    }
+}
+
+pub fn NumericScale.fraction(scale: NumericScale, value: f64) -> f64 {
+    if value.is_nan() || value <= scale.min { return 0.0 }
+    if value >= scale.max { return 1.0 }
+    let span = scale.max - scale.min
+    if span.is_finite() {
+        (value - scale.min) / span
+    } else {
+        (value / 2.0 - scale.min / 2.0) / (scale.max / 2.0 - scale.min / 2.0)
+    }
+}
+
+pub fn NumericScale.cell(scale: NumericScale, value: f64, cells: u64) -> u64 {
+    let end = cells.saturating_sub(1)
+    let pos = (scale.fraction(value) * end.to_f64()).round()
+    if pos <= 0.0 { 0 } else if pos >= end.to_f64() { end } else { pos.to_u64() }
+}
+
+pub fn NumericScale.ticks(scale: NumericScale, count_in: u64) -> Vec<f64> {
+    let count = std.num.min(count_in, 256)
+    if count == 0 { return [] }
+    if scale.min == scale.max || count == 1 { return [scale.min] }
+    let span = scale.max - scale.min
+    let raw = span / (count - 1).to_f64()
+    if !raw.is_finite() || raw <= 0.0 { return [scale.min, scale.max] }
+    let power = pow10_floor_log10(raw)
+    let factors: Vec<f64> = [1.0, 2.0, 5.0, 10.0]
+    let step_opt: Option<f64> = .None
+    for f in factors {
+        let cand = f * power
+        if cand >= raw && cand.is_finite() && cand > 0.0 {
+            step_opt = .Some(cand)
+            break
+        }
+    }
+    let .Some(step) = step_opt else { return [scale.min, scale.max] }
+    let first = (scale.min / step).ceil()
+    let ticks: Vec<f64> = []
+    for idx in 0..count {
+        let tick = (first + idx.to_f64()) * step
+        if tick > scale.max { break }
+        if tick >= scale.min {
+            if ticks.is_empty() || ticks[ticks.len() - 1] != tick {
+                ticks.push(tick)
+            }
+        }
+    }
+    if ticks.len() < 2 { [scale.min, scale.max] } else { move ticks }
+}
+
+priv fn pow10_floor_log10(x: f64) -> f64 {
+    let p: f64 = 1.0
+    if x >= 1.0 {
+        while p * 10.0 <= x {
+            let next = p * 10.0
+            if !next.is_finite() { break }
+            p = next
+        }
+    } else {
+        while p > x {
+            let next = p / 10.0
+            if next == 0.0 { break }
+            p = next
+        }
+    }
+    p
+}
+
+/// Integer millisecond time scale matching `merman-ascii-core/src/primitives/scale.rs`.
+@derive(Copy)
+pub struct TimeScale {
+    pub start: i64
+    pub end: i64
+}
+
+pub fn TimeScale.new(first: i64, last: i64) -> TimeScale {
+    if first <= last {
+        TimeScale { start: first, end: last }
+    } else {
+        TimeScale { start: last, end: first }
+    }
+}
+
+pub fn TimeScale.cell(ts: TimeScale, timestamp: i64, cells: u64) -> u64 {
+    let span = i64_abs_diff(ts.end, ts.start)
+    if span == 0 || cells <= 1 { return 0 }
+    let clamped = if timestamp < ts.start {
+        ts.start
+    } else if timestamp > ts.end {
+        ts.end
+    } else {
+        timestamp
+    }
+    let elapsed = i64_abs_diff(clamped, ts.start)
+    let end_cell = cells.saturating_sub(1)
+    let prod = (elapsed.to_f64() / span.to_f64()) * end_cell.to_f64()
+    if span <= 1_000_000_000_000_000 && end_cell <= 10000 {
+        return (elapsed * end_cell + span / 2) / span
+    }
+    let r = prod.round()
+    if r <= 0.0 { 0 } else if r >= end_cell.to_f64() { end_cell } else { r.to_u64() }
+}
+
+pub fn TimeScale.ticks(ts: TimeScale, count: u64) -> Vec<i64> {
+    let span = i64_abs_diff(ts.end, ts.start)
+    let raw = NumericScale.new(0.0, span.to_f64()).ticks(count)
+    let out: Vec<i64> = []
+    for off in raw {
+        let u = if off <= 0.0 { 0 } else if off >= span.to_f64() { span } else { off.to_u64() }
+        let t = ts.start.saturating_add(u.to_i64())
+        if out.is_empty() || out[out.len() - 1] != t {
+            out.push(t)
+        }
+    }
+    move out
+}
+
+pub fn i64_abs_diff(a: i64, b: i64) -> u64 {
+    if a >= b {
+        if a >= 0 && b < 0 {
+            let hi = a.to_u64()
+            let lo = (-(b + 1)).to_u64() + 1
+            hi + lo
+        } else {
+            (a - b).to_u64()
+        }
+    } else {
+        i64_abs_diff(b, a)
+    }
+}
+
+/// Column definition for `render_table`.
+pub struct TableColumn {
+    pub name: str
+    pub alignment: TextAlignment = .Left
+}
+
+/// Renders a multi-column wrapped text table onto a `Canvas`.
+pub fn render_table(
+    columns: Vec<TableColumn>,
+    rows: Vec<Vec<str>>,
+    header_divider: bool,
+    available: u64,
+    options: merman_model.AsciiRenderOptions,
+    mut ledger: merman_model.ResourceLedger
+) -> Canvas fails { merman_model.AsciiError } {
+    let widths = compute_table_widths(columns, rows, available, options, mut ledger)?
+    let cols: u64 = widths.len() - 1
+    for w in widths { cols += w }
+    let total_height: u64 = if header_divider { 1 } else { 0 }
+    let wrapped_rows: Vec<(Vec<Vec<str>>, u64)> = []
+    for r_idx in 0..rows.len() + 1 {
+        let row_cells: Vec<Vec<str>> = []
+        let row_lines: u64 = 1
+        for c in 0..columns.len() {
+            let val = if r_idx == 0 { columns[c].name } else { rows[r_idx - 1][c] }
+            let wrapped = wrap_reading_lines(val, widths[c], options.terminal_width_profile, mut ledger)?
+            if wrapped.len() > row_lines { row_lines = wrapped.len() }
+            row_cells.push(move wrapped)
+        }
+        total_height += row_lines
+        wrapped_rows.push((move row_cells, row_lines))
+    }
+    let canvas = Canvas.new(cols, total_height, options.terminal_width_profile, mut ledger)?
+    let top: u64 = 0
+    let divider_ch = Glyphs.from_options(options).horizontal
+    for r_idx in 0..wrapped_rows.len() {
+        let (row_cells, row_lines) = wrapped_rows[r_idx]
+        let left: u64 = 0
+        for c in 0..columns.len() {
+            let cell_lines = row_cells[c]
+            let align = columns[c].alignment
+            for off in 0..cell_lines.len() {
+                let line = cell_lines[off]
+                let lw = line_display_width(line, options.terminal_width_profile)
+                let start = left + align.offset(widths[c], lw)
+                canvas.write_text(start, top + off, line)
+            }
+            left += widths[c] + 1
+        }
+        top += row_lines
+        if r_idx == 0 && header_divider {
+            for x in 0..cols {
+                canvas.set_scalar(x, top, divider_ch)
+            }
+            top += 1
+        }
+    }
+    move canvas
+}
+
+priv fn compute_table_widths(
+    columns: Vec<TableColumn>,
+    rows: Vec<Vec<str>>,
+    available: u64,
+    options: merman_model.AsciiRenderOptions,
+    mut ledger: merman_model.ResourceLedger
+) -> Vec<u64> fails { merman_model.AsciiError } {
+    let count = columns.len()
+    let profile = options.terminal_width_profile
+    let widths: Vec<u64> = []
+    let minimum: Vec<u64> = []
+    for _ in 0..count {
+        widths.push(1)
+        minimum.push(1)
+    }
+    for c in 0..count {
+        measure_cell_bounds(columns[c].name, profile, mut widths[c], mut minimum[c])
+        for row in rows {
+            measure_cell_bounds(row[c], profile, mut widths[c], mut minimum[c])
+        }
+    }
+    let required: u64 = count - 1
+    for m in minimum { required += m }
+    if required > available {
+        fail merman_model.AsciiError.WidthOverflow {
+            max_width: available,
+            actual_width: required,
+            profile,
+        }
+    }
+    let spare = available - required
+    let order: Vec<u64> = []
+    for i in 0..count { order.push(i) }
+    order.sort_by { a, b =>
+        let da = widths[a] - minimum[a]
+        let db = widths[b] - minimum[b]
+        let c1 = da.cmp(db)
+        if c1 != .Equal { return c1 }
+        a.cmp(b)
+    }
+    ledger.charge_layout_work(count)?
+    for pos in 0..order.len() {
+        let idx = order[pos]
+        let want = widths[idx] - minimum[idx]
+        let share = div_ceil_u64(spare, count - pos)
+        let extra = std.num.min(want, share)
+        widths[idx] = minimum[idx] + extra
+        spare -= extra
+    }
+    move widths
+}
+
+priv fn measure_cell_bounds(
+    value: str,
+    profile: merman_model.TerminalWidthProfile,
+    mut max_w: u64,
+    mut min_w: u64
+) {
+    let pstart: u64 = 0
+    let len = value.len()
+    let done = false
+    while !done {
+        let pend = pstart
+        while pend < len && value.byte(pend) != '\n' { pend += 1 }
+        let safe = merman_model.normalize_terminal_line_text(value[pstart..pend])
+        let w = line_display_width(safe, profile)
+        if w > max_w { max_w = w }
+        let gpos: u64 = 0
+        while gpos < safe.len() {
+            let gend = merman_model.next_grapheme_end(safe, gpos)
+            let gw = grapheme_display_width(safe[gpos..gend], profile)
+            if gw > min_w { min_w = gw }
+            gpos = gend
+        }
+        if pend >= len { done = true } else { pstart = pend + 1 }
+    }
+}

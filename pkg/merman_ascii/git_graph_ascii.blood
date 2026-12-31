@@ -1,0 +1,481 @@
+// GitGraph orthogonal track ASCII/Unicode renderer and ReadingDoc fallback.
+// Ported from merman-ascii-structured-0.13.1/src/git_graph/{mod,tracks}.rs and merman-ascii-0.13.1/src/output/git_graph.rs.
+namespace merman_ascii
+
+priv const GIT_NONE: u64 = std.u64.MAX
+priv const GIT_LEFT: u8 = 1
+priv const GIT_RIGHT: u8 = 2
+priv const GIT_UP: u8 = 4
+priv const GIT_DOWN: u8 = 8
+
+/// Renders a parsed `GitGraphDiagramModel` under `options`, `viewport`, and `control`.
+pub fn render_git_graph_ascii(
+    model: merman_model.GitGraphDiagramModel,
+    options: merman_model.AsciiRenderOptions,
+    viewport: merman_model.AsciiViewportPolicy,
+    control: merman_model.OperationControl
+) -> merman_model.AsciiOutput fails { merman_model.AsciiError } {
+    validate_structured_request(options, viewport)?
+    let ledger = merman_model.ResourceLedger.from_control(control)
+    validate_git_commit_types(model.commits, mut ledger)?
+    let res = try render_git_graph_primary(model, options, viewport, mut ledger)
+    let primary: StructuredPrimary = match res {
+        .Ok((text, proj)) => .Rendered { text: text.clone(), projection: proj },
+        .Err(merman_model.AsciiError.PrimaryViewportOverflow { actual_width, height, .. }) => {
+            .Overflow(merman_model.AsciiExtent { width: actual_width, height })
+        },
+        .Err(other) => fail other.clone(),
+    }
+    let decision = decide_structured_output("gitGraph", move primary, options, viewport)?
+    match move decision {
+        .Done(out) => move out,
+        .NeedFallback { max_width, primary_extent } => {
+            let fb_text = render_git_graph_fallback(model, options, max_width, mut ledger)?
+            build_fallback_output(
+                "gitGraph",
+                fb_text,
+                .Some(primary_extent),
+                .WidthOverflow,
+                options,
+                viewport,
+                false,
+            )
+        },
+    }
+}
+
+priv fn validate_git_commit_types(
+    commits: Vec<merman_model.GitGraphCommit>,
+    mut ledger: merman_model.ResourceLedger
+) fails { merman_model.AsciiError } {
+    ledger.charge_layout_work(commits.len())?
+    for c in commits {
+        if c.commit_type < 0 || c.commit_type > 4 {
+            fail merman_model.AsciiError.UnsupportedFeature {
+                diagram_type: "gitGraph",
+                feature: "unknown commit types",
+            }
+        }
+    }
+}
+
+priv fn render_git_graph_primary(
+    model: merman_model.GitGraphDiagramModel,
+    options: merman_model.AsciiRenderOptions,
+    viewport: merman_model.AsciiViewportPolicy,
+    mut ledger: merman_model.ResourceLedger
+) -> (str, merman_model.AsciiProjection) fails { merman_model.AsciiError } {
+    if !model.commits.is_empty() && !model.parallel_commits {
+        if plan_git_tracks(model, options, mut ledger)? is .Some(tracks) {
+            let text = draw_git_tracks(tracks, model, options, viewport, mut ledger)?
+            return (move text, .Diagrammatic)
+        }
+    }
+    let w = viewport.max_width ?? 100
+    let text = render_git_graph_fallback(model, options, w, mut ledger)?
+    (move text, .StructuredText)
+}
+
+@derive(Copy)
+priv struct TrackOwners {
+    priv a: u64 = GIT_NONE
+    priv b: u64 = GIT_NONE
+}
+
+priv fn owners_contains(o: TrackOwners, id: u64) -> bool {
+    o.a == id || o.b == id
+}
+
+priv fn owners_intersects(x: TrackOwners, y: TrackOwners) -> bool {
+    (x.a != GIT_NONE && owners_contains(y, x.a)) || (x.b != GIT_NONE && owners_contains(y, x.b))
+}
+
+priv fn owners_connects(x: TrackOwners, y: TrackOwners, node: u64) -> bool {
+    if node != GIT_NONE {
+        owners_contains(x, node) && owners_contains(y, node)
+    } else {
+        x.a != GIT_NONE && x.a == y.a
+    }
+}
+
+priv fn owners_join(mut x: TrackOwners, y: TrackOwners, node: u64) -> bool {
+    if x.a == GIT_NONE && x.b == GIT_NONE {
+        x.a = y.a
+        x.b = y.b
+        return true
+    }
+    if !owners_connects(x, y, node) { return false }
+    if node != GIT_NONE {
+        x.a = node
+        x.b = GIT_NONE
+    } else if x.b != y.b {
+        x.b = GIT_NONE
+    }
+    true
+}
+
+@derive(Copy)
+priv struct TrackCell {
+    priv directions: u8 = 0
+    priv horiz: TrackOwners = TrackOwners {}
+    priv vert: TrackOwners = TrackOwners {}
+    priv node: u64 = GIT_NONE
+    priv arrow: u8 = 0
+}
+
+priv fn cell_is_crossing(cell: TrackCell) -> bool {
+    (cell.directions & (GIT_LEFT | GIT_RIGHT)) != 0
+        && (cell.directions & (GIT_UP | GIT_DOWN)) != 0
+        && !owners_connects(cell.horiz, cell.vert, cell.node)
+}
+
+priv fn cell_glyph(cell: TrackCell, charset: merman_model.AsciiCharset) -> u32 {
+    if cell.arrow != 0 {
+        if cell.arrow == GIT_LEFT { return '<' }
+        if cell.arrow == GIT_RIGHT { return '>' }
+        if cell.arrow == GIT_UP { return '^' }
+        return 'v'
+    }
+    if cell_is_crossing(cell) {
+        return if charset == .Ascii { 'x' } else { '╳' }
+    }
+    if charset == .Ascii {
+        let h = (cell.directions & 3) != 0
+        let v = (cell.directions & 12) != 0
+        if h && v { return '+' }
+        if h { return '-' }
+        if v { return '|' }
+        return ' '
+    }
+    match cell.directions {
+        0 => ' ',
+        1 | 2 | 3 => '─',
+        4 | 8 | 12 => '│',
+        5 => '╯',
+        6 => '╰',
+        9 => '╮',
+        10 => '╭',
+        7 => '┴',
+        11 => '┬',
+        13 => '┤',
+        14 => '├',
+        _ => '┼',
+    }
+}
+
+priv struct GitTracks {
+    priv cells: Vec<TrackCell>
+    priv width: u64
+    priv height: u64
+    priv pitch: u64
+    priv lanes: Vec<u64>
+    priv labels: Vec<str>
+    priv branches: Vec<str>
+    priv margin: u64
+}
+
+priv fn git_coord_point(dir: u8, end_t: u64, time: u64, branch: u64) -> (u64, u64) {
+    if dir == 0 { (time, branch) }
+    else if dir == 1 { (branch, time + 2) }
+    else { (branch, end_t - time + 2) }
+}
+
+priv fn plan_git_tracks(
+    model: merman_model.GitGraphDiagramModel,
+    options: merman_model.AsciiRenderOptions,
+    mut ledger: merman_model.ResourceLedger
+) -> Option<GitTracks> fails { merman_model.AsciiError } {
+    if model.has_duplicate_commit_warning || model.commits.is_empty() { return .None }
+    let dir: u8 = if model.direction == "LR" { 0 }
+        else if model.direction == "TB" { 1 }
+        else if model.direction == "BT" { 2 }
+        else { return .None }
+
+    let branch_map: std.Map<str, u64> = std.Map.new()
+    for i in 0..model.branches.len() {
+        let name = model.branches[i].name
+        if branch_map.contains(name) { return .None }
+        branch_map.insert(name.clone(), i)
+    }
+
+    let id_map: std.Map<str, u64> = std.Map.new()
+    let lanes: Vec<u64> = []
+    for i in 0..model.commits.len() {
+        let c = model.commits[i]
+        if id_map.contains(c.id) { return .None }
+        id_map.insert(c.id.clone(), i)
+        if i > 0 && c.seq <= model.commits[i - 1].seq { return .None }
+        let .Some(lane) = (try branch_map.get(c.branch)).ok() else { return .None }
+        lanes.push(lane)
+    }
+
+    let latest: Vec<Option<u64>> = []
+    for _ in 0..model.branches.len() { latest.push(.None) }
+    let edges: Vec<(u64, u64, bool)> = []
+    for child in 0..model.commits.len() {
+        let c = model.commits[child]
+        if c.parents.len() > 2 || (c.commit_type != 4 && c.parents.len() == 2 && c.parents[0] == c.parents[1]) {
+            return .None
+        }
+        let lane = lanes[child]
+        let first_on_branch = latest[lane].is_none()
+        for num in 0..c.parents.len() {
+            let p_id = c.parents[num]
+            let .Some(parent) = (try id_map.get(p_id)).ok() else { return .None }
+            if parent >= child { return .None }
+            if c.commit_type == 4 && num == 1 { continue }
+            let src_lane = lanes[parent]
+            if src_lane == lane && latest[lane] != .Some(parent) { return .None }
+            if src_lane != lane && !first_on_branch && latest[src_lane] != .Some(parent) { return .None }
+            edges.push((parent, child, src_lane != lane && first_on_branch && num == 0))
+        }
+        if !first_on_branch && c.parents.is_empty() { return .None }
+        latest[lane] = .Some(child)
+    }
+
+    let profile = options.terminal_width_profile
+    let branch_labels: Vec<str> = []
+    let branch_key_w: u64 = 1
+    for b in model.branches {
+        let safe = merman_model.normalize_terminal_line_text(b.name)
+        let w = line_display_width(safe, profile)
+        if w > branch_key_w { branch_key_w = w }
+        branch_labels.push(move safe)
+    }
+
+    let times: Vec<u64> = []
+    let time: u64 = 1
+    let key_w: u64 = 1
+    let labels: Vec<str> = []
+    for c in model.commits {
+        let text = c.id.clone()
+        if !c.message.is_empty() && c.message != c.id && !(c.commit_type == 3 && c.message.starts_with("merged branch ")) {
+            text.push("  ")
+            text.push(c.message)
+        }
+        for tag in c.tags {
+            text.push(" [")
+            text.push(tag)
+            text.push("]")
+        }
+        if c.commit_type == 4 && c.parents.len() > 1 {
+            text.push(" from ")
+            text.push(c.parents[1])
+        }
+        let safe = merman_model.normalize_terminal_line_text(text)
+        let w = line_display_width(safe, profile)
+        times.push(time)
+        time += if dir == 0 { w + 4 } else { 4 }
+        if w > key_w { key_w = w }
+        labels.push(move safe)
+    }
+
+    let pitch = if dir == 0 { 3 } else { std.num.max(key_w, branch_key_w) + 4 }
+    let end_t = times[model.commits.len() - 1]
+    let branch_end = model.branches.len().saturating_sub(1) * pitch
+    let (width, height): (u64, u64) = if dir == 0 {
+        (time - 2, branch_end + 2)
+    } else {
+        (branch_end + std.num.max(key_w, branch_key_w) + 2, end_t + 5)
+    }
+    ledger.check_grid_cells(width, height)?
+    let total = width * height
+    let cells: Vec<TrackCell> = []
+    for _ in 0..total { cells.push(TrackCell {}) }
+
+    for i in 0..lanes.len() {
+        let (x, y) = git_coord_point(dir, end_t, times[i], lanes[i] * pitch)
+        cells[y * width + x].node = i
+    }
+
+    for (parent, child, fork) in edges {
+        let st = times[parent]
+        let et = times[child]
+        let sl = lanes[parent] * pitch
+        let tl = lanes[child] * pitch
+        let channel = if fork {
+            st + (if dir == 0 { times[parent + 1] - st - 3 } else { 1 })
+        } else {
+            et
+        }
+        let p0 = git_coord_point(dir, end_t, st, sl)
+        let p1 = git_coord_point(dir, end_t, channel, sl)
+        let p2 = git_coord_point(dir, end_t, channel, tl)
+        let p3 = git_coord_point(dir, end_t, et, tl)
+        let owners = TrackOwners { a: parent, b: child }
+        if !add_track_segment(mut cells, width, p0, p1, owners) { return .None }
+        if !add_track_segment(mut cells, width, p1, p2, owners) { return .None }
+        if !add_track_segment(mut cells, width, p2, p3, owners) { return .None }
+
+        let prev = if p2 != p3 { p2 } else if p1 != p3 { p1 } else { p0 }
+        let (ax, ay, arrow): (u64, u64, u8) = if prev.0 < p3.0 {
+            (p3.0 - 1, p3.1, GIT_RIGHT)
+        } else if prev.0 > p3.0 {
+            (p3.0 + 1, p3.1, GIT_LEFT)
+        } else if prev.1 < p3.1 {
+            (p3.0, p3.1 - 1, GIT_DOWN)
+        } else {
+            (p3.0, p3.1 + 1, GIT_UP)
+        }
+        let cur_a = cells[ay * width + ax].arrow
+        if cur_a != 0 && cur_a != arrow { return .None }
+        cells[ay * width + ax].arrow = arrow
+    }
+
+    for cell in cells {
+        if cell_is_crossing(cell) && cell.directions != (GIT_LEFT | GIT_RIGHT | GIT_UP | GIT_DOWN) {
+            return .None
+        }
+        if cell.arrow != 0 && (cell_is_crossing(cell) || ((cell.directions & 3) != 0 && (cell.directions & 12) != 0)) {
+            return .None
+        }
+    }
+    for i in 0..model.commits.len() {
+        let (x, y) = git_coord_point(dir, end_t, times[i], lanes[i] * pitch)
+        let cell = cells[y * width + x]
+        let ident = TrackOwners { a: i, b: GIT_NONE }
+        if ((cell.directions & 3) != 0 && !owners_intersects(cell.horiz, ident))
+            || ((cell.directions & 12) != 0 && !owners_intersects(cell.vert, ident))
+        {
+            return .None
+        }
+        if model.commits[i].custom_type is .Some(ct) && (ct < 0 || ct > 2) {
+            return .None
+        }
+    }
+
+    .Some(GitTracks {
+        cells: move cells,
+        width,
+        height,
+        pitch,
+        lanes: move lanes,
+        labels: move labels,
+        branches: move branch_labels,
+        margin: if dir == 0 { branch_key_w + 2 } else { 0 },
+    })
+}
+
+priv fn add_track_segment(
+    mut cells: Vec<TrackCell>,
+    width: u64,
+    a: (u64, u64),
+    b: (u64, u64),
+    owners: TrackOwners
+) -> bool {
+    if a == b { return true }
+    let horiz = a.1 == b.1
+    let start = if horiz { std.num.min(a.0, b.0) } else { std.num.min(a.1, b.1) }
+    let end = if horiz { std.num.max(a.0, b.0) } else { std.num.max(a.1, b.1) }
+    for pos in start..end + 1 {
+        let (x, y) = if horiz { (pos, a.1) } else { (a.0, pos) }
+        let idx = y * width + x
+        let node = cells[idx].node
+        let ok = if horiz {
+            owners_join(mut cells[idx].horiz, owners, node)
+        } else {
+            owners_join(mut cells[idx].vert, owners, node)
+        }
+        if !ok { return false }
+        if pos > start {
+            cells[idx].directions |= if horiz { GIT_LEFT } else { GIT_UP }
+        }
+        if pos < end {
+            cells[idx].directions |= if horiz { GIT_RIGHT } else { GIT_DOWN }
+        }
+    }
+    true
+}
+
+priv fn draw_git_tracks(
+    tracks: GitTracks,
+    model: merman_model.GitGraphDiagramModel,
+    options: merman_model.AsciiRenderOptions,
+    viewport: merman_model.AsciiViewportPolicy,
+    mut ledger: merman_model.ResourceLedger
+) -> str fails { merman_model.AsciiError } {
+    let charset = options.structural_charset()
+    let glyphs = Glyphs.from_options(options)
+    let profile = options.terminal_width_profile
+    let title: Option<str> = match model.title {
+        .Some(t) => .Some(merman_model.normalize_terminal_line_text(t)),
+        .None => .None,
+    }
+    let top: u64 = if title.is_some() { 1 } else { 0 }
+    let title_w: u64 = match title {
+        .Some(t) => line_display_width(t, profile),
+        .None => 0,
+    }
+    let width = std.num.max(tracks.width + tracks.margin, title_w)
+    let height = tracks.height + top
+    admit_primary_extent(width, height, viewport, profile)?
+
+    let canvas = Canvas.new(width, height, profile, mut ledger)?
+    if title is .Some(t) { canvas.write_text(0, 0, t) }
+    for i in 0..tracks.branches.len() {
+        let (bx, by): (u64, u64) = if tracks.margin > 0 {
+            (0, i * tracks.pitch)
+        } else {
+            (i * tracks.pitch, 0)
+        }
+        canvas.write_text(bx, top + by, tracks.branches[i])
+    }
+    for pos in 0..tracks.cells.len() {
+        let cell = tracks.cells[pos]
+        let x = tracks.margin + (pos % tracks.width)
+        let y = top + (pos / tracks.width)
+        if cell.node != GIT_NONE {
+            let commit = model.commits[cell.node]
+            let kind = commit.custom_type ?? commit.commit_type
+            let marker: u32 = if kind == 1 {
+                if charset == .Ascii { 'X' } else { '╳' }
+            } else if kind == 2 {
+                glyphs.markers[4]
+            } else if kind == 3 {
+                glyphs.markers[1]
+            } else if kind == 4 {
+                glyphs.markers[2]
+            } else {
+                glyphs.markers[0]
+            }
+            canvas.set_scalar(x, y, marker)
+            let dx: u64 = 1
+            let dy: u64 = if tracks.margin > 0 { 1 } else { 2 }
+            canvas.write_text(x + dx, y + dy, tracks.labels[cell.node])
+        } else if cell.directions != 0 {
+            canvas.set_scalar(x, y, cell_glyph(cell, charset))
+        }
+    }
+    canvas_finish_trimmed(canvas, mut ledger)?
+}
+
+priv fn render_git_graph_fallback(
+    model: merman_model.GitGraphDiagramModel,
+    options: merman_model.AsciiRenderOptions,
+    max_width: u64,
+    mut ledger: merman_model.ResourceLedger
+) -> str fails { merman_model.AsciiError } {
+    let doc = ReadingDoc.new(max_width, options.terminal_width_profile)?
+    if model.title is .Some(t) {
+        doc.line(t, "gitGraph", mut ledger)?
+    }
+    for b in model.branches {
+        doc.line("Branch ${b.name}", "gitGraph", mut ledger)?
+    }
+    for c in model.commits {
+        let text = "Commit ${c.branch}  ${c.id}"
+        for tag in c.tags {
+            text.push(" [$tag]")
+        }
+        if !c.message.is_empty() {
+            text.push("  ")
+            text.push(c.message)
+        }
+        doc.line(text, "gitGraph", mut ledger)?
+        for idx in 0..c.parents.len() {
+            let rel = if idx == 1 && c.commit_type == 4 { "Cherry-picked from" } else { "Parent" }
+            doc.indented(1, "$rel ${c.parents[idx]}", "gitGraph", mut ledger)?
+        }
+    }
+    doc.finish()
+}

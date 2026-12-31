@@ -1,0 +1,354 @@
+// Ordering sweep driver and indexed layer matrix builder from dugong-0.13.1/src/order/ordering.rs.
+namespace dugong
+
+pub fn order_nodes(mut g: Graph, opts: OrderOptions) {
+    let budget = WorkBudget.unlimited()
+    let _ = order_controlled(mut g, opts, mut budget) catch {
+        WorkError.AllocationLimit | WorkError.Interrupted | WorkError.ArithmeticOverflow => return,
+    }
+}
+
+priv fn order_controlled(mut g: Graph, opts: OrderOptions, mut budget: WorkBudget) fails { WorkError } {
+    let _ = order_impl(mut g, opts, mut budget, false)?
+}
+
+priv fn order_with_layering_controlled(
+    mut g: Graph,
+    opts: OrderOptions,
+    mut budget: WorkBudget
+) -> IndexedLayerMatrix fails { WorkError } {
+    let .Some(m) = order_impl(mut g, opts, mut budget, true)? else {
+        return indexed_layer_matrix_empty()
+    }
+    m
+}
+
+@derive(Copy)
+priv struct OrderSetupPlan {
+    priv work_units: u64
+    priv node_slots: u64
+    priv rank_slots: u64
+    priv prepare_adj_cache: bool
+}
+
+priv fn order_setup_plan(g: Graph) -> OrderSetupPlan fails { WorkError } {
+    let node_slots: u64 = 0
+    let simple_nodes: u64 = 0
+    for v_ix in g.node_indices_in_object_key_order() {
+        node_slots = std.num.max(node_slots, v_ix + 1)
+        if g.child_count_by_ix(v_ix) == 0 {
+            simple_nodes = checked_add(simple_nodes, 1)?
+        }
+    }
+    let node_work = checked_add(checked_mul(g.node_count(), 3)?, node_slots)?
+    let prep = !g.is_adjacency_cache_current()
+    let edge_tombstones = checked_sub(g.edge_slot_count(), g.edge_count())?
+    let tomb_work = if prep { checked_mul(edge_tombstones, 2)? } else { 0 }
+    let edge_work = checked_add(checked_mul(g.edge_count(), 4)?, tomb_work)?
+    let work = checked_add(node_work, edge_work)?
+
+    let rank_slots: u64 = 0
+    for v_ix in g.node_indices_in_object_key_order() {
+        let .Some(lbl) = g.node_label_by_ix(v_ix) else { continue }
+        let min_r = node_min_rank(lbl)
+        let max_r = node_max_rank(lbl)
+        if lbl.rank is .Some(r) && r >= 0 {
+            rank_slots = std.num.max(rank_slots, checked_u64_from_i64(r.to_i64() + 1)?)
+        }
+        if min_r is .Some(lo) && max_r is .Some(hi) && hi >= lo {
+            if hi >= 0 {
+                rank_slots = std.num.max(rank_slots, checked_u64_from_i64(hi.to_i64() + 1)?)
+            }
+            let span = checked_u64_from_i64(hi.to_i64() - lo.to_i64() + 1)?
+            work = checked_add(work, span)?
+        }
+    }
+    let simple_work = checked_n_log_n(simple_nodes)?
+    let work_units = if rank_slots > MAX_LAYER_COUNT {
+        work.saturating_add(rank_slots.saturating_mul(4)).saturating_add(simple_work)
+    } else {
+        checked_add(checked_add(work, checked_mul(rank_slots, 4)?)?, simple_work)?
+    }
+    OrderSetupPlan { work_units, node_slots, rank_slots, prepare_adj_cache: prep }
+}
+
+priv fn order_impl(
+    mut g: Graph,
+    opts: OrderOptions,
+    mut budget: WorkBudget,
+    capture_layering: bool
+) -> Option<IndexedLayerMatrix> fails { WorkError } {
+    budget.charge(checked_mul(g.node_order_slot_count(), 2)?)?
+    let plan = order_setup_plan(g)?
+    budget.charge(plan.work_units)?
+    let rank_slots = checked_layer_count(plan.rank_slots.to_i64())?
+    if plan.prepare_adj_cache {
+        g.prepare_adjacency_cache()
+    }
+    budget.charge(checked_mul(plan.node_slots, 3)?)?
+
+    let max_rank: i32 = std.i32.MIN
+    let nodes_by_rank: Vec<Vec<u64>> = Vec.with_capacity(rank_slots)
+    for _ in 0..rank_slots { nodes_by_rank.push([]) }
+    let sweep_nodes: Vec<bool> = Vec.with_capacity(plan.node_slots)
+    for _ in 0..plan.node_slots { sweep_nodes.push(false) }
+
+    for v_ix in g.node_indices_in_object_key_order() {
+        let .Some(lbl) = g.node_label_by_ix(v_ix) else { continue }
+        let participates = false
+        if lbl.rank is .Some(r) && r >= 0 {
+            participates = true
+            let idx = r.to_u64()
+            nodes_by_rank[idx].push(v_ix)
+            max_rank = std.num.max(max_rank, r)
+        }
+        if node_min_rank(lbl) is .Some(lo) && node_max_rank(lbl) is .Some(hi) {
+            let r = std.num.max(lo, 0)
+            while r <= hi {
+                if lbl.rank != .Some(r) {
+                    participates = true
+                    let idx = r.to_u64()
+                    nodes_by_rank[idx].push(v_ix)
+                    max_rank = std.num.max(max_rank, r)
+                }
+                r += 1
+            }
+        }
+        if participates { sweep_nodes[v_ix] = true }
+    }
+
+    if max_rank == std.i32.MIN {
+        return if capture_layering { .Some(indexed_layer_matrix_empty()) } else { .None }
+    }
+
+    let layering = try_init_order_ix(g)?
+    assign_order_ix(mut g, layering.view_of())
+
+    if opts.disable_optimal_order_heuristic {
+        return if capture_layering {
+            .Some(build_current_layer_matrix_ix_controlled(g, mut budget)?)
+        } else {
+            .None
+        }
+    }
+
+    let all_singleton = for layer in layering {
+        if layer.len() > 1 { break false }
+    } else { true }
+    if all_singleton {
+        for layer in layering {
+            for v_ix in layer { sweep_nodes[v_ix] = false }
+        }
+        let any_left = for flag in sweep_nodes {
+            if flag { break true }
+        } else { false }
+        if !any_left {
+            if !capture_layering { return .None }
+            let aligned = for r in 0..layering.len() {
+                if !layering[r].is_empty() {
+                    let v_ix = layering[r][0]
+                    let ok = match g.node_label_by_ix(v_ix) {
+                        .Some(n) => n.rank == .Some(r.to_i32()) && n.order == .Some(0),
+                        .None => false,
+                    }
+                    if !ok { break false }
+                }
+            } else { true }
+            if aligned {
+                budget.charge(g.node_order_slot_count())?
+                charge_layer_matrix_planning(g, layering.len(), mut budget)?
+                let matrix = indexed_layer_matrix_from_dense(move layering)?
+                budget.charge(checked_add(matrix.layers.len(), checked_mul(matrix.slot_count, 2)?)?)?
+                return .Some(move matrix)
+            }
+            return .Some(build_current_layer_matrix_ix_controlled(g, mut budget)?)
+        }
+    }
+
+    let ws = order_workspace_new(g, nodes_by_rank.view_of(), max_rank)?
+    let cc_scratch = cross_count_scratch_new()
+    let best_cc = std.f64.INFINITY
+    let best_layering: Option<IndexedLayerMatrix> = .None
+
+    let ranks_down: Vec<i32> = []
+    let r_d: i32 = 1
+    while r_d <= max_rank {
+        ranks_down.push(r_d)
+        r_d += 1
+    }
+    let ranks_up: Vec<i32> = []
+    if max_rank >= 1 {
+        let r_u: i32 = max_rank - 1
+        while r_u >= 0 {
+            ranks_up.push(r_u)
+            r_u -= 1
+        }
+    }
+
+    let iter: u64 = 0
+    let last_best: u64 = 0
+    let have_scored = false
+    let best_is_proven_min = false
+    while last_best < 4 {
+        let use_down = iter % 2 == 1
+        let bias_right = iter % 4 >= 2
+        let rel: Relationship = if use_down { .InEdges } else { .OutEdges }
+        let ranks = if use_down { ranks_down.view_of() } else { ranks_up.view_of() }
+        budget.charge(order_workspace_iter_work(ws, ranks, rel)?)?
+        let changed = order_sweep(mut g, ranks, bias_right, rel, mut ws, mut budget)?
+
+        if have_scored && (!changed || best_is_proven_min) {
+            iter += 1
+            last_best += 1
+            continue
+        }
+        let layering_now = build_layer_matrix_ix_controlled(g, max_rank, mut budget)?
+        have_scored = true
+        let cc = cross_count_ix_controlled(g, layering_now.layers.view_of(), mut cc_scratch, mut budget)?
+        if cc.value < best_cc {
+            last_best = 0
+            best_cc = cc.value
+            best_is_proven_min = layering_now.has_unique_rank_orders && cc.is_proven_minimum
+            best_layering = .Some(move layering_now)
+        }
+        iter += 1
+        last_best += 1
+    }
+
+    if best_layering is .Some(best) {
+        let b = move best
+        assign_order_ix(mut g, b.layers.view_of())
+        indexed_layer_matrix_trim_trailing_empty(mut b)
+        return if capture_layering { .Some(move b) } else { .None }
+    }
+    if capture_layering {
+        .Some(build_current_layer_matrix_ix_controlled(g, mut budget)?)
+    } else {
+        .None
+    }
+}
+
+priv fn order_sweep(
+    mut g: Graph,
+    ranks: [i32],
+    bias_right: bool,
+    rel: Relationship,
+    mut ws: OrderWorkspace,
+    mut budget: WorkBudget
+) -> bool fails { WorkError } {
+    constraint_graph_clear(mut ws.constraints)
+    let changed = false
+    for rank in ranks {
+        if rank < 0 { continue }
+        let r_u = rank.to_u64()
+        let sorted = order_workspace_sort_rank(mut ws, g, r_u, rel, bias_right, mut budget)?
+        for i in 0..sorted.len() {
+            let local_ix = sorted[i]
+            let .Some(orig_ix) = layer_rank_original_ix(ws.layers[r_u], local_ix) else { continue }
+            g.update_node_by_ix(orig_ix) { mut n =>
+                if n.rank.is_some() && n.order != .Some(i) {
+                    changed = true
+                }
+                n.order = .Some(i)
+            }
+        }
+        order_workspace_add_constraints(mut ws, r_u, sorted.view_of())
+    }
+    changed
+}
+
+priv fn build_current_layer_matrix_ix_controlled(
+    g: Graph,
+    mut budget: WorkBudget
+) -> IndexedLayerMatrix fails { WorkError } {
+    budget.charge(g.node_order_slot_count())?
+    let max_rank: i32 = std.i32.MIN
+    for v_ix in g.node_indices_in_object_key_order() {
+        if g.node_label_by_ix(v_ix) is .Some(n) {
+            if n.rank is .Some(r) && r >= 0 {
+                max_rank = std.num.max(max_rank, r)
+            }
+        }
+    }
+    build_layer_matrix_ix_controlled(g, max_rank, mut budget)?
+}
+
+priv fn charge_layer_matrix_planning(g: Graph, rank_slots: u64, mut budget: WorkBudget) fails { WorkError } {
+    let units = checked_add(checked_mul(rank_slots, 2)?, checked_add(g.node_count(), g.node_order_slot_count())?)?
+    budget.charge(units)?
+}
+
+priv fn build_layer_matrix_ix_controlled(
+    g: Graph,
+    max_rank: i32,
+    mut budget: WorkBudget
+) -> IndexedLayerMatrix fails { WorkError } {
+    let rank_slots = checked_layer_count(std.num.max(max_rank.to_i64() + 1, 0))?
+    charge_layer_matrix_planning(g, rank_slots, mut budget)?
+
+    let layer_slots: Vec<u64> = Vec.with_capacity(rank_slots)
+    for _ in 0..rank_slots { layer_slots.push(0) }
+    let entries: Vec<(u64, u64, u64)> = Vec.with_capacity(g.node_count())
+    let has_unique = true
+
+    for v_ix in g.node_indices_in_object_key_order() {
+        let .Some(node) = g.node_label_by_ix(v_ix) else { continue }
+        let .Some(rank) = node.rank else { continue }
+        if rank < 0 { continue }
+        let .Some(order) = node.order else {
+            has_unique = false
+            continue
+        }
+        let idx = rank.to_u64()
+        if idx >= rank_slots {
+            has_unique = false
+            continue
+        }
+        let req = checked_add(order, 1)?
+        layer_slots[idx] = std.num.max(layer_slots[idx], req)
+        entries.push((idx, order, v_ix))
+    }
+
+    let total_slots: u64 = 0
+    for s in layer_slots { total_slots = checked_add(total_slots, s)? }
+    budget.charge(checked_add(rank_slots, checked_add(total_slots, entries.len())?)?)?
+
+    let layers: Vec<Vec<u64>> = Vec.with_capacity(rank_slots)
+    for s in layer_slots {
+        let layer: Vec<u64> = Vec.with_capacity(s)
+        for _ in 0..s { layer.push(EMPTY_LAYER_SLOT) }
+        layers.push(move layer)
+    }
+    let occupied: u64 = 0
+    for item in entries {
+        let r = item.0
+        let ord = item.1
+        let v_ix = item.2
+        if r < layers.len() && ord < layers[r].len() {
+            if layers[r][ord] == EMPTY_LAYER_SLOT {
+                occupied = checked_add(occupied, 1)?
+            } else {
+                has_unique = false
+            }
+            layers[r][ord] = v_ix
+        }
+    }
+    IndexedLayerMatrix {
+        layers: move layers,
+        slot_count: total_slots,
+        occupied_entries: occupied,
+        has_unique_rank_orders: has_unique,
+    }
+}
+
+priv fn assign_order_ix(mut g: Graph, layering: [Vec<u64>]) {
+    for layer in layering {
+        for i in 0..layer.len() {
+            let v_ix = layer[i]
+            if v_ix == EMPTY_LAYER_SLOT { continue }
+            g.update_node_by_ix(v_ix) { mut node =>
+                node.order = .Some(i)
+            }
+        }
+    }
+}

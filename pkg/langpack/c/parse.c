@@ -15,6 +15,25 @@ lp_handle lp_parser_new(lp_handle language) {
 
 void lp_parser_delete(lp_handle parser) { ts_parser_delete((TSParser *)parser); }
 
+uint32_t lp_parser_set_included_ranges(lp_handle parser, const lp_range *ranges, size_t count) {
+    if (count == 0) {
+        return ts_parser_set_included_ranges((TSParser *)parser, NULL, 0) ? 1 : 0;
+    }
+    TSRange *converted = ts_malloc(count * sizeof(TSRange));
+    if (!converted) abort();
+    for (size_t i = 0; i < count; i++) {
+        converted[i] = (TSRange){
+            .start_point = ranges[i].start_position,
+            .end_point = ranges[i].end_position,
+            .start_byte = ranges[i].start_byte,
+            .end_byte = ranges[i].end_byte,
+        };
+    }
+    bool ok = ts_parser_set_included_ranges((TSParser *)parser, converted, (uint32_t)count);
+    ts_free(converted);
+    return ok ? 1 : 0;
+}
+
 void lp_chunk_init(const uint8_t *bytes, size_t length, uint32_t start, lp_chunk *out) {
     *out = (lp_chunk){(uintptr_t)bytes, start, length};
 }

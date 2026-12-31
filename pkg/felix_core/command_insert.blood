@@ -1,0 +1,442 @@
+// Insert mode entry, auto-pairs, smart newlines, and deletion, from crates/felix-core/src/command/insert.rs.
+namespace felix_core
+
+priv fn plan_enter_insert(mut plan: Plan, text: rope.Slice, selections: Selections, key: str) {
+    plan.next.mode = .Insert
+    plan.history = .Begin
+    plan.next.restore_append = key == "a"
+    let needs_eol = false
+    if key == "a" {
+        for r in selections.ranges {
+            if r.end() == text.len_chars() && r.start() != r.end() { needs_eol = true }
+        }
+    }
+    let newline = document_newline(text)
+    if needs_eol {
+        plan.edits.push(Edit { start: text.len_chars(), end: text.len_chars(), insert: newline.clone() })
+    }
+    for i in 0..selections.ranges.len() {
+        let r = selections.ranges[i]
+        plan.ranges[i] = match key {
+            "i" => Range { anchor: r.end(), head: r.start() },
+            "a" => {
+                let head = if r.end() == text.len_chars() && !plan.edits.is_empty() {
+                    r.end() + newline.char_count()
+                } else {
+                    boundary(text, r.end(), true)
+                }
+                Range { anchor: r.start(), head }
+            },
+            _ => {
+                let start = logical_start(text, r.cursor(text))
+                let end = logical_end(text, start)
+                let pos = if key == "A" {
+                    end
+                } else {
+                    start + (first_non_whitespace(text.slice(start, end)) ?? 0)
+                }
+                Range { anchor: pos, head: pos }
+            },
+        }
+    }
+}
+
+priv fn plan_insert_key<V: VisualLines, S>(
+    mut plan: Plan,
+    text: rope.Slice,
+    selections: Selections,
+    key: str,
+    ctx: Context<V, S>
+) {
+    if modified_char(key) is .Some(ch) && is_pair_char(ch) {
+        plan_insert_pair(mut plan, text, selections, ch)
+        return
+    }
+    if key.len() == 1 && is_pair_char(std.text.Char(key.byte(0).to_u32())) {
+        plan_insert_pair(mut plan, text, selections, std.text.Char(key.byte(0).to_u32()))
+        return
+    }
+    match key {
+        "<esc>" | "<c-c>" => plan_leave_insert(mut plan, text, selections, ctx),
+        "<tab>" if any_non_ws_before_cursor(text, selections) => {
+            plan.host = .Some(.SyntaxParentEnd)
+        },
+        "<pageup>" | "<pagedown>" => plan_page(mut plan, text, selections, key, ctx),
+        "<c-s>" => plan.history = .Checkpoint,
+        "<left>" | "<right>" | "<home>" | "<end>" => {
+            plan_set(mut plan, selections.transform(text) { r =>
+                let pos = r.cursor(text)
+                let start = logical_start(text, pos)
+                let dest = match key {
+                    "<left>" => boundary(text, pos, false),
+                    "<right>" => boundary(text, pos, true),
+                    "<home>" => start,
+                    _ => logical_end(text, start),
+                }
+                Range.at(text, dest)
+            })
+        },
+        "<up>" | "<down>" => {
+            plan_vertical(mut plan, text, selections, if key == "<down>" { 1 } else { -1 }, ctx, false)
+        },
+        "<backspace>" | "<s-backspace>" | "<c-h>" | "<delete>" | "<c-d>" | "<c-w>"
+        | "<a-d>" | "<a-backspace>" | "<a-delete>" | "<c-u>" | "<c-k>" => {
+            plan_insert_delete(mut plan, text, selections, key, ctx)
+        },
+        "<enter>" | "<c-j>" => plan_insert_newline(mut plan, text, selections, ctx),
+        _ => plan_insert_literal(mut plan, text, selections, key, ctx),
+    }
+}
+
+priv fn is_pair_char(ch: std.text.Char) -> bool {
+    ch is '(' | ')' | '[' | ']' | '{' | '}' | '"' | '\'' | '`'
+}
+
+priv fn any_non_ws_before_cursor(text: rope.Slice, selections: Selections) -> bool {
+    for r in selections.ranges {
+        let cursor = r.cursor(text)
+        let start = logical_start(text, cursor)
+        if first_non_whitespace(text.slice(start, cursor)).is_some() { return true }
+    }
+    false
+}
+
+priv fn plan_leave_insert<V, S>(
+    mut plan: Plan,
+    text: rope.Slice,
+    selections: Selections,
+    ctx: Context<V, S>
+) {
+    let (start, pos): (u64, u64) = match ctx.insert_origin {
+        .Some(origin) => match blank_line_indent(origin, text, selections) {
+            .Some(s) => (s, selections.primary().cursor(text)),
+            .None => (0, 0),
+        },
+        .None => (0, 0),
+    }
+    if start < pos {
+        plan.edits.push(Edit { start, end: pos, insert: "" })
+    }
+    let restore = plan.next.restore_append
+    plan_set(mut plan, selections.transform(text) { r =>
+        let head = if restore && r.head > r.anchor {
+            boundary(text, r.end(), false)
+        } else if restore {
+            r.end()
+        } else {
+            r.head
+        }
+        let anchor = if restore { r.start() } else { r.anchor }
+        Range {
+            anchor: adjust_removed(anchor, start, pos),
+            head: adjust_removed(head, start, pos),
+        }
+    })
+    plan.next.restore_append = false
+    plan.next.mode = .Normal
+    plan.history = .Commit
+}
+
+priv fn adjust_removed(p: u64, start: u64, pos: u64) -> u64 {
+    if p >= pos { p - (pos - start) } else { std.num.min(p, start) }
+}
+
+priv fn plan_insert_pair(
+    mut plan: Plan,
+    text: rope.Slice,
+    selections: Selections,
+    ch: std.text.Char
+) {
+    let close = match ch {
+        '(' => std.text.Char(')'),
+        '[' => std.text.Char(']'),
+        '{' => std.text.Char('}'),
+        _ => ch,
+    }
+    let closing = ch is ')' | ']' | '}'
+    let symmetric = ch is '\'' | '"' | '`'
+    let offset: u64 = 0
+    for i in 0..selections.ranges.len() {
+        let r = selections.ranges[i]
+        let pos = r.cursor(text)
+        let under = text.get_char(pos)
+        let skip = ch == close && under is .Some(u) && u == ch
+        let prev_word = pos > 0 && text.get_char(pos - 1) is .Some(p) && unicode.is_alphanumeric(p)
+        let under_alnum = under is .Some(u) && unicode.is_alphanumeric(u)
+        let both = !closing && !skip && !under_alnum && !(symmetric && prev_word)
+        let width: u64 = if skip { 0 } else if both { 2 } else { 1 }
+        if !skip {
+            let s = std.text.from_scalar(ch)
+            if both { s.push_char(close) }
+            plan.edits.push(Edit { start: pos, end: pos, insert: move s })
+        }
+        let single = r.start() != r.end() && boundary(text, r.start(), true) == r.end()
+        plan.ranges[i] = if pos == text.len_chars() && r.anchor == r.head {
+            Range { anchor: pos + offset + 1, head: pos + offset + 1 }
+        } else if skip {
+            Range {
+                anchor: offset + if single { boundary(text, r.anchor, true) } else { r.anchor },
+                head: offset + boundary(text, r.head, true),
+            }
+        } else if !both {
+            Range {
+                anchor: r.anchor + offset + if single || r.anchor > r.head { 1 } else { 0 },
+                head: r.head + offset + 1,
+            }
+        } else if r.anchor > r.head {
+            Range {
+                anchor: if single { pos + offset + 2 } else { r.anchor + offset + 2 },
+                head: pos + offset + 1,
+            }
+        } else {
+            Range {
+                anchor: if single { pos + offset + 1 } else { r.anchor + offset },
+                head: pos + offset + 2,
+            }
+        }
+        offset += width
+    }
+}
+
+priv fn plan_insert_newline<V, S>(
+    mut plan: Plan,
+    text: rope.Slice,
+    selections: Selections,
+    ctx: Context<V, S>
+) {
+    let newline = document_newline(text)
+    let displacement: i64 = 0
+    let previous_cursor: u64 = 0
+    for index in 0..selections.ranges.len() {
+        let range = selections.ranges[index]
+        let pos = range.cursor(text)
+        let line = logical_start(text, pos)
+        let prefix = text.slice(line, pos)
+        let trailing = count_trailing_ws(prefix)
+        let leading = skip_line_indent(text, line) - line
+        let token = context_comment_at(ctx, text, line + leading)
+        let (start, end, insert) = if trailing == prefix.len_chars() {
+            (line, line, newline.clone())
+        } else {
+            let tab = std.num.max(ctx.tab_width, 1)
+            let cols = leading_indent_cols(prefix, tab)
+            let indent = if token is .Some(tok) {
+                let lead = text.slice(line, line + leading).to_str()
+                "$lead$tok "
+            } else {
+                context_indentation_at(ctx, pos, cols)
+            }
+            (std.num.max(pos - trailing, previous_cursor), pos, "$newline$indent")
+        }
+        let paired = pos > 0 && is_auto_pair(text.get_char(pos - 1), text.get_char(pos))
+        let inner = if paired && token.is_none() {
+            let outer = insert.clone()
+            insert.push(context_indent(ctx))
+            let mid = insert.char_count()
+            insert.push(outer)
+            mid
+        } else {
+            insert.char_count()
+        }
+        let advance = inner.to_i64() - (end - start).to_i64()
+        let anchor_delta = if pos > range.anchor { displacement } else { displacement + advance }
+        plan.ranges[index] = Range {
+            anchor: add_signed_sat(range.anchor, anchor_delta),
+            head: add_signed_sat(range.head, displacement + advance),
+        }
+        displacement += insert.char_count().to_i64() - (end - start).to_i64()
+        plan.edits.push(Edit { start, end, insert: move insert })
+        previous_cursor = pos
+    }
+}
+
+priv fn leading_indent_cols(prefix: rope.Slice, tab: u64) -> u64 {
+    let chars = prefix.chars()
+    let col: u64 = 0
+    while chars.next() is .Some(c) {
+        if c != ' ' && c != '\t' { break }
+        col += if c == '\t' { tab - col % tab } else { 1 }
+    }
+    col
+}
+
+priv fn is_auto_pair(open: Option<std.text.Char>, close: Option<std.text.Char>) -> bool {
+    let .Some(a) = open else { return false }
+    let .Some(b) = close else { return false }
+    (a == '(' && b == ')')
+        || (a == '[' && b == ']')
+        || (a == '{' && b == '}')
+        || (a == '"' && b == '"')
+        || (a == '\'' && b == '\'')
+        || (a == '`' && b == '`')
+}
+
+priv fn plan_insert_delete<V, S>(
+    mut plan: Plan,
+    text: rope.Slice,
+    selections: Selections,
+    key: str,
+    ctx: Context<V, S>
+) {
+    let forward = key is "<delete>" | "<c-d>" | "<a-d>" | "<a-delete>" | "<c-k>"
+    let append_eol = false
+    for i in 0..selections.ranges.len() {
+        let r = selections.ranges[i]
+        let pos = r.cursor(text)
+        let line_start = logical_start(text, pos)
+        let line_end = logical_end(text, line_start)
+        let other = match key {
+            "<c-u>" if pos == line_start && line_start > 0 => boundary(text, line_start, false),
+            "<c-u>" => {
+                let first = line_start + (first_non_whitespace(text.slice(line_start, line_end)) ?? 0)
+                if first < pos { first } else { line_start }
+            },
+            "<c-k>" if pos == line_end => boundary(text, line_end, true),
+            "<c-k>" => line_end,
+            "<c-w>" | "<a-backspace>" => motion_word(text, r, "b", 1, false).start(),
+            "<a-d>" | "<a-delete>" => motion_word(text, r, "e", 1, false).end(),
+            "<backspace>" | "<s-backspace>" | "<c-h>" => delete_backward(text, pos, line_start, ctx),
+            _ => boundary(text, pos, forward),
+        }
+        if forward && r.head > r.anchor {
+            plan.ranges[i].head = std.num.min(r.head + 1, text.len_chars())
+            if other == text.len_chars() { append_eol = true }
+        }
+        let start = std.num.min(pos, other)
+        let end = std.num.max(pos, other)
+        if (key is "<backspace>" | "<s-backspace>" | "<c-h>")
+            && start < pos && deletes_pair(text, r, pos) {
+            end = boundary(text, pos, true)
+            start = std.num.min(start, pos - 1)
+        }
+        if start < end {
+            if !plan.edits.is_empty() && plan.edits[plan.edits.len() - 1].end >= start {
+                let last_idx = plan.edits.len() - 1
+                plan.edits[last_idx].end = std.num.max(plan.edits[last_idx].end, end)
+            } else {
+                plan.edits.push(Edit { start, end, insert: "" })
+            }
+        }
+    }
+    plan_map_edits(mut plan)
+    if append_eol {
+        plan.edits.push(Edit {
+            start: text.len_chars(),
+            end: text.len_chars(),
+            insert: document_newline(text),
+        })
+    }
+}
+
+priv fn plan_insert_literal<V, S>(
+    mut plan: Plan,
+    text: rope.Slice,
+    selections: Selections,
+    key: str,
+    ctx: Context<V, S>
+) {
+    let insert = if key == "<tab>" || key == "<backtab>" {
+        context_indent(ctx)
+    } else if key.char_count() == 1 {
+        key.clone()
+    } else if modified_char(key) is .Some(ch) {
+        std.text.from_scalar(ch)
+    } else {
+        return
+    }
+    for r in selections.ranges {
+        let pos = r.cursor(text)
+        plan.edits.push(Edit { start: pos, end: pos, insert: insert.clone() })
+    }
+    plan_map_edits(mut plan)
+}
+
+priv fn modified_char(key: str) -> Option<std.text.Char> {
+    if !key.ends_with(">") { return .None }
+    let inner: view str = if key.starts_with("<c-") || key.starts_with("<a-") {
+        key[3..key.len() - 1]
+    } else {
+        return .None
+    }
+    if inner.char_count() != 1 { return .None }
+    .Some(inner.decode_char(0).c)
+}
+
+priv fn blank_line_indent(
+    origin: rope.Slice,
+    text: rope.Slice,
+    selections: Selections
+) -> Option<u64> {
+    if selections.ranges.len() != 1 { return .None }
+    let pos = selections.ranges[0].cursor(text)
+    let line = text.char_to_line(pos)
+    let start = text.line_to_char(line)
+    if line == 0 || pos != logical_end(text, start) { return .None }
+    if first_non_whitespace(text.slice(start, pos)).is_some() { return .None }
+    let newline = start - logical_end(text, text.line_to_char(line - 1))
+    let inserted = newline + (pos - start)
+    let from = start - newline
+    if from > 0 && pos < text.len_chars()
+        && text.len_chars() == origin.len_chars() + inserted
+        && text.slice(0, from) == origin.slice(0, from)
+        && text.slice(pos, text.len_chars()) == origin.slice(from, origin.len_chars()) {
+        return .Some(start)
+    }
+    .None
+}
+
+priv fn delete_backward<V, S>(
+    text: rope.Slice,
+    pos: u64,
+    line_start: u64,
+    ctx: Context<V, S>
+) -> u64 {
+    if pos == 0 { return 0 }
+    let fragment = text.slice(line_start, pos)
+    if pos == line_start || !all_spaces_or_tabs(fragment) {
+        return boundary(text, pos, false)
+    }
+    if text.char(pos - 1) == '\t' { return pos - 1 }
+    let tab_width = std.num.max(ctx.tab_width, 1)
+    let indent_str = context_indent(ctx)
+    let indent_width = if indent_str.starts_with("\t") {
+        tab_width
+    } else {
+        std.num.max(indent_str.char_count(), 1)
+    }
+    let width = leading_indent_cols_raw(fragment, tab_width)
+    let rem = width % indent_width
+    let drop = if rem == 0 { indent_width } else { rem }
+    let chars = fragment.chars_at(fragment.len_chars())
+    chars.reverse()
+    let spaces: u64 = 0
+    while spaces < drop && chars.next() is .Some(c) {
+        if c != ' ' { break }
+        spaces += 1
+    }
+    pos - spaces
+}
+
+priv fn all_spaces_or_tabs(slice: rope.Slice) -> bool {
+    let chars = slice.chars()
+    while chars.next() is .Some(c) {
+        if c != ' ' && c != '\t' { return false }
+    }
+    true
+}
+
+priv fn leading_indent_cols_raw(slice: rope.Slice, tab_width: u64) -> u64 {
+    let chars = slice.chars()
+    let width: u64 = 0
+    while chars.next() is .Some(c) {
+        width += if c == '\t' { tab_width } else { 1 }
+    }
+    width
+}
+
+priv fn deletes_pair(text: rope.Slice, range: Range, pos: u64) -> bool {
+    let line_start = logical_start(text, pos)
+    if all_spaces_or_tabs(text.slice(line_start, pos)) { return false }
+    let single = boundary(text, range.start(), true) == range.end()
+    single && pos > 0 && is_auto_pair(text.get_char(pos - 1), text.get_char(pos))
+}

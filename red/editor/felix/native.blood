@@ -1,0 +1,299 @@
+// Native Space-prefix Helix services (changed files, range format, highlights, diagnostics, comments), from src/editor/felix/native.rs.
+namespace red.editor
+
+/// Handle Space-prefix native document commands in Helix mode.
+priv fn felix_native_document_command(
+    mut editor: Editor,
+    action: red.config.Helix,
+    services: Services
+) needs { ActionServices } fails { Error } {
+    let .Some(owner) = felix_owner(editor) else { return }
+    match action {
+        .FelixChangedFiles => open_felix_changed_files(mut editor, services),
+        .FelixFormatRange => request_felix_format_range(mut editor, owner, services)?,
+        .FelixSymbolHighlights => request_felix_symbol_highlights(mut editor, owner, services)?,
+        .FelixToggleComments => execute_felix(mut editor, .Comment(.Auto), owner, services)?,
+        .FelixLineComments => execute_felix(mut editor, .Comment(.Line), owner, services)?,
+        .FelixBlockComments => execute_felix(mut editor, .Comment(.Block), owner, services)?,
+        _ => {},
+    }
+}
+
+priv fn open_felix_changed_files(mut editor: Editor, services: Services) needs { ActionServices } {
+    let id: i32 = match editor.felix.changed_files_job.take() {
+        .Some(previous) => {
+            cancel_felix_changed_files(services)
+            previous.wrapping_sub(1)
+        },
+        .None => -1,
+    }
+    release_current_dialog_callbacks(mut editor, services)
+    let picker = red.ui.Picker.builder()
+        .id(id)
+        .title("Changed files")
+        .structured_items([])
+        .history_key("felix_changed_files")
+        .status("Reading Git status…")
+        .busy(true)
+        .select_action(.OpenFile)
+        .build(editor_picker_view(editor, services))
+    picker.set_empty_message(.Some("No changed files"))
+    editor.dialogs.current_dialog = .Some(.Picker(move picker))
+    editor.felix.changed_files_job = .Some(id)
+    start_felix_changed_files(editor.git.working_directory, id, services)
+}
+
+priv fn request_felix_format_range(
+    mut editor: Editor,
+    owner: FelixOwner,
+    services: Services
+) needs { ActionServices } fails { Error } {
+    editor.felix.range_format_request = .None
+    let selected = felix_active_selection(editor).map { move s => s.to_owned() } ?? felix_selection_at_cursor(editor)
+    if selected.ranges().len() != 1 {
+        fail Error { message: "format_selections only supports a single selection for now" }
+    }
+    let missing = "No configured language server supports range formatting"
+    let index = active_index(editor.documents)
+    let buffer: view red.text.buffer.Buffer = editor.documents.buffers[index]
+    let .Some(file) = buffer.file else { fail Error { message: missing } }
+    if !editor.settings.config.lsp.enabled { fail Error { message: missing } }
+    let .Some(uri) = open_shown_document(mut editor, index, services)? else {
+        fail Error { message: missing }
+    }
+    let path = server_file(uri)
+    if editor.servers.manager.capabilities(.File(path.clone()), .Some("textDocument/rangeFormatting")).is_none() {
+        fail Error { message: missing }
+    }
+    let primary = selected.primary()
+    let buf = current_buffer(editor.documents)
+    let range = red.lsp.Range {
+        start: red.lsp.position_to_lsp(buf, buf.char_idx_to_position(primary.start())),
+        end: red.lsp.position_to_lsp(buf, buf.char_idx_to_position(primary.end())),
+    }
+    let indent = indentation(editor.documents, editor.settings, mut editor.syntax).clone()
+    let call = red.lsp.document_call(uri, .FormatRange {
+        range, tab_size: indent.tab_width, insert_spaces: indent.expand_tab
+    }) catch { error => fail server_error(error) }
+    let sent = editor.servers.manager.send_request(
+        .File(move path), move call, task_owner(.FelixFormatRange(owner, uri))
+    ) catch { error => fail server_error(error) }
+    let .Some(id) = sent else { fail Error { message: missing } }
+    editor.felix.range_format_request = .Some((id, owner))
+}
+
+priv fn request_felix_symbol_highlights(
+    mut editor: Editor,
+    owner: FelixOwner,
+    services: Services
+) needs { ActionServices } fails { Error } {
+    editor.felix.highlight_request = .None
+    let index = active_index(editor.documents)
+    let buffer: view red.text.buffer.Buffer = editor.documents.buffers[index]
+    if buffer.file.is_none() {
+        fail Error { message: "Document highlights require a file-backed buffer" }
+    }
+    let .Some(uri) = open_shown_document(mut editor, index, services)? else {
+        fail Error { message: "No language server provides document highlights for this file" }
+    }
+    let pos = cursor_lsp_position(editor)
+    let call = red.lsp.document_call(uri, .DocumentHighlight(pos)) catch {
+        error => fail server_error(error)
+    }
+    let sent = editor.servers.manager.send_request(
+        .File(server_file(uri)), move call, task_owner(.FelixHighlights(owner))
+    ) catch { error => fail server_error(error) }
+    let .Some(id) = sent else {
+        fail Error { message: "No language server provides document highlights for this file" }
+    }
+    editor.felix.highlight_request = .Some((id, owner))
+}
+
+/// True when the editor is still focused on the document and selection epoch `owner`.
+priv fn felix_native_owner_is_current(editor: Editor, owner: FelixOwner) -> bool {
+    is_helix_model(editor.settings)
+        && felix_owner(editor) == .Some(owner)
+        && editor.dialogs.current_dialog.is_none()
+        && !has_focused_panel(editor)
+        && !workspace_active(editor)
+}
+
+/// Apply LSP range-formatting edits if `owner` is still current.
+priv fn finish_felix_format_range(
+    mut editor: Editor,
+    owner: FelixOwner,
+    uri: str,
+    source: red.lsp.LspRequestSource,
+    outcome: red.system.json_rpc.Outcome<red.lsp.RequestFailure>,
+    reason: Option<view red.lsp.LspError>,
+    now: u64
+) -> Option<red.config.Action> {
+    if editor.felix.range_format_request is .Some((_, pending_owner)) && pending_owner == owner {
+        editor.felix.range_format_request = .None
+    }
+    if !felix_native_owner_is_current(editor, owner) { return .None }
+    match outcome {
+        .Answer(value) => {
+            if value.is_null() { return .None }
+            let edits = red.lsp.text_edits(value) catch {
+                error => {
+                    set_legacy_message(mut editor.notifications, .Some("invalid LSP formatting response: ${error.message()}"), now)
+                    return .None
+                },
+            }
+            if edits.is_empty() { return .None }
+            let edit = red.lsp.DocumentEdit { uri: uri.clone(), version: .None, edits: move edits }
+            .Some(.Language(.ApplyLspWorkspaceEdit {
+                documents: [move edit],
+                expected_revisions: [(uri.clone(), owner.revision)],
+                command: .None,
+                label: "format range",
+                source: .Some(source.clone()),
+            }))
+        },
+        _ => {
+            set_legacy_message(mut editor.notifications, .Some(failure_message(outcome, reason)), now)
+            .None
+        },
+    }
+}
+
+/// Apply LSP document-highlight ranges as multi-cursor Helix selections.
+priv fn finish_felix_highlights(
+    mut editor: Editor,
+    owner: FelixOwner,
+    outcome: red.system.json_rpc.Outcome<red.lsp.RequestFailure>,
+    reason: Option<view red.lsp.LspError>,
+    now: u64
+) needs { red.filetype.Callback } {
+    if editor.felix.highlight_request is .Some((_, pending_owner)) && pending_owner == owner {
+        editor.felix.highlight_request = .None
+    }
+    if !felix_native_owner_is_current(editor, owner) { return }
+    match outcome {
+        .Answer(value) => {
+            let buffer = current_buffer(editor.documents)
+            let rope = buffer.contents_snapshot()
+            let text = rope.slice(0, rope.len_chars())
+            let cursor = match felix_active_selection(editor) {
+                .Some(s) => s.primary().cursor(text),
+                .None => buffer.position_to_char_idx(cursor_text_position(editor.documents, editor.screen)),
+            }
+            if felix_highlight_selections(text, value, cursor) is .Some(selected) {
+                set_felix_active_selection(mut editor, move selected)
+            }
+        },
+        _ => set_legacy_message(mut editor.notifications, .Some(failure_message(outcome, reason)), now),
+    }
+}
+
+/// Open a diagnostics picker filtered to the active document (`Space d`).
+priv fn open_document_diagnostics_picker(
+    mut editor: Editor,
+    services: Services
+) needs { ActionServices } {
+    let current_uri = (try buffer_uri(editor.documents)).ok() ?? .None
+    let entries: Vec<DiagnosticEntry> = []
+    if current_uri is .Some(uri) {
+        if editor.servers.reports.documents.get_view(uri) is .Some(document) {
+            let path = server_file(uri)
+            let folder = red.system.utils.get_workspace_path()
+            let display = statusline_strip_prefix(path, folder) ?? path.clone()
+            for diagnostic in document.merged {
+                let (rank, severity) = diagnostic_kind(diagnostic.severity)
+                entries.push(DiagnosticEntry {
+                    path: path.clone(),
+                    display_path: display.clone(),
+                    severity,
+                    rank,
+                    diagnostic: diagnostic.clone(),
+                })
+            }
+            entries.sort_by_key { entry =>
+                let start = entry.diagnostic.range.start
+                (entry.rank, entry.display_path.clone(), (start.line, start.character, entry.diagnostic.message.clone()))
+            }
+        }
+    }
+    let contents = diagnostic_preview_contents(editor.documents, editor.servers, entries.view_of())
+    let items: Vec<red.config.PickerItem> = Vec.with_capacity(entries.len())
+    let actions: std.BTreeMap<str, red.config.Action> = std.BTreeMap.new()
+    for at in 0..entries.len() {
+        let entry: view DiagnosticEntry = entries[at]
+        let start = entry.diagnostic.range.start
+        items.push(diagnostic_picker_item("$at", entry, contents.get_view(entry.path)))
+        let place = red.config.PluginLocation {
+            path: entry.path.clone(), line: start.line, column: start.character, column_encoding: .Utf16
+        }
+        actions.insert("$at", .Files(.OpenLocation(move place, .Current)))
+    }
+    release_current_dialog_callbacks(mut editor, services)
+    let selection = picker_selection(mut editor.dialogs, move actions, "diagnostic is no longer available")
+    let picker = red.ui.Picker.builder().title("Document diagnostics").structured_items(move items)
+        .filter_action(.Diagnostic).placeholder("Filter document diagnostics")
+        .history_key("document-diagnostics").location_preview_contents(move contents)
+        .select_action(.Editor(selection.route)).build(editor_picker_view(editor, services))
+    picker.set_empty_message(.Some("No diagnostics in current buffer"))
+    editor.dialogs.picker = .Some(PickerContext { selection: .Some(move selection) })
+    editor.dialogs.current_dialog = .Some(.Picker(move picker))
+}
+
+/// Convert an LSP UTF-16 position to a scalar offset, rejecting out-of-range or surrogate splits.
+priv fn felix_utf16_offset(text: rope.Slice, pos: red.lsp.Position) -> Option<u64> {
+    if pos.line >= text.len_lines() { return .None }
+    let line = text.line(pos.line)
+    let content_len = felix_line_content_chars(line)
+    let content = line.slice(0, content_len)
+    if pos.character > content.len_utf16_cu() { return .None }
+    let col = content.utf16_cu_to_char(pos.character)
+    if content.char_to_utf16_cu(col) != pos.character { return .None }
+    .Some(text.line_to_char(pos.line) + col)
+}
+
+/// Parse LSP `DocumentHighlight[]` JSON into nonoverlapping Helix selections.
+priv fn felix_highlight_selections(
+    text: rope.Slice,
+    value: std.json.Value,
+    cursor: u64
+) -> Option<felix_core.Selections> {
+    if !value.is_array() { return .None }
+    let ranges: Vec<felix_core.Range> = []
+    let primary: u64 = 0
+    for i in 0..value.len() {
+        let .Some(item) = value.at_view(i) else { continue }
+        let .Some(range_val) = item.get_view("range") else { continue }
+        let .Some(start_val) = range_val.get_view("start") else { continue }
+        let .Some(end_val) = range_val.get_view("end") else { continue }
+        let .Some(sl) = start_val.get_view("line").and_then({ move v => v.as_u64() }) else { continue }
+        let .Some(sc) = start_val.get_view("character").and_then({ move v => v.as_u64() }) else { continue }
+        let .Some(el) = end_val.get_view("line").and_then({ move v => v.as_u64() }) else { continue }
+        let .Some(ec) = end_val.get_view("character").and_then({ move v => v.as_u64() }) else { continue }
+        let start = felix_utf16_offset(text, red.lsp.Position { line: sl, character: sc })
+        let end = felix_utf16_offset(text, red.lsp.Position { line: el, character: ec })
+        let (.Some(lo), .Some(hi)) = (start, end) else { continue }
+        if lo >= hi { continue }
+        if cursor >= lo && cursor < hi { primary = ranges.len() }
+        ranges.push(felix_core.Range { anchor: lo, head: hi })
+    }
+    felix_core.Selections.new(text, move ranges, primary)
+}
+
+/// Default line comment token and block comment pairs for bundled Red languages.
+priv fn felix_comment_tokens(language: Option<str>) -> (Option<str>, Vec<(str, str)>) {
+    let lang = language ?? ""
+    match lang {
+        "rust" => (.Some("//"), [("/*", "*/"), ("/**", "*/"), ("/*!", "*/")]),
+        "toml" | "fish" | "python" | "ruby" | "bash" | "yaml" | "make" | "dockerfile" | "sh"
+        | "py" | "gitcommit" => (.Some("#"), []),
+        "c" | "cpp" | "c-sharp" | "go" | "javascript" | "jsx" | "typescript" | "tsx" | "svelte"
+        | "kotlin" | "swift" | "java" | "husk" => (.Some("//"), [("/*", "*/")]),
+        "css" => (.None, [("/*", "*/")]),
+        "sql" => (.Some("--"), [("/*", "*/")]),
+        "html" | "vue" | "markdown" => (.None, [("<!--", "-->")]),
+        "php" => (.Some("//"), [("/**", "*/"), ("/*", "*/")]),
+        "lua" => (.Some("--"), [("--[[", "--]]")]),
+        "zig" | "blood" => (.Some("//"), []),
+        "powershell" => (.Some("#"), [("<#", "#>")]),
+        _ => (.None, []),
+    }
+}

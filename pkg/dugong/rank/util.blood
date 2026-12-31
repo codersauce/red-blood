@@ -1,0 +1,178 @@
+// Longest-path ranker and slack helpers from dugong-0.13.1/src/rank/util.rs.
+namespace dugong
+
+@derive(Copy)
+priv struct LongestPathFrame {
+    priv v_ix: u64
+    priv next_edge: u64
+    priv has_rank: bool
+    priv rank: i64
+    priv incoming_minlen: u64
+}
+
+@derive(Copy, Eq)
+priv enum LpVisit {
+    Unseen
+    Active
+    Complete(i32)
+}
+
+pub fn longest_path(mut g: Graph) fails { LayoutError } {
+    let budget = WorkBudget.unlimited()
+    longest_path_controlled(mut g, mut budget) catch { err => fail rank_error_to_layout(err) }
+}
+
+priv fn longest_path_work_units(
+    node_count: u64,
+    node_slot_count: u64,
+    node_order_slot_count: u64,
+    edge_count: u64,
+    edge_slot_count: u64,
+    adj_current: bool
+) -> u64 fails { WorkError } {
+    let node_work = checked_mul(node_count, 2)?
+    let base = checked_add(
+        checked_add(node_order_slot_count, node_work)?,
+        checked_add(edge_slot_count, checked_mul(edge_count, 2)?)?
+    )?
+    let cold_csr = if adj_current {
+        0
+    } else {
+        checked_add(
+            checked_mul(node_slot_count, 6)?,
+            checked_add(checked_mul(edge_slot_count, 2)?, checked_mul(edge_count, 2)?)?
+        )?
+    }
+    checked_add(base, cold_csr)?
+}
+
+priv fn longest_path_controlled(mut g: Graph, mut budget: WorkBudget) fails { RankError } {
+    let prep = !g.is_adjacency_cache_current()
+    let units = longest_path_work_units(
+        g.node_count(),
+        g.node_slot_count(),
+        g.node_order_slot_count(),
+        g.edge_count(),
+        g.edge_slot_count(),
+        !prep
+    ) catch { w => fail RankError.Work(w) }
+    budget.charge(units) catch { w => fail RankError.Work(w) }
+    let view = rank_view_from_graph(g)
+    rank_view_validate_arcs(view) catch { w => fail RankError.Work(w) }
+    if prep {
+        g.prepare_adjacency_cache()
+    }
+    rank_view_prepare_adj(mut view) catch { w => fail RankError.Work(w) }
+    longest_path_execute(mut view)?
+    for i in 0..view.source_slots.len() {
+        if view.ranks[i] is .Some(r) {
+            let src = view.source_slots[i]
+            g.update_node_by_ix(src) { mut node =>
+                node.rank = .Some(r)
+            }
+        }
+    }
+}
+
+priv fn longest_path_view_controlled(mut view: RankView, mut budget: WorkBudget) fails { RankError } {
+    let units = longest_path_work_units(
+        view.source_slots.len(),
+        view.orig_node_slot_count,
+        view.orig_node_order_slot_count,
+        view.arcs.len(),
+        view.orig_edge_slot_count,
+        view.adj_ready
+    ) catch { w => fail RankError.Work(w) }
+    budget.charge(units) catch { w => fail RankError.Work(w) }
+    rank_view_validate_arcs(view) catch { w => fail RankError.Work(w) }
+    rank_view_prepare_adj(mut view) catch { w => fail RankError.Work(w) }
+    longest_path_execute(mut view)?
+}
+
+priv fn longest_path_execute(mut view: RankView) fails { RankError } {
+    let n = view.source_slots.len()
+    let visits: Vec<LpVisit> = Vec.with_capacity(n)
+    for _ in 0..n { visits.push(.Unseen) }
+    let staged: Vec<(u64, i32)> = Vec.with_capacity(n)
+    let stack: Vec<LongestPathFrame> = []
+
+    for src in rank_view_sources(view) {
+        if visits[src] != .Unseen { continue }
+        visits[src] = .Active
+        stack.push(LongestPathFrame {
+            v_ix: src,
+            next_edge: 0,
+            has_rank: false,
+            rank: 0,
+            incoming_minlen: 0,
+        })
+        while !stack.is_empty() {
+            let top_i = stack.len() - 1
+            let frame = stack[top_i]
+            let slot_opt = if view.directed {
+                rank_csr_slot(view.outgoing, frame.v_ix, frame.next_edge)
+            } else {
+                rank_csr_slot(view.undirected, frame.v_ix, frame.next_edge)
+            }
+            if slot_opt is .Some(arc_ix) {
+                stack[top_i].next_edge = frame.next_edge + 1
+                let arc = view.arcs[arc_ix]
+                match visits[arc.head] {
+                    .Active => fail RankError.RankTraversalCycle,
+                    .Complete(child_rank) => {
+                        let cand = child_rank.to_i64() - arc.minlen.to_i64()
+                        if !stack[top_i].has_rank || cand < stack[top_i].rank {
+                            stack[top_i].has_rank = true
+                            stack[top_i].rank = cand
+                        }
+                    },
+                    .Unseen => {
+                        visits[arc.head] = .Active
+                        stack.push(LongestPathFrame {
+                            v_ix: arc.head,
+                            next_edge: 0,
+                            has_rank: false,
+                            rank: 0,
+                            incoming_minlen: arc.minlen,
+                        })
+                    },
+                }
+                continue
+            }
+            let done = stack[top_i]
+            stack.truncate(top_i)
+            let final_rank = if done.has_rank { done.rank } else { 0 }
+            let rank_i32 = checked_i32_from_i64(final_rank) catch { w => fail RankError.Work(w) }
+            staged.push((done.v_ix, rank_i32))
+            visits[done.v_ix] = .Complete(rank_i32)
+            if !stack.is_empty() {
+                let p_i = stack.len() - 1
+                let cand = final_rank - done.incoming_minlen.to_i64()
+                if !stack[p_i].has_rank || cand < stack[p_i].rank {
+                    stack[p_i].has_rank = true
+                    stack[p_i].rank = cand
+                }
+            }
+        }
+    }
+
+    for pair in staged {
+        view.ranks[pair.0] = .Some(pair.1)
+    }
+}
+
+pub fn slack_checked(g: Graph, e: EdgeKey) -> i32 fails { WorkError } {
+    let w_rank = match g.node(e.w) {
+        .Some(n) => n.rank ?? 0,
+        .None => 0,
+    }
+    let v_rank = match g.node(e.v) {
+        .Some(n) => n.rank ?? 0,
+        .None => 0,
+    }
+    let minlen: i64 = match g.edge(e.v, e.w, e.name) {
+        .Some(lbl) => lbl.minlen.to_i64(),
+        .None => 1,
+    }
+    checked_i32_from_i64(w_rank.to_i64() - v_rank.to_i64() - minlen)?
+}

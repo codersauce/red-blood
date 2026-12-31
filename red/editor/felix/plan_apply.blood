@@ -1,0 +1,192 @@
+// Applying planned Helix edits, undo history, clipboard effects, and completion filter savepoints, from src/editor/felix.rs.
+namespace red.editor
+
+priv fn commit_felix_clipboard_effects(
+    mut editor: Editor,
+    mut plan: felix_core.Plan,
+    services: Services
+) -> bool needs { Clipboard } {
+    if plan.register_name is '+' | '*' && plan.register.take() is .Some(values) {
+        if (try write_felix_clipboard(
+            editor.settings, mut editor.registers, mut editor.screen, mut editor.felix, plan.register_name, move values
+        )) is .Err(error) {
+            editor.felix.session.cancel_pending()
+            set_legacy_message(mut editor.notifications, .Some(error.message.clone()), services.now.monotonic)
+            return false
+        }
+    }
+    if plan.search_name is '+' | '*' && plan.search.take() is .Some(query) {
+        if (try push_felix_clipboard_query(
+            editor.settings, mut editor.registers, mut editor.screen, mut editor.felix, plan.search_name, move query
+        )) is .Err(error) {
+            if !editor.felix.session.awaiting_input() {
+                editor.felix.session.cancel_pending()
+                set_legacy_message(mut editor.notifications, .Some(error.message.clone()), services.now.monotonic)
+                return false
+            }
+            if plan.message.is_none() { plan.message = .Some(error.message.clone()) }
+        }
+    }
+    true
+}
+
+priv fn record_felix_filter_savepoint(
+    mut editor: Editor,
+    input: FelixInput,
+    owner: FelixOwner,
+    rope: rope.Rope,
+    text: rope.Slice,
+    initial: felix_core.Selections,
+    plan: felix_core.Plan
+) -> bool needs { std.sys.Env, std.sys.Fs } {
+    if plan.edits.is_empty() { return false }
+    let is_filter_key = input is .Key(k) && (k.char_count() == 1 || k == "<backspace>")
+    if !is_filter_key { return false }
+    let popup_unselected = editor.dialogs.current_dialog is .Some(.Completion(popup))
+        && popup.selected_item().is_none()
+    if !popup_unselected { return false }
+    let .Some(snapshot) = editor.completion.snapshot.take() else { return false }
+    let current = completion_snapshot_is_current(mut editor, snapshot)
+    if !current {
+        editor.completion.snapshot = .Some(move snapshot)
+        return false
+    }
+    let savepoint = snapshot.felix_filter.take() ?? FelixFilterSavepoint {
+        owner,
+        text: rope.clone(),
+        selections: initial.clone(),
+        recipe: editor.felix.last_insert.checkpoint(),
+        inverse: [],
+    }
+    let i = plan.edits.len()
+    while i > 0 {
+        i -= 1
+        let edit: view felix_core.Edit = plan.edits[i]
+        savepoint.inverse.push((
+            edit.start,
+            edit.start + edit.insert.char_count(),
+            text.slice(edit.start, edit.end).to_str(),
+        ))
+    }
+    snapshot.felix_filter = .Some(move savepoint)
+    editor.completion.snapshot = .Some(move snapshot)
+    true
+}
+
+priv fn update_felix_filter_snapshot(mut editor: Editor) {
+    let .Some(owner) = felix_owner(editor) else { return }
+    let cursor = cursor_text_position(editor.documents, editor.screen)
+    let .Some(snapshot) = editor.completion.snapshot.take() else { return }
+    snapshot.cursor = cursor
+    snapshot.revision = owner.revision
+    if snapshot.felix_filter.take() is .Some(filter) {
+        let updated = move filter
+        updated.owner = owner
+        snapshot.felix_filter = .Some(move updated)
+    }
+    editor.completion.snapshot = .Some(move snapshot)
+}
+
+priv fn record_felix_insert_history(
+    mut editor: Editor,
+    input: FelixInput,
+    mut plan: felix_core.Plan
+) {
+    match input {
+        .Key(k) if !editor.felix.session.awaiting_register_argument() =>
+            editor.felix.last_insert.record(k, editor.felix.session.mode, plan.next.mode),
+        .Replay(step) => plan.history = step.history(plan.history),
+        _ => {},
+    }
+}
+
+priv fn apply_felix_plan_edits(
+    mut editor: Editor,
+    view_key: FelixViewKey,
+    rope: rope.Rope,
+    initial: felix_core.Selections,
+    mut plan: felix_core.Plan,
+    viewport: Option<(u64, u64)>,
+    services: Services
+) needs { ActionServices } {
+    let doc = view_key.doc
+    if plan.history == .InsertPaste {
+        commit_felix_transaction(mut editor, doc, initial)
+    }
+    if plan.history is .Begin | .Atomic | .InsertPaste {
+        let idx = active_index(editor.documents)
+        begin_transaction(mut editor.documents.buffers[idx], editor.screen, "Helix edit")
+        editor.felix.before = .None
+    }
+    if !plan.edits.is_empty() && editor.felix.before.is_none() {
+        editor.felix.before = .Some(plan.history_selection.take() ?? initial.clone())
+    }
+    if plan.search is .Some(query) {
+        editor.felix.registers.push_query(plan.search_name, query.clone())
+    }
+    if plan.register.take() is .Some(values) {
+        editor.felix.registers.write(plan.register_name, move values)
+    }
+    if !plan.edits.is_empty() {
+        let _ = editor.felix.selections.remove(view_key)
+        if plan.edits.len() > 1 {
+            editor.felix.pending_rebase = .Some(Vec.with_capacity(plan.edits.len()))
+        }
+        let edits = plan.edits.clone()
+        with_document_edit(mut editor, doc, .Siblings) { mut target =>
+            let idx = active_index(target.documents)
+            let i = edits.len()
+            while i > 0 {
+                i -= 1
+                let edit: view felix_core.Edit = edits[i]
+                let start = target.documents.buffers[idx].char_idx_to_position(edit.start)
+                let end = target.documents.buffers[idx].char_idx_to_position(edit.end)
+                let range = red.text.undo.TextRange.new(start, end)
+                let _ = replace_range(
+                    mut target.documents.buffers[idx], mut target.marks, mut target.screen, range, edit.insert
+                )
+            }
+        }
+        if editor.felix.pending_rebase.take() is .Some(rebased) {
+            rebase_felix_views(mut editor, rebased.view_of())
+        }
+    }
+
+    let after = current_buffer(editor.documents).contents_snapshot().to_owned()
+    let after_slice = after.slice(0, after.len_chars())
+    let selections = plan.selections(after_slice)
+    editor.felix.selections.insert(view_key, selections.clone())
+    editor.felix.generation = editor.felix.generation.wrapping_add(1)
+    editor.input.mode = if plan.next.mode == .Insert { .Insert } else { .Normal }
+    if plan.next.mode != .Insert {
+        editor.marks.snippet = .None
+        editor.felix.insert_origin = .None
+    } else if editor.felix.session.mode != .Insert {
+        editor.felix.insert_origin = .Some((doc, rope.clone()))
+    } else if plan.history is .Checkpoint | .InsertPaste {
+        editor.felix.insert_origin = .Some((doc, after.clone()))
+    }
+    editor.felix.session = plan.next.clone()
+
+    if viewport is .Some((line, col)) {
+        let buffer = current_buffer(editor.documents)
+        let pos = buffer.char_idx_to_position(selections.primary().cursor(after_slice))
+        let x = char_to_grapheme_on_line(editor.documents, pos.character, pos.line)
+        window_mut(mut editor.screen) { active =>
+            active.vtop = std.num.min(line, pos.line)
+            active.skipcol = if active.wrap { col } else { 0 }
+            active.cy = pos.line.saturating_sub(active.vtop)
+            active.cx = x
+        }
+    } else {
+        place_felix_cursor(mut editor, selections)
+    }
+
+    if plan.history is .Atomic | .Commit | .Checkpoint | .InsertPaste {
+        commit_felix_transaction(mut editor, doc, selections)
+    }
+    if plan.history is .Checkpoint | .InsertPaste {
+        let idx = active_index(editor.documents)
+        begin_transaction(mut editor.documents.buffers[idx], editor.screen, "Helix edit")
+    }
+}

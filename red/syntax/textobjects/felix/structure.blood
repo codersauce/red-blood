@@ -1,0 +1,482 @@
+// Helix structural selections, motions and tree walks from src/textobjects/felix.rs.
+namespace red.syntax.textobjects
+
+/// Cached multi-layer injection snapshot per buffer revision.
+priv linear struct CachedFelixLayers {
+    priv id: red.text.buffer.BufferId
+    priv revision: u64
+    priv language_id: str
+    priv layers: FelixSyntax
+}
+
+/// Evaluate a Helix structural textobject, motion, or syntax-tree selection command.
+pub fn SyntaxTextObjectService.felix_structure(
+    mut service: SyntaxTextObjectService,
+    store: red.syntax.highlighter.LanguageStore,
+    mut documents: red.syntax.document.Documents,
+    buffer: red.text.buffer.Buffer,
+    lang: str,
+    selection: felix_core.Selections,
+    action: felix_core.Structure,
+    extend: bool
+) -> Option<felix_core.Selections> needs { Structural } fails { red.syntax.highlighter.Error } {
+    if store.registry().grammar(lang).is_none() {
+        if action is .Motion { .. } {
+            fail structural_error("Syntax-tree is not available in current buffer")
+        }
+        return .None
+    }
+    let limit = documents.time_limit(.Some(STRUCTURAL_QUERY_MICROS))
+    let .Some(tree) = documents.ensure(store, buffer, lang, .Structural)? else { return .None }
+    let snapshot = buffer.contents_snapshot()
+    let text = snapshot.slice(0, snapshot.len_chars())
+    if felix_object_key(action) is .Some(key) {
+        return felix_structure_object(store, buffer, tree.root_node(), lang, selection, action, key, extend, limit)?
+    }
+    let .Some(layers) = service.felix_syntax(store, mut documents, buffer, lang, selection)? else {
+        return .None
+    }
+    defer FelixSyntax.close(move layers)
+    let ranges: Vec<felix_core.Range> = []
+    let primary: u64 = 0
+    let existing = selection.ranges()
+    for i in 0..existing.len() {
+        let range = existing[i]
+        if i == selection.primary_index() { primary = ranges.len() }
+        let previous = ranges.len()
+        felix_select_nodes(layers, text, range, action, extend, mut ranges)
+        if ranges.len() == previous { ranges.push(range) }
+    }
+    felix_core.Selections.new(text, move ranges, primary)
+}
+
+/// Move each selection to the end of its enclosing named syntax node (Insert Tab fallback).
+pub fn SyntaxTextObjectService.felix_parent_ends(
+    mut service: SyntaxTextObjectService,
+    store: red.syntax.highlighter.LanguageStore,
+    mut documents: red.syntax.document.Documents,
+    buffer: red.text.buffer.Buffer,
+    lang: str,
+    selection: felix_core.Selections
+) -> Option<felix_core.Selections> needs { Structural } fails { red.syntax.highlighter.Error } {
+    if store.registry().textobject_language(lang).is_none() { return .None }
+    let .Some(tree) = documents.ensure(store, buffer, lang, .Structural)? else { return .None }
+    let snapshot = buffer.contents_snapshot()
+    let text = snapshot.slice(0, snapshot.len_chars())
+    let root = tree.root_node()
+    let points: Vec<felix_core.Range> = []
+    for r in selection.ranges() {
+        let start = text.char_to_byte(r.start()).to_u32()
+        let end = text.char_to_byte(r.end()).to_u32()
+        let node = root.named_descendant_for_byte_range(start, end)
+        let next = if node is .Some(found) {
+            let pos = text.byte_to_char(found.range().end_byte.to_u64())
+            let moved = felix_core.Range.at(text, pos)
+            if r.anchor > r.head {
+                felix_core.Range { anchor: moved.head, head: moved.anchor }
+            } else {
+                moved
+            }
+        } else {
+            r
+        }
+        points.push(next)
+    }
+    felix_core.Selections.new(text, move points, selection.primary_index())
+}
+
+/// Preload and return a shallow snapshot of the combined injection layers for `selection`.
+pub fn SyntaxTextObjectService.felix_syntax(
+    mut service: SyntaxTextObjectService,
+    store: red.syntax.highlighter.LanguageStore,
+    mut documents: red.syntax.document.Documents,
+    buffer: red.text.buffer.Buffer,
+    lang: str,
+    selection: felix_core.Selections
+) -> Option<FelixSyntax> needs { Structural } fails { red.syntax.highlighter.Error } {
+    if store.registry().grammar(lang).is_none() { return .None }
+    let query_limit = documents.time_limit(.Some(STRUCTURAL_QUERY_MICROS))
+    let parse_limit = documents.time_limit(.Some(STRUCTURAL_PARSE_MICROS))
+    let .Some(tree) = documents.ensure(store, buffer, lang, .Structural)? else { return .None }
+    let slot = felix_cache_slot(mut service, buffer.id(), buffer.revision(), lang, tree)
+    if store.registry().injections(lang).is_some() {
+        let snapshot = buffer.contents_snapshot()
+        let text = snapshot.slice(0, snapshot.len_chars())
+        let source = red.syntax.document.Source.from_buffer(buffer)
+        let now = std.sys.Clock.now()
+        let query_deadline = query_limit.map { move micros => now + micros * 1_000 }
+        let parse_deadline = parse_limit.map { move micros => now + micros * 1_000 }
+        for range in selection.ranges() {
+            let start = text.char_to_byte(range.start())
+            let end = text.char_to_byte(range.end())
+            // Preload the range and both cursor endpoints before handing out the snapshot.
+            for pair in [(start, end), (start, start), (end, end)] {
+                felix_prepare_layer(
+                    mut service.felix_layers[slot].layers, store, source,
+                    pair.0, pair.1, query_deadline, parse_deadline
+                )?
+            }
+        }
+    }
+    .Some(service.felix_layers.view_linear()[slot].layers.duplicate())
+}
+
+priv fn felix_cache_slot(
+    mut service: SyntaxTextObjectService,
+    id: red.text.buffer.BufferId,
+    revision: u64,
+    lang: str,
+    tree: langpack.Tree
+) -> u64 needs { langpack.Runtime } {
+    let existing = felix_cached_index(service, id)
+    if existing is .Some(index) {
+        let entry: view CachedFelixLayers = service.felix_layers.view_linear()[index]
+        if entry.revision == revision && entry.language_id == lang { return index }
+        let assert .Ok(old) = try service.felix_layers.swap_remove(index)
+        close_cached_felix(move old)
+    }
+    if service.felix_layers.len_linear() >= red.syntax.document.MAX_DOCUMENTS {
+        close_all_cached_felix(mut service.felix_layers)
+    }
+    let index = service.felix_layers.len_linear()
+    service.felix_layers.push_linear(CachedFelixLayers {
+        id, revision, language_id: lang.clone(), layers: FelixSyntax.new(lang, tree.duplicate()),
+    })
+    index
+}
+
+priv fn felix_cached_index(service: SyntaxTextObjectService, id: red.text.buffer.BufferId) -> Option<u64> {
+    let entries = service.felix_layers.view_linear()
+    for i in 0..entries.len() {
+        if entries[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn close_cached_felix(move entry: CachedFelixLayers) needs { langpack.Runtime } {
+    let CachedFelixLayers { layers, .. } = move entry
+    FelixSyntax.close(move layers)
+}
+
+priv fn close_all_cached_felix(mut entries: Vec<CachedFelixLayers>) needs { langpack.Runtime } {
+    let old = std.mem.replace(mut entries, move Vec.new_linear())
+    Vec.drain_with(move old) { move entry => close_cached_felix(move entry) }
+}
+
+priv fn felix_object_key(action: felix_core.Structure) -> Option<std.text.Char> {
+    match action {
+        .Object { key, .. } | .Motion { key, .. } => .Some(key),
+        _ => .None,
+    }
+}
+
+priv fn felix_structure_object(
+    store: red.syntax.highlighter.LanguageStore,
+    buffer: red.text.buffer.Buffer,
+    root: langpack.Node,
+    lang: str,
+    selection: felix_core.Selections,
+    action: felix_core.Structure,
+    key: std.text.Char,
+    extend: bool,
+    limit: Option<u64>
+) -> Option<felix_core.Selections> needs { Structural } fails { red.syntax.highlighter.Error } {
+    // Like Helix, a motion without objects to visit still applies its direction to the selection.
+    let motion = action is .Motion { .. }
+    let snapshot = buffer.contents_snapshot()
+    let text = snapshot.slice(0, snapshot.len_chars())
+    let .Some(query) = store.query(lang, .Felix)? else {
+        return if motion {
+            .Some(selection.transform(text) { r => felix_capture_range(text, r, action, extend, []) })
+        } else { .None }
+    }
+    defer langpack.Query.close(move query)
+    let .Some(name) = felix_object_name(key) else { return .None }
+    let .Some(index) = felix_capture_index(query, name, action) else {
+        return if motion {
+            .Some(selection.transform(text) { r => felix_capture_range(text, r, action, extend, []) })
+        } else { .None }
+    }
+    let captures = felix_capture_ranges(query, root, buffer, text, index, limit)?
+    .Some(selection.transform(text) { r =>
+        felix_capture_range(text, r, action, extend, captures.view_of())
+    })
+}
+
+priv fn felix_object_name(key: std.text.Char) -> Option<str> {
+    match key {
+        't' => .Some("class"),
+        'f' => .Some("function"),
+        'a' => .Some("parameter"),
+        'c' => .Some("comment"),
+        'T' => .Some("test"),
+        'e' => .Some("entry"),
+        _ => .None,
+    }
+}
+
+priv fn felix_capture_index(
+    query: langpack.Query,
+    name: str,
+    action: felix_core.Structure
+) -> Option<u64> {
+    let kinds: Vec<str> = match action {
+        .Object { around: true, .. } => ["around"],
+        .Object { .. } => ["inside"],
+        _ => ["movement", "around", "inside"],
+    }
+    for kind in kinds {
+        if query.capture_index_for_name("$name.$kind") is .Some(index) { return .Some(index) }
+    }
+    .None
+}
+
+priv fn felix_capture_ranges(
+    query: langpack.Query,
+    root: langpack.Node,
+    buffer: red.text.buffer.Buffer,
+    text: rope.Slice,
+    index: u64,
+    limit: Option<u64>
+) -> Vec<(u64, u64)> needs { Structural } fails { red.syntax.highlighter.Error } {
+    let source = red.syntax.document.Source.from_buffer(buffer)
+    let cursor = langpack.QueryCursor.new()
+    let deadline = limit.map { move micros => std.sys.Clock.now() + micros * 1_000 }
+    let options = langpack.QueryOptions {
+        timeout_micros: felix_remaining(deadline, "Syntax query exceeded its time budget")?
+    }
+    let ranges: Vec<(u64, u64)> = []
+    let status = cursor.matches(query, root, source, options) { found =>
+        let first: Option<langpack.Range> = .None
+        let last: Option<langpack.Range> = .None
+        for i in 0..found.capture_count() {
+            let capture = found.capture(i)
+            if capture.index != index { continue }
+            let extent = capture.node.range()
+            if first.is_none() { first = .Some(extent) }
+            last = .Some(extent)
+        }
+        if first is .Some(start_range) && last is .Some(end_range) {
+            ranges.push((
+                text.byte_to_char(start_range.start_byte.to_u64()),
+                text.byte_to_char(end_range.end_byte.to_u64()),
+            ))
+        }
+        ranges.len() <= MAX_STRUCTURAL_CAPTURES
+    }
+    if ranges.len() > MAX_STRUCTURAL_CAPTURES {
+        fail structural_error("Too many syntax objects")
+    }
+    if status.cancelled { fail structural_error("Syntax query exceeded its time budget") }
+    let _ = felix_remaining(deadline, "Syntax query exceeded its time budget")?
+    move ranges
+}
+
+priv fn felix_directed(start: u64, end: u64, backward: bool) -> felix_core.Range {
+    if backward { felix_core.Range { anchor: end, head: start } }
+    else { felix_core.Range { anchor: start, head: end } }
+}
+
+// Tree-house walks through the first child at the start byte and moves back up
+// if that child fails to contain the full range. This matters on white space.
+priv fn felix_at_range(
+    root: langpack.Node,
+    start: u64,
+    end: u64
+) -> langpack.Node from { root } needs { langpack.Runtime } {
+    let current = root
+    let cursor = root.walk()
+    defer langpack.TreeCursor.close(move cursor)
+    while cursor.goto_first_child_for_byte(start.to_u32()) is .Some(child_index) {
+        let extent = cursor.node().range()
+        if start < extent.start_byte.to_u64() || end > extent.end_byte.to_u64() {
+            break
+        }
+        let .Some(child) = current.child(child_index.to_u32()) else { break }
+        current = child
+    }
+    current
+}
+
+priv fn felix_select_nodes(
+    layers: view FelixSyntax,
+    text: rope.Slice,
+    r: felix_core.Range,
+    action: felix_core.Structure,
+    extend: bool,
+    mut out: Vec<felix_core.Range>
+) needs { langpack.Runtime } {
+    let start = text.char_to_byte(r.start())
+    let end = text.char_to_byte(r.end())
+    let backward = r.head < r.anchor
+    let layer = layers.layer(start, end)
+    let root = layers.root(layer)
+    if action is .ParentStart | .ParentEnd {
+        felix_select_parent_edge(root, text, r, start, end, action == .ParentStart, extend, backward, mut out)
+        return
+    }
+    let node = felix_at_range(root, start, end)
+    match action {
+        .Expand => {
+            while node.range().start_byte.to_u64() == start && node.range().end_byte.to_u64() == end {
+                let .Some(parent) = layers.parent(mut layer, node) else { break }
+                node = parent
+            }
+        },
+        .Shrink => {
+            if layers.first_child(layer, node) is .Some(child) { node = child }
+        },
+        .Previous | .Next => {
+            loop {
+                let sibling = if action == .Next { node.next_sibling() } else { node.prev_sibling() }
+                if sibling is .Some(next) {
+                    node = next
+                    break
+                }
+                let .Some(parent) = layers.parent(mut layer, node) else { break }
+                node = parent
+            }
+        },
+        .Siblings | .Children => {
+            felix_select_children(layers, mut layer, mut node, text, action == .Siblings, backward, mut out)
+            return
+        },
+        _ => return,
+    }
+    let extent = node.range()
+    let dir_back = match action {
+        .Next => false,
+        .Previous => true,
+        _ => backward,
+    }
+    out.push(felix_directed(
+        text.byte_to_char(extent.start_byte.to_u64()),
+        text.byte_to_char(extent.end_byte.to_u64()),
+        dir_back
+    ))
+}
+
+priv fn felix_select_parent_edge(
+    root: langpack.Node,
+    text: rope.Slice,
+    r: felix_core.Range,
+    start: u64,
+    end: u64,
+    to_start: bool,
+    extend: bool,
+    backward: bool,
+    mut out: Vec<felix_core.Range>
+) needs { langpack.Runtime } {
+    let .Some(node) = root.named_descendant_for_byte_range(start.to_u32(), end.to_u32()) else { return }
+    let pos = if to_start {
+        let cursor = text.char_to_byte(r.cursor(text))
+        while node.range().start_byte.to_u64() == cursor {
+            let .Some(parent) = node.parent() else { break }
+            node = parent
+        }
+        text.byte_to_char(node.range().start_byte.to_u64())
+    } else {
+        text.byte_to_char(node.range().end_byte.to_u64())
+    }
+    if extend {
+        out.push(felix_core.Range {
+            anchor: r.anchor,
+            head: if pos >= r.anchor { pos.saturating_add(1) } else { pos },
+        })
+    } else {
+        out.push(felix_directed(pos, pos.saturating_add(1), backward))
+    }
+}
+
+priv fn felix_select_children(
+    layers: view FelixSyntax,
+    mut layer: u64,
+    mut node: langpack.Node,
+    text: rope.Slice,
+    siblings: bool,
+    backward: bool,
+    mut out: Vec<felix_core.Range>
+) needs { langpack.Runtime } {
+    if siblings {
+        loop {
+            let .Some(parent) = layers.parent(mut layer, node) else { return }
+            node = parent
+            if node.info().child_count > 1 { break }
+        }
+    }
+    let child = layers.first_child(layer, node)
+    while child is .Some(current) {
+        if current.info().named {
+            let extent = current.range()
+            out.push(felix_directed(
+                text.byte_to_char(extent.start_byte.to_u64()),
+                text.byte_to_char(extent.end_byte.to_u64()),
+                backward
+            ))
+        }
+        child = current.next_sibling()
+    }
+}
+
+priv fn felix_capture_range(
+    text: rope.Slice,
+    original: felix_core.Range,
+    action: felix_core.Structure,
+    extend: bool,
+    objects: [(u64, u64)]
+) -> felix_core.Range {
+    let len = text.len_chars()
+    if action is .Motion { forward, count, .. } {
+        let range = original
+        for _ in 0..count {
+            let cursor = range.cursor(text)
+            let .Some((start, end)) = felix_motion_candidate(objects, cursor, forward) else { break }
+            if end >= len { break }
+            let next = felix_directed(start, end, false)
+            if next == range { break }
+            range = next
+        }
+        if extend {
+            return felix_core.Range {
+                anchor: original.anchor,
+                head: if range.head < original.anchor { range.anchor } else { range.head },
+            }
+        }
+        return felix_directed(range.start(), range.end(), !forward)
+    }
+    let cursor = original.cursor(text)
+    let best: Option<(u64, u64)> = .None
+    for item in objects {
+        let (a, b) = item
+        if a <= cursor && cursor < b && b < len {
+            if best is .Some((ba, bb)) && (b - a) >= (bb - ba) { continue }
+            best = .Some((a, b))
+        }
+    }
+    if best is .Some((a, b)) { felix_directed(a, b, false) } else { original }
+}
+
+priv fn felix_motion_candidate(
+    objects: [(u64, u64)],
+    cursor: u64,
+    forward: bool
+) -> Option<(u64, u64)> {
+    let best: Option<(u64, u64)> = .None
+    for item in objects {
+        let (start, end) = item
+        if forward {
+            if start <= cursor { continue }
+            if best is .Some((bs, be)) {
+                if start > bs || (start == bs && end <= be) { continue }
+            }
+            best = .Some((start, end))
+        } else {
+            if end >= cursor { continue }
+            if best is .Some((bs, be)) {
+                if end < be || (end == be && start >= bs) { continue }
+            }
+            best = .Some((start, end))
+        }
+    }
+    best
+}

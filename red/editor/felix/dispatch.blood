@@ -1,0 +1,348 @@
+// Action.Helix dispatch, typed commands, and Helix clipboard bridge, from src/editor/felix.rs.
+namespace red.editor
+
+/// Dispatch every `Action.Helix(...)` variant from `execute_action_inner_body`.
+priv fn execute_felix_action(
+    mut editor: Editor,
+    action: red.config.Helix,
+    services: Services,
+    mut step: ActionStep
+) -> ActionOutcome needs { ActionServices } fails { Error } {
+    match action {
+        .FelixInput { key, owner } => {
+            execute_felix(mut editor, .Key(key.clone()), felix_owner_from(owner), services)?
+            step.damage = merge_damage(step.damage, .Everything)
+            .Return(false)
+        },
+        .FelixPaste { text, owner } => {
+            execute_felix(mut editor, .Bracketed(text.clone()), felix_owner_from(owner), services)?
+            step.damage = merge_damage(step.damage, .Everything)
+            .Return(false)
+        },
+        .FelixCompletionKey { item, key, owner, resolve } => {
+            let quit = execute_felix_completion_key(
+                mut editor, item.view(), key, felix_owner_from(owner), resolve, services, mut step
+            )?
+            step.damage = merge_damage(step.damage, .Everything)
+            .Return(quit)
+        },
+        .FelixPreviewCompletion => {
+            refresh_felix_preview(mut editor)
+            step.damage = merge_damage(step.damage, .Everything)
+            .Return(false)
+        },
+        .FelixFormatRange | .FelixChangedFiles | .FelixSymbolHighlights
+        | .FelixToggleComments | .FelixLineComments | .FelixBlockComments => {
+            if (try felix_native_document_command(mut editor, action, services)) is .Err(error) {
+                set_legacy_message(mut editor.notifications, .Some(error.message.clone()), services.now.monotonic)
+            }
+            step.damage = merge_damage(step.damage, .Everything)
+            .Return(false)
+        },
+        .FelixDocumentDiagnostics => {
+            open_document_diagnostics_picker(mut editor, services)
+            step.damage = merge_damage(step.damage, .Everything)
+            .Return(false)
+        },
+        .FelixTransposeWindow => {
+            let _ = update_window_layout(mut editor.documents, editor.settings, mut editor.syntax, mut editor.screen) {
+                mut windows => windows.transpose_active_split()
+            }
+            step.damage = merge_damage(step.damage, .Everything)
+            .Return(false)
+        },
+        .FelixSplitAtFile(vertical) => {
+            split_felix_file(mut editor, vertical, services)?
+            step.damage = merge_damage(step.damage, .Everything)
+            .Return(false)
+        },
+        .FelixSwapWindow(direction) => {
+            let _ = update_window_layout(mut editor.documents, editor.settings, mut editor.syntax, mut editor.screen) {
+                mut windows => windows.swap_adjacent(direction)
+            }
+            step.damage = merge_damage(step.damage, .Everything)
+            .Return(false)
+        },
+        .FelixTypedCommand(name, args) => {
+            if (try execute_felix_typed_command(mut editor, name, args, services)) is .Err(error) {
+                set_legacy_message(mut editor.notifications, .Some(error.message.clone()), services.now.monotonic)
+            }
+            step.damage = merge_damage(step.damage, .Everything)
+            .Return(false)
+        },
+        .FelixCopyBetweenRegisters => {
+            if felix_owner(editor) is .Some(owner) {
+                execute_felix(mut editor, .Key("<copy-between-registers>"), owner, services)?
+            }
+            step.damage = merge_damage(step.damage, .Everything)
+            .Return(false)
+        },
+        .FelixClipboardBefore | .FelixClipboardAfter | .FelixClipboardYank
+        | .FelixClipboardYankPrimary | .FelixClipboardReplace => {
+            execute_felix_clipboard(mut editor, .Helix(action.clone()), services)?
+            step.damage = merge_damage(step.damage, .Everything)
+            .Return(false)
+        },
+    }
+}
+
+priv fn execute_felix_completion_key(
+    mut editor: Editor,
+    item: red.lsp.CompletionResponseItem,
+    key: tty.KeyEvent,
+    owner: FelixOwner,
+    resolve: bool,
+    services: Services,
+    mut step: ActionStep
+) -> bool needs { ActionServices } fails { Error } {
+    if felix_owner(editor) != .Some(owner) { return false }
+    if resolve && resolve_completion_item(mut editor, item, .None, services, .Some((owner, key))) {
+        close_completion_popup(mut editor.dialogs, mut editor.felix)
+        editor.completion.snapshot = .None
+        return false
+    }
+    apply_completion(mut editor, item, .None, services, mut step)?
+    if is_insert(editor.input.mode) && felix_owner(editor) is .Some(now)
+        && now.doc == owner.doc && now.view == owner.view {
+        if felix_input_action(mut editor, key) is .Some(next_action) {
+            return handle_key_action(mut editor, .Key(key), next_action, services)?
+        }
+    }
+    false
+}
+
+/// Run a Helix typed command (`:sort`, `:reflow`, `:pipe`, `:goto`, `:earlier`, `:later`).
+priv fn execute_felix_typed_command(
+    mut editor: Editor,
+    name: str,
+    args: str,
+    services: Services
+) needs { ActionServices } fails { Error } {
+    let .Some(owner) = felix_owner(editor) else {
+        fail Error { message: "Typed command requires a document window" }
+    }
+    match name {
+        "sort" => {
+            let (reverse, insensitive) = parse_felix_sort_flags(args)?
+            execute_felix(mut editor, .Sort { reverse, insensitive }, owner, services)?
+        },
+        "reflow" => {
+            let width = parse_felix_reflow_width(
+                editor.documents, editor.settings, mut editor.syntax, editor.screen, args
+            )?
+            let .Some(existing) = felix_active_selection(editor) else {
+                fail Error { message: "Typed command requires a document window" }
+            }
+            let selections = existing.to_owned()
+            let rope = current_buffer(editor.documents).contents_snapshot()
+            let fragments: Vec<str> = []
+            for r in selections.ranges() {
+                let fragment = rope.slice(r.start(), r.end()).to_str()
+                fragments.push(reflow_felix_text(fragment, width))
+            }
+            execute_felix(mut editor, .ReplaceEach(move fragments), owner, services)?
+        },
+        "pipe" | "|" | "pipe-to" | "insert-output" | "append-output" => {
+            if args.is_empty() {
+                fail Error { message: "$name requires a shell command" }
+            }
+            let kind: felix_core.Shell = match name {
+                "pipe-to" => .PipeTo,
+                "insert-output" => .Insert,
+                "append-output" => .Append,
+                _ => .Pipe,
+            }
+            let .Some(existing) = felix_active_selection(editor) else {
+                fail Error { message: "Typed command requires a document window" }
+            }
+            let selections = existing.to_owned()
+            start_felix_shell(mut editor, kind, args.clone(), selections, services)?
+        },
+        "goto" | "g" => {
+            let line = std.num.parse_u64(args) catch {
+                _ => fail Error { message: "$name requires a line number" }
+            }
+            if line > 0 {
+                let origin = felix_jump_origin(editor)
+                position_at_line(mut editor, line, .Center)
+                felix_goto_line(mut editor, line, move origin)
+            }
+        },
+        "earlier" | "ear" | "later" | "lat" => {
+            let steps: u64 = if args.is_empty() { 1 } else {
+                std.num.parse_u64(args) catch {
+                    _ => fail Error { message: "$name only accepts a number of steps" }
+                }
+            }
+            let key = if name.starts_with("e") { "<a-u>" } else { "<a-U>" }
+            for _ in 0..steps {
+                let current_owner = felix_owner(editor) ?? owner
+                execute_felix(mut editor, .Key(key.clone()), current_owner, services)?
+            }
+        },
+        _ => fail Error { message: "Unknown typed command '$name'" },
+    }
+}
+
+priv fn parse_felix_sort_flags(args: str) -> (bool, bool) fails { Error } {
+    let reverse = false
+    let insensitive = false
+    for flag in felix_split_whitespace(args) {
+        match flag {
+            "-r" | "--reverse" => {
+                if reverse { fail Error { message: "flag '$flag' specified more than once" } }
+                reverse = true
+            },
+            "-i" | "--insensitive" => {
+                if insensitive { fail Error { message: "flag '$flag' specified more than once" } }
+                insensitive = true
+            },
+            _ => fail Error { message: "unrecognized flag '$flag'" },
+        }
+    }
+    (reverse, insensitive)
+}
+
+priv fn felix_split_whitespace(text: str) -> Vec<str> {
+    let parts: Vec<str> = []
+    let start: Option<u64> = .None
+    for (at, ch) in text.char_indices() {
+        if std.text.is_whitespace(ch) {
+            if start is .Some(s) {
+                parts.push(text[s..at].clone())
+                start = .None
+            }
+        } else if start.is_none() {
+            start = .Some(at)
+        }
+    }
+    if start is .Some(s) { parts.push(text[s..].clone()) }
+    move parts
+}
+
+priv fn parse_felix_reflow_width(
+    documents: Documents,
+    settings: Settings,
+    mut syntax: Syntax,
+    screen: Screen,
+    args: str
+) -> u64 needs { red.filetype.Callback } fails { Error } {
+    let parts = felix_split_whitespace(args)
+    if parts.is_empty() {
+        let lang = current_language_id(documents, settings, mut syntax)
+        return comment_text_width(documents, settings, lang, screen)
+    }
+    if parts.len() > 1 { fail Error { message: "reflow takes at most one argument" } }
+    std.num.parse_u64(parts[0]) catch {
+        std.Malformed { .. } => fail Error { message: "invalid digit found in string" },
+        std.Overflow { .. } => fail Error { message: "number too large to fit in target type" },
+    }
+}
+
+/// Refill a paragraph matching Rust `textwrap::refill` with `NoHyphenation` and `AsciiSpace`.
+priv fn reflow_felix_text(fragment: str, width: u64) -> str {
+    let options = wrap.Options {
+        width,
+        split_at_hyphens: false,
+        word_separator: .AsciiSpace,
+    }
+    wrap.refill(fragment, options)
+}
+
+/// Space clipboard bindings always target the system clipboard `+`.
+priv fn execute_felix_clipboard(
+    mut editor: Editor,
+    action: red.config.Action,
+    services: Services
+) needs { ActionServices } fails { Error } {
+    let .Some(input) = felix_clipboard_input(action) else { return }
+    let .Some(owner) = felix_owner(editor) else { return }
+    editor.felix.session.clear_selected_register()
+    let result = try execute_felix(mut editor, move input, owner, services)
+    editor.felix.session.cancel_pending()
+    (move result)?
+}
+
+priv fn write_felix_clipboard(
+    settings: Settings,
+    mut registers: Registers,
+    mut screen: Screen,
+    mut felix: Felix,
+    name: std.text.Char,
+    move values: Vec<str>
+) needs { Clipboard } fails { Error } {
+    if !settings.config.clipboard.enabled { fail Error { message: "Clipboard is disabled" } }
+    registers.clipboard_source_panel = .None
+    let joined = join_felix_clipboard(values.view_of())
+    if name == '*' {
+        Clipboard.copy_for_edit(joined, true, mut screen.output.stdout) catch {
+            error => fail Error { message: "Primary clipboard write failed: ${error.message}" },
+        }
+        felix.primary_clipboard = move values
+        return
+    }
+    Clipboard.copy_for_edit(joined, false, mut screen.output.stdout) catch {
+        error => fail Error { message: "Clipboard write failed: ${error.message}" },
+    }
+    felix.clipboard = move values
+}
+
+priv fn read_felix_clipboard(
+    settings: Settings,
+    felix: Felix,
+    name: std.text.Char
+) -> Option<Vec<str>> needs { Clipboard } fails { Error } {
+    if !settings.config.clipboard.enabled { fail Error { message: "Clipboard is disabled" } }
+    let (value, saved, write_only) = if name == '*' {
+        let primary_only = Clipboard.primary_selection() == .WriteOnly
+        let text = Clipboard.read_primary() catch {
+            error => fail Error { message: "Clipboard read failed: ${error.message}" },
+        }
+        (move text, felix.primary_clipboard.view_of(), primary_only)
+    } else {
+        let text = Clipboard.read_text() catch {
+            error => fail Error { message: "Clipboard read failed: ${error.message}" },
+        }
+        (move text, felix.clipboard.view_of(), Clipboard.uses_saved_yank())
+    }
+    match move value {
+        .Some(external) => {
+            if saved.is_empty() || join_felix_clipboard(saved) != external {
+                .Some([move external])
+            } else {
+                .Some([item.clone() for item in saved])
+            }
+        },
+        .None if write_only && !saved.is_empty() => .Some([item.clone() for item in saved]),
+        .None => .None,
+    }
+}
+
+priv fn push_felix_clipboard_query(
+    settings: Settings,
+    mut registers: Registers,
+    mut screen: Screen,
+    mut felix: Felix,
+    name: std.text.Char,
+    move query: str
+) needs { Clipboard } fails { Error } {
+    // A search must never prepend its history to text another application copied.
+    let current = read_felix_clipboard(settings, felix, name)? ?? []
+    let saved: [str] = if name == '*' { felix.primary_clipboard.view_of() } else { felix.clipboard.view_of() }
+    if join_felix_clipboard(current.view_of()) != join_felix_clipboard(saved) {
+        let reg = std.text.from_scalar(name)
+        fail Error { message: "Failed to push to register $reg: clipboard does not match register contents" }
+    }
+    let values: Vec<str> = [move query]
+    for item in saved { values.push(item.clone()) }
+    write_felix_clipboard(settings, mut registers, mut screen, mut felix, name, move values)?
+}
+
+priv fn join_felix_clipboard(values: [str]) -> str {
+    let out = ""
+    for i in 0..values.len() {
+        if i > 0 { out.push(FELIX_CLIPBOARD_SEPARATOR) }
+        out.push(values[i])
+    }
+    move out
+}

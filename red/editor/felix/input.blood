@@ -1,0 +1,452 @@
+// Helix document input routing, selection sync, and view lifecycle, from src/editor/felix.rs.
+namespace red.editor
+
+/// Active document/window/revision/selection epoch for Helix input.
+priv fn felix_owner(editor: Editor) -> Option<FelixOwner> {
+    let buffer = current_buffer(editor.documents)
+    let win = editor.screen.window_manager.active_stable_window_id()?
+    .Some(FelixOwner { doc: buffer.id(), view: win, revision: buffer.revision(), generation: editor.felix.generation })
+}
+
+priv fn felix_active_selection(editor: Editor) -> Option<view felix_core.Selections> from { editor } {
+    let owner = felix_owner(editor)?
+    editor.felix.selections.get_view(FelixViewKey { doc: owner.doc, view: owner.view })
+}
+
+priv fn set_felix_active_selection(
+    mut editor: Editor,
+    move state: felix_core.Selections
+) needs { red.filetype.Callback } {
+    let .Some(owner) = felix_owner(editor) else { return }
+    place_felix_cursor(mut editor, state)
+    editor.felix.selections.insert(FelixViewKey { doc: owner.doc, view: owner.view }, move state)
+}
+
+priv fn felix_selection_at_cursor(editor: Editor) -> felix_core.Selections {
+    let buffer = current_buffer(editor.documents)
+    let pos = buffer.position_to_char_idx(cursor_text_position(editor.documents, editor.screen))
+    let rope = buffer.contents_snapshot()
+    let text = rope.slice(0, rope.len_chars())
+    felix_core.Selections.single(text, felix_core.Range.at(text, pos))
+}
+
+priv fn place_felix_cursor(
+    mut editor: Editor,
+    selections: felix_core.Selections
+) needs { red.filetype.Callback } {
+    let buffer = current_buffer(editor.documents)
+    let rope = buffer.contents_snapshot()
+    let offset = selections.primary().cursor(rope.slice(0, rope.len_chars()))
+    let pos = buffer.char_idx_to_position(offset)
+    go_to_text_position(mut editor, pos, true)
+}
+
+priv fn sync_felix_cursor(mut editor: Editor) needs { red.filetype.Callback } {
+    let selection = felix_active_selection(editor).map { move s => s.to_owned() }
+    if move selection is .Some(active) {
+        place_felix_cursor(mut editor, active)
+    }
+}
+
+/// Helix statusline mode + selection counter + active macro register.
+priv fn felix_status(editor: Editor) -> Option<str> {
+    let owner = felix_owner(editor)?
+    let (primary, total) = match editor.felix.selections.get_view(FelixViewKey { doc: owner.doc, view: owner.view }) {
+        .Some(sel) => (sel.primary_index() + 1, sel.ranges().len()),
+        .None => (1u64, 1u64),
+    }
+    let recording = match editor.felix.recorder.register() {
+        .Some(r) => " [${std.text.from_scalar(r)}]",
+        .None => "",
+    }
+    let mode = match editor.felix.session.mode {
+        .Insert => "INS",
+        .Select => "SEL",
+        .Normal => "NOR",
+    }
+    .Some("$mode $primary/$total$recording")
+}
+
+/// Cancel pending Helix document input when focus moves into a dialog, panel, or workspace.
+priv fn cancel_unfocused_felix_input(mut editor: Editor) needs { red.filetype.Callback } {
+    if !editor.felix.session.awaiting_input()
+        && editor.felix.session.count().is_none()
+        && editor.felix.session.selected_register().is_none() {
+        return
+    }
+    if editor.dialogs.current_dialog.is_none()
+        && !has_focused_panel(editor)
+        && !workspace_active(editor) {
+        return
+    }
+    if editor.felix.session.leave_document_input() is .Some((selections, top)) {
+        let buffer = current_buffer(editor.documents)
+        let rope = buffer.contents_snapshot()
+        let clamped = std.num.min(top, rope.len_chars())
+        let tab_width = indentation(editor.documents, editor.settings, mut editor.syntax).tab_width
+        let (line, col) = felix_display_col(rope.slice(0, rope.len_chars()), clamped, tab_width)
+        window_mut(mut editor.screen) { active =>
+            active.vtop = line
+            active.skipcol = if active.wrap { col } else { 0 }
+        }
+        set_felix_active_selection(mut editor, move selections)
+    }
+}
+
+/// Route the tail of a Red-owned document prefix binding without starting a Vim count.
+priv fn felix_native_prefix_event(
+    mut editor: Editor,
+    event: tty.Event
+) -> Option<red.config.KeyAction> {
+    let owner = editor.felix.native_prefix_owner?
+    let same_document = felix_owner(editor) == .Some(owner)
+        && editor.dialogs.current_dialog.is_none()
+        && !has_focused_panel(editor)
+        && !workspace_active(editor)
+    let pointer_press = event is .Mouse(mouse) && mouse.kind is .Down(_)
+    if !same_document || pointer_press || editor.input.waiting_key_action.is_none() {
+        editor.felix.native_prefix_owner = .None
+        editor.felix.session.cancel_pending()
+        clear_key_sequence(mut editor.input)
+        return .None
+    }
+    if event is .Paste(_) {
+        editor.felix.native_prefix_owner = .None
+        return .None
+    }
+    let .Key(key) = event else { return .None }
+    let name = key_string_for_event(event)
+    let binding: Option<red.config.KeyAction> = match editor.input.waiting_key_action {
+        .Some(.Nested(bindings)) => match name {
+            .Some(key_name) => red.config.lookup_key(bindings, key_name).map { move a => a.to_owned() },
+            .None => .None,
+        },
+        _ => return .None,
+    }
+    if (binding.is_none() || editor.felix.session.count().is_some())
+        && key.modifiers.is_empty()
+        && key.code is .Char(ch) && editor.felix.session.push_count_digit(ch) {
+        return .Some(.None)
+    }
+    let action = move binding ?? red.config.KeyAction.None
+    editor.input.waiting_key_action = .None
+    editor.input.waiting_command = .None
+    if !(action is .Nested(_)) {
+        clear_keymap_hints(mut editor.input)
+        editor.felix.native_prefix_owner = .None
+        // Clipboard plans need the count while producing their edits.
+        let keeps_count = action is .Single(leaf) && felix_clipboard_input(leaf).is_some()
+        if !keeps_count { editor.felix.session.cancel_pending() }
+    }
+    .Some(move action)
+}
+
+/// Resolve a document key press in Helix mode into a native binding or `FelixInput`.
+priv fn felix_input_action(
+    mut editor: Editor,
+    key: tty.KeyEvent
+) -> Option<red.config.KeyAction> {
+    if !editor.felix.session.awaiting_input() {
+        let insert_mode = editor.felix.session.mode == .Insert
+        let name = key_string_for_event(.Key(key))?
+        let lookup: view str = if name == "Space" { " " } else { name }
+        let found: Option<red.config.KeyAction> = match editor.felix.native_keys {
+            .Some(native) => {
+                let table = if insert_mode { native.insert } else { native.normal }
+                red.config.lookup_key(table, lookup).map { move a => a.to_owned() }
+            },
+            .None => .None,
+        }
+        if move found is .Some(owned) {
+            if owned is .Nested(_) {
+                editor.felix.native_prefix_owner = felix_owner(editor)
+            } else {
+                editor.felix.session.cancel_pending()
+            }
+            return .Some(move owned)
+        }
+    }
+    let token = felix_key_token(key)
+    .Some(.Single(.Helix(.FelixInput { key: move token, owner: felix_owner_tuple(felix_owner(editor)?) })))
+}
+
+priv fn felix_key_token(key: tty.KeyEvent) -> str {
+    let has_ctrl = key.modifiers.contains(tty.KeyModifiers.CONTROL)
+    let has_alt = key.modifiers.contains(tty.KeyModifiers.ALT)
+    match key.code {
+        .Char(ch) if has_ctrl || has_alt => {
+            let prefix = if has_ctrl { "c" } else { "a" }
+            "<$prefix-${std.text.from_scalar(ch)}>"
+        },
+        .Char(ch) => std.text.from_scalar(ch),
+        .Esc => "<esc>",
+        .Enter => "<enter>",
+        .Tab if key.modifiers == tty.KeyModifiers.SHIFT => "<backtab>",
+        _ if has_ctrl || has_alt => {
+            let prefix = if has_ctrl && has_alt { "c-a" } else if has_ctrl { "c" } else { "a" }
+            let shift = if key.modifiers.contains(tty.KeyModifiers.SHIFT) { "-s" } else { "" }
+            let raw = "<$prefix$shift-${red.text.variant_name.variant_name(key.code)}>"
+            felix_ascii_lower(raw)
+        },
+        .Backspace if key.modifiers == tty.KeyModifiers.SHIFT => "<s-backspace>",
+        .Backspace => "<backspace>",
+        .Left => "<left>",
+        .Right => "<right>",
+        code => felix_ascii_lower("<${red.text.variant_name.variant_name(code)}>"),
+    }
+}
+
+/// Intercept document keys while a Helix completion popup is open in Insert mode.
+priv fn felix_completion_key(editor: Editor, event: tty.Event) -> Option<red.config.KeyAction> {
+    let .Key(key) = event else { return .None }
+    if !is_helix_model(editor.settings) || !is_insert(editor.input.mode) || has_focused_panel(editor) {
+        return .None
+    }
+    let .Some(.Completion(popup)) = editor.dialogs.current_dialog else { return .None }
+    if editor.felix.preview is .Some(preview) && felix_owner(editor) != .Some(preview.owner) {
+        return .Some(.Single(.App(.CloseDialog)))
+    }
+    let selected = popup.selected_item()
+    if key.code is .Char('c') && key.modifiers == tty.KeyModifiers.CONTROL {
+        return .Some(.Single(.App(.CloseDialog)))
+    }
+    if key.code is .Up | .Down | .Tab | .BackTab
+        || (key.code is .Char('n') | .Char('p') && key.modifiers == tty.KeyModifiers.CONTROL) {
+        return .None
+    }
+    if key.code is .Enter && key.modifiers.is_empty() && selected.is_some() {
+        return .None
+    }
+    if key.code is .Esc | .Enter && key.modifiers.is_empty() && selected.is_none() {
+        let token = if key.code is .Esc { "<esc>" } else { "<enter>" }
+        return .Some(.Multiple([
+            .App(.CloseDialog),
+            .Helix(.FelixInput { key: move token, owner: felix_owner_tuple(felix_owner(editor)?) })
+        ]))
+    }
+    let item = selected?.to_owned()
+    .Some(.Single(.Helix(.FelixCompletionKey {
+        item: Box.new(move item), key, owner: felix_owner_tuple(felix_owner(editor)?), resolve: true
+    })))
+}
+
+/// Primary Helix selection expressed as an LSP range for `Space a` code actions.
+priv fn felix_code_action_range(editor: Editor) -> Option<red.lsp.Range> {
+    if !is_helix_model(editor.settings) { return .None }
+    let owner = felix_owner(editor)?
+    let buffer = current_buffer(editor.documents)
+    let rope = buffer.contents_snapshot()
+    let text = rope.slice(0, rope.len_chars())
+    let range = match editor.felix.selections.get_view(FelixViewKey { doc: owner.doc, view: owner.view }) {
+        .Some(sel) => sel.primary(),
+        .None => felix_core.Range.at(
+            text, buffer.position_to_char_idx(cursor_text_position(editor.documents, editor.screen))
+        ),
+    }
+    .Some(red.lsp.Range {
+        start: red.lsp.position_to_lsp(buffer, buffer.char_idx_to_position(range.start())),
+        end: red.lsp.position_to_lsp(buffer, buffer.char_idx_to_position(range.end())),
+    })
+}
+
+/// Helix's `:goto` and `:N`: save a jump and place a single selection on `line` (1-based).
+priv fn felix_goto_line(
+    mut editor: Editor,
+    line: u64,
+    move origin: Option<FelixJumpOrigin>
+) needs { red.filetype.Callback } {
+    if move origin is .Some(saved) { felix_push_jump(mut editor.felix, move saved) }
+    let rope = current_buffer(editor.documents).contents_snapshot()
+    let text = rope.slice(0, rope.len_chars())
+    let last = text.len_lines().saturating_sub(1)
+    let max_line = if text.line(last).len_chars() == 0 { last.saturating_sub(1) } else { last }
+    let pos = text.line_to_char(std.num.min(line.saturating_sub(1), max_line))
+    set_felix_active_selection(mut editor, felix_core.Selections.single(text, felix_core.Range.at(text, pos)))
+    editor.marks.snippet = .None
+    editor.felix.session.cancel_pending()
+    editor.felix.generation = editor.felix.generation.wrapping_add(1)
+}
+
+/// Sync Felix selection after a host jump already positioned the viewport.
+priv fn sync_felix_host_jump(mut editor: Editor) {
+    if !is_helix_model(editor.settings) { return }
+    let .Some(owner) = felix_owner(editor) else { return }
+    let state = felix_selection_at_cursor(editor)
+    editor.felix.selections.insert(FelixViewKey { doc: owner.doc, view: owner.view }, move state)
+    editor.marks.snippet = .None
+    editor.felix.session.cancel_pending()
+    editor.felix.generation = editor.felix.generation.wrapping_add(1)
+}
+
+/// Keep the primary selection aligned with the cursor after wheel/viewport scrolling.
+priv fn felix_follow_scroll(mut editor: Editor) needs { red.filetype.Callback } {
+    if !is_helix_model(editor.settings) { return }
+    let _ = check_editor_bounds(mut editor)
+    let .Some(owner) = felix_owner(editor) else { return }
+    let key = FelixViewKey { doc: owner.doc, view: owner.view }
+    let .Some(existing) = editor.felix.selections.get_view(key) else { return }
+    let selections = existing.clone()
+    let buffer = current_buffer(editor.documents)
+    let head = buffer.position_to_char_idx(cursor_text_position(editor.documents, editor.screen))
+    let rope = buffer.contents_snapshot()
+    let text = rope.slice(0, rope.len_chars())
+    if selections.primary().cursor(text) == head { return }
+    let extend = editor.felix.session.mode == .Select
+    let ranges = selections.ranges().to_vec()
+    let idx = selections.primary_index()
+    ranges[idx] = selections.primary().move_to(text, head, extend)
+    let .Some(next) = felix_core.Selections.new(text, move ranges, idx) else { return }
+    editor.felix.selections.insert(key, move next)
+    editor.felix.generation = editor.felix.generation.wrapping_add(1)
+}
+
+/// Restore or initialize the active view's Helix selection after switching buffers/splits.
+priv fn restore_felix_view(mut editor: Editor) needs { red.filetype.Callback } {
+    editor.marks.snippet = .None
+    let state = match felix_active_selection(editor) {
+        .Some(existing) => existing.to_owned(),
+        .None => felix_selection_at_cursor(editor),
+    }
+    set_felix_active_selection(mut editor, move state)
+    editor.felix.generation = editor.felix.generation.wrapping_add(1)
+    editor.felix.session.cancel_pending()
+}
+
+/// Remove Helix state for closed windows or removed buffers.
+priv fn felix_prune_views(mut editor: Editor, services: Services) {
+    if editor.felix.shell_job is .Some(job)
+        && editor.screen.window_manager.window(job.owner.view).is_none() {
+        cancel_felix_shell(mut editor.felix, services)
+    }
+    editor.felix.accessed_docs.retain { view, _ => editor.screen.window_manager.window(view).is_some() }
+    editor.felix.modified_since_access.retain { doc => buffer_index(editor.documents, doc).is_some() }
+    editor.felix.modified_docs.retain { view, _ => editor.screen.window_manager.window(view).is_some() }
+    editor.felix.object_selections.retain { key, _ => editor.screen.window_manager.window(key.view).is_some() }
+    editor.felix.selections.retain { key, _ => editor.screen.window_manager.window(key.view).is_some() }
+    editor.felix.jumps.retain { view, _ => editor.screen.window_manager.window(view).is_some() }
+}
+
+/// Discard all Helix state referencing a deleted buffer.
+priv fn felix_forget_document(
+    mut felix: Felix,
+    doc: red.text.buffer.BufferId,
+    services: Services
+) {
+    if felix.shell_job is .Some(job) && job.owner.doc == doc {
+        cancel_felix_shell(mut felix, services)
+    }
+    felix.object_selections.retain { key, _ => key.doc != doc }
+    let _ = felix.indent.remove(doc)
+    let views: Vec<red.editing.window.WindowId> = []
+    felix.jumps.for_each { view, _ => views.push(view) }
+    for view in views {
+        if felix.jumps.remove(view) is .Some(jumps) {
+            let updated = move jumps
+            updated.forget(doc)
+            felix.jumps.insert(view, move updated)
+        }
+    }
+    felix.selections.retain { key, _ => key.doc != doc }
+    felix.history.retain { key, _ => key.doc != doc }
+}
+
+/// Update the active Helix selection from a mouse press/drag at buffer grapheme `point`.
+priv fn felix_pointer(
+    mut editor: Editor,
+    point: red.editing.window.Point,
+    add: bool,
+    drag: bool
+) needs { red.filetype.Callback } {
+    let .Some(owner) = felix_owner(editor) else { return }
+    let char_col = grapheme_to_char_on_line(editor.documents, point.x, point.y)
+    let buffer = current_buffer(editor.documents)
+    let pos = buffer.position_to_char_idx(red.text.undo.TextPosition.new(point.y, char_col))
+    let rope = buffer.contents_snapshot()
+    let text = rope.slice(0, rope.len_chars())
+    let key = FelixViewKey { doc: owner.doc, view: owner.view }
+    let initial = match editor.felix.selections.get_view(key) {
+        .Some(sel) => sel.to_owned(),
+        .None => felix_core.Selections.single(text, felix_core.Range.at(text, pos)),
+    }
+    let flags = felix_core.PointerFlags {
+        extend: editor.felix.session.mode == .Select, add, drag
+    }
+    let next = initial.pointer(text, pos, flags)
+    editor.marks.snippet = .None
+    place_felix_cursor(mut editor, next)
+    editor.felix.selections.insert(key, move next)
+    editor.felix.session.cancel_pending()
+    editor.felix.generation = editor.felix.generation.wrapping_add(1)
+}
+
+/// Carry Helix selections and jumps across host replacements `(start_char, end_char, new_char_len)`.
+priv fn rebase_felix_views(mut editor: Editor, edits: [(u64, u64, u64)]) {
+    let id = current_buffer(editor.documents).id()
+    rebase_felix_views_for(mut editor, id, edits)
+}
+
+priv fn rebase_felix_views_for(
+    mut editor: Editor,
+    id: red.text.buffer.BufferId,
+    edits: [(u64, u64, u64)]
+) {
+    if editor.felix.pending_rebase.take() is .Some(pending) {
+        let collected = move pending
+        for edit in edits { collected.push(edit) }
+        editor.felix.pending_rebase = .Some(move collected)
+        return
+    }
+    let .Some(index) = buffer_index(editor.documents, id) else { return }
+    let snapshot = editor.documents.buffers[index].contents_snapshot()
+    let text = snapshot.slice(0, snapshot.len_chars())
+    let keys: Vec<FelixViewKey> = []
+    editor.felix.selections.for_each { key, _ => if key.doc == id { keys.push(key) } }
+    for key in keys {
+        if editor.felix.selections.remove(key) is .Some(sel) {
+            editor.felix.selections.insert(key, sel.rebase(text, edits))
+        }
+    }
+    let views: Vec<red.editing.window.WindowId> = []
+    editor.felix.jumps.for_each { view, _ => views.push(view) }
+    for view in views {
+        if editor.felix.jumps.remove(view) is .Some(jumps) {
+            let updated = move jumps
+            updated.rebase(id, text, edits)
+            editor.felix.jumps.insert(view, move updated)
+        }
+    }
+    let same_home = match editor.felix.edit_home {
+        .Some(home) => home == id,
+        .None => true,
+    }
+    let showing_active = editor.screen.window_manager.active_window() is .Some(win)
+        && win.buffer_id == id
+    if same_home && showing_active {
+        editor.felix.generation = editor.felix.generation.wrapping_add(1)
+        editor.felix.session.cancel_pending()
+    }
+}
+
+/// Restore recorded Helix selections after undo or redo of a transaction.
+priv fn restore_felix_history(
+    mut editor: Editor,
+    transaction: Option<view str>,
+    undo: bool
+) needs { red.filetype.Callback } {
+    let .Some(owner) = felix_owner(editor) else { return }
+    let recorded: Option<felix_core.Selections> = if transaction is .Some(id) {
+        let key = FelixHistoryKey { doc: owner.doc, transaction_id: id.to_owned() }
+        editor.felix.history.get_view(key).map { move pair =>
+            if undo { pair.0.clone() } else { pair.1.clone() }
+        }
+    } else {
+        .None
+    }
+    let state: Option<felix_core.Selections> = match move recorded {
+        .Some(sel) => .Some(move sel),
+        .None => editor.felix.selections.get_view(FelixViewKey { doc: owner.doc, view: owner.view }).map { move s => s.to_owned() },
+    }
+    if move state is .Some(restored) {
+        set_felix_active_selection(mut editor, move restored)
+    }
+}

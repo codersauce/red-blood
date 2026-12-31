@@ -1,0 +1,388 @@
+// Planning and applying felix-core edits, transactions, selections, and host actions, from src/editor/felix.rs.
+namespace red.editor
+
+priv struct FelixLanguageEdit {
+    priv syntax_pairs: Option<PrecomputedSyntaxPairs> = .None
+    priv tab_width: u64 = 4
+    priv indents: Vec<(u64, u64)> = []
+    priv tokens: Vec<str> = []
+}
+
+/// Plan a single Helix key or insert replay step against the current buffer and session.
+priv fn plan_felix_key(
+    mut editor: Editor,
+    text: rope.Slice,
+    initial: felix_core.Selections,
+    key: str,
+    register: Option<[str]>,
+    replay: bool,
+    language: FelixLanguageEdit
+) -> felix_core.Plan needs { red.filetype.Callback } {
+    let tab_width = language.tab_width
+    let win = window(editor.screen)
+    let viewport_line = std.num.min(win.vtop, text.len_lines().saturating_sub(1))
+    let viewport_start = felix_display_offset(editor.documents, text, viewport_line, win.skipcol, tab_width)
+    let break_indent = break_indent_options_for_buffer_index(
+        editor.documents, editor.settings, mut editor.syntax, active_index(editor.documents)
+    )
+    let layout = FelixVisualLines {
+        text,
+        width: std.num.max(active_content_width(editor.documents, editor.screen), 1),
+        tab_width,
+        wrap: win.wrap,
+        break_indent,
+        editing_model: editor.settings.config.editing_model,
+    }
+    let visual_rows = win.wrap
+        || ((key is "j" | "k" | "<down>" | "<up>" | "<pagedown>" | "<pageup>"
+                | "<c-u>" | "<c-d>" | "<c-f>" | "<c-b>" | "n" | "N"
+                || editor.felix.session.prompt().is_some())
+            && active_has_markdown_tables(editor))
+    let id = current_buffer(editor.documents).id()
+    let indent_unit = editor.felix.indent.get_view(id)
+    let origin_slice: Option<rope.Slice> = match editor.felix.insert_origin {
+        .Some((doc, origin)) if doc == id => .Some(origin.slice(0, origin.len_chars())),
+        _ => .None,
+    }
+    let pairs_view: Option<view PrecomputedSyntaxPairs> = if language.syntax_pairs is .Some(p) {
+        .Some(p)
+    } else {
+        .None
+    }
+    let visual_view: Option<view FelixVisualLines> = if visual_rows { .Some(layout) } else { .None }
+    let ctx = felix_core.Context<FelixVisualLines, PrecomputedSyntaxPairs> {
+        syntax_pairs: pairs_view,
+        search_history: .Some(editor.felix.registers.search_history()),
+        register,
+        tab_width,
+        indent: indent_unit,
+        newline_indents: .Some(language.indents.view_of()),
+        comment_tokens: .Some(language.tokens.view_of()),
+        page_height: active_height(editor.documents, editor.screen),
+        viewport_start,
+        scrolloff: editor.settings.config.scrolloff ?? 5,
+        visual_lines: visual_view,
+        insert_origin: origin_slice,
+    }
+    if replay {
+        editor.felix.session.replay_key(text, initial, key, ctx)
+    } else {
+        editor.felix.session.plan(text, initial, key, ctx)
+    }
+}
+
+priv fn felix_display_offset(
+    documents: Documents,
+    text: rope.Slice,
+    line: u64,
+    col: u64,
+    tab_width: u64
+) -> u64 {
+    if col == 0 { return text.line_to_char(line) }
+    let source = text.line(line).to_str()
+    let trimmed = red.text.unicode_utils.trim_line_ending(source)
+    let tab = std.num.max(tab_width, 1)
+    let grapheme = red.config.EditingModel.Helix.source_grapheme(trimmed, col) { c => tab - (c % tab) }
+    text.line_to_char(line) + grapheme_to_char_on_line(documents, grapheme, line)
+}
+
+/// Core Helix execution entry point: plan, apply edits, update selections/undo, and run host actions.
+priv fn execute_felix(
+    mut editor: Editor,
+    move input: FelixInput,
+    owner: FelixOwner,
+    services: Services
+) needs { ActionServices } fails { Error } {
+    if felix_owner(editor) != .Some(owner) {
+        fail Error { message: "document or selection changed before Helix input" }
+    }
+    let view_key = FelixViewKey { doc: owner.doc, view: owner.view }
+    if input is .Key(key) { let _ = prepare_felix_snippet_input(mut editor, key) }
+    let rope = current_buffer(editor.documents).contents_snapshot().to_owned()
+    let text = rope.slice(0, rope.len_chars())
+    let initial = match editor.felix.selections.get_view(view_key) {
+        .Some(sel) => sel.to_owned(),
+        .None => felix_selection_at_cursor(editor),
+    }
+    let active = active_index(editor.documents)
+    let indent = indentation_for_buffer_index(editor.documents, editor.settings, mut editor.syntax, active).clone()
+    ensure_felix_indent_unit(mut editor, active, owner.doc, text, indent)
+    let language = prepare_felix_language_edit(mut editor, input, rope, initial, indent, services)
+    let .Some(language) = move language else { return }
+
+    let key = felix_input_key_str(input)
+    let values = read_felix_input_register(mut editor, input, key, text, initial, services)
+    let .Some(register_values) = move values else { return }
+
+    let plan_opt = build_felix_plan(mut editor, input, text, initial, register_values, language, services)
+    let .Some(plan) = move plan_opt else { return }
+
+    let cwd = editor.git.working_directory.clone()
+    let previews = [
+        "${std.text.from_scalar(pair.0)} ${first_text_line(pair.1)}"
+        for pair in editor.felix.registers.previews()
+    ]
+    plan.next.update_shell_completions(
+        { line => felix_shell_completions(line, cwd) },
+        { => previews.clone() }
+    )
+    plan.apply_macro_recording(mut editor.felix.recorder)
+
+    if !commit_felix_clipboard_effects(mut editor, mut plan, services) { return }
+    let viewport = plan.viewport_start.map { move offset => felix_display_col(text, offset, indent.tab_width) }
+    if !plan.edits.is_empty() && current_buffer(editor.documents).directory.is_some() {
+        set_legacy_message(mut editor.notifications, .Some("Directory buffers are read-only"), services.now.monotonic)
+        return
+    }
+    if plan.save_jump is .Some(saved) {
+        felix_push_jump(mut editor.felix, FelixJumpOrigin { doc: owner.doc, view: owner.view, selection: saved.clone() })
+    }
+
+    let filtering = record_felix_filter_savepoint(mut editor, input, owner, rope, text, initial, plan)
+    record_felix_insert_history(mut editor, input, mut plan)
+    apply_felix_plan_edits(mut editor, view_key, rope, initial, mut plan, viewport, services)
+
+    if plan.shell is .Some((kind, command)) {
+        if (try start_felix_shell(mut editor, kind, command.clone(), initial, services)) is .Err(error) {
+            plan.message = .Some(error.message.clone())
+        }
+    }
+    let has_host = plan.host.is_some()
+    let after_sel = match felix_active_selection(editor) {
+        .Some(s) => s.to_owned(),
+        .None => initial.clone(),
+    }
+    if move plan.host is .Some(request) {
+        execute_felix_host_action(mut editor, owner, after_sel, move request, mut plan.message, services)?
+    }
+    if !has_host || plan.message.is_some() {
+        set_legacy_message(mut editor.notifications, move plan.message, services.now.monotonic)
+    }
+    if filtering { update_felix_filter_snapshot(mut editor) }
+    let final_sel = match felix_active_selection(editor) {
+        .Some(s) => s.to_owned(),
+        .None => initial.clone(),
+    }
+    if !plan.edits.is_empty() {
+        note_change(mut editor.changes, .Everything)
+    } else if !has_host && felix_one_caret(initial) && felix_one_caret(final_sel) {
+        note_change(mut editor.changes, .Cursor)
+    } else {
+        note_change(mut editor.changes, .Layout)
+    }
+}
+
+priv fn felix_one_caret(selections: felix_core.Selections) -> bool {
+    selections.ranges().len() == 1
+        && selections.primary().end().saturating_sub(selections.primary().start()) <= 1
+}
+
+priv fn ensure_felix_indent_unit(
+    mut editor: Editor,
+    active: u64,
+    doc: red.text.buffer.BufferId,
+    text: rope.Slice,
+    indent: Indentation
+) needs { red.filetype.Callback } {
+    if editor.felix.indent.contains(doc) { return }
+    let detected = felix_core.detect_indent(text)
+    if move detected is .Some(unit) {
+        editor.felix.indent.insert(doc, move unit)
+        return
+    }
+    let buffer: view red.text.buffer.Buffer = editor.documents.buffers[active]
+    let lang = highlight_language_id_for_buffer_index(editor.documents, mut editor.syntax, active)
+    let configured = felix_has_configured_indent(editor.settings.indentation, lang, buffer.file_type())
+    let plain_name = felix_is_plain_text_name(buffer.file)
+    let unit: str = if plain_name && !configured && lang.is_none() {
+        "\t"
+    } else if !configured && lang is .Some(id) && helix_indent_unit(id) is .Some(helix_default) {
+        helix_default
+    } else {
+        whitespace_for_columns(indent, indent.shift_width)
+    }
+    editor.felix.indent.insert(doc, move unit)
+}
+
+priv fn felix_has_configured_indent(
+    rules: IndentationRules,
+    language: Option<str>,
+    extension: Option<str>
+) -> bool {
+    let choice = indentation_rule(rules, language, extension)
+    choice.key is .Some(key) && rules.configured.contains(key)
+}
+
+priv fn felix_is_plain_text_name(file: Option<str>) -> bool {
+    let .Some(name) = file else { return true }
+    let path = std.path.OsPath.from_str(name)
+    let .Some(ext) = path.extension() else { return true }
+    let s = felix_ascii_lower(std.text.from_utf8_lossy(ext))
+    s == "txt" || s == "text"
+}
+
+priv fn felix_ascii_lower(text: str) -> str {
+    let out = std.text.with_capacity(text.len())
+    for ch in text.chars() {
+        let lower: u32 = if ch >= 'A' && ch <= 'Z' { ch + 32 } else { ch }
+        out.push_char(std.text.Char(lower))
+    }
+    move out
+}
+
+priv fn felix_input_key_str(input: FelixInput) -> Option<view str> from { input } {
+    match input {
+        .Key(k) => .Some(k),
+        .Replay(step) => match step.event {
+            .Key(k) => .Some(k),
+            _ => .None,
+        },
+        _ => .None,
+    }
+}
+
+priv fn prepare_felix_language_edit(
+    mut editor: Editor,
+    input: FelixInput,
+    rope: rope.Rope,
+    initial: felix_core.Selections,
+    indent: Indentation,
+    services: Services
+) -> Option<FelixLanguageEdit> needs { ActionServices } {
+    let language = FelixLanguageEdit { tab_width: indent.tab_width }
+    let key = felix_input_key_str(input)
+    if key is .Some(k) && editor.felix.session.syntax_pair_query(k) is .Some(query) {
+        let active = active_index(editor.documents)
+        if highlight_language_id_for_buffer_index(editor.documents, mut editor.syntax, active)
+            is .Some(lang) {
+            let buffer = current_buffer(editor.documents)
+            match (try precompute_felix_syntax_pairs(buffer, lang, initial, query)) {
+                .Ok(pairs) => language.syntax_pairs = move pairs,
+                .Err(error) => {
+                    editor.felix.session.cancel_pending()
+                    set_legacy_message(mut editor.notifications, .Some(error.message.clone()), services.now.monotonic)
+                    return .None
+                },
+            }
+        }
+    }
+    if key is .Some(k) && !editor.felix.session.awaiting_input() {
+        let needs_break = match editor.felix.session.mode {
+            .Insert => k is "<enter>" | "<c-j>",
+            _ => k is "o" | "O" | "J" | "<a-J>",
+        }
+        if needs_break {
+            if current_language_id(editor.documents, editor.settings, mut editor.syntax) is .Some(lang) {
+                language.tokens = felix_line_comment_tokens(lang)
+                language.indents = felix_break_indents(editor, rope, initial, k, lang, indent, services.buffer_ids)
+            }
+        }
+    }
+    .Some(move language)
+}
+
+/// Outer `None` means clipboard error already reported; inner `Option` is the register value slice.
+priv fn read_felix_input_register(
+    mut editor: Editor,
+    input: FelixInput,
+    key: Option<view str>,
+    text: rope.Slice,
+    initial: felix_core.Selections,
+    services: Services
+) -> Option<Option<Vec<str>>> needs { ActionServices } {
+    let skip_reg = input is .Replay(_) && editor.felix.session.awaiting_register_argument()
+    let named: Option<std.text.Char> = if skip_reg { .None } else {
+        key.and_then({ move k => editor.felix.session.register_to_read(k) })
+    }
+    let .Some(name) = named else { return .Some(.None) }
+    if name is '+' | '*' {
+        let values = read_felix_clipboard(editor.settings, editor.felix, name) catch {
+            Error { message } => {
+                editor.felix.session.cancel_pending()
+                set_legacy_message(mut editor.notifications, .Some(move message), services.now.monotonic)
+                return .None
+            },
+        }
+        return .Some(.Some(move values ?? []))
+    }
+    if !editor.felix.registers.exists(name) { return .Some(.None) }
+    let doc_name = if name == '%' {
+        felix_document_register_name(current_buffer(editor.documents).path(), editor.git.working_directory)
+    } else {
+        ""
+    }
+    .Some(.Some(editor.felix.registers.read(name, text, initial, doc_name)))
+}
+
+priv fn build_felix_plan(
+    mut editor: Editor,
+    input: FelixInput,
+    text: rope.Slice,
+    initial: felix_core.Selections,
+    register_values: Option<Vec<str>>,
+    language: FelixLanguageEdit,
+    services: Services
+) -> Option<felix_core.Plan> needs { ActionServices } {
+    let plan: felix_core.Plan = match input {
+        .Key(k) => match register_values {
+            .Some(v) => plan_felix_key(mut editor, text, initial, k, .Some(v.view_of()), false, language),
+            .None => plan_felix_key(mut editor, text, initial, k, .None, false, language),
+        },
+        .Replay(step) => match step.event {
+            .Key(k) => match register_values {
+                .Some(v) => plan_felix_key(mut editor, text, initial, k, .Some(v.view_of()), true, language),
+                .None => plan_felix_key(mut editor, text, initial, k, .None, true, language),
+            },
+            .Completion(change) => editor.felix.session.replay_completion(text, initial, change),
+        },
+        .ShellResult(kind, outputs) => editor.felix.session.shell_result(initial, kind, outputs.view_of()),
+        .Bracketed(value) => editor.felix.session.bracketed_paste(text, initial, value),
+        .Sort { reverse, insensitive } =>
+            editor.felix.session.sort_selections(text, initial, felix_core.SortOptions { reverse, insensitive }),
+        .ReplaceEach(fragments) =>
+            editor.felix.session.replace_each_selection(initial, fragments.clone()),
+        .Comment(mode) => {
+            let lang = current_language_id(editor.documents, editor.settings, mut editor.syntax)
+            let (line, blocks) = felix_comment_tokens(lang)
+            editor.felix.session.toggle_comments(text, initial, mode, line, blocks.view_of())
+        },
+        .ClipboardYank { primary } => {
+            let p = plan_felix_key(mut editor, text, initial, "y", .None, false, language)
+            let values: Vec<str> = if primary {
+                let r = initial.primary()
+                [text.slice(r.start(), r.end()).to_str()]
+            } else {
+                p.register.take() ?? []
+            }
+            p.register = .None
+            if (try write_felix_clipboard(
+                editor.settings, mut editor.registers, mut editor.screen, mut editor.felix, std.text.Char('+'), move values
+            )) is .Err(error) {
+                set_legacy_message(mut editor.notifications, .Some(error.message.clone()), services.now.monotonic)
+                return .None
+            }
+            move p
+        },
+        .ClipboardPaste(placement) => {
+            let read = read_felix_clipboard(editor.settings, editor.felix, std.text.Char('+')) catch {
+                Error { message } => {
+                    set_legacy_message(mut editor.notifications, .Some(move message), services.now.monotonic)
+                    return .None
+                },
+            }
+            let .Some(values) = move read else { return .None }
+            editor.felix.session.paste(text, initial, values.view_of(), placement)
+        },
+        .ClipboardReplace => {
+            let read = read_felix_clipboard(editor.settings, editor.felix, std.text.Char('+')) catch {
+                Error { message } => {
+                    set_legacy_message(mut editor.notifications, .Some(move message), services.now.monotonic)
+                    return .None
+                },
+            }
+            let .Some(values) = move read else { return .None }
+            plan_felix_key(mut editor, text, initial, "R", .Some(values.view_of()), false, language)
+        },
+    }
+    .Some(move plan)
+}

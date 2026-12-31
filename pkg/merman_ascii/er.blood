@@ -1,0 +1,387 @@
+// Entity-Relationship (ER) ASCII/Unicode renderer and structured-text fallback.
+// Ported from merman-ascii-graph-0.13.1/src/er/{projection,render}.rs and merman-ascii-0.13.1/src/output/relation.rs.
+namespace merman_ascii
+
+/// Renders a parsed `ErDiagramModel` under `options`, `viewport`, and `control`.
+pub fn render_er_ascii(
+    model: merman_model.ErDiagramModel,
+    options: merman_model.AsciiRenderOptions,
+    viewport: merman_model.AsciiViewportPolicy,
+    control: merman_model.OperationControl
+) -> merman_model.AsciiOutput fails { merman_model.AsciiError } {
+    options.validate()?
+    validate_viewport_for_profile(options.layout_profile, viewport)?
+    if !merman_model.DiagramFamily.Er.supports_layout_profile(options.layout_profile) {
+        fail merman_model.AsciiError.InvalidOption {
+            field: "layout_profile",
+            message: "is not admitted for this diagram family",
+        }
+    }
+    if !merman_model.DiagramFamily.Er.supports_graph_presentation(options.graph_presentation) {
+        fail merman_model.AsciiError.InvalidOption {
+            field: "graph_presentation",
+            message: "is not admitted for this diagram family",
+        }
+    }
+    let family = "er"
+    let ledger = merman_model.ResourceLedger.from_control(control)
+    let profile = options.terminal_width_profile
+
+    let text = render_er_primary(model, options, mut ledger)?
+    let ext = measure_text_extent(text, profile)
+    let overflowed = match viewport.max_width {
+        .Some(limit) => ext.width > limit,
+        .None => false,
+    }
+    if !overflowed || viewport.overflow == .Allow {
+        return build_primary_output(family, text, ext, options.layout_profile, options, viewport, false)
+    }
+    if viewport.overflow == .Error {
+        fail merman_model.AsciiError.WidthOverflow {
+            max_width: viewport.max_width ?? 0,
+            actual_width: ext.width,
+            profile,
+        }
+    }
+    let max_w = viewport.max_width ?? 80
+    let fb = render_er_fallback(model, options, max_w, mut ledger)?
+    build_fallback_output(family, fb, .Some(ext), .WidthOverflow, options, viewport, false)
+}
+
+priv fn render_er_primary(
+    model: merman_model.ErDiagramModel,
+    options: merman_model.AsciiRenderOptions,
+    mut ledger: merman_model.ResourceLedger
+) -> str fails { merman_model.AsciiError } {
+    if model.entities.is_empty() { return "" }
+    let profile = options.terminal_width_profile
+    let unicode = options.structural_charset() == .Unicode
+    let direction = parse_relation_direction(model.direction, "er")?
+
+    let policy = merman_model.GraphLayoutPolicy {
+        routing_space: .Expand,
+        node_padding_x: options.box_border_padding,
+        node_padding_y: 0,
+        rank_gap_x: 7,
+        rank_gap_y: 4,
+        group_padding_x: 3,
+        group_padding_y: 3,
+        group_title_clearance: 3,
+        edge_label_lane_radius: 4,
+        structural_charset: options.structural_charset(),
+        terminal_width_profile: profile,
+    }
+
+    let entity_by_id: Map<str, u64> = Map.new()
+    for i in 0..model.entities.len() {
+        let _ = entity_by_id.insert(model.entities[i].id.clone(), i)
+    }
+
+    // Order entities by relationship appearance when relationships exist (matching er/render.rs).
+    let ordered: Vec<u64> = []
+    let seen: Map<u64, bool> = Map.new()
+    if !model.relationships.is_empty() {
+        for rel in model.relationships {
+            if entity_by_id.get_view(rel.entity_a) is .Some(ia) && seen.get_view(ia).is_none() {
+                let _ = seen.insert(ia, true)
+                ordered.push(ia)
+            }
+            if entity_by_id.get_view(rel.entity_b) is .Some(ib) && seen.get_view(ib).is_none() {
+                let _ = seen.insert(ib, true)
+                ordered.push(ib)
+            }
+        }
+    }
+    for i in 0..model.entities.len() {
+        if seen.get_view(i).is_none() { ordered.push(i) }
+    }
+
+    let nodes: Vec<AsciiGraphNode> = []
+    for idx in ordered {
+        let ent = model.entities[idx]
+        let sections = build_er_entity_sections(model.entity_names[idx], ent, profile)
+        let gl = GraphLabel.from_sections(sections, profile)
+        nodes.push(AsciiGraphNode {
+            id: ent.id.clone(),
+            label: move gl,
+            shape: .Rect,
+        })
+    }
+
+    let edges: Vec<AsciiGraphEdge> = []
+    for rel in model.relationships {
+        let stroke: GraphEdgeStroke = if rel.rel_spec.rel_type == "NON_IDENTIFYING" { .Dotted } else { .Normal }
+        let sm = er_card_marker(rel.rel_spec.card_b, unicode)?
+        let em = er_card_marker(rel.rel_spec.card_a, unicode)?
+        let lbl: Option<GraphLabel> = if rel.role_a.is_empty() {
+            .None
+        } else {
+            let lines: Vec<str> = [merman_model.normalize_terminal_line_text(rel.role_a)]
+            .Some(GraphLabel.from_lines(move lines, profile))
+        }
+        edges.push(AsciiGraphEdge {
+            from: rel.entity_a.clone(),
+            to: rel.entity_b.clone(),
+            label: move lbl,
+            stroke,
+            start_marker: move sm,
+            end_marker: move em,
+            length: 1,
+        })
+    }
+
+    render_connected_components(direction, nodes, edges, [], policy, mut ledger)?
+}
+
+/// Splits an `AsciiGraph` into connected components (treating group membership as connectivity)
+/// and renders each component vertically separated by one blank line.
+pub fn render_connected_components(
+    direction: GraphDirection,
+    all_nodes: Vec<AsciiGraphNode>,
+    all_edges: Vec<AsciiGraphEdge>,
+    all_groups: Vec<AsciiGraphGroup>,
+    policy: merman_model.GraphLayoutPolicy,
+    mut ledger: merman_model.ResourceLedger
+) -> str fails { merman_model.AsciiError } {
+    let n = all_nodes.len()
+    if n == 0 { return "" }
+    let id_to_idx: Map<str, u64> = Map.new()
+    for i in 0..n { let _ = id_to_idx.insert(all_nodes[i].id.clone(), i) }
+
+    let adj: Vec<Vec<u64>> = []
+    for _ in 0..n { adj.push([]) }
+    for e in all_edges {
+        if id_to_idx.get_view(e.from) is .Some(a) && id_to_idx.get_view(e.to) is .Some(b) {
+            adj[a].push(b)
+            adj[b].push(a)
+        }
+    }
+    for g in all_groups {
+        if g.nodes.len() >= 2 {
+            if id_to_idx.get_view(g.nodes[0]) is .Some(first) {
+                for j in 1..g.nodes.len() {
+                    if id_to_idx.get_view(g.nodes[j]) is .Some(other) {
+                        adj[first].push(other)
+                        adj[other].push(first)
+                    }
+                }
+            }
+        }
+    }
+
+    let comp_of: Vec<i64> = []
+    for _ in 0..n { comp_of.push(-1) }
+    let num_comps: i64 = 0
+    for start in 0..n {
+        if comp_of[start] != -1 { continue }
+        let cid = num_comps
+        num_comps += 1
+        let queue: Vec<u64> = [start]
+        comp_of[start] = cid
+        let head: u64 = 0
+        while head < queue.len() {
+            let cur = queue[head]
+            head += 1
+            for nxt in adj[cur] {
+                if comp_of[nxt] == -1 {
+                    comp_of[nxt] = cid
+                    queue.push(nxt)
+                }
+            }
+        }
+    }
+
+    if num_comps <= 1 {
+        let graph = AsciiGraph {
+            direction,
+            nodes: all_nodes.clone(),
+            edges: all_edges.clone(),
+            groups: all_groups.clone(),
+        }
+        let layout = layout_graph(graph, policy, mut ledger)?
+        return render_graph_layout_to_text(graph, layout, policy, true, mut ledger)?
+    }
+
+    let out = ""
+    for cid in 0..num_comps {
+        let c_nodes: Vec<AsciiGraphNode> = []
+        let c_set: Map<str, bool> = Map.new()
+        for i in 0..n {
+            if comp_of[i] == cid {
+                let _ = c_set.insert(all_nodes[i].id.clone(), true)
+                c_nodes.push(all_nodes[i].clone())
+            }
+        }
+        let c_edges: Vec<AsciiGraphEdge> = []
+        for e in all_edges {
+            if c_set.get_view(e.from).is_some() && c_set.get_view(e.to).is_some() {
+                c_edges.push(e.clone())
+            }
+        }
+        let c_groups: Vec<AsciiGraphGroup> = []
+        for g in all_groups {
+            let keep = for gn in g.nodes {
+                if c_set.get_view(gn).is_some() { break true }
+            } else {
+                false
+            }
+            if keep { c_groups.push(g.clone()) }
+        }
+        let graph = AsciiGraph {
+            direction,
+            nodes: move c_nodes,
+            edges: move c_edges,
+            groups: move c_groups,
+        }
+        let layout = layout_graph(graph, policy, mut ledger)?
+        let part = render_graph_layout_to_text(graph, layout, policy, true, mut ledger)?
+        if cid > 0 && !out.is_empty() && !part.is_empty() {
+            out.push("\n")
+        }
+        out.push(part)
+    }
+    move out
+}
+
+priv fn build_er_entity_sections(
+    authored_name: str,
+    entity: merman_model.ErEntity,
+    profile: merman_model.TerminalWidthProfile
+) -> Vec<Vec<str>> {
+    let display = if entity.alias.is_empty() { entity.label } else { entity.alias }
+    let header: Vec<str> = [merman_model.normalize_terminal_line_text(display)]
+    if display != authored_name {
+        header.push("id: \"${merman_model.normalize_terminal_line_text(authored_name)}\"")
+    }
+    let sections: Vec<Vec<str>> = [move header]
+    if entity.attributes.is_empty() {
+        return move sections
+    }
+
+    let col0: u64 = 0
+    let col1: u64 = 0
+    for attr in entity.attributes {
+        let w0 = line_display_width(merman_model.normalize_terminal_line_text(attr.ty), profile)
+        let w1 = line_display_width(merman_model.normalize_terminal_line_text(attr.name), profile)
+        if w0 > col0 { col0 = w0 }
+        if w1 > col1 { col1 = w1 }
+    }
+    let attr_lines: Vec<str> = []
+    for attr in entity.attributes {
+        let ty = merman_model.normalize_terminal_line_text(attr.ty)
+        let nm = merman_model.normalize_terminal_line_text(attr.name)
+        let w0 = line_display_width(ty, profile)
+        let w1 = line_display_width(nm, profile)
+        let row = ty.clone()
+        let pad0 = col0.saturating_sub(w0) + 1
+        for _ in 0..pad0 { row.push(" ") }
+        row.push(nm)
+        if !attr.keys.is_empty() || !attr.comment.is_empty() {
+            let pad1 = col1.saturating_sub(w1) + 1
+            for _ in 0..pad1 { row.push(" ") }
+        }
+        for ki in 0..attr.keys.len() {
+            if ki > 0 { row.push(", ") }
+            row.push(merman_model.normalize_terminal_line_text(attr.keys[ki]))
+        }
+        if !attr.comment.is_empty() {
+            if !attr.keys.is_empty() { row.push(" ") }
+            row.push("\"${merman_model.normalize_terminal_line_text(attr.comment)}\"")
+        }
+        if !row.is_empty() {
+            attr_lines.push(move row)
+        }
+    }
+    if !attr_lines.is_empty() {
+        sections.push(move attr_lines)
+    }
+    move sections
+}
+
+priv fn er_card_marker(card: str, unicode: bool) -> GraphEdgeMarker fails { merman_model.AsciiError } {
+    if unicode {
+        return match card {
+            "ONLY_ONE" => .Terminal { left: "╪", right: "╪", up: "╪", down: "╪" },
+            "ZERO_OR_ONE" => .Terminal { left: "│o", right: "o│", up: "o│", down: "o│" },
+            "ONE_OR_MORE" => .Terminal { left: "∋│", right: "│∈", up: "│Λ", down: "│Λ" },
+            "ZERO_OR_MORE" => .Terminal { left: "∋o", right: "o∈", up: "oΛ", down: "oΛ" },
+            "MD_PARENT" => .Terminal { left: "◆", right: "◆", up: "◆", down: "◆" },
+            _ => fail merman_model.AsciiError.UnsupportedFeature {
+                diagram_type: "er",
+                feature: "unknown ER cardinality markers",
+            },
+        }
+    }
+    match card {
+        "ONLY_ONE" => .Terminal { left: "||", right: "||", up: "||", down: "||" },
+        "ZERO_OR_ONE" => .Terminal { left: "|o", right: "o|", up: "o|", down: "o|" },
+        "ONE_OR_MORE" => .Terminal { left: "}|", right: "|{", up: "|{", down: "|{" },
+        "ZERO_OR_MORE" => .Terminal { left: "}o", right: "o{", up: "o{", down: "o{" },
+        "MD_PARENT" => .Terminal { left: "<>", right: "<>", up: "<>", down: "<>" },
+        _ => fail merman_model.AsciiError.UnsupportedFeature {
+            diagram_type: "er",
+            feature: "unknown ER cardinality markers",
+        },
+    }
+}
+
+pub fn parse_relation_direction(raw: str, family: str) -> GraphDirection fails { merman_model.AsciiError } {
+    let t = merman_model.trim_unicode(raw)
+    if t.is_empty() || t == "TB" || t == "TD" || t == "tb" || t == "td" { return .TopDown }
+    if t == "BT" || t == "bt" { return .BottomTop }
+    if t == "LR" || t == "lr" { return .LeftRight }
+    if t == "RL" || t == "rl" { return .RightLeft }
+    fail merman_model.AsciiError.UnsupportedFeature {
+        diagram_type: family.clone(),
+        feature: "unknown diagram directions",
+    }
+}
+
+/// Renders an ER diagram as structured text fallback matching `merman-ascii/src/output/relation.rs`.
+pub fn render_er_fallback(
+    model: merman_model.ErDiagramModel,
+    options: merman_model.AsciiRenderOptions,
+    max_width: u64,
+    mut ledger: merman_model.ResourceLedger
+) -> str fails { merman_model.AsciiError } {
+    let doc = ReadingDoc.new(max_width, options.terminal_width_profile)?
+    let family = "er"
+    let names: Map<str, str> = Map.new()
+    for i in 0..model.entities.len() {
+        let authored = model.entity_names[i]
+        let ent = model.entities[i]
+        let _ = names.insert(ent.id.clone(), authored.clone())
+        doc.line(authored, family, mut ledger)?
+        if !ent.alias.is_empty() {
+            doc.indented(1, ent.alias, family, mut ledger)?
+        }
+        for attr in ent.attributes {
+            let keys_str = ""
+            for ki in 0..attr.keys.len() {
+                if ki > 0 { keys_str.push(", ") }
+                keys_str.push(attr.keys[ki])
+            }
+            doc.indented(1, "${attr.ty} ${attr.name} $keys_str ${attr.comment}", family, mut ledger)?
+        }
+    }
+    for rel in model.relationships {
+        let from_s = match names.get_view(rel.entity_a) { .Some(s) => s.to_owned(), .None => rel.entity_a.clone() }
+        let to_s = match names.get_view(rel.entity_b) { .Some(s) => s.to_owned(), .None => rel.entity_b.clone() }
+        let left = er_card_text(rel.rel_spec.card_b)
+        let right = er_card_text(rel.rel_spec.card_a)
+        let stroke = if rel.rel_spec.rel_type == "NON_IDENTIFYING" { ".." } else { "--" }
+        doc.line("$from_s $left$stroke$right $to_s: ${rel.role_a}", family, mut ledger)?
+    }
+    doc.finish()
+}
+
+priv fn er_card_text(v: str) -> str {
+    match v {
+        "ONLY_ONE" => "1",
+        "ZERO_OR_ONE" => "0..1",
+        "ZERO_OR_MORE" => "0..*",
+        "ONE_OR_MORE" => "1..*",
+        "MD_PARENT" => "parent",
+        _ => v.clone(),
+    }
+}

@@ -1,0 +1,443 @@
+// Main Dagre layout pipeline and rank-only planning entry points from dugong-0.13.1/src/pipeline/layout.rs.
+namespace dugong
+
+/// Runs the canonical Mermaid-compatible Dagre pipeline transactionally.
+pub fn layout(mut g: Graph) fails { LayoutError } {
+    let budget = WorkBudget.unlimited()
+    layout_controlled(mut g, mut budget)?
+}
+
+/// Runs the canonical Dagre pipeline under caller-owned work control.
+pub fn layout_controlled(mut g: Graph, mut budget: WorkBudget) fails { LayoutError } {
+    let lg = layout_graph_build(g, mut budget)?
+    run_layout(mut lg.graph, mut budget)?
+    layout_graph_commit(move lg, mut g, mut budget)?
+}
+
+priv fn run_layout(mut g: Graph, mut budget: WorkBudget) fails { LayoutError } {
+    let ids = id_counter_new()
+    // makeSpaceForEdgeLabels
+    budget.charge(g.edge_count()) catch { w => fail LayoutError.Work(w) }
+    for e_ix in 0..g.edge_slot_count() {
+        let .Some(edge) = g.edge_label_by_ix(e_ix) else { continue }
+        let doubled = checked_mul(edge.minlen, 2) catch { w => fail LayoutError.Work(w) }
+        if doubled > std.i32.MAX.to_u64() { fail LayoutError.Work(.ArithmeticOverflow) }
+    }
+    g.graph_label.ranksep /= 2.0
+    let rankdir = g.graph_label.rankdir
+    for e_ix in 0..g.edge_slot_count() {
+        g.update_edge_by_ix(e_ix) { mut e =>
+            e.minlen *= 2
+            if e.labelpos != .C {
+                match rankdir {
+                    .TB | .BT => { e.width += e.labeloffset },
+                    .LR | .RL => { e.height += e.labeloffset },
+                }
+            }
+        }
+    }
+
+    let snap_w = edge_snapshot_work_units(g) catch { w => fail LayoutError.Work(w) }
+    budget.charge(snap_w) catch { w => fail LayoutError.Work(w) }
+    let self_edge_count = remove_self_edges_with_count(mut g)
+
+    let outcome = run_rank_phases(mut g, mut budget)?
+    let tiny = outcome.tiny_simple_chain
+    let ran_acyclic = outcome.ran_acyclic
+
+    // injectEdgeLabelProxies
+    let edge_proxy_nodes: Vec<(u64, u64)> = []
+    let to_proxy: Vec<(u64, i32)> = []
+    budget.charge(g.edge_slot_count()) catch { w => fail LayoutError.Work(w) }
+    for e_ix in 0..g.edge_slot_count() {
+        let .Some((tail, head)) = g.edge_endpoints_by_ix(e_ix) else { continue }
+        let .Some(edge) = g.edge_label_by_ix(e_ix) else { continue }
+        if edge.width <= 0.0 || edge.height <= 0.0 { continue }
+        let .Some(v_lbl) = g.node_label_by_ix(tail) else { continue }
+        let .Some(w_lbl) = g.node_label_by_ix(head) else { continue }
+        let .Some(vr) = v_lbl.rank else { continue }
+        let .Some(wr) = w_lbl.rank else { continue }
+        to_proxy.push((e_ix, (wr - vr) / 2 + vr))
+    }
+    budget.charge(to_proxy.len()) catch { w => fail LayoutError.Work(w) }
+    for pair in to_proxy {
+        let id = id_counter_next(mut ids, "_ep")
+        let p_ix = g.set_node(id, NodeLabel { rank: .Some(pair.1), dummy: .Some(.EdgeProxy) })
+        edge_proxy_nodes.push((p_ix, pair.0))
+    }
+
+    let rem_w = remove_empty_ranks_work_units(g) catch { w => fail LayoutError.Work(w) }
+    budget.charge(rem_w) catch { w => fail LayoutError.Work(w) }
+    remove_empty_ranks(mut g)
+
+    if g.is_compound() && !tiny {
+        charge_graph_scan(g, mut budget) catch { w => fail LayoutError.Work(w) }
+        nesting_cleanup(mut g)
+    }
+
+    let norm_w = checked_mul(g.node_order_slot_count(), 2) catch { w => fail LayoutError.Work(w) }
+    budget.charge(norm_w) catch { w => fail LayoutError.Work(w) }
+    normalize_ranks_for_layout(mut g) catch { w => fail LayoutError.Work(w) }
+
+    charge_graph_scan(g, mut budget) catch { w => fail LayoutError.Work(w) }
+    retire_edge_label_proxies(mut g, edge_proxy_nodes.view_of())
+
+    assign_rank_min_max(mut g, mut budget, tiny) catch { w => fail LayoutError.Work(w) }
+
+    let norm_plan = prepare_normalization(g, mut budget) catch { w => fail LayoutError.Work(w) }
+    let dummy_chains = normalize_run_indexed(mut g, norm_plan) catch { w => fail LayoutError.Work(w) }
+    if g.is_compound() && !tiny {
+        parent_indexed_chains_controlled(mut g, dummy_chains.view_of(), mut budget) catch { w => fail LayoutError.Work(w) }
+        add_border_segments_controlled(mut g, mut budget) catch { w => fail LayoutError.Work(w) }
+    }
+
+    let layering = if tiny {
+        order_tiny_chain(mut g, mut budget) catch { w => fail LayoutError.Work(w) }
+    } else {
+        order_with_layering_controlled(
+            mut g,
+            OrderOptions { disable_optimal_order_heuristic: false },
+            mut budget
+        ) catch { w => fail LayoutError.Work(w) }
+    }
+
+    if self_edge_count != 0 {
+        insert_self_edges_with_layering_controlled(mut g, mut layering, mut ids, mut budget) catch { w => fail LayoutError.Work(w) }
+    }
+
+    coord_adjust_controlled(mut g, mut budget) catch { w => fail LayoutError.Work(w) }
+    position_y_and_x(mut g, layering, mut budget) catch { w => fail LayoutError.Work(w) }
+
+    charge_graph_scan(g, mut budget) catch { w => fail LayoutError.Work(w) }
+    position_self_edges(mut g)
+
+    if g.is_compound() && !tiny {
+        charge_graph_scan(g, mut budget) catch { w => fail LayoutError.Work(w) }
+        remove_border_nodes(mut g)
+    }
+
+    charge_graph_scan(g, mut budget) catch { w => fail LayoutError.Work(w) }
+    normalize_undo_indexed(mut g, move dummy_chains) catch { w => fail LayoutError.Work(w) }
+
+    budget.charge(g.edge_slot_count()) catch { w => fail LayoutError.Work(w) }
+    fixup_edge_label_coords(mut g)
+    coord_undo_controlled(mut g, mut budget) catch { w => fail LayoutError.Work(w) }
+
+    translate_and_assign_intersects(mut g, mut budget)?
+
+    if ran_acyclic {
+        charge_graph_scan(g, mut budget) catch { w => fail LayoutError.Work(w) }
+        acyclic_undo(mut g)
+    }
+}
+
+priv fn order_tiny_chain(mut g: Graph, mut budget: WorkBudget) -> IndexedLayerMatrix fails { WorkError } {
+    budget.charge(node_snapshot_work_units(g)?)?
+    let nodes: Vec<(i32, str, u64)> = Vec.with_capacity(g.node_count())
+    for v_ix in g.node_indices_in_object_key_order() {
+        let .Some(id) = g.node_id_by_ix(v_ix) else { continue }
+        let .Some(n) = g.node_label_by_ix(v_ix) else { continue }
+        nodes.push((n.rank ?? 0, id.to_owned(), v_ix))
+    }
+    nodes.sort_by { a, b =>
+        let c = a.0.cmp(b.0)
+        if c != .Equal { return c }
+        a.1.cmp(b.1)
+    }
+    let cur_rank: Option<i32> = .None
+    let next_ord: u64 = 0
+    for item in nodes {
+        if cur_rank != .Some(item.0) {
+            cur_rank = .Some(item.0)
+            next_ord = 0
+        }
+        let ord = next_ord
+        g.update_node_by_ix(item.2) { mut n => n.order = .Some(ord) }
+        next_ord += 1
+    }
+    build_current_layer_matrix_ix_controlled(g, mut budget)?
+}
+
+priv fn position_y_and_x(
+    mut g: Graph,
+    layering: IndexedLayerMatrix,
+    mut budget: WorkBudget
+) fails { WorkError } {
+    let rank_sep = g.graph_label.ranksep
+    let y_work = checked_add(layering.layers.len(), checked_mul(layering.slot_count, 2)?)?
+    budget.charge(y_work)?
+    let prev_y: f64 = 0.0
+    for idx in 0..layering.layers.len() {
+        let max_h: f64 = 0.0
+        for g_ix in layering.layers[idx] {
+            if g.node_label_by_ix(g_ix) is .Some(n) && n.height > max_h {
+                max_h = n.height
+            }
+        }
+        let y = prev_y + max_h / 2.0
+        for g_ix in layering.layers[idx] {
+            g.update_node_by_ix(g_ix) { mut n => n.y = .Some(y) }
+        }
+        prev_y += max_h
+        if idx + 1 < layering.layers.len() { prev_y += rank_sep }
+    }
+
+    let xs = position_x_with_indexed_layering_controlled(g, layering.layers.view_of(), mut budget)?
+    budget.charge(checked_add(g.node_order_slot_count(), xs.len())?)?
+    for v_ix in g.node_indices_in_object_key_order() {
+        g.update_node_by_ix(v_ix) { mut n => n.x = .Some(0.0) }
+    }
+    for pair in xs {
+        let xv = pair.1
+        g.update_node_by_ix(pair.0) { mut n => n.x = .Some(xv) }
+    }
+}
+
+priv fn translate_and_assign_intersects(mut g: Graph, mut budget: WorkBudget) fails { LayoutError } {
+    let scan_w = graph_scan_work_units(g) catch { w => fail LayoutError.Work(w) }
+    let plan_w = checked_add(scan_w, g.edge_count()) catch { w => fail LayoutError.Work(w) }
+    budget.charge(plan_w) catch { w => fail LayoutError.Work(w) }
+
+    let min_x = std.f64.INFINITY
+    let min_y = std.f64.INFINITY
+    let max_x = -std.f64.INFINITY
+    let max_y = -std.f64.INFINITY
+    let has_bounds = false
+    for v_ix in g.node_indices_in_object_key_order() {
+        let .Some(n) = g.node_label_by_ix(v_ix) else { continue }
+        if n.x is .Some(x) && n.y is .Some(y) {
+            has_bounds = true
+            let x0 = x - n.width / 2.0
+            let y0 = y - n.height / 2.0
+            let x1 = x + n.width / 2.0
+            let y1 = y + n.height / 2.0
+            if x0 < min_x { min_x = x0 }
+            if y0 < min_y { min_y = y0 }
+            if x1 > max_x { max_x = x1 }
+            if y1 > max_y { max_y = y1 }
+        }
+    }
+
+    let live_edges: Vec<u64> = Vec.with_capacity(g.edge_count())
+    let trans_edge_w: u64 = 0
+    let route_mat_w: u64 = 0
+    for e_ix in 0..g.edge_slot_count() {
+        let .Some(lbl) = g.edge_label_by_ix(e_ix) else { continue }
+        live_edges.push(e_ix)
+        let npts = lbl.points.len()
+        let t1 = checked_add(trans_edge_w, 1) catch { w => fail LayoutError.Work(w) }
+        trans_edge_w = checked_add(t1, npts) catch { w => fail LayoutError.Work(w) }
+        let r1 = checked_add(route_mat_w, npts) catch { w => fail LayoutError.Work(w) }
+        route_mat_w = checked_add(r1, 2) catch { w => fail LayoutError.Work(w) }
+        if lbl.x is .Some(x) && lbl.y is .Some(y) {
+            has_bounds = true
+            let x0 = x - lbl.width / 2.0
+            let y0 = y - lbl.height / 2.0
+            let x1 = x + lbl.width / 2.0
+            let y1 = y + lbl.height / 2.0
+            if x0 < min_x { min_x = x0 }
+            if y0 < min_y { min_y = y0 }
+            if x1 > max_x { max_x = x1 }
+            if y1 > max_y { max_y = y1 }
+        }
+    }
+
+    if has_bounds {
+        require_finite_val("graph bounds", min_x)?
+        require_finite_val("graph bounds", min_y)?
+        require_finite_val("graph bounds", max_x)?
+        require_finite_val("graph bounds", max_y)?
+        let tw = checked_add(g.node_count(), trans_edge_w) catch { w => fail LayoutError.Work(w) }
+        budget.charge(tw) catch { w => fail LayoutError.Work(w) }
+        let mx = g.graph_label.marginx
+        let my = g.graph_label.marginy
+        min_x -= mx
+        min_y -= my
+        let gw = max_x - min_x + mx
+        let gh = max_y - min_y + my
+        require_finite_val("graph bounds", gw)?
+        require_finite_val("graph bounds", gh)?
+        let dx = -min_x
+        let dy = -min_y
+        for v_ix in g.node_indices_in_object_key_order() {
+            g.update_node_by_ix(v_ix) { mut n =>
+                if n.x is .Some(x) { n.x = .Some(x + dx) }
+                if n.y is .Some(y) { n.y = .Some(y + dy) }
+            }
+        }
+        for e_ix in live_edges {
+            g.update_edge_by_ix(e_ix) { mut lbl =>
+                for i in 0..lbl.points.len() {
+                    let p = lbl.points[i]
+                    lbl.points[i] = Point { x: p.x + dx, y: p.y + dy }
+                }
+                if lbl.x is .Some(x) { lbl.x = .Some(x + dx) }
+                if lbl.y is .Some(y) { lbl.y = .Some(y + dy) }
+            }
+        }
+        g.graph_label.width = gw
+        g.graph_label.height = gh
+    }
+
+    budget.charge(route_mat_w) catch { w => fail LayoutError.Work(w) }
+    for e_ix in live_edges {
+        let .Some((tail, head)) = g.edge_endpoints_by_ix(e_ix) else { continue }
+        let .Some(sn) = g.node_label_by_ix(tail) else { continue }
+        let .Some(tn) = g.node_label_by_ix(head) else { continue }
+        let sx = sn.x ?? 0.0
+        let sy = sn.y ?? 0.0
+        let sw = sn.width
+        let sh = sn.height
+        let tx = tn.x ?? 0.0
+        let ty = tn.y ?? 0.0
+        let tw = tn.width
+        let th = tn.height
+        let .Some(lbl) = g.edge_label_by_ix(e_ix) else { continue }
+        let (first, last) = if !lbl.points.is_empty() {
+            (lbl.points[0], lbl.points[lbl.points.len() - 1])
+        } else {
+            (Point { x: tx, y: ty }, Point { x: sx, y: sy })
+        }
+        if first.x == sx && first.y == sy {
+            let ek = g.edge_key_by_ix(e_ix) ?? EdgeKey { v: "", w: "" }
+            let nid = (g.node_id_by_ix(tail) ?? "").to_owned()
+            fail LayoutError.DegenerateEdgeGeometry { edge: move ek, node: move nid }
+        }
+        if last.x == tx && last.y == ty {
+            let ek = g.edge_key_by_ix(e_ix) ?? EdgeKey { v: "", w: "" }
+            let nid = (g.node_id_by_ix(head) ?? "").to_owned()
+            fail LayoutError.DegenerateEdgeGeometry { edge: move ek, node: move nid }
+        }
+        let p_start = intersect_rect(Rect { x: sx, y: sy, width: sw, height: sh }, first)
+        let p_end = intersect_rect(Rect { x: tx, y: ty, width: tw, height: th }, last)
+        g.update_edge_by_ix(e_ix) { mut e =>
+            let old_pts = std.mem.take(mut e.points)
+            let new_pts: Vec<Point> = Vec.with_capacity(old_pts.len() + 2)
+            new_pts.push(p_start)
+            for p in old_pts { new_pts.push(p) }
+            new_pts.push(p_end)
+            e.points = move new_pts
+            if (e.width > 0.0 || e.height > 0.0) && e.x.is_none() && e.y.is_none() && !e.points.is_empty() {
+                let mid = e.points[e.points.len() / 2]
+                let ex = mid.x
+                let ey = mid.y
+                match e.labelpos {
+                    .C => {},
+                    .L => { ex -= e.labeloffset + e.width / 2.0 },
+                    .R => { ex += e.labeloffset + e.width / 2.0 },
+                }
+                e.x = .Some(ex)
+                e.y = .Some(ey)
+            }
+        }
+    }
+}
+
+priv fn assign_rank_min_max(mut g: Graph, mut budget: WorkBudget, skip: bool) fails { WorkError } {
+    if !g.is_compound() || skip { return }
+    budget.charge(node_snapshot_work_units(g)?)?
+    let spans: Vec<(u64, i32, i32)> = []
+    for v_ix in g.node_indices_in_object_key_order() {
+        let .Some(lbl) = g.node_label_by_ix(v_ix) else { continue }
+        let .Some(comp) = lbl.compound else { continue }
+        let .Some(bt) = comp.border_top else { continue }
+        let .Some(bb) = comp.border_bottom else { continue }
+        let .Some(tn) = g.node(bt) else { continue }
+        let .Some(bn) = g.node(bb) else { continue }
+        let .Some(min_r) = tn.rank else { continue }
+        let .Some(max_r) = bn.rank else { continue }
+        spans.push((v_ix, min_r, max_r))
+    }
+    for s in spans {
+        let lo = s.1
+        let hi = s.2
+        g.update_node_by_ix(s.0) { mut node =>
+            let comp = std.mem.replace(mut node.compound, .None)
+            if comp is .Some(c) {
+                let c2 = move c
+                c2.min_rank = .Some(lo)
+                c2.max_rank = .Some(hi)
+                node.compound = .Some(move c2)
+            }
+        }
+    }
+}
+
+priv fn graph_scan_work_units(g: Graph) -> u64 fails { WorkError } {
+    checked_add(g.node_order_slot_count(), g.edge_slot_count())?
+}
+
+priv fn charge_graph_scan(g: Graph, mut budget: WorkBudget) fails { WorkError } {
+    budget.charge(graph_scan_work_units(g)?)?
+}
+
+priv fn charge_non_compound_rank_graph(g: Graph, mut budget: WorkBudget) fails { WorkError } {
+    let num_ord = checked_ordered_key_updates(g.node_count(), g.array_index_node_count())?
+    let num_adj = checked_ordered_key_updates(g.node_count(), g.directed_array_index_adjacency_entry_count())?
+    let units = checked_add(graph_scan_work_units(g)?, checked_add(num_ord, num_adj)?)?
+    budget.charge(units)?
+}
+
+priv fn node_snapshot_work_units(g: Graph) -> u64 fails { WorkError } {
+    checked_add(g.node_order_slot_count(), g.node_count())?
+}
+
+priv fn edge_snapshot_work_units(g: Graph) -> u64 fails { WorkError } {
+    checked_add(g.edge_slot_count(), g.edge_count())?
+}
+
+priv fn remove_empty_ranks_work_units(g: Graph) -> u64 fails { WorkError } {
+    checked_add(g.node_count(), checked_n_log_n(g.node_count())?)?
+}
+
+priv fn prepare_normalization(g: Graph, mut budget: WorkBudget) -> Vec<u64> fails { WorkError } {
+    budget.charge(edge_snapshot_work_units(g)?)?
+    let to_norm: Vec<u64> = []
+    let mat_work: u64 = 0
+    for e_ix in 0..g.edge_slot_count() {
+        let .Some((tail, head)) = g.edge_endpoints_by_ix(e_ix) else { continue }
+        let vr = match g.node_label_by_ix(tail) { .Some(n) => n.rank ?? 0, .None => 0 }
+        let wr = match g.node_label_by_ix(head) { .Some(n) => n.rank ?? 0, .None => 0 }
+        if wr == vr + 1 { continue }
+        let gap = checked_u64_from_i64(std.num.max(wr.to_i64() - vr.to_i64() - 1, 0))?
+        mat_work = checked_add(mat_work, checked_add(1, gap)?)?
+        to_norm.push(e_ix)
+    }
+    budget.charge(mat_work)?
+    to_norm
+}
+
+priv fn retire_edge_label_proxies(mut g: Graph, proxies: [(u64, u64)]) {
+    let to_remove: Vec<u64> = Vec.with_capacity(proxies.len())
+    for pair in proxies {
+        let p_ix = pair.0
+        let e_ix = pair.1
+        let rank: Option<i32> = match g.node_label_by_ix(p_ix) {
+            .Some(n) => n.rank,
+            .None => .None,
+        }
+        g.update_edge_by_ix(e_ix) { mut e => e.label_rank = rank }
+        to_remove.push(p_ix)
+    }
+    let _ = g.remove_nodes_by_ix(to_remove.view_of())
+}
+
+priv fn fixup_edge_label_coords(mut g: Graph) {
+    for e_ix in 0..g.edge_slot_count() {
+        g.update_edge_by_ix(e_ix) { mut edge =>
+            if edge.x is .Some(x) {
+                match edge.labelpos {
+                    .C => {},
+                    .L => {
+                        edge.width -= edge.labeloffset
+                        edge.x = .Some(x - (edge.width / 2.0 + edge.labeloffset))
+                    },
+                    .R => {
+                        edge.width -= edge.labeloffset
+                        edge.x = .Some(x + (edge.width / 2.0 + edge.labeloffset))
+                    },
+                }
+            }
+        }
+    }
+}

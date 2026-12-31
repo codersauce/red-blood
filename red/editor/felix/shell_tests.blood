@@ -1,0 +1,109 @@
+// Unit tests for Felix shell prompt completions, 8 MiB output cap, and job cancellation, from src/editor/felix/shell.rs.
+namespace red.editor
+
+test "felix shell active_word decodes quotes, escapes, and pipeline boundaries" {
+    assert felix_active_word("cat | gr") == (6, "gr", true)
+    assert felix_active_word("printf 'two w") == (7, "two w", false)
+    assert felix_active_word("printf two\\ w") == (7, "two w", false)
+    assert felix_active_word("echo a; ls") == (8, "ls", true)
+}
+
+test "felix shell literal_candidate quotes special chars and keeps trailing slash outside quotes" {
+    assert felix_literal_candidate("plain-file_1.txt") == .Some("plain-file_1.txt")
+    assert felix_literal_candidate("two words/") == .Some("'two words'/")
+    assert felix_literal_candidate("two words'$(false)") == .Some("'two words'\\''$(false)'")
+}
+
+test "felix shell completions traverse quoted directories and round-trip special filenames" {
+    provide { std.sys.SystemFs, std.sys.Env.Test } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir_path = temp.join("two words")?
+        std.sys.Fs.make_dir_all(dir_path)?
+        std.sys.write_text(temp.join("two words/child")?, "")?
+        let cwd = std.path.OsPath.from_str(temp.path())
+
+        let (start, candidates) = felix_shell_completions("echo two", cwd)
+        assert start == 5
+        assert candidates.len() == 1
+        assert candidates[0] == "'two words'/"
+
+        let (_, children) = felix_shell_completions("echo ${candidates[0]}", cwd)
+        assert children.len() == 1
+        assert felix_active_word(children[0]).1 == "two words/child"
+    }
+}
+
+test "felix shell rejects oversized stdout and stderr at 8 MiB and cleans up process group" {
+    provide { ShellTestHost } {
+        let host = ChildHost.open()?
+        defer ChildHost.close(move host)?
+        let temp = watch_test_dir()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let cwd = std.path.OsPath.from_str(temp.path())
+        let stdout_err: Option<str> = .None
+        let stderr_err: Option<str> = .None
+        scope {
+            let driver = fork { try host.service.serve({ => () }) }
+            defer {
+                host.shutdown()
+                let _ = std.tasks.Task.join_ok(move driver)
+            }
+            stdout_err = match (try invoke_felix_shell(host, 1, "yes x", cwd, .None)) {
+                .Err(Error { message }) => .Some(move message),
+                .Ok(_) => .None,
+            }
+            stderr_err = match (try invoke_felix_shell(host, 2, "yes x >&2", cwd, .None)) {
+                .Err(Error { message }) => .Some(move message),
+                .Ok(_) => .None,
+            }
+        }
+        assert stdout_err is .Some(msg) && msg.contains("exceeds 8 MiB")
+        assert stderr_err is .Some(msg) && msg.contains("exceeds 8 MiB")
+    }
+}
+
+test "felix shell cancellation stops the running child process group" {
+    provide { ShellTestHost } {
+        let host = ChildHost.open()?
+        defer ChildHost.close(move host)?
+        let temp = watch_test_dir()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let cwd = std.path.OsPath.from_str(temp.path())
+        let outcome: Option<str> = .None
+        scope {
+            let driver = fork { try host.service.serve({ => () }) }
+            let worker = fork {
+                let res: Option<str> = match (try invoke_felix_shell(host, 42, "exec sleep 30", cwd, .None)) {
+                    .Err(Error { message }) => .Some(move message),
+                    .Ok(_) => .None,
+                }
+                move res
+            }
+            if wait_active_felix_shell_child(host, 42) is .Some(active) {
+                host.felix.cancelled_shell_job.with { slot => slot = .Some(42) }
+                host.service.stop(active, .Some(.Kill))
+            }
+            outcome = std.tasks.Task.join_ok(move worker)
+            host.shutdown()
+            let _ = std.tasks.Task.join_ok(move driver)
+        }
+        assert outcome == .Some("Shell command cancelled")
+        assert host.service.counts().programs == 0
+    }
+}
+
+priv fn wait_active_felix_shell_child(
+    host: ChildHost,
+    job_id: u64
+) -> Option<red.system.children.Id> needs { std.sys.Clock, std.tasks.Tasks } {
+    let deadline = std.sys.Clock.now() + 5_000_000_000
+    while std.sys.Clock.now() < deadline {
+        let child: Option<red.system.children.Id> = host.felix.active_shell_child.with { slot =>
+            if slot is .Some((id, c)) && id == job_id { .Some(c) } else { .None }
+        }
+        if child.is_some() { return child }
+        let _ = try std.tasks.sleep(std.time.millis(5))
+    }
+    .None
+}

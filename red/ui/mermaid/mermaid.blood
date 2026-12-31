@@ -1,0 +1,434 @@
+// Mermaid source drawn as terminal text, for Markdown files and conversations.
+// Ported from src/mermaid.rs. Cache ownership moves out of thread_local! into
+// MermaidCache so each layout surface owns its cache explicitly.
+namespace red.ui.mermaid
+
+// Diagrams are laid out on the UI thread. Larger ones stay as source.
+priv const MAX_BYTES: u64 = 8192
+priv const MAX_LINES: u64 = 128
+/// The most diagrams that one document or message draws.
+pub const MAX_DIAGRAMS: u64 = 64
+priv const MIN_WIDTH: u64 = 4
+pub const OUT_OF_TIME: str = "drawing takes too long"
+/// What one Budget allows (200 ms). Common diagrams take a few milliseconds,
+/// and merman's own limits stop the largest ones well below this ceiling.
+pub const LAYOUT_TIME_NS: u64 = 200_000_000
+/// More than a long conversation holds. With fewer, each change to a streaming
+/// reply could lay out every diagram again.
+priv const CACHE_ENTRIES: u64 = 512
+
+/// Whether a view draws diagrams, and with which characters.
+@derive(Copy, Eq, Show, Default)
+pub enum MermaidDrawing {
+    @std.Default(default)
+    Off
+    Unicode
+    Ascii
+}
+
+/// Mermaid source that is small enough to draw.
+@derive(Eq, Show)
+pub struct Source {
+    priv body: str
+}
+
+/// Rows that fit the requested width.
+@derive(Eq, Show)
+pub struct TextDiagram {
+    pub lines: Vec<str>
+    /// The diagram is wider than the window, so the rows list its contents.
+    pub listed: bool
+}
+
+/// One-line reason a Mermaid diagram could not be drawn.
+@derive(Eq, Show)
+pub struct MermaidError {
+    pub message: str
+}
+
+/// Visual role of a character run in a rendered diagram row.
+@derive(Copy, Eq, Show)
+pub enum Part {
+    Label
+    Border
+    Arrow
+}
+
+/// The time that one layout of a whole document or conversation may spend on drawing.
+/// Diagrams from the cache are free. What no longer fits stays as source, and the next
+/// layout continues there.
+@derive(Copy, Eq, Show)
+pub struct Budget {
+    /// Remaining nanoseconds, or None when unlimited (for deterministic tests).
+    priv remaining_ns: Option<u64>
+    priv initial_ns: u64
+}
+
+@derive(Eq, Show)
+priv enum CachedOutcome {
+    Ok(TextDiagram)
+    Err(MermaidError)
+}
+
+priv struct CachedEntry {
+    priv source: str
+    priv width: u64
+    priv ascii: bool
+    priv outcome: CachedOutcome
+}
+
+/// Bounded LRU cache of rendered Mermaid diagrams, owned by a layout state.
+@derive(Default)
+pub struct MermaidCache {
+    priv entries: Vec<CachedEntry>
+    priv layouts: u64
+}
+
+impl Default for Budget {
+    fn default() -> Budget {
+        Budget.with_limit(LAYOUT_TIME_NS)
+    }
+}
+
+pub fn Budget.unlimited() -> Budget {
+    Budget { remaining_ns: .None, initial_ns: 0 }
+}
+
+pub fn Budget.with_limit(limit_ns: u64) -> Budget {
+    Budget { remaining_ns: .Some(limit_ns), initial_ns: limit_ns }
+}
+
+pub fn Budget.remaining_ns(budget: Budget) -> Option<u64> {
+    budget.remaining_ns
+}
+
+pub fn Budget.is_exhausted(budget: Budget) -> bool {
+    budget.remaining_ns == .Some(0)
+}
+
+pub fn MermaidCache.new() -> MermaidCache {
+    MermaidCache.default()
+}
+
+pub fn MermaidCache.layout_count(cache: MermaidCache) -> u64 {
+    cache.layouts
+}
+
+/// Whether the info string of a code fence names Mermaid.
+pub fn is_mermaid(info: str) -> bool {
+    let end = info.len()
+    for i in 0..info.len() {
+        if info.byte(i) is ',' | ' ' | '\t' {
+            end = i
+            break
+        }
+    }
+    info[..end] == "mermaid"
+}
+
+/// Returns None for source that is too large to draw.
+pub fn Source.new(body: str) -> Option<Source> {
+    if body.len() > MAX_BYTES || count_lines(body) > MAX_LINES { return .None }
+    .Some(Source { body: body.clone() })
+}
+
+/// Draws the diagram without reading a wall clock, or says in one line why it can't.
+/// Cache hits are free; an exhausted budget fails with OUT_OF_TIME without caching.
+pub fn Source.text(
+    source: Source,
+    width: u64,
+    ascii: bool,
+    mut budget: Budget,
+    mut cache: MermaidCache
+) -> TextDiagram fails { MermaidError } {
+    if cache_lookup(mut cache, source.body, width, ascii) is .Some(cached) {
+        return unwrap_outcome(move cached)?
+    }
+    if budget.is_exhausted() { fail MermaidError { message: OUT_OF_TIME } }
+
+    cache.layouts += 1
+    let outcome = run_draw(source.body, width, ascii)
+    cache_insert(mut cache, source.body, width, ascii, outcome.clone())
+    unwrap_outcome(move outcome)?
+}
+
+/// Draws the diagram while charging elapsed monotonic clock time to `budget`.
+pub fn Source.text_timed(
+    source: Source,
+    width: u64,
+    ascii: bool,
+    mut budget: Budget,
+    mut cache: MermaidCache
+) -> TextDiagram needs { std.sys.Clock } fails { MermaidError } {
+    if cache_lookup(mut cache, source.body, width, ascii) is .Some(cached) {
+        return unwrap_outcome(move cached)?
+    }
+    if budget.is_exhausted() { fail MermaidError { message: OUT_OF_TIME } }
+
+    let limit = budget.remaining_ns
+    let started = std.sys.Clock.now()
+    cache.layouts += 1
+    let outcome = run_draw(source.body, width, ascii)
+    let elapsed = std.sys.Clock.now().saturating_sub(started)
+    finish_timed_draw(mut budget, mut cache, source.body, width, ascii, limit, elapsed, move outcome)?
+}
+
+/// Splits a row into labels, lines and arrows, so that each can have its own color.
+pub fn parts(line: str, ascii: bool) -> Vec<(Part, view str)> from { line } {
+    let out: Vec<(Part, view str)> = []
+    let run_part = Part.Label
+    let run_start: u64 = 0
+    let has_run = false
+    for (index, ch) in line.char_indices() {
+        let current = char_part(ch, ascii)
+        if has_run && current != run_part {
+            out.push((run_part, line[run_start..index]))
+            run_part = current
+            run_start = index
+        } else if !has_run {
+            run_part = current
+            run_start = index
+            has_run = true
+        }
+    }
+    if has_run { out.push((run_part, line[run_start..])) }
+    move out
+}
+
+priv fn finish_timed_draw(
+    mut budget: Budget,
+    mut cache: MermaidCache,
+    source: str,
+    width: u64,
+    ascii: bool,
+    limit: Option<u64>,
+    elapsed_ns: u64,
+    move outcome: CachedOutcome
+) -> TextDiagram fails { MermaidError } {
+    let final_outcome = move outcome
+    if limit is .Some(remaining) {
+        let left = remaining.saturating_sub(elapsed_ns)
+        budget.remaining_ns = .Some(left)
+        if left == 0 && final_outcome is .Err(_) {
+            final_outcome = .Err(MermaidError { message: OUT_OF_TIME })
+            // Only a diagram that had all the time is too slow by itself.
+            if remaining < LAYOUT_TIME_NS { fail MermaidError { message: OUT_OF_TIME } }
+        }
+    }
+    cache_insert(mut cache, source, width, ascii, final_outcome.clone())
+    unwrap_outcome(move final_outcome)?
+}
+
+priv fn run_draw(body: str, width: u64, ascii: bool) -> CachedOutcome {
+    match try draw(body, width, ascii) {
+        .Ok(diagram) => .Ok(move diagram),
+        .Err(err) => .Err(move err),
+    }
+}
+
+priv fn unwrap_outcome(move outcome: CachedOutcome) -> TextDiagram fails { MermaidError } {
+    match move outcome {
+        .Ok(diagram) => move diagram,
+        .Err(err) => fail move err,
+    }
+}
+
+priv fn cache_lookup(
+    mut cache: MermaidCache,
+    source: str,
+    width: u64,
+    ascii: bool
+) -> Option<CachedOutcome> {
+    let found = cache.entries.find_index { entry =>
+        entry.width == width && entry.ascii == ascii && entry.source == source
+    }
+    let .Some(index) = found else { return .None }
+    let assert .Ok(entry) = try cache.entries.remove(index)
+    let outcome = entry.outcome.clone()
+    cache.entries.push(move entry)
+    .Some(move outcome)
+}
+
+priv fn cache_insert(
+    mut cache: MermaidCache,
+    source: str,
+    width: u64,
+    ascii: bool,
+    move outcome: CachedOutcome
+) {
+    if cache.entries.len() == CACHE_ENTRIES {
+        let assert .Ok(_) = try cache.entries.remove(0)
+    }
+    cache.entries.push(CachedEntry {
+        source: source.clone(), width, ascii, outcome: move outcome
+    })
+}
+
+priv fn draw(body: str, width: u64, ascii: bool) -> TextDiagram fails { MermaidError } {
+    if red.text.unicode_utils.trim_text(body).is_empty() {
+        fail MermaidError { message: "empty diagram" }
+    }
+    if width < MIN_WIDTH {
+        fail MermaidError { message: "window is too narrow" }
+    }
+
+    let control = merman_model.OperationControl.new()
+    let output = layout_diagram(body, width, ascii, control.clone())?
+    if output.outcome == .Fallback {
+        // Top-down often fits where left-to-right doesn't.
+        if vertical_flowchart(body) is .Some(vertical) {
+            if (try layout_diagram(vertical, width, ascii, control)) is .Ok(narrower) {
+                if narrower.outcome == .Primary { output = move narrower }
+            }
+        }
+    }
+
+    let listed = output.outcome == .Fallback
+    let lines: Vec<str> = []
+    let skipping_family = listed
+    for line in red.text.unicode_utils.text_lines(output.text) {
+        if skipping_family && line.starts_with("family: ") { continue }
+        skipping_family = false
+        lines.push(printable(red.text.unicode_utils.trim_text_end(line)))
+    }
+    while !lines.is_empty() && lines[lines.len() - 1].is_empty() {
+        let _ = lines.try_pop()
+    }
+    if lines.is_empty() { fail MermaidError { message: "empty diagram" } }
+    for line in lines {
+        if red.text.unicode_utils.display_width(line) > width {
+            fail MermaidError { message: "window is too narrow" }
+        }
+    }
+    TextDiagram { lines: move lines, listed }
+}
+
+priv fn layout_diagram(
+    body: str,
+    width: u64,
+    ascii: bool,
+    control: merman_model.OperationControl
+) -> merman_model.AsciiOutput fails { MermaidError } {
+    let options = if ascii {
+        merman_model.AsciiRenderOptions.ascii()
+    } else {
+        merman_model.AsciiRenderOptions.unicode()
+    }
+    // Other kinds of diagram reject these two options.
+    match keyword(body) {
+        "flowchart" | "graph" => {
+            options = options
+                .with_layout_profile(.Auto)
+                .with_graph_presentation(.Adaptive)
+        },
+        "sequenceDiagram" => {
+            options = options.with_layout_profile(.Auto)
+        },
+        "stateDiagram" | "stateDiagram-v2" => {
+            options = options.with_graph_presentation(.Adaptive)
+        },
+        _ => (),
+    }
+    let viewport = merman_model.AsciiViewportPolicy.with_max_width(width).with_overflow(.Fallback)
+    merman.Renderer.new().render_ascii(body, options, viewport, control) catch {
+        err => fail MermaidError { message: first_error_line(err.message()) }
+    }
+}
+
+priv fn first_error_line(message: str) -> str {
+    for line in red.text.unicode_utils.text_lines(message) {
+        let trimmed = red.text.unicode_utils.trim_text(line)
+        if !trimmed.is_empty() { return printable(trimmed) }
+    }
+    "unsupported diagram"
+}
+
+/// merman already writes control characters in labels as visible escapes. This keeps
+/// them away from the terminal even if one gets through, for example in an error.
+priv fn printable(text: str) -> str {
+    let out = ""
+    for ch in text.chars() {
+        let hidden = ch <= 0x1F || (ch >= 0x7F && ch <= 0x9F)
+            || ch == 0x200E || ch == 0x200F
+            || (ch >= 0x2028 && ch <= 0x202E)
+            || (ch >= 0x2066 && ch <= 0x2069)
+        if hidden {
+            out.push_char(std.text.Char(0xFFFD))
+        } else {
+            out.push_char(std.text.Char(ch))
+        }
+    }
+    move out
+}
+
+/// The word that names the kind of diagram, after comments and front matter.
+priv fn keyword(body: str) -> view str from { body } {
+    let .Some((_, line)) = header(body) else { return "" }
+    let end = line.len()
+    for i in 0..line.len() {
+        if line.byte(i) is ' ' | '\t' | ';' {
+            end = i
+            break
+        }
+    }
+    line[..end]
+}
+
+/// The line that starts the diagram, and its byte offset without the indent.
+priv fn header(body: str) -> Option<(u64, view str)> from { body } {
+    let offset: u64 = 0
+    let front_matter = false
+    let first = true
+    while offset < body.len() {
+        let end = if (try body.find_from("\n", offset)) is .Ok(nl) { nl + 1 } else { body.len() }
+        let raw: view str = body[offset..end]
+        let trimmed_start = red.text.unicode_utils.trim_text_start(raw)
+        let start = offset + raw.len() - trimmed_start.len()
+        offset = end
+        let line = red.text.unicode_utils.trim_text(raw)
+        if line.is_empty() || line.starts_with("%%") { continue }
+        if line == "---" && (first || front_matter) {
+            front_matter = first
+            first = false
+            continue
+        }
+        first = false
+        if !front_matter { return .Some((start, line)) }
+    }
+    .None
+}
+
+/// The same flowchart from top to bottom, if it runs from left to right.
+priv fn vertical_flowchart(body: str) -> Option<str> {
+    let (start, line) = header(body)?
+    let rest: view str = if line.starts_with("flowchart") {
+        line[9..]
+    } else if line.starts_with("graph") {
+        line[5..]
+    } else {
+        return .None
+    }
+    let direction = red.text.unicode_utils.trim_text_start(rest)
+    if direction.len() == rest.len() { return .None }
+    if !direction.starts_with("LR") && !direction.starts_with("RL") { return .None }
+    if direction.len() > 2 {
+        let next = std.text.decode_char(direction, 2).c
+        if unicode.is_alphanumeric(next) { return .None }
+    }
+    let at = start + line.len() - direction.len()
+    .Some("${body[..at]}TD${body[at + 2..]}")
+}
+
+priv fn char_part(ch: u32, ascii: bool) -> Part {
+    if ch >= 0x2500 && ch <= 0x259F { return .Border }
+    if ascii && (ch == '+' || ch == '|' || ch == '-') { return .Border }
+    if (ch >= 0x2190 && ch <= 0x21FF) || (ch >= 0x25B2 && ch <= 0x25C5) { return .Arrow }
+    .Label
+}
+
+priv fn count_lines(body: str) -> u64 {
+    if body.is_empty() { return 0 }
+    let lines = body.count("\n")
+    if !body.ends_with("\n") { lines += 1 }
+    lines
+}

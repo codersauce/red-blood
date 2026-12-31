@@ -1,0 +1,273 @@
+// Pie chart ASCII/Unicode renderer and ReadingDoc fallback.
+// Ported from merman-ascii-structured-0.13.1/src/pie.rs and merman-ascii-0.13.1/src/output/pie.rs.
+namespace merman_ascii
+
+// 2098 bits + 64 + 11 = 2173 bits -> 69 32-bit limbs (stored in u64) for exact IEEE-754 summation.
+priv const PIE_SUM_WORDS: u64 = 69
+priv const PIE_LIMB_MASK: u64 = 0xffffffff
+
+priv struct ExactPieSum {
+    priv words: Vec<u64>
+}
+
+priv fn exact_pie_sum_zero() -> ExactPieSum {
+    let words: Vec<u64> = []
+    for _ in 0..PIE_SUM_WORDS {
+        words.push(0)
+    }
+    ExactPieSum { words: move words }
+}
+
+priv fn exact_pie_sum_add(mut sum: ExactPieSum, value: f64) {
+    let bits = value.to_bits()
+    let exponent = (bits >> 52) & 0x7ff
+    let one: u64 = 1
+    let mask52 = (one << 52) - 1
+    let fraction = bits & mask52
+    let significand = if exponent == 0 { fraction } else { fraction | (one << 52) }
+    let shift: u64 = if exponent == 0 { 0 } else { exponent - 1 }
+    let word_idx = shift / 32
+    let bit_off = shift % 32
+    // Split 53-bit significand into two 32-bit halves before shifting by bit_off (0..31).
+    let lo = (significand & PIE_LIMB_MASK) << bit_off
+    let hi = (significand >> 32) << bit_off
+    let carry0 = lo & PIE_LIMB_MASK
+    let carry1 = (lo >> 32) + (hi & PIE_LIMB_MASK)
+    let carry2 = hi >> 32
+    add_limb_carry(mut sum, word_idx, carry0)
+    add_limb_carry(mut sum, word_idx + 1, carry1)
+    add_limb_carry(mut sum, word_idx + 2, carry2)
+}
+
+priv fn add_limb_carry(mut sum: ExactPieSum, start_idx: u64, initial_carry: u64) {
+    let carry = initial_carry
+    let i = start_idx
+    while i < PIE_SUM_WORDS && carry > 0 {
+        let total = sum.words[i] + carry
+        sum.words[i] = total & PIE_LIMB_MASK
+        carry = total >> 32
+        i += 1
+    }
+}
+
+priv fn exact_pie_sum_times(sum: ExactPieSum, mult: u64) -> ExactPieSum {
+    let out = exact_pie_sum_zero()
+    let carry: u64 = 0
+    for i in 0..PIE_SUM_WORDS {
+        let prod = sum.words[i] * mult + carry
+        out.words[i] = prod & PIE_LIMB_MASK
+        carry = prod >> 32
+    }
+    move out
+}
+
+priv fn exact_pie_sum_at_least(a: ExactPieSum, b: ExactPieSum) -> bool {
+    let i = PIE_SUM_WORDS
+    while i > 0 {
+        i -= 1
+        if a.words[i] > b.words[i] { return true }
+        if a.words[i] < b.words[i] { return false }
+    }
+    true
+}
+
+priv fn pie_rounded_units(
+    exact_total: ExactPieSum,
+    value: f64,
+    scale: u64,
+    mut ledger: merman_model.ResourceLedger
+) -> u64 fails { merman_model.AsciiError } {
+    ledger.charge_layout_work(PIE_SUM_WORDS * 2)?
+    let num = exact_pie_sum_zero()
+    exact_pie_sum_add(mut num, value)
+    let scaled_num = exact_pie_sum_times(num, 2 * scale)
+    let low: u64 = 0
+    let high = scale
+    while low < high {
+        ledger.checkpoint()?
+        ledger.charge_layout_work(PIE_SUM_WORDS * 2)?
+        let mid = div_ceil_u64(low + high, 2)
+        let thresh = exact_pie_sum_times(exact_total, 2 * mid - 1)
+        if exact_pie_sum_at_least(scaled_num, thresh) {
+            low = mid
+        } else {
+            high = mid - 1
+        }
+    }
+    low
+}
+
+/// Renders a parsed `PieDiagramModel` under `options`, `viewport`, and `control`.
+pub fn render_pie_ascii(
+    model: merman_model.PieDiagramModel,
+    options: merman_model.AsciiRenderOptions,
+    viewport: merman_model.AsciiViewportPolicy,
+    control: merman_model.OperationControl
+) -> merman_model.AsciiOutput fails { merman_model.AsciiError } {
+    validate_structured_request(options, viewport)?
+    let ledger = merman_model.ResourceLedger.from_control(control)
+    let (text, projection) = render_pie_overview(model, options, viewport, mut ledger)?
+    let primary = StructuredPrimary.Rendered { text: move text, projection }
+    let decision = decide_structured_output("pie", move primary, options, viewport)?
+    match move decision {
+        .Done(out) => move out,
+        .NeedFallback { max_width, primary_extent } => {
+            let fb_text = render_pie_fallback(model, options, max_width, mut ledger)?
+            build_fallback_output(
+                "pie",
+                fb_text,
+                .Some(primary_extent),
+                .WidthOverflow,
+                options,
+                viewport,
+                false,
+            )
+        },
+    }
+}
+
+priv fn render_pie_overview(
+    model: merman_model.PieDiagramModel,
+    options: merman_model.AsciiRenderOptions,
+    viewport: merman_model.AsciiViewportPolicy,
+    mut ledger: merman_model.ResourceLedger
+) -> (str, merman_model.AsciiProjection) fails { merman_model.AsciiError } {
+    let profile = options.terminal_width_profile
+    let raw_title = model.title ?? (model.source_title ?? "")
+    let title = authored_ascii_escaped_unicode(raw_title, options)
+    let title_w = line_display_width(title, profile)
+
+    let (exact_total, prop_err) = measure_pie_proportions(model, mut ledger)?
+    let has_props = prop_err.is_none()
+
+    let row_names: Vec<str> = []
+    let row_vals: Vec<str> = []
+    let row_raws: Vec<f64> = []
+    let names_w: u64 = 0
+    let values_w: u64 = 0
+    for sec in model.sections {
+        let name = authored_ascii_escaped_unicode(sec.label, options)
+        let nw = line_display_width(name, profile)
+        if nw > names_w { names_w = nw }
+        let val = if model.show_data || !has_props {
+            "  ${format_exact_f64(sec.value)}"
+        } else {
+            ""
+        }
+        if val.len() > values_w { values_w = val.len() }
+        row_names.push(move name)
+        row_vals.push(move val)
+        row_raws.push(sec.value)
+    }
+
+    let header: u64 = if title_w > 0 { 1 } else { 0 }
+    let fixed = names_w + values_w + 10
+    let target_w = viewport.max_width ?? 80
+    let raw_cap = target_w.saturating_sub(fixed)
+    let capacity = if raw_cap < 10 { 10 } else if raw_cap > 50 { 50 } else { raw_cap }
+    let width = std.num.max(title_w, fixed + capacity)
+    if prop_err is .Some(reason) {
+        width = std.num.max(width, reason.len())
+    }
+    let height = row_names.len() + header + (if has_props { 0 } else { 1 })
+    let canvas = Canvas.new(width, height, profile, mut ledger)?
+    if header == 1 {
+        canvas.write_text(0, 0, title)
+    }
+    let glyphs = Glyphs.from_options(options)
+    for idx in 0..row_names.len() {
+        let row = header + idx
+        canvas.write_text(0, row, row_names[idx])
+        let start = names_w + 2
+        let raw = row_raws[idx]
+        if has_props {
+            let tenths = pie_rounded_units(exact_total, raw, 1000, mut ledger)?
+            let pct = if tenths == 0 && raw > 0.0 {
+                "<0.1%"
+            } else if tenths % 10 == 0 {
+                "${tenths / 10}%"
+            } else {
+                "${tenths / 10}.${tenths % 10}%"
+            }
+            let units: u64 = if glyphs.horizontal == '-' { 1 } else { 8 }
+            let total_units = capacity * units
+            let filled = pie_rounded_units(exact_total, raw, total_units, mut ledger)?
+            let cells = draw_bar(
+                mut canvas,
+                .Horizontal,
+                capacity,
+                total_units.to_f64(),
+                true,
+                start,
+                row,
+                filled.to_f64(),
+                options,
+                mut ledger,
+            )?
+            for col in cells..capacity {
+                let mark = if col == 0 && raw > 0.0 { glyphs.bullet } else { glyphs.shade }
+                canvas.set_scalar(start + col, row, mark)
+            }
+            canvas.write_text(start + capacity + 8 - pct.len(), row, pct)
+            canvas.write_text(width - row_vals[idx].len(), row, row_vals[idx])
+        } else {
+            canvas.write_text(names_w, row, row_vals[idx])
+        }
+    }
+    let projection: merman_model.AsciiProjection = if prop_err is .Some(reason) {
+        canvas.write_text(0, height - 1, reason)
+        .StructuredText
+    } else {
+        .Diagrammatic
+    }
+    let text = canvas_finish_trimmed(canvas, mut ledger)?
+    (move text, projection)
+}
+
+priv fn measure_pie_proportions(
+    model: merman_model.PieDiagramModel,
+    mut ledger: merman_model.ResourceLedger
+) -> (ExactPieSum, Option<str>) fails { merman_model.AsciiError } {
+    if model.sections.is_empty() {
+        return (exact_pie_sum_zero(), .Some("no sections"))
+    }
+    let positive = false
+    let sum = exact_pie_sum_zero()
+    for sec in model.sections {
+        ledger.checkpoint()?
+        ledger.charge_layout_work(PIE_SUM_WORDS)?
+        if !sec.value.is_finite() || sec.value < 0.0 {
+            return (exact_pie_sum_zero(), .Some("values must be finite and nonnegative"))
+        }
+        if sec.value > 0.0 { positive = true }
+        exact_pie_sum_add(mut sum, sec.value)
+    }
+    if !positive {
+        return (exact_pie_sum_zero(), .Some("all section values are zero; percentages are undefined"))
+    }
+    (move sum, .None)
+}
+
+priv fn render_pie_fallback(
+    model: merman_model.PieDiagramModel,
+    options: merman_model.AsciiRenderOptions,
+    max_width: u64,
+    mut ledger: merman_model.ResourceLedger
+) -> str fails { merman_model.AsciiError } {
+    let doc = ReadingDoc.new(max_width, options.terminal_width_profile)?
+    let title_opt: Option<str> = match model.title {
+        .Some(t) => .Some(t.clone()),
+        .None => model.source_title.clone(),
+    }
+    if title_opt is .Some(t) {
+        doc.line(authored_ascii_escape_default(t, options), "pie", mut ledger)?
+    }
+    for sec in model.sections {
+        let label = authored_ascii_escape_default(sec.label, options)
+        doc.line("$label  ${format_exact_f64(sec.value)}", "pie", mut ledger)?
+    }
+    if model.sections.is_empty() {
+        doc.line("No sections", "pie", mut ledger)?
+    }
+    doc.finish()
+}

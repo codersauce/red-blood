@@ -1,0 +1,184 @@
+// Cycle breaking via feedback arc set (DFS and greedy) from dugong-0.13.1/src/acyclic.rs.
+namespace dugong
+
+priv struct ReverseNameGen {
+    priv next_by_endpoints: Map<PairKey, u64>
+}
+
+priv fn reverse_name_gen_new() -> ReverseNameGen {
+    ReverseNameGen { next_by_endpoints: [] }
+}
+
+priv fn reverse_name_gen_next(
+    mut gen: ReverseNameGen,
+    g: Graph,
+    v: u64,
+    w: u64
+) -> str fails { WorkError } {
+    let key = PairKey { a: v, b: w }
+    let next: u64 = match try gen.next_by_endpoints.get(key) {
+        .Ok(n) => n,
+        .Err(_) => 1,
+    }
+    loop {
+        let candidate = "rev$next"
+        if g.edge_ix_by_nodes(v, w, .Some(candidate.clone())) is .None {
+            gen.next_by_endpoints.insert(key, checked_add(next, 1)?)
+            return candidate
+        }
+        next = checked_add(next, 1)?
+    }
+}
+
+pub fn acyclic_run(mut g: Graph) {
+    let budget = WorkBudget.unlimited()
+    assert (try acyclic_run_controlled(mut g, mut budget)) is .Ok(_)
+}
+
+priv fn acyclic_run_controlled(mut g: Graph, mut budget: WorkBudget) fails { WorkError } {
+    let use_greedy = match g.graph_label.acyclicer {
+        .Some(s) => s == "greedy",
+        .None => false,
+    }
+    let fas: Vec<u64> = if use_greedy {
+        budget.charge(acyclic_greedy_work_units(g)?)?
+        let keys = greedy_fas_for_layout(g)
+        let ixs: Vec<u64> = []
+        for edge in keys {
+            if g.edge_ix(edge.v, edge.w, edge.name) is .Some(ix) {
+                ixs.push(ix)
+            }
+        }
+        ixs
+    } else {
+        let (work_units, prep_cache) = acyclic_dfs_work_plan(g)?
+        budget.charge(work_units)?
+        if prep_cache {
+            g.prepare_adjacency_cache()
+        }
+        acyclic_dfs_fas(g)
+    }
+
+    let rev_names = reverse_name_gen_new()
+    for edge_ix in fas {
+        let .Some((tail, head)) = g.edge_endpoints_by_ix(edge_ix) else { continue }
+        if tail == head { continue }
+        let forward_name: Option<str> = match g.edge_name_by_ix(edge_ix) {
+            .Some(n) => .Some(n.to_owned()),
+            .None => .None,
+        }
+        let .Some(lbl) = g.take_edge_by_ix(edge_ix) else { continue }
+        let label = move lbl
+        label.forward_name = move forward_name
+        label.reversed = true
+        let name = reverse_name_gen_next(mut rev_names, g, head, tail)?
+        let _ = g.set_edge_by_ix(head, tail, .Some(name), move label)
+    }
+}
+
+priv fn acyclic_dfs_work_plan(g: Graph) -> (u64, bool) fails { WorkError } {
+    let prep_cache = !g.is_adjacency_cache_current()
+    let edge_tombstones = checked_sub(g.edge_slot_count(), g.edge_count())?
+    let cold_csr = if prep_cache {
+        checked_add(checked_mul(g.node_slot_count(), 6)?, checked_mul(edge_tombstones, 2)?)?
+    } else {
+        0
+    }
+    let tail_extra = if prep_cache {
+        cold_csr
+    } else {
+        g.node_slot_count().saturating_sub(g.node_order_slot_count())
+    }
+    let base = checked_add(g.node_order_slot_count(), checked_mul(g.edge_count(), 2)?)?
+    (checked_add(base, tail_extra)?, prep_cache)
+}
+
+priv fn acyclic_greedy_work_units(g: Graph) -> u64 fails { WorkError } {
+    let nodes = g.node_count()
+    let edges = g.edge_count()
+    let node_work = checked_mul(checked_n_log_n(nodes)?, 3)?
+    let edge_steps = checked_add(std.num.max(ceil_log2(nodes), 1), 6)?
+    let live_work = checked_add(node_work, checked_mul(edges, edge_steps)?)?
+    let node_tombstones = checked_sub(g.node_order_slot_count(), nodes)?
+    let edge_tombstones = checked_sub(g.edge_slot_count(), edges)?
+    checked_add(live_work, checked_add(node_tombstones, edge_tombstones)?)?
+}
+
+pub fn acyclic_undo(mut g: Graph) {
+    let reversed: Vec<u64> = []
+    for e_ix in 0..g.edge_slot_count() {
+        if g.edge_label_by_ix(e_ix) is .Some(lbl) && lbl.reversed {
+            reversed.push(e_ix)
+        }
+    }
+    for edge_ix in reversed {
+        let .Some((tail, head)) = g.edge_endpoints_by_ix(edge_ix) else { continue }
+        let is_rev = match g.edge_label_by_ix(edge_ix) {
+            .Some(lbl) => lbl.reversed,
+            .None => false,
+        }
+        if !is_rev { continue }
+        let .Some(lbl) = g.take_edge_by_ix(edge_ix) else { continue }
+        let label = move lbl
+        let forward_name = std.mem.replace(mut label.forward_name, .None)
+        label.reversed = false
+        let pts = std.mem.take(mut label.points)
+        pts.reverse()
+        label.points = move pts
+        let _ = g.set_edge_by_ix(head, tail, forward_name, move label)
+    }
+}
+
+@derive(Copy, Eq)
+priv enum DfsColor {
+    Unseen
+    Active
+    Complete
+}
+
+@derive(Copy)
+priv struct AcyclicFrame {
+    priv node: u64
+    priv next_edge: u64
+}
+
+priv fn acyclic_dfs_fas(g: Graph) -> Vec<u64> {
+    let n_slots = g.node_slot_count()
+    let colors: Vec<DfsColor> = Vec.with_capacity(n_slots)
+    for _ in 0..n_slots { colors.push(.Unseen) }
+    let frames: Vec<AcyclicFrame> = []
+    let fas: Vec<u64> = []
+    let directed = g.is_directed()
+
+    for root in g.node_indices_in_object_key_order() {
+        if colors[root] != .Unseen { continue }
+        colors[root] = .Active
+        frames.push(AcyclicFrame { node: root, next_edge: 0 })
+        while !frames.is_empty() {
+            let top_idx = frames.len() - 1
+            let frame = frames[top_idx]
+            let edge_opt = if directed {
+                g.out_edge_slot_at(frame.node, frame.next_edge)
+            } else {
+                g.undirected_edge_slot_at(frame.node, frame.next_edge)
+            }
+            let .Some(edge_ix) = edge_opt else {
+                colors[frame.node] = .Complete
+                frames.truncate(top_idx)
+                continue
+            }
+            frames[top_idx].next_edge = frame.next_edge + 1
+            let .Some((tail, head)) = g.edge_endpoints_by_ix(edge_ix) else { continue }
+            if tail == head { continue }
+            match colors[head] {
+                .Active => fas.push(edge_ix),
+                .Unseen => {
+                    colors[head] = .Active
+                    frames.push(AcyclicFrame { node: head, next_edge: 0 })
+                },
+                .Complete => {},
+            }
+        }
+    }
+    fas
+}

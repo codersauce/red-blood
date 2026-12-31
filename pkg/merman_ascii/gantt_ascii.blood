@@ -1,0 +1,454 @@
+// Gantt timeline ASCII/Unicode renderer and ReadingDoc fallback.
+// Ported from merman-ascii-structured-0.13.1/src/gantt/{mod,timeline}.rs and merman-ascii-0.13.1/src/output/gantt.rs.
+namespace merman_ascii
+
+/// Renders a parsed `GanttDiagramModel` under `options`, `viewport`, and `control`.
+pub fn render_gantt_ascii(
+    model: merman_model.GanttDiagramModel,
+    options: merman_model.AsciiRenderOptions,
+    viewport: merman_model.AsciiViewportPolicy,
+    control: merman_model.OperationControl
+) -> merman_model.AsciiOutput fails { merman_model.AsciiError } {
+    validate_structured_request(options, viewport)?
+    let ledger = merman_model.ResourceLedger.from_control(control)
+    let res = try render_gantt_primary(model, options, viewport, mut ledger)
+    let primary: StructuredPrimary = match res {
+        .Ok((text, proj)) => .Rendered { text: text.clone(), projection: proj },
+        .Err(merman_model.AsciiError.PrimaryViewportOverflow { actual_width, height, .. }) => {
+            .Overflow(merman_model.AsciiExtent { width: actual_width, height })
+        },
+        .Err(other) => fail other.clone(),
+    }
+    let decision = decide_structured_output("gantt", move primary, options, viewport)?
+    match move decision {
+        .Done(out) => move out,
+        .NeedFallback { max_width, primary_extent } => {
+            let fb_text = render_gantt_fallback(model, options, max_width, mut ledger)?
+            build_fallback_output(
+                "gantt",
+                fb_text,
+                .Some(primary_extent),
+                .WidthOverflow,
+                options,
+                viewport,
+                false,
+            )
+        },
+    }
+}
+
+priv enum GanttRow {
+    Section(str)
+    Task(u64)
+}
+
+priv fn build_gantt_rows(
+    model: merman_model.GanttDiagramModel,
+    mut ledger: merman_model.ResourceLedger
+) -> Vec<GanttRow> fails { merman_model.AsciiError } {
+    let seen_ids: std.Map<str, bool> = std.Map.new()
+    for t in model.tasks {
+        if t.id.is_empty() {
+            fail merman_model.AsciiError.UnsupportedFeature { diagram_type: "gantt", feature: "empty task ids" }
+        }
+        if seen_ids.contains(t.id) {
+            fail merman_model.AsciiError.UnsupportedFeature { diagram_type: "gantt", feature: "duplicate task ids" }
+        }
+        seen_ids.insert(t.id.clone(), true)
+    }
+
+    let rows: Vec<GanttRow> = []
+    if model.sections.is_empty() {
+        let prev = ""
+        for i in 0..model.tasks.len() {
+            let sec = model.tasks[i].section
+            if sec != prev && !sec.is_empty() {
+                rows.push(.Section(sec.clone()))
+            }
+            prev = sec.clone()
+            rows.push(.Task(i))
+        }
+        return move rows
+    }
+
+    let task_secs: Vec<(str, Option<u64>)> = []
+    for t in model.tasks { task_secs.push((t.section.clone(), t.section_index)) }
+    let plan = plan_sectioned_indices("gantt", model.sections, task_secs, mut ledger)?
+    for si in 0..model.sections.len() {
+        rows.push(.Section(model.sections[si].clone()))
+        for ti in plan.by_section[si] {
+            rows.push(.Task(ti))
+        }
+    }
+    let orphan_order: Vec<str> = []
+    let orphan_map: std.Map<str, Vec<u64>> = std.Map.new()
+    for ti in plan.orphans {
+        let sec = model.tasks[ti].section
+        if !orphan_map.contains(sec) {
+            orphan_order.push(sec.clone())
+            orphan_map.insert(sec.clone(), [ti])
+        } else if (try orphan_map.get(sec)).ok() is .Some(prev_list) {
+            let list = prev_list.clone()
+            list.push(ti)
+            orphan_map.insert(sec.clone(), move list)
+        }
+    }
+    for sec in orphan_order {
+        if !sec.is_empty() { rows.push(.Section(sec.clone())) }
+        if (try orphan_map.get(sec)).ok() is .Some(list) {
+            for ti in list { rows.push(.Task(ti)) }
+        }
+    }
+    move rows
+}
+
+priv fn compute_gantt_domain(
+    model: merman_model.GanttDiagramModel,
+    rows: Vec<GanttRow>
+) -> Option<(i64, i64)> {
+    if !model.sections.is_empty() {
+        let expected_idx: u64 = 0
+        for r in rows {
+            if r is .Task(ti) {
+                if expected_idx >= model.tasks.len() || model.tasks[expected_idx].id != model.tasks[ti].id {
+                    return .None
+                }
+                expected_idx += 1
+            }
+        }
+    }
+    let has_any = false
+    let d_start: i64 = 0
+    let d_end: i64 = 0
+    let next_order: i64 = 0
+    for t in model.tasks {
+        if !(t.vert && t.order == -1) {
+            if t.order != next_order { return .None }
+            next_order += 1
+        }
+        if !t.processed || t.end_ms < t.start_ms { return .None }
+        if t.render_end_ms is .Some(re) && (re < t.start_ms || re > t.end_ms) { return .None }
+        if !has_any {
+            has_any = true
+            d_start = t.start_ms
+            d_end = t.end_ms
+        } else {
+            if t.start_ms < d_start { d_start = t.start_ms }
+            if t.end_ms > d_end { d_end = t.end_ms }
+        }
+    }
+    if has_any { .Some((d_start, d_end)) } else { .None }
+}
+
+priv fn render_gantt_primary(
+    model: merman_model.GanttDiagramModel,
+    options: merman_model.AsciiRenderOptions,
+    viewport: merman_model.AsciiViewportPolicy,
+    mut ledger: merman_model.ResourceLedger
+) -> (str, merman_model.AsciiProjection) fails { merman_model.AsciiError } {
+    let rows = build_gantt_rows(model, mut ledger)?
+    let .Some((d_start, d_end)) = compute_gantt_domain(model, rows) else {
+        let w = viewport.max_width ?? 80
+        let text = render_gantt_fallback(model, options, w, mut ledger)?
+        return (move text, .StructuredText)
+    }
+
+    let profile = options.terminal_width_profile
+    let raw_title = model.title ?? ""
+    let title = authored_ascii_escaped_unicode(raw_title, options)
+    let title_w = line_display_width(title, profile)
+    let header: u64 = if title_w > 0 { 1 } else { 0 }
+
+    let names_w: u64 = 0
+    let ranges_w: u64 = 0
+    let row_names: Vec<str> = []
+    let row_task_idx: Vec<Option<u64>> = []
+    let row_ranges: Vec<str> = []
+
+    for r in rows {
+        match r {
+            .Section(sec_name) => {
+                row_names.push(authored_ascii_escaped_unicode(sec_name, options))
+                row_task_idx.push(.None)
+                row_ranges.push("")
+            },
+            .Task(ti) => {
+                let task = model.tasks[ti]
+                let flags: Vec<str> = []
+                if task.done { flags.push("done") }
+                if task.active { flags.push("active") }
+                if task.crit { flags.push("crit") }
+                if task.milestone { flags.push("milestone") }
+                if task.vert { flags.push("vert") }
+                let raw_name = if flags.len() > 1 {
+                    "${task.task} [${join_comma(flags)}]"
+                } else {
+                    task.task.clone()
+                }
+                let name = authored_ascii_escaped_unicode(raw_name, options)
+                let nw = line_display_width(name, profile)
+                if nw > names_w { names_w = nw }
+                let start_s = gantt_short_date(task.start_ms, d_start, d_end)
+                let end_s = gantt_short_date(task.render_end_ms ?? task.end_ms, d_start, d_end)
+                let range = if task.milestone || task.vert {
+                    let mid = gantt_midpoint(task.start_ms, task.end_ms)
+                    gantt_short_date(mid, d_start, d_end)
+                } else {
+                    "$start_s - $end_s"
+                }
+                if range.len() > ranges_w { ranges_w = range.len() }
+                row_names.push(move name)
+                row_task_idx.push(.Some(ti))
+                row_ranges.push(move range)
+            },
+        }
+    }
+
+    let left = std.num.max(names_w + 2, 6)
+    let fixed = left + ranges_w + 2
+    let endpoints = gantt_short_date(d_start, d_start, d_end).len()
+        + gantt_short_date(d_end, d_start, d_end).len()
+        + 1
+    let min_cells = std.num.min(endpoints, 22)
+    let target_w = viewport.max_width ?? 80
+    let avail = target_w.saturating_sub(fixed)
+    let cells = if avail < min_cells { min_cells } else if avail > 72 { 72 } else { avail }
+
+    let width = std.num.max(fixed + cells, title_w)
+    for rn in row_names {
+        let rw = line_display_width(rn, profile)
+        if rw > width { width = rw }
+    }
+    let height = header + 2 + row_names.len()
+    let canvas = Canvas.new(width, height, profile, mut ledger)?
+    if header == 1 { canvas.write_text(0, 0, title) }
+
+    let glyphs = Glyphs.from_options(options)
+    let is_ascii = glyphs.horizontal == '-'
+    for col in 0..cells {
+        canvas.set_scalar(left + col, header + 1, glyphs.horizontal)
+    }
+
+    let raw_div = cells / 12
+    let divisions: u64 = if raw_div < 1 { 1 } else if raw_div > 5 { 5 } else { raw_div }
+    let span = i64_abs_diff(d_end, d_start)
+    let prev_end: u64 = 0
+    for tick in 0..divisions + 1 {
+        let offset_ms = (span / divisions) * tick + ((span % divisions) * tick) / divisions
+        let instant = d_start.saturating_add(offset_ms.to_i64())
+        let col = gantt_axis_pos(d_start, d_end, cells, instant, instant)
+        let date_s = gantt_short_date(instant, d_start, d_end)
+        let start = std.num.min(col.saturating_sub(date_s.len() / 2), cells.saturating_sub(date_s.len()))
+        if start < prev_end { continue }
+        canvas.write_text(left + start, header, date_s)
+        canvas.set_scalar(left + col, header + 1, glyphs.tees[1])
+        prev_end = start + date_s.len() + 1
+    }
+
+    // Today marker at deterministic unix_millis = 0 if within domain and not "off".
+    if model.today_marker != "off" && d_start <= 0 && 0 <= d_end {
+        let col = left + gantt_axis_pos(d_start, d_end, cells, 0, 0)
+        canvas.write_text(0, header, "Today")
+        canvas.set_scalar(col, header + 1, '!')
+        for idx in 0..row_task_idx.len() {
+            if row_task_idx[idx].is_some() {
+                canvas.set_scalar(col, header + 2 + idx, glyphs.vertical)
+            }
+        }
+    }
+
+    // Vertical markers.
+    for opt_ti in row_task_idx {
+        if opt_ti is .Some(ti) {
+            let task = model.tasks[ti]
+            if task.vert {
+                let col = left + gantt_axis_pos(d_start, d_end, cells, task.start_ms, task.end_ms)
+                for idx in 0..row_task_idx.len() {
+                    if row_task_idx[idx].is_some() {
+                        canvas.set_scalar(col, header + 2 + idx, glyphs.vertical)
+                    }
+                }
+            }
+        }
+    }
+
+    // Task rows.
+    for idx in 0..row_names.len() {
+        let row = header + 2 + idx
+        let .Some(ti) = row_task_idx[idx] else {
+            canvas.write_text(0, row, row_names[idx])
+            continue
+        }
+        let task = model.tasks[ti]
+        let mark: u32 = if task.milestone {
+            if is_ascii { '*' } else { '◆' }
+        } else if task.vert {
+            glyphs.vertical
+        } else if task.crit {
+            if is_ascii { '!' } else { '▓' }
+        } else if task.done {
+            if is_ascii { '=' } else { '░' }
+        } else if task.active {
+            if is_ascii { '#' } else { '█' }
+        } else {
+            if is_ascii { '+' } else { '▒' }
+        }
+        canvas.write_text(0, row, row_names[idx])
+        canvas.write_text(left + cells + 2, row, row_ranges[idx])
+        if task.milestone || task.vert {
+            let col = left + gantt_axis_pos(d_start, d_end, cells, task.start_ms, task.end_ms)
+            canvas.set_scalar(col, row, mark)
+        } else {
+            let first = gantt_axis_pos(d_start, d_end, cells, task.start_ms, task.start_ms)
+            let re = task.render_end_ms ?? task.end_ms
+            let last = gantt_axis_pos(d_start, d_end, cells, re, re)
+            let end_col = std.num.max(last, first + 1)
+            for col in first..end_col {
+                canvas.set_scalar(left + col, row, mark)
+            }
+        }
+    }
+
+    let text = canvas_finish_trimmed(canvas, mut ledger)?
+    (move text, .Diagrammatic)
+}
+
+priv fn gantt_axis_pos(d_start: i64, d_end: i64, cells: u64, ms_a: i64, ms_b: i64) -> u64 {
+    if d_start == d_end || cells <= 1 { return 0 }
+    let span = i64_abs_diff(d_end, d_start)
+    let off_a = i64_abs_diff(ms_a, d_start)
+    let off_b = i64_abs_diff(ms_b, d_start)
+    let twice_off = off_a + off_b
+    let twice_span = span * 2
+    let end_cell = cells - 1
+    if twice_span <= 1_000_000_000_000_000 && end_cell <= 1000 {
+        return (twice_off * end_cell + twice_span / 2) / twice_span
+    }
+    let pos = (twice_off.to_f64() / twice_span.to_f64() * end_cell.to_f64()).round()
+    if pos <= 0.0 { 0 } else if pos >= end_cell.to_f64() { end_cell } else { pos.to_u64() }
+}
+
+priv fn gantt_midpoint(a: i64, b: i64) -> i64 {
+    (a / 2) + (b / 2) + ((a % 2) + (b % 2)) / 2
+}
+
+priv fn gantt_short_date(ms: i64, d_start: i64, d_end: i64) -> str {
+    let dt = merman_parse.gantt_datetime_from_ms(ms)
+    let span = i64_abs_diff(d_end, d_start)
+    if span < 86_400_000 {
+        let h = gantt_two(dt.hour)
+        let m = gantt_two(dt.minute)
+        let s = gantt_two(dt.second)
+        if span < 1000 || dt.millis != 0 {
+            return "$h:$m:$s.${gantt_three(dt.millis)}"
+        }
+        return "$h:$m:$s"
+    }
+    let start_dt = merman_parse.gantt_datetime_from_ms(d_start)
+    let end_dt = merman_parse.gantt_datetime_from_ms(d_end)
+    if span > 31_536_000_000 || start_dt.year != end_dt.year {
+        return merman_parse.gantt_canonical_date_str(ms)
+    }
+    let months: Vec<str> = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+    "${months[dt.month - 1]} ${dt.day}"
+}
+
+priv fn gantt_format_full_date(ms: i64) -> str {
+    let dt = merman_parse.gantt_datetime_from_ms(ms)
+    let date_s = merman_parse.gantt_canonical_date_str(ms)
+    if dt.hour == 0 && dt.minute == 0 && dt.second == 0 && dt.millis == 0 {
+        return move date_s
+    }
+    "${date_s}T${gantt_two(dt.hour)}:${gantt_two(dt.minute)}:${gantt_two(dt.second)}.${gantt_three(dt.millis)}"
+}
+
+priv fn render_gantt_fallback(
+    model: merman_model.GanttDiagramModel,
+    options: merman_model.AsciiRenderOptions,
+    max_width: u64,
+    mut ledger: merman_model.ResourceLedger
+) -> str fails { merman_model.AsciiError } {
+    let doc = ReadingDoc.new(max_width, options.terminal_width_profile)?
+    let title_opt: Option<str> = match model.title {
+        .Some(t) => .Some(t.clone()),
+        .None => model.source_title.clone(),
+    }
+    if title_opt is .Some(t) {
+        doc.line(authored_ascii_escape_default(t, options), "gantt", mut ledger)?
+    }
+    let rows = build_gantt_rows(model, mut ledger)?
+    for r in rows {
+        match r {
+            .Section(sec) => {
+                reading_doc_section(mut doc, authored_ascii_escape_default(sec, options), "gantt", mut ledger)?
+            },
+            .Task(ti) => {
+                let task = model.tasks[ti]
+                let tname = authored_ascii_escape_default(task.task, options)
+                let tid = authored_ascii_escape_default(task.id, options)
+                doc.line("$tname ($tid)", "gantt", mut ledger)?
+                let s_s = gantt_format_full_date(task.start_ms)
+                let e_s = gantt_format_full_date(task.end_ms)
+                doc.indented(1, "$s_s to $e_s", "gantt", mut ledger)?
+                if task.render_end_ms is .Some(re) && re != task.end_ms {
+                    doc.indented(1, "Visible until ${gantt_format_full_date(re)}", "gantt", mut ledger)?
+                }
+                let flags: Vec<str> = []
+                if task.done { flags.push("done") }
+                if task.active { flags.push("active") }
+                if task.crit { flags.push("critical") }
+                if task.milestone { flags.push("milestone") }
+                if task.vert { flags.push("vertical") }
+                if !task.processed { flags.push("pending") }
+                if !flags.is_empty() {
+                    doc.indented(1, join_comma(flags), "gantt", mut ledger)?
+                }
+                match task.start_constraint {
+                    .After { dependency_ids } => {
+                        for dep in dependency_ids {
+                            doc.indented(1, "After ${authored_ascii_escape_default(dep, options)}", "gantt", mut ledger)?
+                        }
+                    },
+                    .PreviousTaskEnd { dependency_id } => {
+                        if dependency_id is .Some(dep) {
+                            doc.indented(1, "After ${authored_ascii_escape_default(dep, options)}", "gantt", mut ledger)?
+                        }
+                    },
+                    .Fixed { .. } => {},
+                }
+                match task.end_constraint {
+                    .Until { dependency_ids } => {
+                        for dep in dependency_ids {
+                            doc.indented(1, "Until ${authored_ascii_escape_default(dep, options)}", "gantt", mut ledger)?
+                        }
+                    },
+                    .Duration { value } => {
+                        doc.indented(1, authored_ascii_escape_default(value, options), "gantt", mut ledger)?
+                    },
+                    .Unspecified | .Fixed { .. } => {},
+                }
+            },
+        }
+    }
+    if model.tasks.is_empty() {
+        doc.line("No tasks", "gantt", mut ledger)?
+    }
+    doc.finish()
+}
+
+priv fn join_comma(items: Vec<str>) -> str {
+    let out = ""
+    for i in 0..items.len() {
+        if i > 0 { out.push(", ") }
+        out.push(items[i])
+    }
+    move out
+}
+
+priv fn gantt_two(v: u64) -> str {
+    if v < 10 { "0$v" } else { "$v" }
+}
+
+priv fn gantt_three(v: u64) -> str {
+    if v < 10 { "00$v" } else if v < 100 { "0$v" } else { "$v" }
+}

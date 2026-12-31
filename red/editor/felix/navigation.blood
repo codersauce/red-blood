@@ -1,0 +1,304 @@
+// Host-owned Helix destinations (jumplist, history, LSP, diagnostics, git hunks, gf), from src/editor/felix/navigation.rs.
+namespace red.editor
+
+/// Record that the active buffer has been modified since last visited by this view.
+priv fn felix_mark_modified(mut felix: Felix, documents: Documents) {
+    let id = current_buffer(documents).id()
+    let _ = felix.modified_since_access.insert(id)
+}
+
+/// Record the departing buffer on the current view's MRU and modified-buffer lists.
+priv fn note_felix_buffer_departure(mut editor: Editor) {
+    let .Some(owner) = felix_owner(editor) else { return }
+    let doc = owner.doc
+    let view = owner.view
+    let accessed = editor.felix.accessed_docs.remove(view) ?? []
+    accessed.retain { id => id != doc }
+    accessed.push(doc)
+    editor.felix.accessed_docs.insert(view, move accessed)
+    if editor.felix.modified_since_access.remove(doc) {
+        let recent = editor.felix.modified_docs.remove(view) ?? []
+        recent.retain { id => id != doc }
+        recent.push(doc)
+        if recent.len() > 2 {
+            let assert .Ok(_) = try recent.remove(0)
+        }
+        editor.felix.modified_docs.insert(view, move recent)
+    }
+}
+
+/// Push the current Helix selection so `Ctrl-o` can return to it.
+priv fn felix_save_jump(mut editor: Editor) {
+    let .Some(origin) = felix_jump_origin(editor) else { return }
+    felix_push_jump(mut editor.felix, move origin)
+}
+
+/// Origin captured before an editor action moves the cursor.
+priv fn felix_jump_origin(editor: Editor) -> Option<FelixJumpOrigin> {
+    if felix_stored_jump(editor) is .Some(stored) { return .Some(move stored) }
+    if !is_helix_model(editor.settings) { return .None }
+    let owner = felix_owner(editor)?
+    .Some(FelixJumpOrigin { doc: owner.doc, view: owner.view, selection: felix_selection_at_cursor(editor) })
+}
+
+/// Actions whose successful move should join the Helix jumplist.
+priv fn felix_action_records_jump(action: red.config.Action) -> bool {
+    match action {
+        .Motions(.MoveTo(_, _) | .GoToLine(_))
+        | .Files(.MoveToFilePos(_, _, _) | .OpenLocation(_, _) | .OpenFile(_)
+            | .OpenBuffer(_) | .OpenBufferById(_) | .NextBuffer | .PreviousBuffer | .AlternateBuffer)
+        | .Markdown(.FollowLink) => true,
+        _ => false,
+    }
+}
+
+/// Record `origin` on the window that actually moved.
+priv fn felix_save_recorded_jump(mut editor: Editor, move origin: Option<FelixJumpOrigin>) {
+    let .Some(saved) = move origin else { return }
+    let .Some(owner) = felix_owner(editor) else { return }
+    let doc = owner.doc
+    let view = owner.view
+    let current = match editor.felix.selections.get_view(FelixViewKey { doc, view }) {
+        .Some(sel) => sel.to_owned(),
+        .None => felix_selection_at_cursor(editor),
+    }
+    let moved = doc != saved.doc || {
+        let rope = current_buffer(editor.documents).contents_snapshot()
+        let text = rope.slice(0, rope.len_chars())
+        current.primary().cursor(text) != saved.selection.primary().cursor(text)
+    }
+    if !moved { return }
+    if view == saved.view {
+        felix_push_jump(mut editor.felix, move saved)
+        return
+    }
+    let jumps = editor.felix.jumps.remove(view) ?? felix_core.Jumps.default()
+    jumps.save(saved.doc, saved.selection)
+    editor.felix.jumps.insert(view, move jumps)
+}
+
+priv fn felix_stored_jump(editor: Editor) -> Option<FelixJumpOrigin> {
+    if !is_helix_model(editor.settings) { return .None }
+    let owner = felix_owner(editor)?
+    let sel = editor.felix.selections.get_view(FelixViewKey { doc: owner.doc, view: owner.view })?
+    .Some(FelixJumpOrigin { doc: owner.doc, view: owner.view, selection: sel.to_owned() })
+}
+
+priv fn felix_push_jump(mut felix: Felix, move origin: FelixJumpOrigin) {
+    let jumps = felix.jumps.remove(origin.view) ?? felix_core.Jumps.default()
+    jumps.save(origin.doc, origin.selection)
+    felix.jumps.insert(origin.view, move jumps)
+}
+
+/// Open each selected path (or path token under caret) in a new horizontal/vertical split.
+priv fn split_felix_file(
+    mut editor: Editor,
+    vertical: bool,
+    services: Services
+) needs { ActionServices } fails { Error } {
+    let buffer = current_buffer(editor.documents)
+    let rope = buffer.contents_snapshot()
+    let text = rope.slice(0, rope.len_chars())
+    let selections = match felix_active_selection(editor) {
+        .Some(sel) => sel.to_owned(),
+        .None => {
+            let cursor = buffer.position_to_char_idx(cursor_text_position(editor.documents, editor.screen))
+            felix_core.Selections.single(text, felix_core.Range.at(text, cursor))
+        },
+    }
+    open_felix_paths(mut editor, felix_selected_paths(text, selections), .Some(vertical), services)?
+}
+
+priv fn open_felix_paths(
+    mut editor: Editor,
+    paths: Vec<str>,
+    vertical: Option<bool>,
+    services: Services
+) needs { ActionServices } fails { Error } {
+    let root: Option<std.path.OsPath> = if current_buffer(editor.documents).file is .Some(file) {
+        let os = std.path.OsPath.from_str(file)
+        if os.parent() is .Some(parent) { .Some(std.path.OsPath.from_bytes(parent.to_vec())) } else { .None }
+    } else {
+        .None
+    }
+    for path in paths {
+        let action: red.config.Action = if path.starts_with("https://")
+            || path.starts_with("http://")
+            || path.starts_with("mailto:") {
+            .Files(.OpenExternalUrl(path.clone()))
+        } else {
+            let resolved = resolve_felix_path(path, root)
+            match vertical {
+                .Some(true) => .Windows(.SplitVerticalWithFile(move resolved)),
+                .Some(false) => .Windows(.SplitHorizontalWithFile(move resolved)),
+                .None => .Files(.OpenFile(move resolved)),
+            }
+        }
+        let _ = editor.execute(action, services)?
+    }
+}
+
+priv fn resolve_felix_path(path: str, root: Option<std.path.OsPath>) -> str needs { std.sys.Env } {
+    if path.starts_with("file://") {
+        return server_file(path)
+    }
+    if path.starts_with("~/") {
+        let rest: view str = path[2..]
+        if std.sys.Env.var("HOME") is .Some(home) {
+            return std.path.OsPath.from_str(home).join_str(rest).to_str_lossy()
+        }
+        return rest.to_owned()
+    }
+    let target = std.path.OsPath.from_str(path)
+    if target.is_absolute() { return path.clone() }
+    if root is .Some(base) { return base.join_str(path).to_str_lossy() }
+    path.clone()
+}
+
+/// Dispatch a `felix_core.Navigation` host request.
+priv fn navigate_felix(
+    mut editor: Editor,
+    command: felix_core.Navigation,
+    selections: felix_core.Selections,
+    services: Services
+) needs { ActionServices } fails { Error } {
+    let .Some(owner) = felix_owner(editor) else { return }
+    let doc = owner.doc
+    let view = owner.view
+    let rope = current_buffer(editor.documents).contents_snapshot()
+    let text = rope.slice(0, rope.len_chars())
+    let extend = editor.felix.session.mode == .Select
+    let result: Option<felix_core.Selections> = match command {
+        .History { later, count } => {
+            navigate_felix_history(mut editor, later, count, services)
+            .None
+        },
+        .Alternate | .ModifiedBuffer => {
+            navigate_felix_buffer_history(mut editor, doc, view, command == .Alternate)
+            .None
+        },
+        .LastEdit => navigate_felix_last_edit(mut editor, doc, text, selections, extend),
+        .CenterHorizontal => {
+            navigate_felix_center_horizontal(mut editor)
+            .None
+        },
+        .Definition(method) => {
+            request_felix_definition(mut editor, method, services)?
+            .None
+        },
+        .Diagnostic { forward, edge } => navigate_felix_diagnostic(mut editor, text, selections, forward, edge)?,
+        .Change { .. } | .ChangeObject => navigate_felix_change(mut editor, text, selections, command, extend, services),
+        .File => {
+            let paths = felix_selected_paths(text, selections)
+            open_felix_paths(mut editor, paths, .None, services)?
+            .None
+        },
+    }
+    if move result is .Some(sels) {
+        place_felix_cursor(mut editor, sels)
+        editor.felix.selections.insert(FelixViewKey { doc, view }, move sels)
+    }
+}
+
+priv fn navigate_felix_history(
+    mut editor: Editor,
+    later: bool,
+    count: u64,
+    services: Services
+) needs { ActionServices } {
+    let (undos, redos, clamped) = current_buffer(editor.documents).undo_history().chronological_path(later, count)
+    let id = current_buffer(editor.documents).id()
+    for _ in 0..undos {
+        with_document_edit(mut editor, id, .Siblings) { mut target =>
+            replay_transaction(mut target, .Undo, services.now)
+        }
+        let _ = settle_editor_view(mut editor)
+    }
+    for target_node in redos {
+        let chose = current_buffer_mut(mut editor.documents) { mut buf => buf.choose_redo_node(target_node) }
+        if chose {
+            with_document_edit(mut editor, id, .Siblings) { mut target =>
+                replay_transaction(mut target, .Redo, services.now)
+            }
+            let _ = settle_editor_view(mut editor)
+        }
+    }
+    if clamped {
+        let msg = if later { "Already at newest change" } else { "Already at oldest change" }
+        set_legacy_message(mut editor.notifications, .Some(msg), services.now.monotonic)
+    }
+}
+
+priv fn navigate_felix_buffer_history(
+    mut editor: Editor,
+    doc: red.text.buffer.BufferId,
+    view: red.editing.window.WindowId,
+    alternate: bool
+) needs { ActionServices } {
+    let ids: Vec<red.text.buffer.BufferId> = if alternate {
+        editor.felix.accessed_docs.get_view(view).map { move v => v.to_owned() } ?? []
+    } else {
+        editor.felix.modified_docs.get_view(view).map { move v => v.to_owned() } ?? []
+    }
+    let target: Option<u64> = .None
+    let i = ids.len()
+    while i > 0 {
+        i -= 1
+        if ids[i] == doc { continue }
+        if buffer_index(editor.documents, ids[i]) is .Some(idx) {
+            target = .Some(idx)
+            break
+        }
+    }
+    if target is .Some(idx) {
+        felix_save_jump(mut editor)
+        let step = begin_action(editor, .Files(.AlternateBuffer), false)
+        set_current_buffer(mut editor, idx, mut step)
+        editor.felix.session = felix_core.Session.default()
+        editor.input.mode = .Normal
+    }
+}
+
+priv fn navigate_felix_last_edit(
+    mut editor: Editor,
+    doc: red.text.buffer.BufferId,
+    text: rope.Slice,
+    selections: felix_core.Selections,
+    extend: bool
+) -> Option<felix_core.Selections> {
+    let tx_opt = current_buffer(editor.documents).undo_history().latest_transaction()
+    let .Some(tx) = tx_opt else { return .None }
+    let primary: Option<felix_core.Range> = editor.felix.history
+        .get_view(FelixHistoryKey { doc, transaction_id: tx.id.clone() })
+        .map { move pair => pair.0.primary() }
+    let pos: Option<u64> = .None
+    for edit in tx.edits {
+        let .Replace { start_char, old_text, new_text, .. } = edit
+        let removed = old_text.char_count()
+        let added = new_text.char_count()
+        let end = start_char + removed
+        let current = pos ?? (start_char + added)
+        let touches_primary = primary is .Some(r) && r.start() <= end && start_char <= r.end()
+        if touches_primary || (start_char <= current && current <= end) {
+            pos = .Some(start_char + added)
+        } else if end < current {
+            pos = .Some(current - removed + added)
+        } else {
+            pos = .Some(current)
+        }
+    }
+    let target = pos?
+    let clamped = std.num.min(target, text.len_chars())
+    felix_save_jump(mut editor)
+    .Some(selections.transform(text) { r => r.move_to(text, clamped, extend) })
+}
+
+priv fn navigate_felix_center_horizontal(mut editor: Editor) needs { red.filetype.Callback } {
+    if window(editor.screen).wrap { return }
+    let width = active_content_width(editor.documents, editor.screen)
+    let tabs = active_tab_stops(editor.documents, editor.settings, mut editor.syntax)
+    let col = current_cursor_display_col(editor.documents, editor.screen, tabs, .Helix)
+    window_mut(mut editor.screen) { active =>
+        active.vleft = col.saturating_sub(width / 2)
+    }
+}

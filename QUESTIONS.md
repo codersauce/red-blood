@@ -1,6 +1,6 @@
 # Questions for the next stop
 
-As of 2026-12-31. Nine are open, and none is urgent. Questions 9 to 11 are for the move to red 0.18.1. Everything else is below as "I'd do it like this unless you object".
+As of 2026-12-31. Six are open, and none is urgent. Everything else is below as "I'd do it like this unless you object".
 
 ## Please decide
 
@@ -12,9 +12,9 @@ As of 2026-12-31. Nine are open, and none is urgent. Questions 9 to 11 are for t
 6. **May `red --resume` open the newest texts even if only their undo history is broken?** Today both editors then go back to the older recovery copy, and what was typed since is missing. The port would open the newest texts, say that undo is gone for that file, and keep the damaged copy. For that, two tests that come from Rust red have to expect the newest text instead of the older one, in twelve cases. The known cause gets repaired anyway (undo in Insert mode), so this is a safety net against mistakes that nobody knows yet, and for sessions that already have it. My advice is yes. Since then, Rust red has a repair that does the same. It's finished but not published, and its complete checks are still running. If the user publishes it, the port follows with the next pin, and this question is settled.
 7. **May a plugin's edit while the user types behave differently from Rust red?** Today, in both editors, the cursor stays in its column when a plugin inserts text before it, so the next letters land in the wrong place, in the worst case in another line. One `u` takes back the plugin's edit and the letters typed before it. The port would let the cursor follow its text, and give the plugin's edit an undo step of its own, as it will for an agent's edit. For that, two recordings from Rust red (`edits_while_typing` and `undo_after_typing`) have to expect something else. My advice is yes. Until then, it stays as in Rust red.
 8. *Answered: yes, see "Decided" below.*
-9. **May the port follow your Claude Code rules for `Bash` in red's terminals, as red 0.18.1 does?** There, a command that you denied is refused, and one that you want to be asked about is asked about each time. The check itself is in the port and gives the same answers as Rust red's, but nothing calls it yet. Until it's connected, the port asks before every new command and says that your rules don't apply there. Please know before you answer: it decides what an agent may run, and no model outside of Claude has read it, because OpenAI's filter refused that job. My advice is yes, with red's own tests first and in a package of its own.
-10. **For the move to red 0.18.1: may the recordings change that red itself changed since the last pin?** The table is in `CATCHUP.md` on the branch `next-pin-018`, "The recordings that change". Each group gets a commit of its own with its reason, such as the new version number, the new stories and the manuals. **One thing in it isn't plain Rust red:** at each turn, 0.18.1 asks Claude Code for its settings, and the port only does that once question 9 has a yes. Until then, a small patch would leave out that one request when 321 sessions with Claude Code are recorded. In a trial, 268 of them stayed the same, and in 53 only the version changed. My advice is yes to both.
-11. **May "What's new" have a headline and a summary of the port's own?** Red's name the Claude Code rules and Revide, and the port has neither. The proposal: "Your unsaved text comes back", and "After a crash, Red tells you about unsaved text. Agents see a terminal only when you share it, and detached sessions end in order."
+9. *Answered: yes, see "Decided" below.*
+10. *Answered: yes, see "Decided" below.*
+11. *Answered: yes, see "Decided" below.*
 12. *Answered: yes, see "Decided" below.*
 13. *Answered: yes, see "Decided" below.*
 14. *Answered: yes, see "Decided" below.*
@@ -54,6 +54,10 @@ As of 2026-12-31. Nine are open, and none is urgent. Questions 9 to 11 are for t
 
 On 2026-12-31, through your other Claude session:
 
+- **The port follows your Claude Code rules for `Bash` in red's terminals: yes** (question 9), as red 0.18.1 does. It comes before the move to 0.18.1, as a package of its own.
+- **Recordings may change where red itself changed between 881ac1915 and 0.18.1: yes** (question 10). Each reason gets a commit of its own. Never because the port fails a recording. The move comes after the nineteenth package is merged and after question 9's package. The complete round on Linux arm64 with Flare follows after that.
+- **"What's new" gets a headline of the port's own: yes** (question 11). "Your unsaved text comes back", and below it "After a crash, Red tells you about unsaved text. Agents see a terminal only when you share it, and detached sessions end cleanly."
+- **Typing at the end of very long lines gets faster: yes,** in the twentieth package. Port speed builds it.
 - **The test "a step of an agent, seen from two windows" expects only your own line: yes** (question 12). You select line 3, and an agent puts two new lines right above it and removes the first line. `:'<,'>` then reaches only line 4, as in Neovim, instead of lines 2 to 4. It holds for the two places in this test.
 - **One recording gets another cursor position: yes** (question 13). It's row 239, step 12 in `red/editor/fixtures/agent_servers.jsonl`, column 0 instead of 6, and only this number. After an agent's rename while you type in front of the word, the cursor is still in front of it, as in Neovim. With the pin that contains red's pull request 677, the row gets recorded again.
 - **The exception for two recordings of blocks stays: yes** (question 14). It's the last step of `comment_and_change_case_of_a_block` and `comment_and_replace_a_block` (`red/fixtures/next/block_start.jsonl`). After `U` or `r` on a block, `gv` selects the same block again, as in Neovim.

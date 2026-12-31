@@ -1,0 +1,482 @@
+// Mermaid GitGraph parser and commit/branch state machine.
+// Ported from merman-core-graph-0.13.1/src/git_graph/{parser,db}.rs.
+namespace merman_parse
+
+priv struct GitDb {
+    priv commits: std.Map<str, merman_model.GitGraphCommit>
+    priv branches: std.Map<str, Option<str>>
+    priv branch_order: std.Map<str, f64>
+    priv branch_names: Vec<str>
+    priv head: Option<str> = .None
+    priv curr_branch: str = "main"
+    priv direction: str = "LR"
+    priv seq: i64 = 0
+    priv title: str = ""
+    priv acc_title: str = ""
+    priv acc_descr: str = ""
+    priv dup_warning: bool = false
+    priv parallel_commits: bool = false
+}
+
+/// Parses a Mermaid GitGraph diagram into a canonical `GitGraphDiagramModel`.
+pub fn parse_git_graph(input: str) -> merman_model.GitGraphDiagramModel fails { merman_model.ParseError } {
+    let (_, code) = preprocess_structured_source(input)?
+    let (dir_opt, body_start) = parse_git_header(code)?
+    let main_branch = extract_source_config_value(input, "gitGraph", "mainBranchName") ?? "main"
+    let parallel_commits = extract_source_config_bool(input, "gitGraph", "parallelCommits") ?? false
+    let db = new_git_db(move main_branch, parallel_commits)
+    if dir_opt is .Some(d) { db.direction = move d }
+
+    let offset = body_start
+    while offset < code.len() {
+        if parse_langium_common_at(code, offset) is .Some(common) {
+            if common.error is .Some(msg) {
+                fail merman_model.ParseError.DiagramParse { diagram_type: "gitGraph", message: move msg }
+            }
+            match common.field {
+                .Title => { db.title = move common.value },
+                .AccTitle => { db.acc_title = move common.value },
+                .AccDescr => { db.acc_descr = move common.value },
+            }
+            offset = common.next_offset
+            continue
+        }
+        let (stmt, next_off) = next_git_statement(code, offset)
+        offset = next_off
+        let visible = strip_langium_inline_comment(stmt)
+        let trimmed = git_trim_ws(visible)
+        if trimmed.is_empty() || trimmed.starts_with("%%") { continue }
+        exec_git_command(trimmed, mut db)?
+    }
+
+    finalize_git_model(db)
+}
+
+priv fn new_git_db(move main_branch: str, parallel_commits: bool) -> GitDb {
+    let main_name = git_sanitize_text(main_branch)
+    let branches: std.Map<str, Option<str>> = std.Map.new()
+    branches.insert(main_name.clone(), .None)
+    let order: std.Map<str, f64> = std.Map.new()
+    order.insert(main_name.clone(), 0.0)
+    GitDb {
+        commits: std.Map.new(),
+        branches: move branches,
+        branch_order: move order,
+        branch_names: [main_name.clone()],
+        curr_branch: move main_name,
+        parallel_commits,
+    }
+}
+
+priv fn parse_git_header(code: str) -> (Option<str>, u64) fails { merman_model.ParseError } {
+    let offset: u64 = 0
+    while offset < code.len() {
+        let (line, next_off) = structured_physical_line(code, offset)
+        let line_s = line.to_owned()
+        let visible = match find_git_comment(line_s) {
+            .Some(c) => line_s[0..c].clone(),
+            .None => line_s.clone(),
+        }
+        let lead = structured_horizontal_ws_len(visible, 0)
+        let trimmed = visible[lead..]
+        if git_trim_ws(trimmed).is_empty() {
+            offset = next_off
+            continue
+        }
+        if !trimmed.starts_with("gitGraph") {
+            fail merman_model.ParseError.DiagramParse {
+                diagram_type: "gitGraph",
+                message: "expected gitGraph header",
+            }
+        }
+        let after_kw = trimmed[8..]
+        if !after_kw.is_empty() {
+            let b = after_kw.byte(0)
+            if !is_horizontal_ws_byte(b) && b != ':' && !after_kw.starts_with("%%") {
+                fail merman_model.ParseError.DiagramParse {
+                    diagram_type: "gitGraph",
+                    message: "expected gitGraph header",
+                }
+            }
+        }
+        let body_start = offset + lead + 8
+        let ws = structured_horizontal_ws_len(code, body_start)
+        let rest_pos = body_start + ws
+        if rest_pos < code.len() && code.byte(rest_pos) == ':' {
+            return (.None, rest_pos + 1)
+        }
+        let dirs: Vec<str> = ["LR", "TB", "BT"]
+        for d in dirs {
+            if code[rest_pos..].starts_with(d) {
+                let d_end = rest_pos + d.len()
+                let d_ws = structured_horizontal_ws_len(code, d_end)
+                if d_end + d_ws < code.len() && code.byte(d_end + d_ws) == ':' {
+                    return (.Some(d.clone()), d_end + d_ws + 1)
+                }
+            }
+        }
+        return (.None, body_start)
+    }
+    fail merman_model.ParseError.DiagramParse {
+        diagram_type: "gitGraph",
+        message: "empty input",
+    }
+}
+
+priv fn next_git_statement(code: str, offset: u64) -> (view str, u64) from { code } {
+    let quote: u8 = 0
+    let escaped = false
+    let comment = false
+    let i = offset
+    let len = code.len()
+    while i < len {
+        let b = code.byte(i)
+        if b == '\n' && (quote == 0 || escaped || comment) {
+            let end = if i > offset && code.byte(i - 1) == '\r' { i - 1 } else { i }
+            return (code[offset..end], i + 1)
+        }
+        if comment { i += 1; continue }
+        if escaped {
+            if b == '\r' && i + 1 < len && code.byte(i + 1) == '\n' {
+                return (code[offset..i], i + 2)
+            }
+            escaped = false
+            i += 1
+            continue
+        }
+        if quote != 0 {
+            if b == '\\' { escaped = true }
+            else if b == quote { quote = 0 }
+            i += 1
+            continue
+        }
+        if b == '"' || b == '\'' { quote = b; i += 1; continue }
+        if b == '%' && i + 1 < len && code.byte(i + 1) == '%' { comment = true; i += 2; continue }
+        i += 1
+    }
+    (code[offset..len], len)
+}
+
+priv fn exec_git_command(line: str, mut db: GitDb) fails { merman_model.ParseError } {
+    let pos: u64 = 0
+    let cmd = take_git_cmd_word(line, mut pos)
+    if cmd == "commit" {
+        parse_and_exec_commit(line, mut pos, mut db)?
+    } else if cmd == "branch" {
+        parse_and_exec_branch(line, mut pos, mut db)?
+    } else if cmd == "checkout" || cmd == "switch" {
+        let name = take_git_name_token(line, mut pos)?
+        expect_git_eol(line, pos, cmd)?
+        git_db_checkout(mut db, name)?
+    } else if cmd == "merge" {
+        parse_and_exec_merge(line, mut pos, mut db)?
+    } else if cmd == "cherry-pick" {
+        parse_and_exec_cherry_pick(line, mut pos, mut db)?
+    } else {
+        fail merman_model.ParseError.DiagramParse {
+            diagram_type: "gitGraph",
+            message: "Unknown statement: $cmd",
+        }
+    }
+}
+
+priv fn parse_and_exec_commit(line: str, mut pos: u64, mut db: GitDb) fails { merman_model.ParseError } {
+    let id = ""
+    let msg = ""
+    let ctype = merman_model.GIT_COMMIT_NORMAL
+    let tags: Vec<str> = []
+    while true {
+        skip_git_ws(line, mut pos)
+        if pos >= line.len() { break }
+        let b = line.byte(pos)
+        if b == '"' || b == '\'' {
+            msg = take_git_quoted(line, mut pos)?
+            continue
+        }
+        if consume_git_arg(line, mut pos, "id") {
+            id = take_git_quoted(line, mut pos)?
+            continue
+        }
+        if consume_git_arg(line, mut pos, "msg") {
+            msg = take_git_quoted(line, mut pos)?
+            continue
+        }
+        if consume_git_arg(line, mut pos, "tag") {
+            tags.push(take_git_quoted(line, mut pos)?)
+            continue
+        }
+        if consume_git_arg(line, mut pos, "type") {
+            let tok = take_git_bare(line, mut pos)?
+            ctype = parse_git_commit_type(tok)?
+            continue
+        }
+        fail merman_model.ParseError.DiagramParse {
+            diagram_type: "gitGraph",
+            message: "unexpected commit argument: ${line[pos..]}",
+        }
+    }
+    let commit_id = if id.is_empty() {
+        let hex = derive_deterministic_hex("git-graph.commit-id", db.seq.to_u64(), 7)
+        "${db.seq}-$hex"
+    } else {
+        id.clone()
+    }
+    let parents: Vec<str> = match db.head {
+        .Some(h) => [h.clone()],
+        .None => [],
+    }
+    if db.commits.contains(commit_id) {
+        db.dup_warning = true
+    }
+    let commit = merman_model.GitGraphCommit {
+        id: commit_id.clone(),
+        message: move msg,
+        seq: db.seq,
+        commit_type: ctype,
+        tags: move tags,
+        parents: move parents,
+        branch: db.curr_branch.clone(),
+    }
+    db.seq += 1
+    db.head = .Some(commit_id.clone())
+    db.commits.insert(commit_id.clone(), move commit)
+    db.branches.insert(db.curr_branch.clone(), .Some(move commit_id))
+}
+
+priv fn parse_and_exec_branch(line: str, mut pos: u64, mut db: GitDb) fails { merman_model.ParseError } {
+    let name = take_git_name_token(line, mut pos)?
+    let order: f64 = 0.0
+    skip_git_ws(line, mut pos)
+    if pos < line.len() {
+        if !consume_git_arg(line, mut pos, "order") {
+            fail merman_model.ParseError.DiagramParse {
+                diagram_type: "gitGraph",
+                message: "unexpected branch argument: ${line[pos..]}",
+            }
+        }
+        let tok = take_git_bare(line, mut pos)?
+        order = (try std.num.parse_f64(tok)).ok() ?? fail merman_model.ParseError.DiagramParse {
+            diagram_type: "gitGraph",
+            message: "invalid branch order: $tok",
+        }
+    }
+    expect_git_eol(line, pos, "branch")?
+    let clean_name = git_sanitize_text(name)
+    if db.branches.contains(clean_name) {
+        fail merman_model.ParseError.DiagramParse {
+            diagram_type: "gitGraph",
+            message: "Trying to create an existing branch. (Help: Either use a new name if you want create a new branch or try using \"checkout $clean_name\")",
+        }
+    }
+    db.branches.insert(clean_name.clone(), db.head.clone())
+    db.branch_order.insert(clean_name.clone(), order)
+    db.branch_names.push(clean_name.clone())
+    git_db_checkout(mut db, clean_name)?
+}
+
+priv fn git_db_checkout(mut db: GitDb, branch: str) fails { merman_model.ParseError } {
+    let clean = git_sanitize_text(branch)
+    let .Some(head_opt) = (try db.branches.get(clean)).ok() else {
+        fail merman_model.ParseError.DiagramParse {
+            diagram_type: "gitGraph",
+            message: "Trying to checkout branch which is not yet created.",
+        }
+    }
+    db.curr_branch = move clean
+    db.head = head_opt.clone()
+}
+
+priv fn parse_and_exec_merge(line: str, mut pos: u64, mut db: GitDb) fails { merman_model.ParseError } {
+    let other_branch = take_git_name_token(line, mut pos)?
+    let custom_id: Option<str> = .None
+    let custom_type: Option<i64> = .None
+    let tags: Vec<str> = []
+    while true {
+        skip_git_ws(line, mut pos)
+        if pos >= line.len() { break }
+        if consume_git_arg(line, mut pos, "id") {
+            let v = take_git_quoted(line, mut pos)?
+            custom_id = if v.is_empty() { .None } else { .Some(move v) }
+            continue
+        }
+        if consume_git_arg(line, mut pos, "tag") {
+            tags.push(take_git_quoted(line, mut pos)?)
+            continue
+        }
+        if consume_git_arg(line, mut pos, "type") {
+            let tok = take_git_bare(line, mut pos)?
+            custom_type = .Some(parse_git_commit_type(tok)?)
+            continue
+        }
+        fail merman_model.ParseError.DiagramParse {
+            diagram_type: "gitGraph",
+            message: "unexpected merge argument: ${line[pos..]}",
+        }
+    }
+    let curr = db.curr_branch.clone()
+    if curr == other_branch {
+        fail merman_model.ParseError.DiagramParse {
+            diagram_type: "gitGraph",
+            message: "Incorrect usage of \"merge\". Cannot merge a branch to itself",
+        }
+    }
+    let curr_head = (try db.branches.get(curr)).ok() ?? .None
+    let other_head = (try db.branches.get(other_branch)).ok() ?? .None
+    let .Some(curr_id) = curr_head else {
+        fail merman_model.ParseError.DiagramParse {
+            diagram_type: "gitGraph",
+            message: "Incorrect usage of \"merge\". Current branch ($curr)has no commits",
+        }
+    }
+    let .Some(other_id) = other_head else {
+        fail merman_model.ParseError.DiagramParse {
+            diagram_type: "gitGraph",
+            message: "Incorrect usage of \"merge\". Branch to be merged ($other_branch) has no commits",
+        }
+    }
+    if curr_id == other_id {
+        fail merman_model.ParseError.DiagramParse {
+            diagram_type: "gitGraph",
+            message: "Incorrect usage of \"merge\". Both branches have same head",
+        }
+    }
+    if custom_id is .Some(cid) && db.commits.contains(cid) {
+        fail merman_model.ParseError.DiagramParse {
+            diagram_type: "gitGraph",
+            message: "Incorrect usage of \"merge\". Commit with id:$cid already exists",
+        }
+    }
+    let has_custom = custom_id.is_some()
+    let merge_id = match custom_id {
+        .Some(cid) => cid.clone(),
+        .None => "${db.seq}-${derive_deterministic_hex("git-graph.commit-id", db.seq.to_u64(), 7)}",
+    }
+    let commit = merman_model.GitGraphCommit {
+        id: merge_id.clone(),
+        message: "merged branch $other_branch into $curr",
+        seq: db.seq,
+        commit_type: merman_model.GIT_COMMIT_MERGE,
+        tags: move tags,
+        parents: [curr_id.clone(), other_id.clone()],
+        branch: curr.clone(),
+        custom_type,
+        custom_id: .Some(has_custom),
+    }
+    db.seq += 1
+    db.head = .Some(merge_id.clone())
+    db.commits.insert(merge_id.clone(), move commit)
+    db.branches.insert(curr, .Some(move merge_id))
+}
+
+priv fn parse_and_exec_cherry_pick(
+    line: str,
+    mut pos: u64,
+    mut db: GitDb
+) fails { merman_model.ParseError } {
+    let cp_id = ""
+    let cp_parent = ""
+    let cp_tags: Option<Vec<str>> = .None
+    while true {
+        skip_git_ws(line, mut pos)
+        if pos >= line.len() { break }
+        if consume_git_arg(line, mut pos, "id") {
+            cp_id = take_git_quoted(line, mut pos)?
+            continue
+        }
+        if consume_git_arg(line, mut pos, "parent") {
+            cp_parent = take_git_quoted(line, mut pos)?
+            continue
+        }
+        if consume_git_arg(line, mut pos, "tag") {
+            let v = take_git_quoted(line, mut pos)?
+            let cur = match move cp_tags {
+                .Some(list) => move list,
+                .None => [],
+            }
+            if !v.is_empty() { cur.push(move v) }
+            cp_tags = .Some(move cur)
+            continue
+        }
+        fail merman_model.ParseError.DiagramParse {
+            diagram_type: "gitGraph",
+            message: "unexpected cherry-pick argument: ${line[pos..]}",
+        }
+    }
+    let .Some(src) = (try db.commits.get(cp_id)).ok() else {
+        fail merman_model.ParseError.DiagramParse {
+            diagram_type: "gitGraph",
+            message: "Incorrect usage of \"cherryPick\". Source commit id should exist and provided",
+        }
+    }
+    if src.branch == db.curr_branch {
+        fail merman_model.ParseError.DiagramParse {
+            diagram_type: "gitGraph",
+            message: "Incorrect usage of \"cherryPick\". Source commit is already on current branch",
+        }
+    }
+    let .Some(head_id) = db.head else {
+        fail merman_model.ParseError.DiagramParse {
+            diagram_type: "gitGraph",
+            message: "Incorrect usage of \"cherry-pick\". Current branch (${db.curr_branch})has no commits",
+        }
+    }
+    let tags: Vec<str> = match move cp_tags {
+        .Some(list) => move list,
+        .None => {
+            let t = "cherry-pick:${src.id}"
+            if src.commit_type == merman_model.GIT_COMMIT_MERGE {
+                t.push("|parent:$cp_parent")
+            }
+            [move t]
+        },
+    }
+    let new_id = "${db.seq}-${derive_deterministic_hex("git-graph.commit-id", db.seq.to_u64(), 7)}"
+    let commit = merman_model.GitGraphCommit {
+        id: new_id.clone(),
+        message: "cherry-picked ${src.message} into ${db.curr_branch}",
+        seq: db.seq,
+        commit_type: merman_model.GIT_COMMIT_CHERRY_PICK,
+        tags: move tags,
+        parents: [head_id.clone(), src.id.clone()],
+        branch: db.curr_branch.clone(),
+    }
+    db.seq += 1
+    db.head = .Some(new_id.clone())
+    db.commits.insert(new_id.clone(), move commit)
+    db.branches.insert(db.curr_branch.clone(), .Some(move new_id))
+}
+
+priv fn finalize_git_model(db: GitDb) -> merman_model.GitGraphDiagramModel {
+    let b_entries: Vec<(str, f64, u64)> = []
+    for i in 0..db.branch_names.len() {
+        let name = db.branch_names[i]
+        let ord = (try db.branch_order.get(name)).ok() ?? 0.0
+        b_entries.push((name.clone(), ord, i))
+    }
+    b_entries.sort_by { a, b =>
+        if a.1 < b.1 { return .Less }
+        if a.1 > b.1 { return .Greater }
+        a.2.cmp(b.2)
+    }
+    let branches: Vec<merman_model.GitGraphBranch> = []
+    for (name, _, _) in b_entries {
+        branches.push(merman_model.GitGraphBranch { name: name.clone() })
+    }
+    let commits: Vec<merman_model.GitGraphCommit> = []
+    for c in db.commits.values_view() {
+        commits.push(c.clone())
+    }
+    commits.sort_by { a, b => a.seq.cmp(b.seq) }
+    merman_model.GitGraphDiagramModel {
+        diagram_type: "gitGraph",
+        commits: move commits,
+        branches: move branches,
+        current_branch: db.curr_branch.clone(),
+        direction: db.direction.clone(),
+        title: if db.title.is_empty() { .None } else { .Some(db.title.clone()) },
+        acc_title: if db.acc_title.is_empty() { .None } else { .Some(db.acc_title.clone()) },
+        acc_descr: if db.acc_descr.is_empty() { .None } else { .Some(db.acc_descr.clone()) },
+        has_duplicate_commit_warning: db.dup_warning,
+        parallel_commits: db.parallel_commits,
+    }
+}

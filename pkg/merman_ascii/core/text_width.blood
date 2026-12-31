@@ -1,0 +1,317 @@
+// Terminal cell-width measurement, label wrapping, and structured ReadingDoc serializer.
+// Ported from merman-ascii-core-0.13.1/src/{safe_text/width,primitives/label,reading}.rs.
+namespace merman_ascii
+
+/// Measures display width of a single grapheme cluster under the requested width profile.
+pub fn grapheme_display_width(grapheme: str, profile: merman_model.TerminalWidthProfile) -> u64 {
+    if grapheme.is_empty() { return 0 }
+    if grapheme.len() == 1 {
+        let b = grapheme.byte(0)
+        if b >= 0x20 && b < 0x7f { return 1 }
+        return 0
+    }
+    let w = unicode.text_width(grapheme)
+    if profile == .Cjk && w == 1 && is_east_asian_ambiguous_box(grapheme) {
+        return 2
+    }
+    w
+}
+
+priv fn is_east_asian_ambiguous_box(grapheme: str) -> bool {
+    let c = grapheme.decode_char(0).c
+    (c >= 0x2500 && c <= 0x259f) || (c >= 0x2190 && c <= 0x21ff)
+}
+
+/// Measures display width of a single terminal line (without newlines).
+pub fn line_display_width(line: str, profile: merman_model.TerminalWidthProfile) -> u64 {
+    if line.is_ascii() {
+        let w: u64 = 0
+        for i in 0..line.len() {
+            let b = line.byte(i)
+            if b >= 0x20 && b < 0x7f { w += 1 }
+        }
+        return w
+    }
+    let total: u64 = 0
+    let pos: u64 = 0
+    while pos < line.len() {
+        let end = merman_model.next_grapheme_end(line, pos)
+        total += grapheme_display_width(line[pos..end], profile)
+        pos = end
+    }
+    total
+}
+
+/// Wraps normalized text into display lines of at most `cols` columns, matching `primitives/label.rs`.
+/// Keeps `\u{HEX}` visible escapes atomic when they fit within `cols`, and splits after spaces.
+pub fn wrap_reading_lines(
+    raw: str,
+    cols: u64,
+    profile: merman_model.TerminalWidthProfile,
+    mut ledger: merman_model.ResourceLedger
+) -> Vec<str> fails { merman_model.AsciiError } {
+    if cols == 0 {
+        fail merman_model.AsciiError.InvalidOption {
+            field: "cols",
+            message: "must be positive",
+        }
+    }
+    let out: Vec<str> = []
+    let pstart: u64 = 0
+    let raw_len = raw.len()
+    let done = false
+    while !done {
+        let pend = find_lf_from(raw, pstart)
+        let para = raw[pstart..pend]
+        wrap_single_paragraph(para, cols, profile, mut ledger, mut out)?
+        if pend >= raw_len {
+            done = true
+        } else {
+            pstart = pend + 1
+        }
+    }
+    move out
+}
+
+priv fn wrap_single_paragraph(
+    paragraph: str,
+    cols: u64,
+    profile: merman_model.TerminalWidthProfile,
+    mut ledger: merman_model.ResourceLedger,
+    mut out: Vec<str>
+) fails { merman_model.AsciiError } {
+    let text = merman_model.normalize_terminal_line_text(paragraph)
+    let start: u64 = 0
+    let used: u64 = 0
+    let boundary: Option<(u64, u64)> = .None
+    let pos: u64 = 0
+    let len = text.len()
+    while pos < len {
+        let end = merman_model.next_grapheme_end(text, pos)
+        let cluster = text[pos..end]
+        let cells = grapheme_display_width(cluster, profile)
+        let advance = end
+        if cluster == "\\" && text[pos..].starts_with("\\u{") {
+            if match_escape_token_len(text, pos, cols) is .Some(esc_len) {
+                cells = esc_len
+                advance = pos + esc_len
+            }
+        }
+        if cells > cols {
+            fail merman_model.AsciiError.WidthOverflow {
+                max_width: cols,
+                actual_width: cells,
+                profile,
+            }
+        }
+        while used + cells > cols {
+            let (split_end, consumed) = match boundary {
+                .Some(pair) => {
+                    boundary = .None
+                    pair
+                },
+                .None => (pos, used),
+            }
+            ledger.charge_layout_work(1)?
+            out.push(text[start..split_end].clone())
+            start = split_end
+            used -= consumed
+        }
+        used += cells
+        if cluster == " " {
+            boundary = .Some((pos + 1, used))
+        }
+        pos = advance
+    }
+    ledger.charge_layout_work(1)?
+    out.push(text[start..].clone())
+}
+
+priv fn match_escape_token_len(text: str, start: u64, cols: u64) -> Option<u64> {
+    let hex_start = start + 3
+    let len = text.len()
+    let scan = hex_start
+    let digits: u64 = 0
+    while scan < len && digits < 7 {
+        let b = text.byte(scan)
+        if b == '}' {
+            if digits > 0 && digits + 4 <= cols {
+                return .Some(digits + 4)
+            }
+            return .None
+        }
+        if !is_ascii_hex(b) { return .None }
+        scan += 1
+        digits += 1
+    }
+    .None
+}
+
+priv fn is_ascii_hex(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+priv fn find_lf_from(s: str, start: u64) -> u64 {
+    let i = start
+    while i < s.len() {
+        if s.byte(i) == '\n' { return i }
+        i += 1
+    }
+    s.len()
+}
+
+/// Wraps a node or edge label on word boundaries up to `max_width` columns (for diagrammatic boxes).
+pub fn wrap_node_label_lines(
+    raw_lines: Vec<str>,
+    max_width: Option<u64>,
+    profile: merman_model.TerminalWidthProfile
+) -> Vec<str> {
+    let out: Vec<str> = []
+    for raw_line in raw_lines {
+        let norm = merman_model.normalize_terminal_line_text(raw_line)
+        let .Some(limit) = max_width else {
+            out.push(move norm)
+            continue
+        }
+        if line_display_width(norm, profile) <= limit {
+            out.push(move norm)
+            continue
+        }
+        wrap_words_into(norm, limit, profile, mut out)
+    }
+    if out.is_empty() {
+        out.push("")
+    }
+    move out
+}
+
+priv fn wrap_words_into(
+    text: str,
+    max_width: u64,
+    profile: merman_model.TerminalWidthProfile,
+    mut out: Vec<str>
+) {
+    let limit = if max_width == 0 { 1 } else { max_width }
+    let current = ""
+    let current_w: u64 = 0
+    let word = ""
+    let word_w: u64 = 0
+    let pos: u64 = 0
+    let len = text.len()
+    while pos < len {
+        let end = merman_model.next_grapheme_end(text, pos)
+        let g = text[pos..end]
+        pos = end
+        if g == " " || g == "\t" {
+            flush_word(mut word, mut word_w, mut current, mut current_w, limit, mut out)
+            continue
+        }
+        let gw = grapheme_display_width(g, profile)
+        if word_w > 0 && word_w + gw > limit {
+            if current_w > 0 {
+                out.push(std.mem.take(mut current))
+                current_w = 0
+            }
+            out.push(std.mem.take(mut word))
+            word_w = 0
+        }
+        word.push(g)
+        word_w += gw
+    }
+    flush_word(mut word, mut word_w, mut current, mut current_w, limit, mut out)
+    if current_w > 0 {
+        out.push(move current)
+    }
+}
+
+priv fn flush_word(
+    mut word: str,
+    mut word_w: u64,
+    mut current: str,
+    mut current_w: u64,
+    limit: u64,
+    mut out: Vec<str>
+) {
+    if word.is_empty() { return }
+    let sep: u64 = if current_w > 0 { 1 } else { 0 }
+    if current_w > 0 && current_w + sep + word_w > limit {
+        out.push(std.mem.take(mut current))
+        current_w = 0
+        sep = 0
+    }
+    if sep == 1 { current.push(" ") }
+    current.push(std.mem.take(mut word))
+    current_w += sep + word_w
+    word_w = 0
+}
+
+/// Structured-text fallback document builder matching `merman-ascii-core/src/reading.rs`.
+pub struct ReadingDoc {
+    priv max_width: u64
+    priv profile: merman_model.TerminalWidthProfile
+    priv output: str = ""
+    priv lines: u64 = 0
+}
+
+pub fn ReadingDoc.new(
+    max_width: u64,
+    profile: merman_model.TerminalWidthProfile
+) -> ReadingDoc fails { merman_model.AsciiError } {
+    if max_width == 0 {
+        fail merman_model.AsciiError.InvalidOption {
+            field: "max_width",
+            message: "must be positive",
+        }
+    }
+    ReadingDoc { max_width, profile }
+}
+
+pub fn ReadingDoc.line(
+    mut doc: ReadingDoc,
+    text: str,
+    family: str,
+    mut ledger: merman_model.ResourceLedger
+) fails { merman_model.AsciiError } {
+    doc.indented(0, text, family, mut ledger)?
+}
+
+pub fn ReadingDoc.indented(
+    mut doc: ReadingDoc,
+    depth: u64,
+    text: str,
+    family: str,
+    mut ledger: merman_model.ResourceLedger
+) fails { merman_model.AsciiError } {
+    ledger.check_nesting_depth(depth)?
+    let max_indent = if doc.max_width > 2 { doc.max_width - 2 } else { 0 }
+    let indent = std.num.min(depth * 2, max_indent)
+    let avail = doc.max_width - indent
+    let wrapped = wrap_reading_lines(text, avail, doc.profile, mut ledger) catch {
+        merman_model.AsciiError.WidthOverflow { max_width, actual_width, profile: _ } => {
+            fail merman_model.AsciiError.FallbackUnavailable {
+                diagram_type: family.clone(),
+                max_width,
+                actual_width,
+            }
+        },
+        other => fail other,
+    }
+    for row in wrapped {
+        let prefix = if row.is_empty() { 0 } else { indent }
+        let cells = prefix + line_display_width(row, doc.profile)
+        ledger.charge_document_cells(cells)?
+        ledger.charge_layout_work(prefix)?
+        if doc.lines > 0 {
+            doc.output.push("\n")
+        }
+        for _ in 0..prefix {
+            doc.output.push(" ")
+        }
+        doc.output.push(row)
+        doc.lines += 1
+    }
+}
+
+pub fn ReadingDoc.finish(move doc: ReadingDoc) -> str {
+    move doc.output
+}

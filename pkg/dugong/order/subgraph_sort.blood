@@ -1,0 +1,178 @@
+// Subgraph barycenter sorting pass for OrderWorkspace from dugong-0.13.1/src/order/workspace.rs.
+namespace dugong
+
+priv struct SortSubgraphFrame {
+    priv local_ix: u64
+    priv barycenters: Vec<BarycenterEntryIx>
+    priv border_left: Option<u64>
+    priv border_right: Option<u64>
+}
+
+priv enum SortSubgraphStep {
+    Enter(u64)
+    Exit(SortSubgraphFrame)
+}
+
+priv fn order_workspace_sort_rank(
+    mut ws: OrderWorkspace,
+    g: Graph,
+    rank: u64,
+    rel: Relationship,
+    bias_right: bool,
+    mut budget: WorkBudget
+) -> Vec<u64> fails { WorkError } {
+    if rank >= ws.layers.len() { return [] }
+    let neighbors = match rel {
+        .InEdges => ws.in_neighbors.view_of(),
+        .OutEdges => ws.out_neighbors.view_of(),
+    }
+    let layer = ws.layers[rank]
+    sort_assembly_begin_rank(mut ws.scratch.assembly, layer.nodes.len())
+    let stack: Vec<SortSubgraphStep> = [.Enter(layer.root)]
+
+    while (try stack.pop()) is .Ok(step) {
+        match move step {
+            .Enter(local_ix) => {
+                let bl: Option<u64> = match layer.nodes[local_ix].border_left {
+                    .Some(ix) => layer_rank_local_ix(layer, ix),
+                    .None => .None,
+                }
+                let br: Option<u64> = match layer.nodes[local_ix].border_right {
+                    .Some(ix) => layer_rank_local_ix(layer, ix),
+                    .None => .None,
+                }
+                let movable: Vec<u64> = []
+                for c in layer.nodes[local_ix].children {
+                    if bl is .Some(bl_ix) && br is .Some(br_ix) && (c == bl_ix || c == br_ix) {
+                        continue
+                    }
+                    movable.push(c)
+                }
+                let bcs = compute_barycenters_ix(g, layer, neighbors, ws.tracked_orders.view_of(), movable.view_of())
+                let nested: Vec<u64> = []
+                for entry in bcs {
+                    if !layer.nodes[entry.v_ix].children.is_empty() {
+                        nested.push(entry.v_ix)
+                    }
+                }
+                stack.push(.Exit(SortSubgraphFrame {
+                    local_ix,
+                    barycenters: move bcs,
+                    border_left: bl,
+                    border_right: br,
+                }))
+                let k = nested.len()
+                while k > 0 {
+                    k -= 1
+                    stack.push(.Enter(nested[k]))
+                }
+            },
+            .Exit(frame) => {
+                let f = move frame
+                for i in 0..f.barycenters.len() {
+                    let v_ix = f.barycenters[i].v_ix
+                    if sort_assembly_subgraph(ws.scratch.assembly, v_ix) is .Some(sg) {
+                        f.barycenters[i] = merge_barycenter_with_sg(f.barycenters[i], sg)
+                    }
+                }
+                resolve_conflicts_ix(
+                    layer,
+                    f.barycenters.view_of(),
+                    ws.constraints,
+                    mut ws.scratch,
+                    neighbors.len(),
+                    mut budget
+                )?
+                let has_borders = f.border_left.is_some() && f.border_right.is_some()
+                let start = ws.scratch.assembly.items.len()
+                let len: u64 = 0
+                if has_borders && f.border_left is .Some(bl) {
+                    ws.scratch.assembly.items.push(.Node(bl))
+                    len += 1
+                }
+                let (added, bc, w) = sort_ix_into_assembly(
+                    ws.scratch.resolved.view_of(),
+                    bias_right,
+                    ws.scratch.group_members.view_of(),
+                    mut ws.scratch.sortable,
+                    mut ws.scratch.unsortable,
+                    mut ws.scratch.assembly
+                )
+                len += added
+                let final_bc = bc
+                let final_w = w
+                if has_borders && f.border_left is .Some(bl) && f.border_right is .Some(br) {
+                    ws.scratch.assembly.items.push(.Node(br))
+                    len += 1
+                    let l_nb = first_weighted_neighbor_orig(layer, neighbors, bl)
+                    let r_nb = first_weighted_neighbor_orig(layer, neighbors, br)
+                    if l_nb is .Some(left_o) && r_nb is .Some(right_o) {
+                        let lo = (layer_rank_order_by_original(layer, g, ws.tracked_orders.view_of(), left_o) ?? 0).to_f64()
+                        let ro = (layer_rank_order_by_original(layer, g, ws.tracked_orders.view_of(), right_o) ?? 0).to_f64()
+                        let pbc = final_bc ?? 0.0
+                        let pw = final_w ?? 0.0
+                        let denom = pw + 2.0
+                        final_bc = .Some((pbc * pw + lo + ro) / denom)
+                        final_w = .Some(denom)
+                    }
+                }
+                sort_assembly_finish(mut ws.scratch.assembly, f.local_ix, start, len, final_bc, final_w)
+            },
+        }
+    }
+    sort_assembly_flatten(mut ws.scratch.assembly, layer.root)
+}
+
+priv fn compute_barycenters_ix(
+    g: Graph,
+    layer: LayerRank,
+    neighbors: [Vec<WeightedNeighbor>],
+    tracked_orders: [bool],
+    movable: [u64]
+) -> Vec<BarycenterEntryIx> {
+    let out: Vec<BarycenterEntryIx> = Vec.with_capacity(movable.len())
+    for local_ix in movable {
+        let .Some(orig) = layer_rank_original_ix(layer, local_ix) else {
+            out.push(BarycenterEntryIx { v_ix: local_ix, barycenter: .None, weight: .None })
+            continue
+        }
+        if orig >= neighbors.len() || neighbors[orig].is_empty() {
+            out.push(BarycenterEntryIx { v_ix: local_ix, barycenter: .None, weight: .None })
+            continue
+        }
+        let sum: f64 = 0.0
+        let weight: f64 = 0.0
+        for nb in neighbors[orig] {
+            let ord = (layer_rank_order_by_original(layer, g, tracked_orders, nb.original_ix) ?? 0).to_f64()
+            sum += nb.weight * ord
+            weight += nb.weight
+        }
+        out.push(BarycenterEntryIx { v_ix: local_ix, barycenter: .Some(sum / weight), weight: .Some(weight) })
+    }
+    out
+}
+
+priv fn first_weighted_neighbor_orig(
+    layer: LayerRank,
+    neighbors: [Vec<WeightedNeighbor>],
+    local_ix: u64
+) -> Option<u64> {
+    let .Some(orig) = layer_rank_original_ix(layer, local_ix) else { return .None }
+    if orig >= neighbors.len() || neighbors[orig].is_empty() { return .None }
+    .Some(neighbors[orig][0].original_ix)
+}
+
+priv fn merge_barycenter_with_sg(target: BarycenterEntryIx, sg: SubgraphOrder) -> BarycenterEntryIx {
+    let .Some(obc) = sg.barycenter else { return target }
+    let ow = sg.weight ?? 0.0
+    if target.barycenter is .Some(bc) && target.weight is .Some(w) {
+        let denom = w + ow
+        BarycenterEntryIx {
+            v_ix: target.v_ix,
+            barycenter: .Some((bc * w + obc * ow) / denom),
+            weight: .Some(denom),
+        }
+    } else {
+        BarycenterEntryIx { v_ix: target.v_ix, barycenter: .Some(obc), weight: .Some(ow) }
+    }
+}
