@@ -24,6 +24,7 @@
 - **The second random test** has no model, only rules: nobody's text gets lost, undo and redo give the same texts, and `--resume` would bring back what's on the screen. It notices findings 1 and 3 if their repairs are taken out.
 - **After Port core's reading of 71bf632e:** text that replaces some right in front of the cursor, from the start of the line on, sent the typing behind its line break. Repaired, with a failing test first.
 - **With the selections:** each edit notes the selection once, in `with_document_edit`. `outside_edits_selection_tests.blood` has both together. Whoever replaces a whole line still takes both ends of a selection in it to the start of that line and behind it, also in Normal mode; `u` brings the right ends back.
+- **Found with it, both reds, tried on 2026-12-31:** after a reload or a formatter program has changed any line, `gv` and `:'<,'>` cover the whole file. The entry for `BUGS.md` is d9fcf378 on `typing-outside`, and goes in after the review. The repair isn't part of this branch.
 - **Tests on fb90a8bb,** side lane, 2026-12-30: 234 of 234 of its own, around it and of the selections, and 263 of 263 recordings in the same four files.
 - **Tests on 71bf632e,** side lane, 2026-12-30: 193 of 193 of its own and around it, and 263 of 263 recordings in `completions`, `reloads`, `formatters` and `server_edits`.
 - **Third round, on 99652ae4,** by a fresh Claude and Port core, each finding with a failing test first:
