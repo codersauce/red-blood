@@ -571,7 +571,9 @@ I expect no old session to change because of `J`, `gJ` or `.`: those that join a
 1. **Red's own three new tests in `tests/editing.rs`,** by `record-red editing`: about 93 sessions (6 with a key of your own for joining, 12 for dot, 75 for every key of Visual mode with dot after it). **The 75 needed care:** the test takes the keys from a `HashMap`, so their order, and with it each session's number, would change with every run. `edit-red` sorts them now. At the old pin that changes nothing, because the test isn't there.
 2. **`found`:** `J` and `gJ` with `gv` after it, `3.` then `u` and `.`, a selection of one line, empty lines, and a macro with `J` and `.`.
 3. **Flare:** `edit.join` in all three Visual modes, and the five cases of #640, where the old pin hangs. `guide_search_tests.blood` has them as tests so far.
-4. **Handing over a terminal to Claude Code** (M9). `Script.set_kind` in 0.18.0 makes the recorder's stand-in Claude.
+4. **Handing over a terminal to Claude Code** (M9) needs no recording any more: since #650 the question is the same for both agents, and the recordings with red 0.18.1 come out as they were.
+
+**Recorded so far:** 1 with 91 sessions, 2 with 13 (`JOINED` in `record-dialogs`), and 3 with 10. **Left out until the user decides:** 6 of red's own sessions in `editing`, `a_key_that_only_joins_lines_ends_visual_mode_too`. They end with `gv` after a join, where red selects the whole joined line and the port, as Neovim, the text that was selected before (`PLAN.md`). What red's test checks there, the mode and the line, is the same in the port. They would need 6 rows in `later.tsv`. Of #640's five cases, the one with a second offer stays a test only: its key waits 280 ms for a word, and the search can end meanwhile, so a recording would differ from run to run.
 
 `red/blood_mode/fixtures/spills.jsonl` stays. `record-blood` can use the pinned copy afterwards instead of one of its own.
 
