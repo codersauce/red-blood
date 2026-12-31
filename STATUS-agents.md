@@ -2,7 +2,14 @@
 
 **Merged: `undo-in-open-step` and the list for ten recordings,** with the fifteenth package (fbf1b8b0, pull request 56). The user said yes to the ten.
 
-**In work, not to merge yet: `selection-after-reload` 5da9dbaa, on top of `edits-while-typing` d5affe76,** for the nineteenth package, with `main` 260e0675 (the eighteenth) and Blood 0.0.28 in it. Port core has read `edits-while-typing` completely and has nothing left there. After the trials with the finished program, a fresh reviewer reads the speed steps, `kept_line` and `kept_places` together, and then comes the complete round.
+**Ready to merge: `selection-after-reload` a6d65e5b,** for the nineteenth package, with `edits-while-typing` and `main` 3437efeb in it. Port core has read it up to 21e91ee5 and bundles it with other branches for the complete round.
+- **Compared with red's pull request 677 on 2026-12-31:** marks and selections stay in their lines (21e91ee5), `I` over several rows and several cursors go on after an edit from outside, and an emptied file is shown after 0.75 seconds. Red's cases and its random test are in the port, unchanged.
+- **Outside of Insert mode (df991ee4):** cursor, running selection and window stay with their text. A window at the start of the file goes on showing it while the cursor is visible, so no recording changes.
+- **Tests:** ten recording files without a difference, `lib` with the known 27 (26 Helix, 1 Mermaid). My random test passes for 21,000 runs. On 81de263c, it finds 13 failures in about 2,000.
+- **Differences from 677 that stay:** in `BUGS.md`, and in my message to Port core on 2026-12-31.
+- **After the merge:** tell Port catch-up about `follow_insertion` in `red/editor/events/process.blood` and about the wait for emptied files.
+
+**Before that, up to 5da9dbaa:**
 - **Speed, asked for by Port core:** a whole new text is compared once (311c4d1b), the window uses that comparison (c962e552), and all comparisons of an edit share 250 ms (d3bb174f). While typing, 2 MB with every line changed take 256 ms instead of 1,047, and an added line in 60 MB takes 11 instead of 442. Three runs each on this Mac. The final numbers come from the second Mac.
 - **`kept_line`:** in a long file whose every line changes, the cursor went to the end of the text (line 80 to 199 in 90 KB), also before the speed steps. Now it keeps its line (7d604468). Port core found two mistakes in that, both repaired in d5affe76: deleted lines, and a block that gets shorter.
 - **`kept_places`:** after an edit from outside, the last selection, marks and the jump list stay with their lines, in every mode, also after undo, redo and a revert. Expected lines from Neovim. In both reds, they went to the start or the end of the text (`BUGS.md`).
@@ -10,7 +17,7 @@
 - **Decided by Port core:** without a line break at the end of the file, a range whose lines are all gone changes the last line. For the later small branch: a second window when the time runs out (`BUGS.md`), and undo and redo of such an edit, which compare twice.
 - **Tests:** d5affe76 in the side lane, 247 tests and 263 recordings, no failure. ce2c9da9: no difference in eleven recording files; in `lib` 27 fail, and whether these are the same as on `main` is being compared.
 - **One test of `main` fails on this branch, waiting for an answer:** "a step of an agent, seen from two windows" expects that new lines right above a selected line belong to the range (lines 2 to 4). The branch and Neovim have line 4, the selected one. Nothing changed until the answer is here.
-- **Not run yet:** the five tests in `red/editor/multi_cursor` (over 14 GB), all recordings with `--all` and `--plugins`, and the finished program. They need the big lane, asked for on 2026-12-31.
+- **Not run yet:** all recordings with `--all` and `--plugins`. They're part of the complete round. The recordings of `multi_cursor` pass on 21e91ee5 (15.8 GB).
 
 **Earlier, about `edits-while-typing`:**
 - **The shape:** one function, `edit_while_typing` in `red/editor/edit/outside.blood`, for an agent, a changed file, a forced reload, formatters, language servers and a revert. It does nothing if the text stays the same. It only works for the document that the user types in. Outside of Insert mode, each caller does what it does in `main`, but first ends a step that's still open behind the command line.
