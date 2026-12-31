@@ -29,6 +29,7 @@ As of 2026-12-31. Six are open: 1, 2, 3, 4, 6 and 7. None of them is urgent. Eve
 - **Helix mode: `:earlier 3` goes back three steps.** Rust red only goes back one, whatever the number is.
 - **Helix mode: a click into another window while typing.** Rust red ends there. In the port, you go on typing in the other file, and each file gets its own undo step.
 - **Searches: `.*foo|.*bar` finds the first half first.** In `a foo bar`, `s` in Helix mode selects `a foo` and ` bar` in the port, as Perl's rules say. Rust red selects the whole line, because of a mistake in Rust's regex library. It takes two halves with the same start, and a start that can have several lengths.
+- **`:!` and filters: Ctrl-c also stops a program that the command left behind,** as long as it still holds the output. Rust red ignores Ctrl-c then, and only quitting ends the wait. The port has always done it this way.
 
 **The beta**
 - It comes as a package, not as a build on your Mac as `PLAN.md` says.
