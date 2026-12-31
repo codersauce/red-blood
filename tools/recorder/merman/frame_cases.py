@@ -16,15 +16,15 @@ TITLES = "Client Server Build Deploy Storage Workers".split()
 LABELS = ["yes", "no", "retry", "on failure"]
 
 
-def tree(rng, boxes, frames):
+def tree(rng, boxes, frames, keep_empty=False):
     """Puts every box and every frame but the first into one of the frames before it, or at the top."""
     inside = {frame: [] for frame in range(frames)} | {None: []}
     for frame in range(frames):
         inside[rng.choice([None, *range(frame)])].append(("frame", frame))
     for box in range(boxes):
         inside[rng.choice([None, *range(frames), *range(frames)])].append(("box", box))
-    for frame in range(frames):  # A frame without anything isn't drawn.
-        if not inside[frame]:
+    for frame in range(frames):
+        if not inside[frame] and not keep_empty:
             inside[frame].append(("box", boxes))
             boxes += 1
     return inside, boxes
@@ -35,9 +35,9 @@ def arrows(rng, count):
     return pairs + [tuple(rng.sample(range(count), 2)) for _ in range(rng.choice([0, 0, 1])) if count > 1]
 
 
-def flowchart(rng):
-    frames = rng.randrange(1, 5)
-    inside, boxes = tree(rng, rng.randrange(2, 7), frames)
+def flowchart(rng, keep_empty=False):
+    frames = rng.randrange(2 if keep_empty else 1, 5)
+    inside, boxes = tree(rng, rng.randrange(1, 4) if keep_empty else rng.randrange(2, 7), frames, keep_empty)
     title = rng.sample(TITLES, frames)
 
     def lines_of(frame, depth):
@@ -54,7 +54,7 @@ def flowchart(rng):
     lines = ["flowchart " + rng.choice(["TD", "TD", "LR", "LR", "BT", "RL"]), *lines_of(None, 1)]
     ends = [chr(65 + index) for index in range(boxes)]
     for a, b in arrows(rng, boxes):
-        to = rng.choice(title) if rng.random() < 0.1 else ends[b]
+        to = rng.choice(title) if rng.random() < (0.4 if keep_empty else 0.1) else ends[b]
         text = f"|{rng.choice(LABELS)}|" if rng.random() < 0.2 else ""
         lines.append(f"  {ends[a]} {rng.choice(['-->', '-->', '-.->', '---'])}{text} {to}")
     return lines
@@ -93,7 +93,32 @@ def state(rng):
     return lines + list(lines_of(None, 1))
 
 
-for name, family, make, layout in [("frames", "flowchart", flowchart, "Auto"), ("states", "state", state, "Standard")]:
+def empty_frames(rng):
+    return flowchart(rng, keep_empty=True)
+
+
+def empty_parts(rng):
+    """States with several parts, some of them without anything."""
+    lines = ["stateDiagram-v2", *rng.choice([[], [], ["  direction LR"], ["  direction BT"]])]
+    for frame in range(rng.choice([1, 1, 2])):
+        lines.append(f"  state {TITLES[frame]} {{")
+        parts = rng.randrange(2, 5)
+        full = rng.randrange(parts)
+        for part in range(parts):
+            lines += ["  --"] if part else []
+            if part == full or rng.random() < 0.4:
+                lines.append(f"    A{frame}{part} --> B{frame}{part}")
+        lines.append("  }")
+    if rng.random() < 0.6:
+        lines.append(rng.choice(["  [*] --> Client", "  Client --> Done", "  Before --> A00" if "A00 " in " ".join(lines)
+                                 else "  Client --> [*]"]))
+    return lines
+
+
+# New kinds stand at the end, so the lines of the others stay as they are.
+KINDS = [("frames", "flowchart", flowchart, "Auto"), ("states", "state", state, "Standard"),
+         ("empty_frames", "flowchart", empty_frames, "Auto"), ("empty_parts", "state", empty_parts, "Standard")]
+for name, family, make, layout in KINDS:
     for number in range(int(sys.argv[1]) if len(sys.argv) > 1 else 80):
         body = "\n".join(make(random.Random(f"{SEED} {name} {number}")))
         print(json.dumps({"name": f"{name}_{number}", "family": family, "body": body, "width": 100, "ascii": False,
