@@ -1,4 +1,5 @@
 """Small, valid diagrams with frames in frames, directions of their own, arrows to a frame, and notes beside states.
+Classes in namespaces and entities in groups are among them too.
 
 Usage, from the root of the repository:
     python3 tools/recorder/merman/frame_cases.py [COUNT] \
@@ -115,11 +116,77 @@ def empty_parts(rng):
     return lines
 
 
+def namespaces(rng):
+    frames = rng.randrange(1, 4)
+    inside, boxes = tree(rng, rng.randrange(2, 6), frames)
+    title = rng.sample(TITLES, frames)
+    names = rng.sample("Account Order Invoice Address Payment Basket Shipment Customer Voucher Ledger".split(), boxes)
+
+    def lines_of(frame, depth):
+        space = "  " * depth
+        for kind, index in inside[frame]:
+            if kind == "frame":
+                part = rng.choice(["", "", "", ".Core"])
+                label = rng.choice(["", "", "", f'["{title[index]} part"]'])
+                yield f"{space}namespace {title[index]}{part}{label} {{"
+                yield from lines_of(index, depth + 1)
+                yield f"{space}}}"
+            elif rng.random() < 0.4:
+                yield f"{space}class {names[index]} {{"
+                yield from (f"{space}  {member}" for member in rng.sample(["+String name", "+int total", "+save()"], 2))
+                yield f"{space}}}"
+            else:
+                yield f"{space}class {names[index]}"
+        if frame is not None and rng.random() < 0.15:
+            yield f'{space}note "{rng.choice(LABELS)}"'
+
+    lines = ["classDiagram", *rng.choice([[], [], ["  direction LR"], ["  direction BT"]]), *lines_of(None, 1)]
+    for a, b in arrows(rng, boxes) if rng.random() < 0.85 else []:
+        to = rng.choice([names[b]] * 9 + [title[0]])
+        sign = rng.choice(["-->", "--|>", "<|--", "--*", "o--", "..>", "--"])
+        lines.append(f"  {names[a]} {sign} {to}" + (f" : {rng.choice(LABELS)}" if rng.random() < 0.2 else ""))
+    if rng.random() < 0.2:
+        lines.append(f'  note for {names[0]} "{rng.choice(LABELS)}"')
+    return lines
+
+
+def groups(rng):
+    frames = rng.randrange(1, 4)
+    inside, boxes = tree(rng, rng.randrange(2, 6), frames)
+    title = rng.sample(TITLES, frames)
+    names = rng.sample("CUSTOMER ORDER INVOICE ADDRESS PAYMENT BASKET SHIPMENT ACCOUNT VOUCHER LEDGER".split(), boxes)
+
+    def lines_of(frame, depth):
+        space = "  " * depth
+        for kind, index in inside[frame]:
+            if kind == "frame":
+                yield f"{space}subgraph {title[index]}" + rng.choice(["", "", f' ["{title[index]} part"]'])
+                if rng.random() < 0.4:
+                    yield f"{space}  direction {rng.choice(['LR', 'TB', 'RL', 'BT'])}"
+                yield from lines_of(index, depth + 1)
+                yield f"{space}end"
+            elif rng.random() < 0.4:
+                yield f"{space}{names[index]} {{"
+                yield from (f"{space}  {column}" for column in rng.sample(["int id PK", "string name", "date made"], 2))
+                yield f"{space}}}"
+            else:
+                yield f"{space}{names[index]}"
+
+    lines = ["erDiagram", *rng.choice([[], [], ["  direction LR"], ["  direction BT"]]), *lines_of(None, 1)]
+    for a, b in arrows(rng, boxes) if rng.random() < 0.9 else []:
+        to = rng.choice([names[b]] * 9 + [title[0]])
+        lines.append(f"  {names[a]} {rng.choice(['||--o{', '||--|{', '}o..||', '|o--o|'])} {to} : {rng.choice(['has', 'owns', '\"\"'])}")
+    return lines
+
+
 # New kinds stand at the end, so the lines of the others stay as they are.
-KINDS = [("frames", "flowchart", flowchart, "Auto"), ("states", "state", state, "Standard"),
-         ("empty_frames", "flowchart", empty_frames, "Auto"), ("empty_parts", "state", empty_parts, "Standard")]
-for name, family, make, layout in KINDS:
+KINDS = [("frames", "flowchart", flowchart, "Auto", "Adaptive"),
+         ("states", "state", state, "Standard", "Adaptive"),
+         ("empty_frames", "flowchart", empty_frames, "Auto", "Adaptive"),
+         ("empty_parts", "state", empty_parts, "Standard", "Adaptive"),
+         ("namespaces", "class", namespaces, "Standard", "Strict"), ("groups", "er", groups, "Standard", "Strict")]
+for name, family, make, layout, presentation in KINDS:
     for number in range(int(sys.argv[1]) if len(sys.argv) > 1 else 80):
         body = "\n".join(make(random.Random(f"{SEED} {name} {number}")))
         print(json.dumps({"name": f"{name}_{number}", "family": family, "body": body, "width": 100, "ascii": False,
-                          "layout_profile": layout, "graph_presentation": "Adaptive"}, ensure_ascii=False))
+                          "layout_profile": layout, "graph_presentation": presentation}, ensure_ascii=False))
