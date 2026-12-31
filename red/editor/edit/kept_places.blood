@@ -1,0 +1,241 @@
+// The last selection, marks and jumps after an edit that nobody made by hand: by an agent, another program, a formatter or
+// a language server. Such an edit often replaces far more than what changes, up to the whole text. In Rust red, all places
+// in there then go to its start or its end (BUGS.md). Here they stay with their line.
+namespace red.editor
+
+/// A reload counts as the user's own edit. Only its label tells what it was.
+priv const RELOAD_LABEL: str = "reload file"
+priv const CHANGED_FILE_LABEL: str = "reload externally changed file"
+
+/// Counted in characters, before the edit.
+priv struct PlacesBefore {
+    /// Both ends of the last selection.
+    priv ends: Option<(u64, u64)> = .None
+    /// Marks and jumps, in the order of `visit_places`.
+    priv others: Vec<u64> = []
+}
+
+priv fn from_outside(step: red.text.undo.EditTransaction) -> bool {
+    match step.origin {
+        .Agent { .. } | .Formatter { .. } | .Lsp { .. } => true,
+        .User => step.label == RELOAD_LABEL || step.label == CHANGED_FILE_LABEL,
+        _ => false,
+    }
+}
+
+/// All of a document but the ends of the selection and the place of the last change.
+priv fn visit_places(
+    id: red.text.buffer.BufferId, mut marks: Marks, mut screen: Screen,
+    visit: (mut u64, mut red.text.undo.TextPosition) -> ()
+) {
+    let _ = marks.local_marks.modify(id) { local =>
+        local.for_each_mut { _, anchor => visit(mut anchor.char_index, mut anchor.fallback) }
+    }
+    marks.global_marks.for_each_mut { _, anchor =>
+        if anchor.buffer_id == id { visit(mut anchor.char_index, mut anchor.fallback) }
+    }
+    let _ = marks.special_marks.modify(id) { special =>
+        special.for_each_mut { name, anchor =>
+            if name != '<' && name != '>' && name != '.' { visit(mut anchor.char_index, mut anchor.fallback) }
+        }
+    }
+    screen.window_manager.windows_mut { panes =>
+        for pane in mut panes {
+            pane.jump_list_mut { list =>
+                list.positions_mut { entry =>
+                    if entry.buffer_id == id { visit(mut entry.char_index, mut entry.fallback) }
+                }
+            }
+        }
+    }
+}
+
+priv fn places_before(id: red.text.buffer.BufferId, mut marks: Marks, mut screen: Screen) -> PlacesBefore {
+    let places = PlacesBefore {}
+    if named_mark(marks, id, std.text.Char('<')) is .Some(start) && named_mark(marks, id, std.text.Char('>')) is .Some(end) {
+        places.ends = .Some((start.char_index, end.char_index))
+    }
+    visit_places(id, mut marks, mut screen) { at, _ => places.others.push(at) }
+    places
+}
+
+/// Call this after the edit, while its changes are still held.
+priv fn keep_places(
+    buffer: red.text.buffer.Buffer, mut marks: Marks, mut screen: Screen,
+    move before: PlacesBefore, changes: [red.text.buffer.Change], mut limit: red.editing.DiffLimit
+) needs { std.sys.Clock } {
+    let id = buffer.id()
+    let last_change: Option<u64> = .None
+    let end_was_replaced = false
+    for change in changes {
+        let .Replace(edit) = change else { continue }
+        last_change = .Some(edit.start.char_index + first_changed_line(edit))
+        let replaced = ReplacedText { start: edit.start.char_index, end: edit.old_end.char_index }
+        if before.ends is .Some((start, end)) {
+            let new_start = replaced.follow(edit, start, mut limit).at
+            let new_end = replaced.follow(edit, end, mut limit)
+            end_was_replaced = end_was_replaced || new_end.replaced
+            // Without the last lines, a selection ends in front of them.
+            if new_end.deleted && new_end.at > new_start { new_end.at -= 1 }
+            // Of a selection that's gone completely, one line is left, as in Neovim.
+            before.ends = .Some((new_start, std.num.max(new_start, new_end.at)))
+        }
+        for place in mut before.others { place = replaced.follow(edit, place, mut limit).at }
+    }
+    let .Some(changed_at) = last_change else { return }
+    if before.ends is .Some((start, end)) {
+        let last = if end_was_replaced { std.num.max(start, last_letter(buffer, end)) } else { end }
+        set_special_mark_at_char(buffer, mut marks, std.text.Char('<'), start, .Left)
+        set_special_mark_at_char(buffer, mut marks, std.text.Char('>'), last, .Right)
+    }
+    let next: u64 = 0
+    visit_places(id, mut marks, mut screen) { at, fallback =>
+        at = before.others[next]
+        fallback = buffer.char_idx_to_position(at)
+        next += 1
+    }
+    set_special_mark_at_char(buffer, mut marks, std.text.Char('.'), changed_at, .Left)
+}
+
+/// Runs an edit from outside in a scope of with_document_edit. Its comparisons share one limit with those of the windows.
+priv fn keeping_places(
+    mut editor: Editor, index: u64, act: (mut Editor) -> ()
+) needs { std.sys.Clock } {
+    let before = places_before(editor.documents.buffers[index].id(), mut editor.marks, mut editor.screen)
+    let hold = editor.documents.buffers[index].hold_changes()
+    act(mut editor)
+    let limit = editor.changes.publication.comparing.take() ?? red.editing.DiffLimit.new()
+    let changes = editor.documents.buffers[index].held_changes(hold)
+    let edited = changes.any { change => change is .Replace(_) }
+    keep_places(
+        editor.documents.buffers[index], mut editor.marks, mut editor.screen, move before, changes, mut limit
+    )
+    editor.documents.buffers[index].release_changes(move hold)
+    if edited { editor.changes.publication.comparing = .Some(limit) }
+}
+
+priv fn first_changed_line(edit: red.text.buffer.RecentEdit) -> u64 {
+    if !edit.removed.contains("\n") { return 0 }
+    if red.editing.changed_lines(edit.removed, edit.inserted) is .Some(changed) { changed.start_char } else { 0 }
+}
+
+/// A selection never ends behind the letters of a line that somebody replaced.
+priv fn last_letter(buffer: red.text.buffer.Buffer, at: u64) -> u64 {
+    let place = buffer.char_idx_to_position(at)
+    let length = buffer.line_char_len_without_ending(place.line)
+    let column = std.num.min(place.character, length.saturating_sub(1))
+    buffer.position_to_char_idx(red.text.undo.TextPosition.new(place.line, column))
+}
+
+/// One replacement. It's compared only if a place lies inside of it, and only once.
+priv struct ReplacedText {
+    priv start: u64
+    priv end: u64
+    /// What changed inside of it, first one first, counted from its start.
+    priv edits: Option<Vec<red.text.undo.AppliedTextEdit>> = .None
+    priv old_lines: Vec<LineStart> = []
+    priv new_lines: Vec<LineStart> = []
+}
+
+@derive(Copy)
+priv struct LineStart {
+    priv byte: u64
+    priv character: u64
+}
+
+@derive(Copy)
+priv struct PlaceAfter {
+    priv at: u64
+    priv replaced: bool = false
+    priv deleted: bool = false
+}
+
+priv fn ReplacedText.follow(
+    mut text: ReplacedText, edit: red.text.buffer.RecentEdit, place: u64, mut limit: red.editing.DiffLimit
+) -> PlaceAfter needs { std.sys.Clock } {
+    if place < text.start { return .{ at: place } }
+    if place >= text.end { return .{ at: place - text.end + edit.new_end.char_index } }
+    if text.edits.is_none() {
+        let edits: Vec<red.text.undo.AppliedTextEdit> = []
+        if red.editing.changed_lines(edit.removed, edit.inserted) is .Some(changed) {
+            edits = red.editing.anchor_edits_within(changed.start_char, changed.old, changed.new, mut limit)
+        }
+        edits.reverse()
+        text.edits = .Some(move edits)
+    }
+    let assert .Some(edits) = text.edits
+    // In front of `inside`, the new text is `added` longer and `removed` shorter.
+    let added: u64 = 0
+    let removed: u64 = 0
+    let from_start = place - text.start
+    let inside: Option<red.text.undo.AppliedTextEdit> = .None
+    for one in edits {
+        if from_start < one.start_char { break }
+        if from_start < one.end_char {
+            inside = .Some(one)
+            break
+        }
+        added += one.new_char_len
+        removed += one.end_char - one.start_char
+    }
+    let .Some(one) = inside else { return .{ at: text.start + from_start + added - removed } }
+    let new_start = one.start_char + added - removed
+    if one.new_char_len == 0 { return .{ at: text.start + new_start, replaced: true, deleted: true } }
+    let last = new_start + one.new_char_len - 1
+    let at = text.same_line(edit, one, from_start, new_start, last, mut limit)
+        ?? std.num.min(new_start + from_start - one.start_char, last)
+    .{ at: text.start + at, replaced: true }
+}
+
+/// A comparison of very many letters only says that lines were replaced, and so does one that has run out of time. Then a
+/// place keeps its line, but at most the last one of the new ones. None if the replacement is inside of one line.
+priv fn ReplacedText.same_line(
+    mut text: ReplacedText, edit: red.text.buffer.RecentEdit, one: red.text.undo.AppliedTextEdit,
+    place: u64, new_start: u64, last: u64, mut limit: red.editing.DiffLimit
+) -> Option<u64> needs { std.sys.Clock } {
+    if text.old_lines.is_empty() {
+        text.old_lines = line_starts(edit.removed)
+        text.new_lines = line_starts(edit.inserted)
+    }
+    let first = line_at(text.old_lines, one.start_char)
+    let line = line_at(text.old_lines, place)
+    if first == line_at(text.old_lines, one.end_char - 1) { return .None }
+    let kept = std.num.min(line_at(text.new_lines, new_start) + line - first, line_at(text.new_lines, last))
+    let old = line_of(edit.removed, text.old_lines, line)
+    let new = line_of(edit.inserted, text.new_lines, kept)
+    let column = place - text.old_lines[line].character
+    let edits = red.editing.anchor_edits_within(0, old, new, mut limit)
+    let at = text.new_lines[kept].character + std.num.min(moved_place(column, edits), new.char_count())
+    .Some(std.num.min(std.num.max(at, new_start), last))
+}
+
+priv fn line_starts(text: str) -> Vec<LineStart> {
+    let starts: Vec<LineStart> = [LineStart { byte: 0, character: 0 }]
+    let characters: u64 = 0
+    let from: u64 = 0
+    while from < text.len() {
+        let next = std.num.min(text.find_byte_in(from, text.len(), '\n') + 1, text.len())
+        let line: view str = text[from..next]
+        characters += line.char_count()
+        from = next
+        if line.ends_with("\n") { starts.push(LineStart { byte: from, character: characters }) }
+    }
+    starts
+}
+
+/// The line of a character, by binary search.
+priv fn line_at(lines: [LineStart], character: u64) -> u64 {
+    let low: u64 = 0
+    let high = lines.len()
+    while high - low > 1 {
+        let middle = low + (high - low) / 2
+        if lines[middle].character <= character { low = middle } else { high = middle }
+    }
+    low
+}
+
+/// Without its ending.
+priv fn line_of(text: str, lines: [LineStart], line: u64) -> view str from { text } {
+    let end = if line + 1 < lines.len() { lines[line + 1].byte } else { text.len() }
+    red.text.unicode_utils.trim_line_ending(text[lines[line].byte..end])
+}
