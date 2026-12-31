@@ -493,4 +493,4 @@ From red 0.18.1: #650 (8983d2414), with its later repairs in #653, #660 and #661
 
 **Checked with** red's two tests from `src/claude/tests.rs` (`terminal_rules_tests.blood`), and `rules_of_claude` in `tools/check-editor` for the finished program, which takes the place of `handed_to_claude`.
 
-**Waiting for the user:** red's new request belongs into all 320 conversations in `claude_sessions.jsonl`. Until they're recorded again, the five tests that play them fail on this branch. `claude_starts.jsonl` doesn't change.
+**The recordings:** red's new request is in all 320 conversations in `claude_sessions.jsonl`, once before each message, 1,473 in all, and the numbers of the later requests moved on. The user approved that (question 16). `tools/recorder/check-rules-request` shows that nothing else changed. They come from red 0.18.1 (624916cf), with the version it tells Claude Code put back to 0.17.0, because that only changes with the pin.
