@@ -12,7 +12,7 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **How it happens:** in Helix mode, with `base ba`, type `i`, `A`, Escape, `u`, `i`, `B`, Escape and Alt-u. Alt-U, `:earlier` and `:later` do the same if they lead into another branch.
 - **What's lost:** after a crash, everything typed since the last snapshot, in all open files. The recovery redoes the wrong branch, notices it (`wrong history target`) and sets the journal aside. A copy stays in `failed-journals`, but red doesn't bring anything back from it.
 - **Status:** tried on 2026-12-31 with `kill -9` and `red --resume` (a6a37622). Rust red has no journal, so only the last snapshot counts there. Vim mode doesn't use this function, and no installed package has Helix mode yet.
-- **Repair:** written on `undo-branch-steps`, for the twentieth package. Its test, random actions in `red/editor/session/replay_journal_tests.blood`, hasn't run yet.
+- **Repaired** on `undo-branch-steps`, for the twentieth package. Test: the random actions in `red/editor/session/replay_journal_tests.blood`, which fail without the repair. A real crash with the repair hasn't been tried yet.
 
 ### The port with Helix mode (`main` since b878aac4): after a completion, the next letters land inside the word
 
