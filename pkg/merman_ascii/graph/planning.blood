@@ -1,0 +1,144 @@
+// Finds a layout in which every line has a way. If one hasn't, the layout gets more room there, at most twice.
+// Ported from merman-ascii-graph-0.13.1/src/graph/planning.rs.
+namespace merman_ascii
+
+/// How often a failed line may change the layout.
+priv const FEEDBACK_KINDS: u64 = 2
+
+/// A layout and the way of every line in it.
+pub struct PlannedGraph {
+    pub layout: GraphLayout
+    pub scene: PlannedScene
+    pub input: RoutingInput
+}
+
+/// The layout that's being tried, and what was asked for to get it.
+priv struct GraphPlan {
+    priv input: LayoutInput
+    priv routing: RoutingInput
+    priv measured: MeasuredLayout
+    priv feedback: LayoutFeedback = LayoutFeedback {}
+    priv next_feedback: u64 = 0
+}
+
+pub fn plan_graph(
+    graph: AsciiGraph,
+    policy: merman_model.GraphLayoutPolicy,
+    charset: GraphCharset,
+    mut budget: merman_model.GraphPlanningBudget,
+    mut ledger: merman_model.ResourceLedger
+) -> PlannedGraph fails { merman_model.AsciiError } {
+    let input = LayoutInput.try_new(graph, policy, mut ledger)?
+    let measured = input.generate(graph, policy, LayoutFeedback {}, mut ledger)?
+    let routing = RoutingInput.try_new(graph, charset, policy.edge_label_lane_radius, mut ledger)?
+    let plan = GraphPlan { input: move input, routing: move routing, measured: move measured }
+    if policy.expands_routing_space() {
+        if plan.make_room_for_returns(graph, policy, mut budget, mut ledger)? is .Some(scene) {
+            return PlannedGraph { layout: plan.measured.layout, scene: move scene, input: plan.routing }
+        }
+    }
+    loop {
+        let miss = match try plan.routing.route_scene(plan.measured.layout, mut budget, mut ledger) {
+            .Ok(scene) => {
+                return PlannedGraph { layout: plan.measured.layout, scene: move scene, input: plan.routing }
+            },
+            .Err(err) => move err,
+        }
+        if !policy.expands_routing_space() || miss.graph_planning_fallback_reason().is_none() { fail move miss }
+        if !plan.make_room_for(miss, graph, policy, mut budget, mut ledger)? { fail move miss }
+    }
+}
+
+/// If lines go back inside a frame, the first layout gets lanes for them, unless all lines find a way quickly.
+priv fn GraphPlan.make_room_for_returns(
+    mut plan: GraphPlan,
+    graph: AsciiGraph,
+    policy: merman_model.GraphLayoutPolicy,
+    mut budget: merman_model.GraphPlanningBudget,
+    mut ledger: merman_model.ResourceLedger
+) -> Option<PlannedScene> fails { merman_model.AsciiError } {
+    let before = ledger.layout_work_used
+    let end = ledger.limit_planning_work(budget.reflow_work)
+    let outcome = try plan.try_with_returns(graph, policy, mut budget, mut ledger)
+    ledger.planning_work_end = end
+    match budget.settle_reflow(move outcome, before, ledger)? {
+        .Some(scene) => move scene,
+        .None => .None,
+    }
+}
+
+priv fn GraphPlan.try_with_returns(
+    mut plan: GraphPlan,
+    graph: AsciiGraph,
+    policy: merman_model.GraphLayoutPolicy,
+    mut budget: merman_model.GraphPlanningBudget,
+    mut ledger: merman_model.ResourceLedger
+) -> Option<PlannedScene> fails { merman_model.AsciiError } {
+    let before = ledger.layout_work_used
+    let feedback = LayoutFeedback {}
+    if !feedback.record_initial_returns(graph, plan.input, plan.measured, mut ledger)? { return .None }
+    // Half of what's left to find out whether the layout is good as it is. The other half is for a new one.
+    let left = budget.reflow_work.saturating_sub(ledger.layout_work_used - before)
+    let end = ledger.limit_planning_work(left / 2)
+    let probe = try plan.routing.route_scene(plan.measured.layout, mut budget, mut ledger)
+    ledger.planning_work_end = end
+    match probe {
+        .Ok(scene) => return .Some(move scene),
+        .Err(err) => if !err.is_missing_route() { fail move err },
+    }
+    plan.measured = plan.input.generate(graph, policy, feedback, mut ledger)?
+    plan.feedback = move feedback
+    .None
+}
+
+/// Lays the graph out again with what `miss` asks for. False if nothing is left to try.
+priv fn GraphPlan.make_room_for(
+    mut plan: GraphPlan,
+    miss: merman_model.AsciiError,
+    graph: AsciiGraph,
+    policy: merman_model.GraphLayoutPolicy,
+    mut budget: merman_model.GraphPlanningBudget,
+    mut ledger: merman_model.ResourceLedger
+) -> bool fails { merman_model.AsciiError } {
+    let changed = false
+    while !changed && plan.next_feedback < FEEDBACK_KINDS && budget.reflow_work != 0 {
+        let before = ledger.layout_work_used
+        let end = ledger.limit_planning_work(budget.reflow_work)
+        let is_first = plan.next_feedback == 0
+        plan.next_feedback += 1
+        let outcome = if is_first {
+            try plan.feedback.record_failure(graph, plan.input, plan.measured, miss, mut ledger)
+        } else {
+            try plan.feedback.record_return_failure(graph, plan.input, plan.measured, miss, mut ledger)
+        }
+        ledger.planning_work_end = end
+        let .Some(recorded) = budget.settle_reflow(move outcome, before, ledger)? else { return false }
+        changed = recorded
+    }
+    if !changed || budget.reflow_work == 0 { return false }
+    let before = ledger.layout_work_used
+    let end = ledger.limit_planning_work(budget.reflow_work)
+    let outcome = try plan.input.generate(graph, policy, plan.feedback, mut ledger)
+    ledger.planning_work_end = end
+    let .Some(measured) = budget.settle_reflow(move outcome, before, ledger)? else { return false }
+    plan.measured = move measured
+    true
+}
+
+/// Takes the work since `before` from the allowance for new layouts. None if the allowance ran out on the way.
+priv fn merman_model.GraphPlanningBudget.settle_reflow<T>(
+    mut budget: merman_model.GraphPlanningBudget,
+    move outcome: Result<T, merman_model.AsciiError>,
+    before: u64,
+    ledger: merman_model.ResourceLedger
+) -> Option<T> fails { merman_model.AsciiError } {
+    budget.reflow_work = budget.reflow_work.saturating_sub(ledger.layout_work_used.saturating_sub(before))
+    match move outcome {
+        .Ok(value) => .Some(move value),
+        .Err(err) => {
+            if err != .PlanningWorkAllowanceExhausted { fail move err }
+            budget.reflow_work = 0
+            .None
+        },
+    }
+}

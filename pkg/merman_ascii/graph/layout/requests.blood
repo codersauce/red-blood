@@ -1,0 +1,240 @@
+// Turns a line that found no way, or a box without enough room for its lines, into requests for the next layout.
+// Ported from merman-ascii-graph-0.13.1/src/graph/layout/feedback.rs.
+namespace merman_ascii
+
+/// A line takes a cell, and one on each side of it stays free.
+pub const PRIVATE_CONTACT_PITCH: u64 = 3
+/// The corners of a box.
+priv const CONTACT_SHOULDERS: u64 = 2
+
+/// Lanes for all lines that go back inside a frame. False if there's room already.
+pub fn LayoutFeedback.record_initial_returns(
+    mut feedback: LayoutFeedback,
+    graph: AsciiGraph,
+    input: LayoutInput,
+    measured: MeasuredLayout,
+    mut ledger: merman_model.ResourceLedger
+) -> bool fails { merman_model.AsciiError } {
+    if graph.groups.is_empty() { return false }
+    feedback.returns = scoped_return_demands(graph, input.topology, measured, .None, mut ledger)?
+    !feedback.returns.is_empty()
+}
+
+/// What could help against `miss`. False if there's nothing new to ask for.
+pub fn LayoutFeedback.record_failure(
+    mut feedback: LayoutFeedback,
+    graph: AsciiGraph,
+    input: LayoutInput,
+    measured: MeasuredLayout,
+    miss: merman_model.AsciiError,
+    mut ledger: merman_model.ResourceLedger
+) -> bool fails { merman_model.AsciiError } {
+    match miss {
+        .PortCapacityExceeded { endpoint, required, available, .. } => {
+            if required <= available { return false }
+            feedback.reserve_endpoints(graph, input, measured, endpoint, required, mut ledger)?
+        },
+        .RoutingSearchExhausted { edge_index, .. } => {
+            let may_rank = feedback.component_ranks.is_none() && graph.groups.is_empty()
+            if may_rank && is_severely_elongated(graph, measured.layout) {
+                if feedback.record_component_ranks(graph, input, measured, mut ledger)? { return true }
+            }
+            feedback.reserve_corridor(graph, input, measured, edge_index, mut ledger)?
+        },
+        _ => false,
+    }
+}
+
+/// The same once more, and lanes for the lines that go back together with the one that failed.
+pub fn LayoutFeedback.record_return_failure(
+    mut feedback: LayoutFeedback,
+    graph: AsciiGraph,
+    input: LayoutInput,
+    measured: MeasuredLayout,
+    miss: merman_model.AsciiError,
+    mut ledger: merman_model.ResourceLedger
+) -> bool fails { merman_model.AsciiError } {
+    let changed = feedback.record_failure(graph, input, measured, miss, mut ledger)?
+    let .RoutingSearchExhausted { edge_index, .. } = miss else { return changed }
+    let demands = scoped_return_demands(graph, input.topology, measured, .Some(edge_index), mut ledger)?
+    if !demands.is_empty() {
+        ledger.charge_layout_work(feedback.returns.len())?
+        if feedback.add_return(demands[demands.len() - 1]) { changed = true }
+    }
+    if changed || feedback.component_ranks.is_some() { return changed }
+    feedback.record_component_ranks(graph, input, measured, mut ledger)?
+}
+
+priv fn LayoutFeedback.add_return(mut feedback: LayoutFeedback, request: ScopedReturnDemand) -> bool {
+    for index in 0..feedback.returns.len() {
+        let current = feedback.returns[index]
+        if current.scope != request.scope || current.cross_x != request.cross_x { continue }
+        feedback.returns[index].cells = std.num.max(current.cells, request.cells)
+        return current.cells < request.cells
+    }
+    feedback.returns.push(request)
+    true
+}
+
+/// Room for all lines at this box, and at the boxes on their other ends.
+priv fn LayoutFeedback.reserve_endpoints(
+    mut feedback: LayoutFeedback,
+    graph: AsciiGraph,
+    input: LayoutInput,
+    measured: MeasuredLayout,
+    endpoint: str,
+    required: u64,
+    mut ledger: merman_model.ResourceLedger
+) -> bool fails { merman_model.AsciiError } {
+    let .Some(index) = find_node(graph, endpoint, mut ledger)? else { return false }
+    let shape = graph.nodes[index].shape
+    if shape.is_fixed_terminal() { return false }
+    let horizontal = match shape {
+        .ForkJoinHorizontal => false,
+        .ForkJoinVertical => true,
+        _ => graph.direction.canonical() == .LeftRight,
+    }
+    let contacts = std.num.max(input.demand.contacts_for_node(endpoint), required)
+    let changed = feedback.reserve_endpoint(index, horizontal, contacts, measured, mut ledger)?
+    for edge in graph.edges {
+        ledger.charge_layout_work(1)?
+        if !edge.stroke.is_visible() { continue }
+        if edge.from != endpoint && edge.to != endpoint { continue }
+        let other = if edge.from == endpoint { edge.to } else { edge.from }
+        let .Some(end) = find_node(graph, other, mut ledger)? else { continue }
+        let own_contacts = input.demand.contacts_for_node(other)
+        if feedback.reserve_endpoint(end, horizontal, own_contacts, measured, mut ledger)? { changed = true }
+    }
+    changed
+}
+
+/// Shapes that always have the same size.
+priv fn GraphNodeShape.is_fixed_terminal(shape: GraphNodeShape) -> bool {
+    shape is .Text | .StateStart | .StateEnd | .Choice
+}
+
+priv fn LayoutFeedback.reserve_endpoint(
+    mut feedback: LayoutFeedback,
+    index: u64,
+    horizontal: bool,
+    contacts: u64,
+    measured: MeasuredLayout,
+    mut ledger: merman_model.ResourceLedger
+) -> bool fails { merman_model.AsciiError } {
+    if index >= measured.layout.nodes.len() || contacts == 0 { return false }
+    let node = measured.layout.nodes[index]
+    if node.shape.is_fixed_terminal() { return false }
+    let span = contacts * PRIVATE_CONTACT_PITCH + CONTACT_SHOULDERS
+    let size = GraphNodeShapeSize { width: node.width, height: node.height }
+    let is_higher = node.shape == .ForkJoinVertical || (node.shape != .ForkJoinHorizontal && horizontal)
+    if is_higher { size.height = std.num.max(size.height, span) } else { size.width = std.num.max(size.width, span) }
+    if node.shape is .LeanLeft | .LeanRight {
+        // Each row more takes one more column of the slope.
+        size.width = std.num.max(size.width, node.width + (size.height - node.height))
+    }
+    ledger.check_grid_cells(size.width, size.height)?
+    if size.width == node.width && size.height == node.height { return false }
+    ledger.charge_layout_work(feedback.endpoints.len())?
+    for at in 0..feedback.endpoints.len() {
+        if feedback.endpoints[at].node != index { continue }
+        let current = feedback.endpoints[at].size
+        feedback.endpoints[at].size = GraphNodeShapeSize {
+            width: std.num.max(current.width, size.width),
+            height: std.num.max(current.height, size.height),
+        }
+        return size.width > current.width || size.height > current.height
+    }
+    feedback.endpoints.push(EndpointRoom { node: index, size })
+    true
+}
+
+/// More room between the two ends of a line, for its label and for the other lines there.
+priv fn LayoutFeedback.reserve_corridor(
+    mut feedback: LayoutFeedback,
+    graph: AsciiGraph,
+    input: LayoutInput,
+    measured: MeasuredLayout,
+    edge_index: u64,
+    mut ledger: merman_model.ResourceLedger
+) -> bool fails { merman_model.AsciiError } {
+    if edge_index >= graph.edges.len() { return false }
+    let edge = graph.edges[edge_index]
+    if !edge.stroke.is_visible() { return false }
+    let .Some(from) = placed_bounds(measured.layout, edge.from, mut ledger)? else { return false }
+    let .Some(to) = placed_bounds(measured.layout, edge.to, mut ledger)? else { return false }
+    let own_contacts = input.demand.contacts_for_node(edge.from)
+    let contacts = std.num.max(own_contacts, input.demand.contacts_for_node(edge.to))
+    let label_width: u64 = 0
+    let label_rows: u64 = 0
+    if edge.label is .Some(label) {
+        ledger.charge_layout_work(label.measure_work)?
+        label_width = label.width
+        label_rows = label.lines.len()
+    }
+    let signs: u64 = 0
+    if !edge.start_marker.is_open() { signs += 1 }
+    if !edge.end_marker.is_open() { signs += 1 }
+    let horizontal = common_scope_is_horizontal(graph, input.topology, measured, edge, mut ledger)?
+    let rank_gap = if horizontal { from.gap_x(to) } else { from.gap_y(to) }
+    let cross_gap = if horizontal { from.gap_y(to) } else { from.gap_x(to) }
+    let label_main = if horizontal { label_width } else { label_rows }
+    let label_cross = if horizontal { label_rows } else { label_width }
+    let main = std.num.max(label_main + signs * PRIVATE_CONTACT_PITCH + 2, contacts * 2)
+    let cross = std.num.max(contacts * PRIVATE_CONTACT_PITCH + CONTACT_SHOULDERS, label_cross + 2)
+    if main <= rank_gap { main = 0 }
+    if cross_gap == 0 || cross <= cross_gap { cross = 0 }
+    if main == 0 && cross == 0 { return false }
+    let width = if horizontal { main } else { cross }
+    let height = if horizontal { cross } else { main }
+    ledger.check_grid_cells(std.num.max(width, 1), std.num.max(height, 1))?
+    ledger.charge_layout_work(feedback.corridors.len())?
+    for at in 0..feedback.corridors.len() {
+        let current = feedback.corridors[at]
+        if current.edge != edge_index { continue }
+        feedback.corridors[at].width = std.num.max(current.width, width)
+        feedback.corridors[at].height = std.num.max(current.height, height)
+        return width > current.width || height > current.height
+    }
+    feedback.corridors.push(CorridorDemand { edge: edge_index, width, height })
+    true
+}
+
+priv fn placed_bounds(
+    layout: GraphLayout,
+    id: str,
+    mut ledger: merman_model.ResourceLedger
+) -> Option<EndpointBounds> fails { merman_model.AsciiError } {
+    for group in layout.groups {
+        ledger.charge_layout_work(1)?
+        if group.id == id { return .Some(EndpointBounds.of_frame(group)) }
+    }
+    for node in layout.nodes {
+        ledger.charge_layout_work(1)?
+        if node.id == id { return .Some(EndpointBounds.of(node)) }
+    }
+    .None
+}
+
+/// Whether ranks follow each other from left to right in the innermost frame around both ends.
+priv fn common_scope_is_horizontal(
+    graph: AsciiGraph,
+    topology: GraphGroupTopology,
+    measured: MeasuredLayout,
+    edge: AsciiGraphEdge,
+    mut ledger: merman_model.ResourceLedger
+) -> bool fails { merman_model.AsciiError } {
+    if graph.groups.is_empty() { return graph.direction.canonical() == .LeftRight }
+    let from_groups = topology.groups_containing_endpoint(edge.from, mut ledger)?
+    let to_groups = topology.groups_containing_endpoint(edge.to, mut ledger)?
+    let nearest: Option<u64> = .None
+    let nearest_depth: u64 = 0
+    for group in from_groups.items_view() {
+        ledger.charge_layout_work(1)?
+        if !to_groups.contains(group) { continue }
+        let depth = topology.group_depth(group, mut ledger)?
+        if nearest.is_some() && depth <= nearest_depth { continue }
+        nearest = .Some(group)
+        nearest_depth = depth
+    }
+    scope_direction(graph, measured, nearest).canonical() == .LeftRight
+}
