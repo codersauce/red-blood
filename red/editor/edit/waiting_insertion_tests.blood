@@ -1,0 +1,213 @@
+// Typing in a file, a look at a terminal without leaving Insert mode, and typing on. Rust red's recording `random_8` in
+// terminal_windows.jsonl shows that the insertion goes on then. The edits in between are ours.
+namespace red.editor
+
+priv fn add_terminal(mut editor: Editor, services: Services) -> red.text.buffer.BufferId needs { std.sys.Fs } {
+    let terminal = red.text.buffer.Buffer.new(services.buffer_ids, .None, "$ make\n")
+    terminal.terminal = true
+    let id = terminal.id()
+    editor.documents.buffers.push(move terminal)
+    id
+}
+
+/// `show` ends like any other event.
+priv fn show_document(
+    mut editor: Editor, id: red.text.buffer.BufferId, services: Services
+) needs { InputTestHost, ActionServices } fails { Error } {
+    let _ = editor.execute(.Files(.OpenBufferById(id.as_u64())), services)?
+    follow_insertion(mut editor)
+}
+
+/// Gives a file that isn't in front this text, in the way that `who` does.
+priv fn outsider_writes_to(
+    mut editor: Editor, who: str, id: red.text.buffer.BufferId, text: str, services: Services
+) needs { InputTestHost, ActionServices } fails { Error, std.sys.IoError } {
+    let index = held_buffer_index(editor.documents, id)
+    match who {
+        "agent" => agent_edits_other(mut editor, id, text),
+        "changed file" => {
+            editor.documents.buffers[index].mark_saved()
+            std.sys.write_text(TYPED_FILE, text)?
+            assert reload_changed_file(mut editor, id, services)?
+        },
+        "forced reload" => {
+            let step = begin_action(editor, .Files(.ReloadFile(true)), false)
+            finish_file_reload(mut editor, id, TYPED_FILE.clone(), text, services, mut step)?
+        },
+        "format by hand" | "format on save" => {
+            let step = begin_action(editor, .Files(.Save), false)
+            let resume = who == "format on save" && pause_edit_transaction(mut editor.documents.buffers[index], editor.screen)
+            replace_document_text(mut editor, id, text, "format", .Formatter { name: "test" }, services, mut step)?
+            if resume {
+                resume_insert_transaction(mut editor.documents.buffers[index], editor.screen, editor.input.mode, true)
+            }
+        },
+        _ => {
+            let before = editor.documents.buffers[index].contents()
+            let batch: Vec<red.lsp.PreparedWorkspaceTextEdit> = []
+            for hunk in red.editing.line_hunks(before, text) {
+                batch.push(.{ start: hunk.old_chars.start, end: hunk.old_chars.end, new_text: hunk.new_text.clone() })
+            }
+            let old = red.text.buffer.Buffer.new(services.buffer_ids, .None, before)
+            let new = red.text.buffer.Buffer.new(services.buffer_ids, .None, text.clone())
+            edit_prepared_document(mut editor, index, .{
+                origin: .None, original_uri: .None, uri: "file:///a.txt",
+                original_contents: old.contents_snapshot().to_owned(), contents: new.contents_snapshot().to_owned(),
+                text_changed: true, edit_batches: [move batch]
+            }, "server", .Lsp { server: "test" })
+        },
+    }
+    assert editor.documents.buffers[held_buffer_index(editor.documents, id)].contents() == text
+}
+
+test "after a look at a terminal, an insertion goes on, with Ctrl-U, Ctrl-W and undo as without it" {
+    let cases: Vec<(str, str, str)> = [
+        ("jA", "x<C-u>", "one|two|six"), ("jA", "x<C-w>", "one|two|six"), ("jA", "x<BS>", "one|twoXY|six"),
+        ("jA", "x", "one|twoXYx|six"), ("jvjI", "x", "one|XYxtwo|XYxsix"), ("cursors", "x<C-u>", "one|two|six"),
+        ("cursors", "x", "oXYxne|tXYxwo|six"),
+    ]
+    provide { InputTestHost, std.tasks.PoolTasks } {
+        let services = input_services()
+        let wrong = ""
+        for (start, after, expected) in cases {
+            // The text after Escape and after each `u`, first without the look at the terminal.
+            let seen: Vec<str> = []
+            for looks in [false, true] {
+                let editor = start_waiting(start, services)?
+                let file = current_buffer(editor.documents).id()
+                let terminal = add_terminal(mut editor, services)
+                type_macro_keys(mut editor, "XY", services)?
+                if looks {
+                    show_document(mut editor, terminal, services)?
+                    show_document(mut editor, file, services)?
+                }
+                type_macro_keys(mut editor, "$after<Esc>", services)?
+                let texts = joined_lines(editor)
+                for _ in 0..3 {
+                    type_macro_keys(mut editor, "u", services)?
+                    texts.push(" u ${joined_lines(editor)}")
+                }
+                if !all_steps_closed(editor) { texts.push(", open") }
+                seen.push(move texts)
+            }
+            if !seen[1].starts_with("$expected u ") || seen[0] != seen[1] {
+                wrong.push("\n$start, $after: ${seen[1]}, without the look ${seen[0]}")
+            }
+        }
+        std.r#test.assert_msg(wrong.is_empty(), wrong)
+    }
+}
+
+/// The keys that start the insertion, or two cursors in column 1 of the first lines.
+priv fn start_waiting(
+    keys: str, services: Services
+) -> Editor needs { InputTestHost, ActionServices } fails { Error, std.sys.IoError } {
+    if keys != "cursors" {
+        let editor = case_editor(services, "one\ntwo\nsix\n")?
+        type_macro_keys(mut editor, keys, services)?
+        return editor
+    }
+    let editor = two_cursors(services, "one\ntwo\nsix\n")?
+    type_macro_keys(mut editor, "i", services)?
+    editor
+}
+
+test "if somebody edits the file during a look at a terminal, typing starts anew and deletes no older text" {
+    provide { InputTestHost, std.tasks.PoolTasks } {
+        let services = input_services()
+        let wrong = ""
+        for who in outsiders() {
+            for start in ["jA", "jvjI", "cursors"] {
+                for change in ["above", "own line", "deleted", "cleaned"] {
+                    for (keys, typed) in [("x<C-u>", ""), ("x<C-w>", ""), ("x<BS><Esc>", ""), ("xyz<Esc>", "xyz")] {
+                        let editor = start_waiting(start, services)?
+                        let file = current_buffer(editor.documents).id()
+                        let terminal = add_terminal(mut editor, services)
+                        type_macro_keys(mut editor, "XY", services)?
+                        let before = joined_lines(editor)
+                        let lines = before.split("|")
+                        let changed = match change {
+                            "above" => "above|$before",
+                            "own line" => "${lines[0]}|new ${lines[1]} more|${lines[2]}",
+                            "deleted" => "${lines[0]}|${lines[2]}",
+                            _ => "one|two|six",
+                        }
+                        show_document(mut editor, terminal, services)?
+                        outsider_writes_to(mut editor, who, file, "${changed.replace("|", "\n")}\n", services)?
+                        show_document(mut editor, file, services)?
+                        type_macro_keys(mut editor, "$keys<Esc>", services)?
+                        let left = joined_lines(editor)
+                        let older = if typed.is_empty() { left.clone() } else { left.replace(typed, "") }
+                        let about = "\n$who, $start, $change, $keys"
+                        if older != changed || !typed.is_empty() && left == changed {
+                            wrong.push("$about: $left, not $changed")
+                        }
+                        // The user's steps come first, then the edit, and then the letters from before it.
+                        let undone = left.clone()
+                        for _ in 0..8 {
+                            let last = joined_lines(editor)
+                            type_macro_keys(mut editor, "u", services)?
+                            if joined_lines(editor) != last { undone.push(" u ${joined_lines(editor)}") }
+                        }
+                        if !undone.ends_with("$changed u $before u one|two|six") { wrong.push("$about: $undone") }
+                        if !all_steps_closed(editor) { wrong.push("$about: a step is open") }
+                    }
+                }
+            }
+        }
+        std.r#test.assert_msg(wrong.is_empty(), wrong)
+    }
+}
+
+test "a file that changes while it isn't in front opens where Rust red opens it" {
+    provide { InputTestHost, std.tasks.PoolTasks } {
+        let services = input_services()
+        let wrong = ""
+        for who in outsiders() {
+            for (keys, line) in [("", 0u64), ("3j", 3), ("150G", 149), ("jVj<Esc>", 2)] {
+                let editor = long_editor(services, keys)?
+                let file = current_buffer(editor.documents).id()
+                assert buffer_line(editor.screen) == line
+                let top = window(editor.screen).vtop
+                let other = add_other_file(mut editor, services)
+                show_document(mut editor, other, services)?
+                let front = shown_lines(editor)
+                outsider_writes_to(mut editor, who, file, two_lines_above(), services)?
+                assert shown_lines(editor) == front && joined_lines(editor) == "other"
+                show_document(mut editor, file, services)?
+                // As before: the line's number, not its text. Only an agent's call selects the file for a moment, and
+                // its changed lines move the cursor (`replace_with_line_hunks`).
+                let added: u64 = if who == "agent" { 2 } else { 0 }
+                let expected = (top + added, line + added)
+                if shown_lines(editor) != expected { wrong.push("\n$who, $keys: ${shown_lines(editor)}, not $expected") }
+            }
+        }
+        std.r#test.assert_msg(wrong.is_empty(), wrong)
+    }
+}
+
+test "an insertion that ends in a terminal leaves nothing behind in the file" {
+    provide { InputTestHost, std.tasks.PoolTasks } {
+        let services = input_services()
+        for (start, before) in [("jA", "one|twoXY|six"), ("jvjI", "one|XYtwo|six"), ("cursors", "oXYne|tXYwo|six")] {
+            for who in ["", "agent", "changed file"] {
+                let editor = start_waiting(start, services)?
+                let file = current_buffer(editor.documents).id()
+                let terminal = add_terminal(mut editor, services)
+                type_macro_keys(mut editor, "XY", services)?
+                show_document(mut editor, terminal, services)?
+                if !who.is_empty() {
+                    let text = "above\n${before.replace("|", "\n")}\n"
+                    outsider_writes_to(mut editor, who, file, text, services)?
+                }
+                let _ = editor.execute(.App(.EnterMode(.Normal)), services)?
+                show_document(mut editor, file, services)?
+                let left = joined_lines(editor)
+                let expected = if who.is_empty() { before.clone() } else { "above|$before" }
+                std.r#test.assert_msg(left == expected && all_steps_closed(editor), "$start, $who: $left")
+                type_macro_keys(mut editor, "Az<C-u><Esc>uuuuuuuu", services)?
+                std.r#test.assert_msg(joined_lines(editor) == "one|two|six", "$start, $who: ${joined_lines(editor)}")
+            }
+        }
+    }
+}
