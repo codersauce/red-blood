@@ -1,0 +1,295 @@
+// What nobody typed must neither move the typing to another place nor count as typed. Each test compares the whole text.
+namespace red.editor
+
+/// Everybody who can change the text while the user types there.
+priv fn outsiders() -> Vec<str> {
+    ["agent", "changed file", "forced reload", "format by hand", "format on save", "server"]
+}
+
+/// Gives the open file this text, in the way that `who` does.
+priv fn outsider_writes(
+    mut editor: Editor, who: str, text: str, services: Services
+) needs { InputTestHost, ActionServices } fails { Error, std.sys.IoError } {
+    let id = current_buffer(editor.documents).id()
+    let index = active_index(editor.documents)
+    match who {
+        "agent" => { let _ = agent_edits(mut editor, text) },
+        "changed file" => {
+            editor.documents.buffers[index].mark_saved()
+            std.sys.write_text(TYPED_FILE, text)?
+            let _ = reload_changed_file(mut editor, id, services)?
+        },
+        "forced reload" => {
+            std.sys.write_text(TYPED_FILE, text)?
+            let _ = editor.execute(.Files(.ReloadFile(true)), services)?
+        },
+        "format by hand" => {
+            let step = begin_action(editor, .Files(.Save), false)
+            replace_document_text(mut editor, id, text, "format", .Formatter { name: "test" }, services, mut step)?
+        },
+        "format on save" => give_text(mut editor, false, text, services)?,
+        _ => {
+            let batch: Vec<red.lsp.PreparedWorkspaceTextEdit> = []
+            for hunk in red.editing.line_hunks(insert_undo_text(editor), text) {
+                batch.push(.{ start: hunk.old_chars.start, end: hunk.old_chars.end, new_text: hunk.new_text.clone() })
+            }
+            server_edits(mut editor, text, move batch, services)
+        },
+    }
+}
+
+/// `edits` lead to `text`. Each place counts in the text before all of them.
+priv fn server_edits(
+    mut editor: Editor, text: str, move edits: Vec<red.lsp.PreparedWorkspaceTextEdit>, services: Services
+) needs { ActionServices } {
+    let old = red.text.buffer.Buffer.new(services.buffer_ids, .None, insert_undo_text(editor))
+    let new = red.text.buffer.Buffer.new(services.buffer_ids, .None, text.clone())
+    let index = active_index(editor.documents)
+    edit_prepared_document(mut editor, index, .{
+        origin: .None, original_uri: .None, uri: "file:///a.txt", original_contents: old.contents_snapshot().to_owned(),
+        contents: new.contents_snapshot().to_owned(), text_changed: true, edit_batches: [move edits]
+    }, "server", .Lsp { server: "test" })
+}
+
+/// An agent changes another file, as `answer_agent_tool` does it: that file is the active one for a moment.
+priv fn agent_edits_other(mut editor: Editor, other: red.text.buffer.BufferId, text: str) needs { ActionServices } {
+    let place = active_buffer_view(editor.documents, editor.screen)
+    let index = held_buffer_index(editor.documents, other)
+    select_buffer_without_history(mut editor.documents, editor.settings, mut editor.syntax, mut editor.screen, index)
+    let origin = red.text.undo.EditOrigin.Agent { session_id: "session", turn_id: "turn" }
+    let path = std.path.OsPath.from_str("/work/b.txt")
+    let _ = commit_agent_edit(mut editor, index, path, text.clone(), false, move origin)
+    restore_active_view(mut editor, place)
+    settle_agent_view(mut editor)
+}
+
+priv fn add_other_file(mut editor: Editor, services: Services) -> red.text.buffer.BufferId needs { std.sys.Fs } {
+    let other = red.text.buffer.Buffer.new(services.buffer_ids, .None, "other\n")
+    let id = other.id()
+    editor.documents.buffers.push(move other)
+    id
+}
+
+priv fn text_is(editor: Editor, wanted: str, about: str) needs { std.test.Asserts } {
+    let seen = insert_undo_text(editor)
+    std.r#test.assert_msg(seen == wanted, "$about: wanted ${red.text.debug_string(wanted)}, saw ${red.text.debug_string(seen)}")
+}
+
+/// After Escape, no document may keep an open step.
+priv fn all_steps_closed(editor: Editor) -> bool {
+    !editor.documents.buffers.any { buffer => transaction_active(buffer) } && has_sound_history(editor)
+}
+
+test "while an agent writes another file, Ctrl-U still deletes only what was typed here" {
+    provide { InputTestHost, std.tasks.PoolTasks } {
+        let services = input_services()
+        for (after, left) in [("Y", "keep\n"), ("", "keep\n")] {
+            let editor = typing_in_file(services, "keep\n")?
+            let other = add_other_file(mut editor, services)
+            type_with_undo(mut editor, "AX", services)?
+            agent_edits_other(mut editor, other, "new\nother\n")
+            type_with_undo(mut editor, after, services)?
+            let _ = editor.execute(.Edits(.DeleteToLineStart), services)?
+            text_is(editor, left, "Ctrl-U after '$after'")
+            type_with_undo(mut editor, "\u{1b}", services)?
+            assert all_steps_closed(editor)
+        }
+    }
+}
+
+test "a completion that also edits lines above leaves the spaces of other lines alone, and Escape goes back one" {
+    provide { InputTestHost, std.tasks.PoolTasks } {
+        let services = input_services()
+        // The text, the way to a new line, the lines that the completion replaces above, and the text afterwards.
+        let cases: Vec<(str, str, u64, str, str)> = [
+            ("    \n    stmt\nlast\n", "jo", 0, "p\nq\n", "p\nq\n    \n    stmt\n    standin\nlast\n"),
+            ("gone\n    \n    stmt\n    \nlast\n", "jjo", 1, "", "    \n    stmt\n    standin\n    \nlast\n"),
+        ]
+        for (text, way, gone, above, wanted) in cases {
+            let editor = typing_in_file(services, text)?
+            type_with_undo(mut editor, way, services)?
+            let word = red.text.undo.TextRange.insertion(cursor_text_position(editor.documents, editor.screen))
+            let import = red.text.undo.TextRange.new(red.text.undo.TextPosition.new(0, 0), red.text.undo.TextPosition.new(gone, 0))
+            apply_completion_edits(mut editor, [
+                CompletionEdit { range: word, text: "standing", snippet: .None, is_main: true },
+                CompletionEdit { range: import, text: above.clone(), snippet: .None, is_main: false },
+            ], .None)
+            type_with_undo(mut editor, "\u{1b}x", services)?
+            text_is(editor, wanted, way)
+            assert all_steps_closed(editor)
+        }
+    }
+}
+
+test "somebody who writes the same text again changes nothing about the typing" {
+    provide { InputTestHost, std.tasks.PoolTasks } {
+        let services = input_services()
+        for who in outsiders() {
+            let editor = typing_in_file(services, "keep\n")?
+            type_with_undo(mut editor, "AX", services)?
+            outsider_writes(mut editor, who, "keepX\n", services)?
+            let _ = editor.execute(.Edits(.DeleteToLineStart), services)?
+            text_is(editor, "keep\n", who)
+            type_with_undo(mut editor, "Y\u{1b}", services)?
+            text_is(editor, "keepY\n", who)
+            assert all_steps_closed(editor)
+        }
+    }
+}
+
+test "typing goes on at its text, whoever changes the lines around it" {
+    // The text, the way to the place, the text afterwards, and the one with a letter more.
+    let cases: Vec<(str, str, str, str)> = [
+        ("one\ntwo\n", "jA", "zero\none\ntwo\n", "zero\none\ntwoX\n"),
+        ("one\ntwo\n", "jA", "two\n", "twoX\n"),
+        // Something in the same line goes, or comes, in front of the cursor.
+        ("abcdef\n", "lla", "def\n", "Xdef\n"),
+        ("abcdef\n", "lla", "  abcdef\n", "  abcXdef\n"),
+        ("one\nabc def\n", "jA", "one\ndef\n", "one\ndefX\n"),
+        // A carriage return alone doesn't end a line here.
+        ("one\ntwo\n", "jA", "x\ry\none\ntwo\n", "x\ry\none\ntwoX\n"),
+        ("one\r\ntwo\r\n", "jA", "zero\r\none\r\ntwo\r\n", "zero\r\none\r\ntwoX\r\n"),
+    ]
+    provide { InputTestHost, std.tasks.PoolTasks } {
+        let services = input_services()
+        for who in outsiders() {
+            for (start, way, after, typed) in cases {
+                let editor = typing_in_file(services, start)?
+                type_with_undo(mut editor, way, services)?
+                outsider_writes(mut editor, who, after, services)?
+                text_is(editor, after, who)
+                type_with_undo(mut editor, "X", services)?
+                text_is(editor, typed, who)
+                type_with_undo(mut editor, "\u{1b}uu", services)?
+                text_is(editor, start, "$who, undone")
+                assert all_steps_closed(editor)
+            }
+        }
+    }
+}
+
+test "whoever changes the text while the user types, it's an undo step of its own" {
+    provide { InputTestHost, std.tasks.PoolTasks } {
+        let services = input_services()
+        for who in outsiders() {
+            // After an arrow, no step is open. The letters after the edit are still one step.
+            for arrow in [false, true] {
+                let editor = typing_in_file(services, "one\ntwo\n")?
+                type_with_undo(mut editor, "jAab", services)?
+                if arrow { let _ = editor.process_editor_event(input_key(.Left), services)? }
+                outsider_writes(mut editor, who, "zero\none\ntwoab\n", services)?
+                type_with_undo(mut editor, "cde\u{1b}", services)?
+                let typed = if arrow { "zero\none\ntwoacdeb\n" } else { "zero\none\ntwoabcde\n" }
+                for text in [typed, "zero\none\ntwoab\n", "one\ntwoab\n", "one\ntwo\n"] {
+                    text_is(editor, text, "$who, arrow $arrow")
+                    type_with_undo(mut editor, "u", services)?
+                }
+                assert all_steps_closed(editor)
+            }
+        }
+    }
+}
+
+test "letters typed before the command line opened come back after a forced reload, a formatter or an agent's edit" {
+    provide { InputTestHost, std.tasks.PoolTasks } {
+        let services = input_services()
+        for who in ["agent", "forced reload", "format by hand"] {
+            let editor = typing_in_file(services, "one\n")?
+            type_with_undo(mut editor, "Amine", services)?
+            let _ = editor.execute(.App(.EnterMode(.Command)), services)?
+            outsider_writes(mut editor, who, "zero\none\n", services)?
+            text_is(editor, "zero\none\n", who)
+            type_with_undo(mut editor, "\u{1b}u", services)?
+            text_is(editor, "onemine\n", "$who, u")
+            type_with_undo(mut editor, "u", services)?
+            text_is(editor, "one\n", "$who, uu")
+            assert all_steps_closed(editor)
+        }
+    }
+}
+
+test "after redo of a revert, typing goes on where it did after the revert" {
+    provide { InputTestHost, std.tasks.PoolTasks } {
+        let services = input_services()
+        for keys in ["", "<>"] {
+            let editor = typing_in_file(services, "ab file a.txt\n")?
+            server_edits(mut editor, "X A a.txt\n", [
+                .{ start: 0, end: 2, new_text: "X" }, .{ start: 3, end: 7, new_text: "A" },
+            ], services)
+            let assert .Some(last) = current_buffer(editor.documents).undo_history().latest_transaction()
+            let step = last.id.clone()
+            type_with_undo(mut editor, "0lliQ ", services)?
+            let _ = editor.execute(.Edits(.RevertTransaction(move step)), services)?
+            type_with_undo(mut editor, "${keys}z", services)?
+            text_is(editor, "ab Q zfile a.txt\n", "keys '$keys'")
+        }
+    }
+}
+
+test "Escape goes back one only if something was typed" {
+    provide { InputTestHost, std.tasks.PoolTasks } {
+        let services = input_services()
+        for who in outsiders() {
+            for typed in ["", "b"] {
+                let editor = typing_in_file(services, "two\n")?
+                type_with_undo(mut editor, "i$typed", services)?
+                outsider_writes(mut editor, who, "a, ${typed}two\n", services)?
+                type_with_undo(mut editor, "\u{1b}", services)?
+                let cx = window(editor.screen).cx
+                std.r#test.assert_msg(cx == 3, "$who after '$typed': column $cx")
+            }
+        }
+    }
+}
+
+/// Leaves for the file `TYPED_FILE` without leaving Insert mode, by a key of one's own or into another window.
+priv fn goes_to_typed_file(mut editor: Editor, by_window: bool, services: Services) needs { ActionServices } fails { Error } {
+    let bound: tty.KeyCode = .Char(std.text.Char(if by_window { 0x65 } else { 0x6e }))
+    let _ = editor.process_editor_event(.Key(tty.KeyEvent.new(bound, tty.KeyModifiers.CONTROL)), services)?
+}
+
+test "after going to another file in Insert mode, edits from outside and Ctrl-U are right there too" {
+    provide { InputTestHost, std.tasks.PoolTasks } {
+        let services = input_services()
+        for who in outsiders() {
+            // Once vimlet's insertion has ended because of an edit from outside, the key takes another way.
+            for (by_window, edited_first) in [(false, false), (false, true), (true, false), (true, true)] {
+                let editor = typing_in_file(services, "one\ntwo\n")?
+                editor.settings.config.keys.insert.insert("Ctrl-n", .Single(.Files(.PreviousBuffer)))
+                editor.settings.config.keys.insert.insert("Ctrl-e", .Single(.Windows(.NextWindow)))
+                let other = add_other_file(mut editor, services)
+                let here = current_buffer(editor.documents).id()
+                type_with_undo(mut editor, "jl", services)?
+                if by_window { let _ = editor.execute(.Windows(.SplitVertical), services)? }
+                let _ = editor.execute(.Files(.OpenBufferById(other.as_u64())), services)?
+                type_with_undo(mut editor, "AX", services)?
+                if edited_first { let _ = agent_edits(mut editor, "new\notherX\n") }
+                goes_to_typed_file(mut editor, by_window, services)?
+                let about = "$who, window $by_window, edited first $edited_first"
+                std.r#test.assert_msg(current_buffer(editor.documents).id() == here && is_insert(editor.input.mode), "$about: still there")
+
+                type_with_undo(mut editor, "m", services)?
+                text_is(editor, "one\ntmwo\n", about)
+                outsider_writes(mut editor, who, "zero\none\ntmwo\n", services)?
+                type_with_undo(mut editor, "nk", services)?
+                text_is(editor, "zero\none\ntmnkwo\n", about)
+                let _ = editor.execute(.Edits(.DeleteToLineStart), services)?
+                text_is(editor, "zero\none\ntwo\n", "$about, Ctrl-U")
+                type_with_undo(mut editor, "z\u{1b}", services)?
+                std.r#test.assert_msg(all_steps_closed(editor), "$about: a step is still open")
+                for text in ["zero\none\ntzwo\n", "zero\none\ntmnkwo\n", "zero\none\ntmwo\n", "one\ntmwo\n", "one\ntwo\n"] {
+                    text_is(editor, text, "$about, undo")
+                    type_with_undo(mut editor, "u", services)?
+                }
+                let _ = editor.execute(.Files(.OpenBufferById(other.as_u64())), services)?
+                if edited_first {
+                    text_is(editor, "new\notherX\n", "$about, other file")
+                    type_with_undo(mut editor, "u", services)?
+                }
+                text_is(editor, "otherX\n", "$about, other file")
+                type_with_undo(mut editor, "u", services)?
+                text_is(editor, "other\n", "$about, other file")
+            }
+        }
+    }
+}
