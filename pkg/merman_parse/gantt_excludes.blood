@@ -1,0 +1,192 @@
+// Which days of a Gantt task are excluded, and how far they move its end. This also has the limits for that work.
+// Ported from merman-core-structured-0.13.1/src/gantt/mod.rs.
+namespace merman_parse
+
+priv const GANTT_ALL_WEEKDAYS: u64 = 0b0111_1111
+priv const GANTT_MAX_CONSECUTIVE_EXCLUDED_DAYS: u64 = 366
+priv const GANTT_MAX_DATE_WORK: u64 = 1_000_000
+/// What one day costs in steps, because it can write and look up a date.
+priv const GANTT_STEPS_PER_DAY: u64 = 12
+
+/// The days looked at so far, for all tasks of one diagram together.
+@derive(Copy)
+pub struct GanttDateWork {
+    priv steps: u64 = 0
+}
+
+priv fn GanttDateWork.charge_step(
+    mut work: GanttDateWork,
+    mut ledger: merman_model.ResourceLedger
+) fails { merman_model.ParseError } {
+    if work.steps >= GANTT_MAX_DATE_WORK {
+        fail .ModelLimit {
+            id: "max_gantt_date_adjustment_steps", actual: GANTT_MAX_DATE_WORK + 1, maximum: GANTT_MAX_DATE_WORK
+        }
+    }
+    work.steps += 1
+    ledger.charge_parse_steps(GANTT_STEPS_PER_DAY)?
+}
+
+/// The `excludes` and `includes` of one diagram, prepared once.
+pub struct GanttDateIndex {
+    priv includes: Map<str, bool>
+    priv excludes: Map<str, bool>
+    priv excluded_weekdays: u64 = 0
+    /// Excluded days on working weekdays, sorted, as days since 1970. Only without any `includes`.
+    priv holidays: Option<Vec<i64>> = .None
+}
+
+pub fn GanttDateIndex.new(excludes: Vec<str>, includes: Vec<str>, weekend: str) -> GanttDateIndex {
+    let index = GanttDateIndex { includes: Map.new(), excludes: Map.new() }
+    for value in excludes {
+        if gantt_excluded_weekdays(value, weekend) is .Some(mask) {
+            index.excluded_weekdays |= mask
+        } else {
+            index.excludes.insert(value.clone(), true)
+        }
+    }
+    for value in includes { index.includes.insert(value.clone(), true) }
+    if index.includes.is_empty() && index.excluded_weekdays != 0 {
+        let holidays: Vec<i64> = []
+        for value in index.excludes.keys_view() {
+            let .Some(day) = gantt_canonical_day(value) else { continue }
+            if index.excluded_weekdays & gantt_weekday_mask(day) == 0 { holidays.push(day) }
+        }
+        holidays.sort()
+        index.holidays = .Some(move holidays)
+    }
+    move index
+}
+
+/// Moves the end of a task past its excluded days. Returns the new end, and where the bar ends if that's earlier.
+pub fn GanttDateIndex.adjust(
+    index: GanttDateIndex,
+    task_start_ms: i64,
+    task_end_ms: i64,
+    mut work: GanttDateWork,
+    mut ledger: merman_model.ResourceLedger
+) -> (i64, Option<i64>) fails { merman_model.ParseError } {
+    let start = task_start_ms + GANTT_MS_PER_DAY
+    let end = task_end_ms
+    if start > end { return (end, .None) }
+    if index.excluded_weekdays == GANTT_ALL_WEEKDAYS && index.includes.is_empty() {
+        fail gantt_issue("invalid excludes: excludes every weekday")
+    }
+    let invalid = false
+    let render_end: Option<i64> = .None
+    let consecutive: u64 = 0
+    while start <= end {
+        work.charge_step(mut ledger)?
+        if !invalid {
+            if index.skip_whole_weeks(start, end, mut ledger)? is .Some((next_start, next_end)) {
+                start = next_start
+                end = next_end
+                continue
+            }
+        }
+        let excluded = index.excludes_day(start)
+        if !invalid { render_end = .Some(end) }
+        invalid = excluded
+        if invalid {
+            consecutive += 1
+            if consecutive > GANTT_MAX_CONSECUTIVE_EXCLUDED_DAYS {
+                fail gantt_issue("invalid excludes: no includable date found within one year")
+            }
+            end = gantt_next_day(end) ?? fail gantt_issue("invalid excludes: adjusted task end date is out of range")
+        } else {
+            consecutive = 0
+        }
+        start = gantt_next_day(start) ?? fail gantt_issue("invalid excludes: adjusted task start date is out of range")
+    }
+    (end, render_end)
+}
+
+priv fn GanttDateIndex.excludes_day(index: GanttDateIndex, ms: i64) -> bool {
+    let day = gantt_day_from_ms(ms)
+    let weekday_excluded = index.excluded_weekdays & gantt_weekday_mask(day) != 0
+    if index.holidays is .Some(holidays) {
+        let at = gantt_first_not_before(holidays, day)
+        return weekday_excluded || (at < holidays.len() && holidays[at] == day)
+    }
+    if index.includes.is_empty() && index.excludes.is_empty() { return weekday_excluded }
+    let key = gantt_canonical_date_str(ms)
+    if index.includes.contains(key) { return false }
+    weekday_excluded || index.excludes.contains(key)
+}
+
+/// Goes over as many whole weeks as it can at once, so that a long task costs no more than a short one.
+priv fn GanttDateIndex.skip_whole_weeks(
+    index: GanttDateIndex,
+    start: i64,
+    end: i64,
+    mut ledger: merman_model.ResourceLedger
+) -> Option<(i64, i64)> fails { merman_model.ParseError } {
+    let .Some(all_holidays) = index.holidays else { return .None }
+    let day = gantt_day_from_ms(start)
+    if index.excluded_weekdays & gantt_weekday_mask(day - 1) != 0 { return .None }
+    let working_days = 7 - index.excluded_weekdays.popcount().to_i64()
+    let weeks = (end - start) / GANTT_MS_PER_DAY / working_days
+    // Each holiday can join two runs of excluded weekdays. Dense ones go day by day, so that the limit for
+    // excluded days in a row still counts.
+    let max_skipped = (GANTT_MAX_CONSECUTIVE_EXCLUDED_DAYS - 6) / 7
+    let first = gantt_first_not_before(all_holidays, day)
+    if first + max_skipped < all_holidays.len() {
+        weeks = std.num.min(weeks, (all_holidays[first + max_skipped] - day) / 7)
+    }
+    while weeks > 0 {
+        ledger.charge_parse_steps(1)?
+        let next_day = day + weeks * 7
+        let after = gantt_first_not_before(all_holidays, next_day)
+        if after > first && next_day - all_holidays[after - 1] == 1 {
+            weeks -= 1
+            continue
+        }
+        let moved = weeks * (7 - working_days) + (after - first).to_i64()
+        return .Some((start + weeks * 7 * GANTT_MS_PER_DAY, end + moved * GANTT_MS_PER_DAY))
+    }
+    .None
+}
+
+priv fn gantt_first_not_before(days: Vec<i64>, day: i64) -> u64 {
+    let low: u64 = 0
+    let high = days.len()
+    while low < high {
+        let middle = (low + high) / 2
+        if days[middle] < day { low = middle + 1 } else { high = middle }
+    }
+    low
+}
+
+priv fn gantt_excluded_weekdays(value: str, weekend: str) -> Option<u64> {
+    let iso_weekday: u64 = match value {
+        "monday" => 1,
+        "tuesday" => 2,
+        "wednesday" => 3,
+        "thursday" => 4,
+        "friday" => 5,
+        "saturday" => 6,
+        "sunday" => 7,
+        "weekends" => return .Some(if weekend == "friday" { 0b0011_0000 } else { 0b0110_0000 }),
+        _ => return .None,
+    }
+    .Some(1u64 << (iso_weekday - 1))
+}
+
+/// The bit of this day's weekday, with Monday as the lowest. 1970-01-01 was a Thursday.
+priv fn gantt_weekday_mask(day: i64) -> u64 {
+    1u64 << (((day + 3) % 7 + 7) % 7).to_u64()
+}
+
+/// The day that `value` names, if it's written just as the port writes dates.
+priv fn gantt_canonical_day(value: str) -> Option<i64> {
+    let ms = parse_iso_date_fallback(value)?
+    if gantt_canonical_date_str(ms) == value { .Some(gantt_day_from_ms(ms)) } else { .None }
+}
+
+priv fn gantt_next_day(ms: i64) -> Option<i64> {
+    (try ms.checked_add(GANTT_MS_PER_DAY)).ok()
+}
+
+priv fn gantt_issue(message: str) -> merman_model.ParseError {
+    .DiagramParse { diagram_type: "gantt", message: message.clone() }
+}

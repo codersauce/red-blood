@@ -11,6 +11,11 @@ priv struct FlowLexer {
     priv expect_subgraph_header: bool = false
     priv expect_edge_label: bool = false
     priv after_node: bool = false
+    /// Where a link such as `-- text` was already looked at and has no end.
+    priv unfinished: Vec<UnfinishedLink> = []
+    /// Whether an odd number of quotes stands before `quotes_until`.
+    priv quotes_odd: bool = false
+    priv quotes_until: u64 = 0
 }
 
 /// Tokenizes preprocessed Flowchart source into a flat token stream.
@@ -26,6 +31,7 @@ pub fn lex_flowchart(src: str) -> Vec<FlowTok> fails { merman_model.ParseError }
             lex.after_node = false
             continue
         }
+        if lex.after_node && line_ending_len(lex.src, lex.pos) > 0 && lex.read_arrow_after_blanks(mut tokens) { continue }
         if lex.skip_sep(mut tokens) {
             lex.after_node = false
             lex.expect_edge_label = false
@@ -66,8 +72,10 @@ pub fn lex_flowchart(src: str) -> Vec<FlowTok> fails { merman_model.ParseError }
             }
             if lex.src[lex.pos..].starts_with(":::") {
                 lex.pos += 3
-                let cls = lex.read_bare_word()
-                tokens.push(.ClassShorthand(move cls))
+                let name_start = lex.pos
+                lex.pos += flow_name_len(lex.src[name_start..], false, true)
+                if lex.pos == name_start { fail flow_statement_error("Unexpected character at $name_start") }
+                tokens.push(.ClassShorthand(lex.src[name_start..lex.pos].clone()))
                 continue
             }
         }
@@ -79,11 +87,10 @@ pub fn lex_flowchart(src: str) -> Vec<FlowTok> fails { merman_model.ParseError }
             continue
         }
 
-        if lex.try_read_arrow() is .Some(link) {
-            let has_inline = link.label.is_some()
-            tokens.push(.Arrow(move link))
-            lex.after_node = false
-            lex.expect_edge_label = !has_inline
+        if lex.read_arrow_after_blanks(mut tokens) { continue }
+
+        if tokens[tokens.len() - 1] is .Sep && lex.skip_accessibility() {
+            tokens.push(.IgnoredStmt)
             continue
         }
 
@@ -102,6 +109,36 @@ pub fn lex_flowchart(src: str) -> Vec<FlowTok> fails { merman_model.ParseError }
         lex.after_node = true
     }
     move tokens
+}
+
+/// An arrow can stand in another line than the nodes on both sides of it.
+priv fn FlowLexer.read_arrow_after_blanks(mut lex: FlowLexer, mut tokens: Vec<FlowTok>) -> bool {
+    let start = lex.pos
+    lex.pos = skip_ecmascript_blanks(lex.src, start)
+    if lex.try_read_arrow() is .Some(link) {
+        lex.expect_edge_label = link.label.is_none()
+        tokens.push(.Arrow(move link))
+        lex.after_node = false
+        lex.pos = skip_ecmascript_blanks(lex.src, lex.pos)
+        return true
+    }
+    lex.pos = start
+    false
+}
+
+/// `accTitle:` and `accDescr:` with the rest of the line, or `accDescr` with a text in braces. Without its `}`, that goes
+/// on to the end.
+priv fn FlowLexer.skip_accessibility(mut lex: FlowLexer) -> bool {
+    let rest = lex.src[lex.pos..]
+    if !rest.starts_with("accTitle") && !rest.starts_with("accDescr") { return false }
+    let start = skip_ecmascript_blanks(lex.src, lex.pos + "accTitle".len())
+    if start >= lex.src.len() { return false }
+    let is_block = lex.src.byte(start) == '{' && rest.starts_with("accDescr")
+    if lex.src.byte(start) != ':' && !is_block { return false }
+    let end = skip_ecmascript_blanks(lex.src, start + 1)
+    while end < lex.src.len() && lex.src.byte(end) != (if is_block { '}' } else { '\n' }) { end += 1 }
+    lex.pos = if is_block && end < lex.src.len() { end + 1 } else { end }
+    true
 }
 
 priv fn FlowLexer.peek_byte(lex: FlowLexer) -> Option<u8> {
@@ -194,10 +231,18 @@ priv fn FlowLexer.try_read_keyword(
             message: "expected diagram direction after `direction`",
         }
     }
-    for kw in ["style", "classDef", "class", "click", "linkStyle", "accTitle", "accDescr"] {
+    for kw in ["style", "classDef", "class", "click", "linkStyle"] {
         if rest.starts_with(kw) && is_kw_boundary(rest, kw.len()) {
+            let start = lex.pos + kw.len()
             lex.skip_to_stmt_end()
-            tokens.push(.IgnoredStmt)
+            let arguments = lex.src[start..lex.pos]
+            let semicolon = lex.peek_byte() == .Some(';')
+            match kw {
+                "style" => tokens.push(.StyledNode(read_style_target(arguments, semicolon)?)),
+                "classDef" => { check_class_def(arguments, semicolon)?; tokens.push(.IgnoredStmt) },
+                "class" => { check_class_assignment(arguments, semicolon)?; tokens.push(.IgnoredStmt) },
+                _ => tokens.push(.IgnoredStmt),
+            }
             return true
         }
     }
@@ -365,7 +410,7 @@ priv fn FlowLexer.read_pipe_edge_label(mut lex: FlowLexer) -> FlowTok fails { me
 priv fn FlowLexer.try_read_arrow(mut lex: FlowLexer) -> Option<FlowLinkToken> {
     let rest = lex.src[lex.pos..]
     // 1. Check inline-labeled links: `-- text -->`, `== text ==>`, `-. text .->`
-    if lex.try_read_inline_labeled_arrow() is .Some(link) {
+    if try_read_labeled_link(mut lex) is .Some(link) {
         return .Some(move link)
     }
     // 2. Check standard arrow/link operators (greedy match)
@@ -374,57 +419,6 @@ priv fn FlowLexer.try_read_arrow(mut lex: FlowLexer) -> Option<FlowLinkToken> {
     let op = rest[0..end].clone()
     lex.pos += end
     .Some(destruct_end_link(op))
-}
-
-priv fn FlowLexer.try_read_inline_labeled_arrow(mut lex: FlowLexer) -> Option<FlowLinkToken> {
-    let rest = lex.src[lex.pos..]
-    let start_prefix: Option<(u64, merman_model.FlowEdgeMarker, merman_model.FlowEdgeStroke)> = if rest.starts_with("-. ") || rest.starts_with("-.\t") {
-        .Some((2, .None, .Dotted))
-    } else if rest.starts_with("-- ") || rest.starts_with("--\t") {
-        .Some((2, .None, .Normal))
-    } else if rest.starts_with("== ") || rest.starts_with("==\t") {
-        .Some((2, .None, .Thick))
-    } else if rest.starts_with("<-- ") || rest.starts_with("o-- ") || rest.starts_with("x-- ") {
-        let (m, s) = destruct_start_link(rest[0..3])
-        .Some((3, m, s))
-    } else {
-        .None
-    }
-    let .Some((prefix_len, start_marker, start_stroke)) = start_prefix else { return .None }
-    let scan = lex.pos + prefix_len
-    let len = lex.src.len()
-    let in_quote = false
-    while scan < len {
-        let b = lex.src.byte(scan)
-        if b == '\n' || b == '\r' || b == ';' { return .None }
-        if b == '"' { in_quote = !in_quote; scan += 1; continue }
-        if !in_quote && (b == ' ' || b == '\t') {
-            let after_ws = scan
-            while after_ws < len && (lex.src.byte(after_ws) == ' ' || lex.src.byte(after_ws) == '\t') {
-                after_ws += 1
-            }
-            let op_len = match_end_arrow_for_stroke(lex.src[after_ws..], start_stroke)
-            if op_len > 0 {
-                let raw_label = merman_model.trim_unicode(lex.src[lex.pos + prefix_len..scan]).to_owned()
-                let op = lex.src[after_ws..after_ws + op_len].clone()
-                let tok = destruct_end_link(op)
-                let (label, kind) = unquote_label(raw_label)
-                lex.pos = after_ws + op_len
-                return .Some(FlowLinkToken {
-                    arrow: move tok.arrow,
-                    label: .Some(move label),
-                    label_kind: kind,
-                    start_marker,
-                    end_marker: tok.end_marker,
-                    stroke_kind: start_stroke,
-                    visibility: tok.visibility,
-                    length: tok.length,
-                })
-            }
-        }
-        scan += 1
-    }
-    .None
 }
 
 priv fn FlowLexer.try_read_edge_id(mut lex: FlowLexer) -> Option<str> {
@@ -452,36 +446,7 @@ priv fn FlowLexer.try_read_edge_id(mut lex: FlowLexer) -> Option<str> {
 
 priv fn FlowLexer.read_node_id(mut lex: FlowLexer) -> str fails { merman_model.ParseError } {
     let start = lex.pos
-    let len = lex.src.len()
-    while lex.pos < len {
-        let b = lex.src.byte(lex.pos)
-        if is_node_id_stop_byte(b) { break }
-        if lex.pos > start && (b == '-' || b == '=' || b == '~' || b == '<' || b == 'o' || b == 'x') {
-            if match_arrow_operator_len(lex.src[lex.pos..]) > 0 { break }
-            if lex.src[lex.pos..].starts_with("-- ") || lex.src[lex.pos..].starts_with("== ") || lex.src[lex.pos..].starts_with("-. ") {
-                break
-            }
-        }
-        if lex.src[lex.pos..].starts_with(":::") || lex.src[lex.pos..].starts_with("@{") {
-            break
-        }
-        let d = lex.src.decode_char(lex.pos)
-        if merman_model.is_ecmascript_whitespace(d.c) { break }
-        lex.pos += d.len
-    }
-    if lex.pos == start {
-        fail merman_model.ParseError.DiagramParse {
-            diagram_type: "flowchart-v2",
-            message: "unexpected character in flowchart",
-        }
-    }
-    lex.src[start..lex.pos].clone()
-}
-
-priv fn FlowLexer.read_bare_word(mut lex: FlowLexer) -> str {
-    let start = lex.pos
-    while lex.pos < lex.src.len() && is_id_byte(lex.src.byte(lex.pos)) {
-        lex.pos += 1
-    }
+    lex.pos += flow_name_len(lex.src[start..], false, true)
+    if lex.pos == start { fail flow_statement_error("Unexpected character at $start") }
     lex.src[start..lex.pos].clone()
 }
