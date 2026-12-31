@@ -4,7 +4,7 @@ namespace red.editing
 
 /// Bounds diffing on very large or very different files; a timed-out diff is still
 /// correct, only less minimal.
-priv const DIFF_TIMEOUT_MS: u64 = 250
+priv const DIFF_TIMEOUT_NS: u64 = 250_000_000
 /// Longest line text a diff preview keeps, so a changed line in a minified or
 /// generated file does not copy the whole file into the preview.
 priv const MAX_DIFF_LINE_CHARS: u64 = 1_000
@@ -124,14 +124,41 @@ pub fn preview_line_text(line: str) -> str {
     if at == end { text.to_owned() } else { "$text…" }
 }
 
-/// Returns the changed line runs from `before` to `after`, in document order.
-pub fn line_hunks(before: str, after: str) -> Vec<LineHunk> needs { std.sys.Clock } {
-    hunks_from_diff(line_diff(before, after))
+/// How long all comparisons for one edit may take together. Only comparing counts, not the copying in between: with a very
+/// large file, that alone can take longer.
+@derive(Copy)
+pub struct DiffLimit {
+    priv left: u64 = DIFF_TIMEOUT_NS
 }
 
-pub fn line_diff(
+pub fn DiffLimit.new() -> DiffLimit { DiffLimit {} }
+
+/// When a comparison that starts now has to give up. Call `stop` with the same time once it's done.
+priv fn DiffLimit.start(limit: DiffLimit) -> u64 needs { std.sys.Clock } { std.sys.Clock.now().saturating_add(limit.left) }
+
+priv fn DiffLimit.stop(mut limit: DiffLimit, deadline: u64) needs { std.sys.Clock } {
+    limit.left = std.num.min(limit.left, deadline.saturating_sub(std.sys.Clock.now()))
+}
+
+/// Returns the changed line runs from `before` to `after`, in document order.
+pub fn line_hunks(before: str, after: str) -> Vec<LineHunk> needs { std.sys.Clock } {
+    let limit = DiffLimit.new()
+    line_hunks_within(before, after, mut limit)
+}
+
+pub fn line_hunks_within(before: str, after: str, mut limit: DiffLimit) -> Vec<LineHunk> needs { std.sys.Clock } {
+    hunks_from_diff(line_diff_within(before, after, mut limit))
+}
+
+pub fn line_diff(before: str, after: str) -> LineDiff from { before, after } needs { std.sys.Clock } {
+    let limit = DiffLimit.new()
+    line_diff_within(before, after, mut limit)
+}
+
+pub fn line_diff_within(
     before: str,
-    after: str
+    after: str,
+    mut limit: DiffLimit
 ) -> LineDiff from { before, after } needs { std.sys.Clock } {
     // No consumer needs line offsets when there are no changes.
     if before == after {
@@ -140,7 +167,9 @@ pub fn line_diff(
     let old_starts = tokenize_lines(before)
     let new_starts = tokenize_lines(after)
     // TextDiff starts its relative timeout after tokenization.
-    let ops = diff_lines(before, after, old_starts, new_starts, diff_deadline())
+    let deadline = limit.start()
+    let ops = diff_lines(before, after, old_starts, new_starts, deadline)
+    limit.stop(deadline)
     LineDiff { before, after, old_starts: move old_starts, new_starts: move new_starts, ops: move ops }
 }
 
@@ -176,6 +205,49 @@ pub fn hunks_from_diff(diff: LineDiff) -> Vec<LineHunk> {
     hunks
 }
 
+/// Two texts without the whole lines that are the same at their start and at their end.
+@derive(Copy)
+pub struct ChangedLines {
+    /// Where both start, in characters from the start of the text.
+    pub start_char: u64
+    pub old: view str
+    pub new: view str
+}
+
+/// None if the texts are the same.
+pub fn changed_lines(before: str, after: str) -> Option<ChangedLines> from { before, after } {
+    if before == after { return .None }
+    let old: [u8] = before
+    let new: [u8] = after
+    let same = std.bytes.common_prefix_len(old, new)
+    let start = if std.bytes.rfind_byte(old[..same], '\n') is .Some(at) { at + 1 } else { 0 }
+    let suffix = equal_suffix_len(old[start..], new[start..])
+    let old_end = old.len() - suffix
+    let new_end = new.len() - suffix
+    // The rest of a line that has changed isn't a whole line.
+    let whole = (old_end == start || old[old_end - 1] == '\n') && (new_end == start || new[new_end - 1] == '\n')
+    if !whole {
+        let rest = std.num.min(old.find_byte(old_end, old.len(), '\n') + 1, old.len()) - old_end
+        old_end += rest
+        new_end += rest
+    }
+    let above: view str = before[..start]
+    .Some(ChangedLines { start_char: above.char_count(), old: before[start..old_end], new: after[start..new_end] })
+}
+
+priv const COMPARED_BLOCK: u64 = 4096
+
+priv fn equal_suffix_len(a: [u8], b: [u8]) -> u64 {
+    let limit = std.num.min(a.len(), b.len())
+    let len: u64 = 0
+    while len + COMPARED_BLOCK <= limit
+        && a[a.len() - len - COMPARED_BLOCK..a.len() - len] == b[b.len() - len - COMPARED_BLOCK..b.len() - len] {
+        len += COMPARED_BLOCK
+    }
+    while len < limit && a[a.len() - len - 1] == b[b.len() - len - 1] { len += 1 }
+    len
+}
+
 pub fn changed_span(before: str, after: str) -> Option<red.text.undo.AppliedTextEdit> {
     if before == after { return .None }
     let prefix = before.floor_char_boundary(std.bytes.common_prefix_len(before, after))
@@ -206,11 +278,22 @@ pub fn anchor_edits(
     before: str,
     after: str
 ) -> Vec<red.text.undo.AppliedTextEdit> needs { std.sys.Clock } {
+    let limit = DiffLimit.new()
+    anchor_edits_within(start, before, after, mut limit)
+}
+
+/// With `by_lines`, only the letters of lines that belong together are compared (`paired_line_edits`).
+pub fn anchor_edits_within(
+    start: u64,
+    before: str,
+    after: str,
+    mut limit: DiffLimit,
+    by_lines: bool = false
+) -> Vec<red.text.undo.AppliedTextEdit> needs { std.sys.Clock } {
     let changes: Vec<red.text.undo.AppliedTextEdit> = []
     let cursor = before.chars()
     let offset: u64 = 0
-    let deadline = diff_deadline()
-    for hunk in line_hunks(before, after) {
+    for hunk in line_hunks_within(before, after, mut limit) {
         let range = hunk.old_chars
         advance_chars(mut cursor, range.start - offset)
         let from = cursor.at
@@ -218,7 +301,11 @@ pub fn anchor_edits(
         let old: view str = before[from..cursor.at]
         offset = range.end
         let base = start + range.start
-        anchor_changes(mut changes, base, old, hunk.new_text, deadline)
+        let deadline = limit.start()
+        // The copy is for Blood: it takes the numbers of the lines for something that keeps the text borrowed.
+        if by_lines { paired_changes(mut changes, base, old.to_owned(), hunk.new_text, deadline) }
+            else { anchor_changes(mut changes, base, old, hunk.new_text, deadline) }
+        limit.stop(deadline)
     }
     changes.reverse()
     changes
@@ -271,10 +358,6 @@ pub fn unified_diff(
     (move preview.lines, preview.stat, preview.total)
 }
 
-priv fn diff_deadline() -> u64 needs { std.sys.Clock } {
-    std.sys.Clock.now().saturating_add(DIFF_TIMEOUT_MS * 1_000_000)
-}
-
 priv fn diff_text(text: view str, starts: [u64], range: HunkRange) -> view str from { text } {
     text[starts[range.start]..starts[range.end]]
 }
@@ -304,7 +387,11 @@ priv fn anchor_changes(
     new: str,
     deadline: u64
 ) needs { std.sys.Clock } {
-    if std.num.max(old.len(), new.len()) > MAX_ANCHOR_DIFF_BYTES {
+    let too_long = std.num.max(old.len(), new.len()) > MAX_ANCHOR_DIFF_BYTES
+    let skipped = too_long || std.sys.Clock.now() >= deadline
+    let ops: Vec<DiffOp> = if skipped { [] } else { diff_chars(old, new, deadline) }
+    // Without enough time, it finds some letter that is the same by chance, and nearly everything else changed.
+    if skipped || std.sys.Clock.now() >= deadline {
         if changed_span(old, new) is .Some(edit) {
             changes.push(red.text.undo.AppliedTextEdit {
                 start_char: base + edit.start_char,
@@ -315,7 +402,7 @@ priv fn anchor_changes(
         return
     }
 
-    for op in diff_chars(old, new, deadline) {
+    for op in ops {
         if op.equal { continue }
         changes.push(red.text.undo.AppliedTextEdit {
             start_char: base + op.old.start,

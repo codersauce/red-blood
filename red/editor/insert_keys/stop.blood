@@ -5,6 +5,8 @@ namespace red.editor
 /// start a new undo step (`Ctrl-g u`).
 @derive(Copy)
 priv struct InsertionStop {
+    /// The document that the user types in.
+    priv buffer_id: red.text.buffer.BufferId
     /// Where the insertion started, or went on after the cursor moved.
     priv start: red.text.undo.TextPosition
     priv stop: red.text.undo.TextPosition
@@ -14,20 +16,78 @@ priv struct InsertionStop {
     priv moved: bool = false
     /// Whether anything was edited since the insertion or the undo step started.
     priv edited: bool = false
+    /// Whether letters were typed before an undo or a redo moved the start. Escape still goes one to the left then.
+    priv typed_before: bool = false
+    /// Whether somebody else edited the document while the user was in a terminal. Then none of these places hold any more.
+    priv ended: bool = false
 }
 
 /// Notes that an insertion starts at the cursor.
 priv fn start_insertion(documents: Documents, screen: Screen, mut input: Input) {
-    let start = cursor_text_position(documents, screen)
     input.insert_entry_cursor = .Some(cursor_snapshot(screen))
-    input.insertion_stop = .Some(InsertionStop { start, stop: start })
+    input.insertion_stop = .Some(insertion_from_here(documents, screen))
+}
+
+priv fn insertion_from_here(documents: Documents, screen: Screen) -> InsertionStop {
+    let start = cursor_text_position(documents, screen)
+    InsertionStop { buffer_id: current_buffer(documents).id(), start, stop: start }
 }
 
 /// Notes that an insertion starts in a new line. The stop is before its indentation.
 priv fn start_insertion_in_new_line(documents: Documents, screen: Screen, mut input: Input) {
     start_insertion(documents, screen, mut input)
     let start = red.text.undo.TextPosition.new(buffer_line(screen), 0)
-    input.insertion_stop = .Some(InsertionStop { start, stop: start })
+    input.insertion_stop = .Some(InsertionStop { buffer_id: current_buffer(documents).id(), start, stop: start })
+}
+
+/// A key of one's own or a click can lead to another file without leaving Insert mode. The insertion starts anew there.
+/// Rust red keeps the places of the old file, and Ctrl-U stops at them (BUGS.md). `insert_entry_cursor` stays as in Rust red:
+/// a key sets it itself, and otherwise recordings show where Escape goes.
+/// Nobody types into a terminal as into a file. So while one is in front, the insertion and its undo step wait.
+priv fn follow_insertion(mut editor: Editor) needs { TransactionServices } {
+    let .Some(typed_in) = typed_document(editor) else { return }
+    let here = active_index(editor.documents)
+    if !is_insert(editor.input.mode) || editor.documents.buffers[here].terminal { return }
+    let ended = editor.input.insertion_stop is .Some(insertion) && insertion.ended
+    let same_file = typed_in == editor.documents.buffers[here].id()
+    if same_file && !ended { return }
+    if ended { start_insertion(editor.documents, editor.screen, mut editor.input) }
+    else { editor.input.insertion_stop = .Some(insertion_from_here(editor.documents, editor.screen)) }
+    let resume = ended
+    // An edit from outside can have left a step open in the old file, which Escape no longer reaches.
+    if !same_file && buffer_index(editor.documents, typed_in) is .Some(old) {
+        resume = pause_edit_transaction(mut editor.documents.buffers[old], editor.screen) || ended
+    }
+    resume_insert_transaction(mut editor.documents.buffers[here], editor.screen, editor.input.mode, resume)
+}
+
+/// Call this for an edit from outside. If the document isn't in front and an insertion waits there, its places would
+/// have to move along. It's simpler and safer to start it anew when the user comes back. Several cursors go on as one then, and
+/// the other rows of `I` in Visual mode don't get the text.
+priv fn end_waiting_insertion(mut editor: Editor, id: red.text.buffer.BufferId) {
+    if typed_document(editor) != .Some(id) || front_document(editor) == id { return }
+    if editor.multi_cursor is .Some(session) {
+        if session.phase != .Inserting { return }
+        editor.multi_cursor = .None
+    }
+    editor.changes.pending_select_action = .None
+    let nowhere = red.text.undo.TextPosition.new(0, 0)
+    editor.input.insertion_stop = .Some(InsertionStop { buffer_id: id, start: nowhere, stop: nowhere, ended: true })
+}
+
+/// The insertion can end while a terminal is in front. Otherwise the next one in the file would join its undo step.
+priv fn close_waiting_step(mut editor: Editor) {
+    let .Some(id) = typed_document(editor) else { return }
+    if id == current_buffer(editor.documents).id() { return }
+    let .Some(index) = buffer_index(editor.documents, id) else { return }
+    let _ = pause_edit_transaction(mut editor.documents.buffers[index], editor.screen)
+}
+
+/// The document that the insertion belongs to. With several cursors, only their session knows it.
+priv fn typed_document(editor: Editor) -> Option<red.text.buffer.BufferId> {
+    if editor.input.insertion_stop is .Some(insertion) { return .Some(insertion.buffer_id) }
+    let .Some(session) = editor.multi_cursor else { return .None }
+    .Some(session.buffer_id)
 }
 
 /// Notes that a key such as an arrow moved the cursor inside the insertion.
@@ -35,13 +95,16 @@ priv fn insertion_cursor_moved(screen: Screen, mut input: Input) {
     input.insert_entry_cursor = .Some(cursor_snapshot(screen))
     let .Some(insertion) = input.insertion_stop else { return }
     insertion.moved = true
+    insertion.typed_before = false
     input.insertion_stop = .Some(insertion)
 }
 
 /// Call this before an edit of the insertion, with the cursor still at its old place.
-priv fn insertion_edit_starts(documents: Documents, screen: Screen, mut input: Input) {
-    let .Some(insertion) = input.insertion_stop else { return }
-    let cursor = cursor_text_position(documents, screen)
+priv fn insertion_edit_starts(mut editor: Editor) needs { TransactionServices } {
+    // A plugin or a list of actions can open another file and type there in the same event.
+    follow_insertion(mut editor)
+    let .Some(insertion) = editor.input.insertion_stop else { return }
+    let cursor = cursor_text_position(editor.documents, editor.screen)
     if insertion.follows_start { insertion.stop = insertion.start }
     if insertion.moved {
         insertion.moved = false
@@ -50,7 +113,7 @@ priv fn insertion_edit_starts(documents: Documents, screen: Screen, mut input: I
         if insertion.edited && cursor.character > insertion.stop.character { insertion.follows_start = false }
     }
     insertion.edited = true
-    input.insertion_stop = .Some(insertion)
+    editor.input.insertion_stop = .Some(insertion)
 }
 
 /// Call this after an edit of the insertion that began with the cursor at `from`.

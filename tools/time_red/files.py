@@ -16,6 +16,7 @@ MARKDOWN = "guide.md"  # 6,000 lines, with tables, lists and code
 TEXT = "notes.txt"  # 5,000 lines
 LONG_LINES = "letters.txt"  # 2,000 paragraphs, each a single line that takes several rows
 ACCENTS = "accents.txt"  # 5,000 lines with one é in each, as in most languages
+MANY_SIGNS = "many-signs.txt"  # 5,000 lines with Chinese characters and an emoji after every third word
 LONG_ACCENTS = "long-accents.txt"  # 20 lines of about 29,000 characters, with accents, Chinese characters and emoji
 BIG_TEXT = "big.txt"  # 60 MB
 SIGNS = "signs.txt"  # 3,000 lines, and each begins with another letter than its neighbours. ASCII has none of them.
@@ -38,11 +39,12 @@ def prepare(folder):
     accents = random.Random(3)
     (folder / ACCENTS).write_text("".join(prose(accents).replace(".", " café.") for _ in range(5000)))
     (folder / LONG_ACCENTS).write_text("".join(long_line(accents) for _ in range(20)))
+    (folder / MANY_SIGNS).write_text("".join(signs(accents) for _ in range(5000)))
     with (folder / BIG_TEXT).open("w") as big:
         part = "".join(prose(chance) for _ in range(20_000))
         while big.tell() < 60e6:
             big.write(part)
-    (folder / ".gitignore").write_text(f"{BIG_TEXT}\n{SIGNS}\n{ACCENTS}\n{LONG_ACCENTS}\n")
+    (folder / ".gitignore").write_text(f"{BIG_TEXT}\n{SIGNS}\n{ACCENTS}\n{LONG_ACCENTS}\n{MANY_SIGNS}\n")
     git = ["/usr/bin/git", "-c", "user.name=Speed", "-c", "user.email=speed@example.com", "-c", "core.fsmonitor=false"]
     for command in (["init", "-q", "-b", "main"], ["add", "."], ["commit", "-q", "-m", "All files"]):
         subprocess.run([*git, *command], cwd=folder, check=True)
@@ -56,6 +58,11 @@ def prose(chance):
 
 def paragraph(chance):
     return " ".join(prose(chance).strip() for _ in range(chance.randint(4, 12))) + "\n"
+
+
+def signs(chance):
+    words = chance.choices(WORDS, k=18)
+    return " ".join(word + " 漢字 👋" * (number % 3 == 0) for number, word in enumerate(words)) + "\n"
 
 
 def long_line(chance):
