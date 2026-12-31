@@ -39,7 +39,7 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **Ctrl-U, Ctrl-W and Backspace go on in that other line:** right after the change, they delete old text there. `u` brings it back. Tried on 2026-12-30 with the finished fifteenth package and 881ac1915, both the same.
 - **Ctrl-U after an edit by a language server,** by a formatter, or by a completion that adds a line above: it deletes the whole line, also the old text in it. `u` brings that back.
 - **Status:** tried on 2026-12-29 with the finished fourteenth package and 881ac1915, both the same.
-- **Repaired in the port** on `edits-while-typing`: in Insert mode, the cursor stays with its text, and so does the start of the insertion. Ctrl-U then deletes what was typed, before and after such an edit, and nothing older. Outside of Insert mode, the cursor keeps its line number, as in Rust red. Tests: `outside_edits_tests.blood`, `outside_edits_random_tests.blood` and `edits_while_typing_tests.blood` in `red/editor/edit`.
+- **Repaired in the port** on `edits-while-typing`: in Insert mode, the cursor stays with its text, and so does the start of the insertion. Ctrl-U then deletes what was typed, before and after such an edit, and nothing older. Outside of Insert mode, since `selection-after-reload`: after a reload, a formatter or trimming, cursor, running selection and window follow the text. After an agent's or a server's edit, they're as in Rust red 881ac1915. Tests: `outside_edits_tests.blood`, `outside_edits_random_tests.blood` and `edits_while_typing_tests.blood` in `red/editor/edit`.
 
 ### red 881ac1915 and the port: after a key to another file in Insert mode, Ctrl-U can delete older text there
 
@@ -48,6 +48,16 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **What's lost:** nothing for good, `u` brings it back.
 - **Status:** tried on 2026-12-30 with the finished fifteenth package and 881ac1915, both the same.
 - **In the port,** `edits-while-typing` starts the insertion anew in the other file. Test: `red/editor/edit/outside_edits_tests.blood`.
+- **A terminal isn't such a file:** the insertion waits while one is in front, as in Rust red (recording `random_8` in `terminal_windows.jsonl`), and so do its undo step and several cursors. If an agent, a server, a reload or a formatter changes the file meanwhile, the insertion ends and starts anew when you come back. Then Ctrl-U and Ctrl-W delete only what you type from there. Several cursors go on as one, and `I` in Visual mode no longer writes into the other rows. If Insert mode ends in the terminal, the undo step in the file ends, too. Tests: `red/editor/edit/waiting_insertion_tests.blood`.
+
+### red 881ac1915: after a language server's rename while you type, the cursor is behind the word instead of in front of it
+
+- **Where:** a server's edit in the file you're typing in, here through an agent's `lsp_apply_edit`.
+- **How it happens:** a file with the lines `old` and `old = old`. Press `i` in front of the first `old`, and let an agent rename all three to `renamed`. The cursor is on the last letter of the new word (column 6). The next letter would go in there.
+- **In Neovim 0.12.2,** with `vim.lsp.util.apply_text_edits` and the same edits, the cursor stays in front of the word: `x` gives `xrenamed`.
+- **What's lost:** nothing.
+- **Status:** read from the recording (row 239, step 12 in `red/editor/fixtures/agent_servers.jsonl`), not tried in 881ac1915. Whether red's pull request 677 changes it isn't known. With the pin that contains it, the row gets recorded again.
+- **In the port,** the cursor stays in front of the word since `edits-while-typing`. The recording's cursor changed for it, in this one place (`QUESTIONS.md`, "Decided").
 
 ### red 881ac1915 and the port: reverting a step with several Backspaces puts the letters back in the wrong order
 
@@ -75,16 +85,17 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **The same behind the command line:** open it with a key of your own in Insert mode, right after `o` on an indented line. If an agent, another program, a forced reload, a formatter or a language server adds or removes a line above in the meantime, another line with only spaces can lose them as soon as you type somewhere else in Insert mode. Tried on 2026-12-31 for a changed file, with the finished seventeenth package and 881ac1915, both the same (`behind_command_line.py` in `.jobs/undo-trials`).
 - **Repaired in the port** on `edits-while-typing`, both. Tests: `outside_edits_tests.blood` and `outside_edits_endings_tests.blood` in `red/editor/edit`.
 
-### The port up to the eighteenth package: a change from outside moves a selection off its text, and Ctrl-U with several cursors deletes older text
+### The port: a change from outside moves a running selection off its text (open for agents and servers), and up to the eighteenth package, Ctrl-U with several cursors deletes older text
 
 - **A running selection** (`v`, `V`, Ctrl-V) keeps its line numbers when a reload, a formatter, an agent or a language server changes the file. In a file with the lines a, b, c and d, `jVj` selects b and c. If a line arrives above them after that, `d` deletes a and b after a reload, and one line too many after an agent's or a server's edit. In Normal mode, the cursor keeps its line number after a reload or a formatter, so `dd` hits another line.
 - **Several cursors in Insert mode:** if the file changes while you type, only one cursor goes on, and the others are dropped without a word. It has also lost the place where the typing started, so Ctrl-U deletes back to the start of the line and Ctrl-W to the start of the word. With aa, bb and cc, cursors in column 1 of the first two lines, `i`, a new line above, `XY` and Ctrl-U, the old `a` in front is gone, too. Without a change from outside, both keys stop at the right place.
 - **What's lost:** nothing for good, `u` brings it back.
 - **Way out:** press Escape and select again if the file changed. With several cursors, no Ctrl-U or Ctrl-W after such a change.
 - **Status:** tried on 2026-12-31 in tests. The several cursors on 56ba4f75, whose program is the eighteenth package's, after a reload and an agent's edit. The selection on the branch `selection-after-reload`, with all six: an agent, a changed file, a forced reload, a formatter by hand and on save, and a language server. Rust red's pull request 677 repairs both, but for a running selection I only found a new text from a file, a formatter or an agent there, no server's edit (read, not run).
-- **Repaired in the port** for the nineteenth package, on `selection-after-reload`, for all six:
-  - Cursor, running selection and window stay with their text (`red/editor/edit/front_places.blood`). The selection always ends at the cursor, also if a line got shorter. A window at the start of the file goes on showing it while the cursor is visible, as Rust red's recording `a_program_moves_the_lines` wants it. An agent's or a server's edit leaves the window as before. Tests: `front_places_tests.blood` and "the cursor, marks and selections stay at their text" in `outside_cases_tests.blood`.
-  - All cursors go on, and Ctrl-U and Ctrl-W stop where the typing started (`move_inserting_cursors` in `red/editor/multi_cursor/insert_keys.blood`). Tests: "every cursor stays at its text" and "cursors in lines that become one line delete no older text" in `outside_cases_tests.blood`.
+- **Still open after an agent's or a language server's edit:** in Normal and Visual mode, the cursor and a running selection are as in Rust red 881ac1915, so `d` can delete one line too many. Recordings of agents and servers say where the cursor is then. The finished repair for these two is on the branch `front-follows-text` (2f21114d). It comes with the pin that contains red's pull request 677, with new recordings.
+- **Repaired in the port** for the nineteenth package, on `selection-after-reload`:
+  - After a reload, a formatter or trimming, cursor, running selection and window stay with their text (`red/editor/edit/front_places.blood`). The selection always ends at the cursor, also if a line got shorter. A window at the start of the file goes on showing it while the cursor is visible, as Rust red's recording `a_program_moves_the_lines` wants it. A file that isn't in front opens where it did before this package. Tests: `front_places_tests.blood`, "the cursor and a running selection stay at their text after a reload or a formatter" in `outside_cases_tests.blood`, and "a file that isn't in front keeps its line number, and after an agent's edit its line" in `waiting_insertion_tests.blood`.
+  - For all six: all cursors go on, and Ctrl-U and Ctrl-W stop where the typing started (`move_inserting_cursors` in `red/editor/multi_cursor/insert_keys.blood`). Tests: "every cursor stays at its text" and "cursors in lines that become one line delete no older text" in `outside_cases_tests.blood`.
 
 ### red 881ac1915 and the port: an agent's edit or a forced reload while you type lands in your own undo step
 
