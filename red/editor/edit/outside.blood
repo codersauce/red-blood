@@ -29,6 +29,12 @@ priv fn types_in(editor: Editor, id: red.text.buffer.BufferId) -> bool {
     session.buffer_id == id
 }
 
+priv struct TypingMoves {
+    /// The one change that has everything in it, for the places outside of it.
+    priv span: Option<red.text.undo.AppliedTextEdit>
+    priv inside: Vec<red.text.undo.AppliedTextEdit>
+}
+
 /// Changes the text where the user is typing. The change is an undo step of its own, and the typing goes on at its text:
 /// the cursor, the start of the insertion and the untouched indent move along. Returns the step, or None if the text
 /// stays the same. Then nothing else changes either. `wanted` is the whole new text, if somebody gave one.
@@ -80,14 +86,8 @@ priv fn edit_while_typing(
         if wanted is .Some(text) {
             replace_other_text(mut target.documents.buffers[index], mut target.marks, mut target.screen, text)
         }
-        // With a new empty line above and an old one below, comparing lines can take the line of the cursor for a new one.
-        // What stays the same at the start and at the end of the text is certain.
-        let changed: Option<red.text.undo.AppliedTextEdit> = if before is .Some(text) {
-            red.editing.changed_span(text, target.documents.buffers[index].contents())
-        } else { .None }
-        let moves: Vec<red.text.undo.AppliedTextEdit> = if changed is .Some(edit)
-            && (places.cursor <= edit.start_char || places.cursor >= edit.end_char) { [edit] }
-            else { red.editing.window.text_moves(target.documents.buffers[index].held_changes(hold)) }
+        let applied = red.editing.window.text_moves(target.documents.buffers[index].held_changes(hold))
+        let moves = typing_moves(before, target.documents.buffers[index], places.cursor, move applied, wanted.is_some())
         target.documents.buffers[index].release_changes(move hold)
         adjust_views(mut target.documents.buffers[index], mut target.screen, move views)
         move_typing(mut target, places, moves)
@@ -121,6 +121,39 @@ priv fn replace_text_while_typing(
     let before = editor.documents.buffers[held_buffer_index(editor.documents, id)].contents()
     let changes = line_changes(red.editing.line_hunks(before, text))
     edit_while_typing(mut editor, id, move label, move origin, changes, .Some(text))
+}
+
+/// How the places of the typing move. Comparing lines alone isn't enough: with a new empty line above and an old one below,
+/// the line of the cursor can count as a new one. What stays the same at the start and at the end of the text is certain,
+/// so only the part between is compared for the places inside.
+priv fn typing_moves(
+    before: Option<str>,
+    buffer: red.text.buffer.Buffer,
+    cursor: u64,
+    move applied: Vec<red.text.undo.AppliedTextEdit>,
+    whole_text: bool
+) -> TypingMoves needs { std.sys.Clock } {
+    let .Some(old) = before else { return TypingMoves { span: .None, inside: move applied } }
+    let new = buffer.contents()
+    let .Some(span) = red.editing.changed_span(old, new) else { return TypingMoves { span: .None, inside: move applied } }
+    // Several exact changes around the cursor say more than a comparison.
+    if !whole_text && cursor > span.start_char && cursor < span.end_char {
+        return TypingMoves { span: .Some(span), inside: move applied }
+    }
+    let removed = red.text.unicode_utils.char_slice(old, span.start_char, span.end_char)
+    let added = red.text.unicode_utils.char_slice(new, span.start_char, span.start_char + span.new_char_len)
+    TypingMoves { span: .Some(span), inside: red.editing.anchor_edits(span.start_char, removed, added) }
+}
+
+priv fn TypingMoves.moved(
+    moves: TypingMoves,
+    place: u64,
+    arriving: red.text.undo.AnchorAffinity = .Right
+) -> u64 {
+    if moves.span is .Some(span) && (place <= span.start_char || place >= span.end_char) {
+        return moved_place(place, [span], arriving)
+    }
+    moved_place(place, moves.inside, arriving)
 }
 
 /// Makes this the whole text, unless it is already.
@@ -205,26 +238,33 @@ priv fn moved_place(
     at
 }
 
-/// A line break that arrives at the cursor goes behind it. Otherwise the last line break that a formatter adds, or a new
-/// line below, would send the next letters into another line. At the start of a line, the cursor stays with its text.
-priv fn moved_cursor(
-    buffer: red.text.buffer.Buffer,
-    cursor: u64,
-    moves: [red.text.undo.AppliedTextEdit]
-) -> u64 {
-    let behind = moved_place(cursor, moves)
-    let front = moved_place(cursor, moves, .Left)
-    if front == behind || front == 0 { return behind }
+/// Of the text that arrives at the cursor, everything from the first line break on goes behind it. Otherwise the last line
+/// break that a formatter adds, or a new line below, would send the next letters into another line. At the start of a line,
+/// the cursor stays with its text.
+priv fn moved_cursor(buffer: red.text.buffer.Buffer, cursor: u64, moves: TypingMoves) -> u64 {
+    let behind = moves.moved(cursor)
+    let front = moves.moved(cursor, .Left)
     let text = buffer.contents_snapshot()
-    if is_line_break(text.char(front)) && !is_line_break(text.char(front - 1)) { front } else { behind }
+    if front >= behind || front == 0 || is_line_break(text.char(front - 1)) { return behind }
+    for at in front..behind {
+        if is_line_break(text.char(at)) { return at }
+    }
+    behind
 }
 
 priv fn is_line_break(letter: std.text.Char) -> bool { letter == '\n' || letter == '\r' }
 
+/// A place in front of the cursor never goes behind it. Without letters in between, it stays with the cursor.
+priv fn moved_start(place: u64, old_cursor: u64, cursor: u64, moves: TypingMoves) -> u64 {
+    if place == old_cursor { return cursor }
+    let moved = moves.moved(place)
+    if place < old_cursor { std.num.min(moved, cursor) } else { moved }
+}
+
 priv fn move_typing(
     mut editor: Editor,
     places: TypingPlaces,
-    moves: [red.text.undo.AppliedTextEdit]
+    moves: TypingMoves
 ) needs { red.filetype.Callback } {
     let at = moved_cursor(current_buffer(editor.documents), places.cursor, moves)
     let cursor = current_buffer(editor.documents).char_idx_to_position(at)
@@ -232,8 +272,7 @@ priv fn move_typing(
     let _ = check_editor_bounds(mut editor)
     let buffer = current_buffer(editor.documents)
     if places.entry is .Some(entry) {
-        // Nothing is typed in between if a place is where the cursor was, and it stays that way.
-        let place = buffer.char_idx_to_position(if entry == places.cursor { at } else { moved_place(entry, moves) })
+        let place = buffer.char_idx_to_position(moved_start(entry, places.cursor, at, moves))
         let column = char_to_grapheme_on_line(editor.documents, place.character, place.line)
         editor.input.insert_entry_cursor = .Some(
             red.text.undo.CursorSnapshot.new(column, place.line, window(editor.screen).vtop)
@@ -241,14 +280,14 @@ priv fn move_typing(
     }
     if editor.input.insertion_stop is .Some(insertion) && places.start is .Some(start) && places.stop is .Some(stop) {
         editor.input.insertion_stop = .Some(InsertionStop {
-            start: buffer.char_idx_to_position(if start == places.cursor { at } else { moved_place(start, moves) }),
-            stop: buffer.char_idx_to_position(if stop == places.cursor { at } else { moved_place(stop, moves) }),
+            start: buffer.char_idx_to_position(moved_start(start, places.cursor, at, moves)),
+            stop: buffer.char_idx_to_position(moved_start(stop, places.cursor, at, moves)),
             ..insertion
         })
     }
     if places.indent is .Some((start, text)) {
         // Any other line has to keep its spaces.
-        let place = buffer.char_idx_to_position(moved_place(start, moves))
+        let place = buffer.char_idx_to_position(moves.moved(start))
         let same = place.character == 0 && buffer.line_text(place.line) is .Some(line) && line.as_str() == text
         editor.input.generated_indent = if same {
             .Some(GeneratedIndent { buffer_id: buffer.id(), line: place.line })
