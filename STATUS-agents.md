@@ -2,7 +2,7 @@
 
 **Merged: `undo-in-open-step` and the list for ten recordings,** with the fifteenth package (fbf1b8b0, pull request 56). The user said yes to the ten.
 
-**Ready for a fresh reading, not to merge yet: `edits-while-typing` d057aa1b,** for the sixteenth package, with `main` 89119c76 and Blood 0.0.28 in it. Not to merge yet.
+**Ready for a fresh reading, not to merge yet: `edits-while-typing` 99652ae4,** for the sixteenth package, with `main` 89119c76 and Blood 0.0.28 in it. Not to merge yet.
 - **The shape:** one function, `edit_while_typing` in `red/editor/edit/outside.blood`, for an agent, a changed file, a forced reload, formatters, language servers and a revert. It does nothing if the text stays the same. It only works for the document that the user types in. Outside of Insert mode, each caller does what it does in `main`, but first ends a step that's still open behind the command line.
 - **First round (Ada, eight findings):** repaired in f76c9c58.
 - **Second round on f76c9c58:** seven findings by a fresh Claude and one by Port core, each with a failing test first. OpenAI stopped Ada's second round, and nobody starts it again.
@@ -22,6 +22,8 @@
 - **Not mistakes, tried in the fifteenth package and 881ac1915:** a filter that ends while somebody types (no key reaches the text while it runs), `.` after `dd`, `i`, Escape (the same without an edit from outside), and an inline result in the user's step (four ways, never happens).
 - **New in `BUGS.md`, both reds:** Enter inside a snippet, then Tab and a letter, replaces the whole line.
 - **The second random test** has no model, only rules: nobody's text gets lost, undo and redo give the same texts, and `--resume` would bring back what's on the screen. It notices findings 1 and 3 if their repairs are taken out.
+- **Port core's reading of d057aa1b:** two findings, both with a failing test first and repaired in 99652ae4. After a change before and inside the typed letters, Ctrl-U left some of them. And letters with a line break behind them, arriving at the cursor, took the cursor to the next line. `edits-while-typing` tests and random tests pass on this Mac; the recordings and the tests around it wait until the second Mac is free again.
+- **Later, on a small branch of their own, once Port core writes:** a revert of several Backspaces, and Enter inside a snippet.
 - **Tests on d057aa1b,** side lane, 2026-12-30: 186 of 186 of its own and around it, and 263 of 263 recordings in `completions`, `reloads`, `formatters` and `server_edits`. `blood check` is fine for the whole branch, and lint has nothing in the changed files.
 - **Still to do:** a fresh reading, then `main` with the selections in it (conflicts in `BUGS.md` and `red/editor/edit_history.blood`), all recordings with `--all` and `--plugins`, the tests around it, the trials with the finished program, and the 60 MB times for `SPEED.md`. Side lane only until Port core writes.
 - **What it does:** if somebody else edits the text while the user types, that's an undo step of its own, and typing goes on in the right place. In Insert mode, the cursor stays with its text after a changed file and after an external formatter. Outside of Insert mode, all is as in Rust red.
