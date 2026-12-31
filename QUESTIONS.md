@@ -1,6 +1,6 @@
 # Questions for the next stop
 
-As of 2026-12-31. Six are open: 1, 2, 3, 4, 6 and 7. None of them is urgent. Everything else is below as "I'd do it like this unless you object".
+As of 2026-12-31. Seven are open: 1, 2, 3, 4, 6, 7 and 18. None of them is urgent. Everything else is below as "I'd do it like this unless you object".
 
 ## Please decide
 
@@ -21,6 +21,7 @@ As of 2026-12-31. Six are open: 1, 2, 3, 4, 6 and 7. None of them is urgent. Eve
 15. *Answered: yes, see "Decided" below.*
 16. *Answered: yes, see "Decided" below.*
 17. *Answered: yes, see "Decided" below.*
+18. **May six of red 0.18.1's own recordings expect something else at their last step?** They're the ones named `a_key_that_only_joins_lines_ends_visual_mode_too`, and they end with `gv` after lines were joined. Rust red then selects the whole joined line, the port only the text that was selected before, as Neovim does (`PLAN.md`). It's the difference that the port already has today. My advice is yes: all steps before the `gv` get compared as usual, and the last one with Neovim's selection. If you say no, the port selects the whole line, as Rust red does. It's only needed for the move to 0.18.1.
 
 ## I'd do it like this unless you object
 
