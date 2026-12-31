@@ -647,7 +647,7 @@ What's left to port, all small. It can go on the pin's branch:
 
 **Done on `pin-red-0181`:** the reason after "No definition found" (7466bffd) and both points of #662 (03fcf4a0). Against the code before, their new tests fail: `an_empty_answer_comes_with_the_problem_that_the_server_reports` and "session a text without a name and without a letter keeps nobody from stopping". The color rule and Ctrl-w Tab change recordings, so they come together with those, after the user's yes.
 
-To compare once: the last picture of #637, and a program's last output on a very busy computer (#653).
+To compare once: the last picture of #637.
 
 ### 2. The recordings that change
 
@@ -754,7 +754,7 @@ By Port catch-up on 2026-12-27 and 28: the commits after 0.18.0 up to 69f0af6e4,
 | b8c1e59f8 (#651) | A message shares only the terminals that it names itself, and only once it's sent | On `mentions-as-red`, read against red |
 | 8983d2414 (#650) | Claude Code's rules for `Bash` also hold in red's terminals | **To port,** see below |
 | d9c5bcd40 (#653) | Ctrl-w Enter in every terminal of one's own | On `mentions-as-red` |
-| #653 | A program's end is only reported after its last output | **Probably the same,** only read: `note_exit` in `red/terminal/session_output.blood` gives up after 2 s, even if the system still holds output. Red now asks the system. In the port one thread reads and also notices the end, so it takes a very busy computer |
+| #653 | A program's end is only reported after its last output | **Done** on `pin-red-0181`. In the port one thread reads and also notices the end, so it took a worker without any time for half a second right between the two. The window now asks the system, as red does, and looks again every 10 ms |
 | #653 | Two gaps in the rules from #650 | Ported together with #650 |
 | e03a7092 (#654) | The user's own Ctrl-w Enter and Ctrl-w Tab stay theirs in a terminal that isn't shared, and so does a prefix that means something else in Normal mode | In the ninth package (0eef93c0) |
 | 2432fabb9 (#655) | A resumed editor no longer drops scratchpads that it never had open | **Never in the port.** Only #648 brought that mistake into red, and no release had it. `unsaved-after-crash` has the repaired form |
