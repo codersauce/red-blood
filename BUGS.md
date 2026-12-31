@@ -106,6 +106,18 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **Way out:** go back in the other window, for example with a search.
 - **Status:** measured on 2026-12-31 on `selection-after-reload`, in one run each. Not tried in Rust red, and not repaired. The typing already keeps its line in this case (`kept_line`), and the window could do the same.
 
+### The port: `u` of a reload can bring back an older selection although a newer one is still there
+
+- **Where:** `replay_replacements` in `red/editor/edit/replace_range.blood`. `removes_text` looks at the whole replaced text, and a reload in Normal mode replaces all of it. So the newer selection counts as gone.
+- **What happens:** `gv` and `:'<,'>` have the selection from before the reload. No text changes.
+- **Status:** only read in the code, in the review of 2026-12-31. `main` does the same, and Neovim always goes back to the older selection there. Not repaired.
+
+### The port: some edits from outside are compared twice
+
+- **Where:** `commit_agent_edit` in `red/editor/agent/write.blood` compares the text for the places and again for the lines that change, both within the same 250 ms. If one comparison takes 125 to 250 ms, the second one can give up, and places then only keep their line. Undo and redo compare once in `replay_replacements` and once for the windows, each with 250 ms of its own.
+- **What happens:** very long files take longer than necessary, up to half a second for `u`. The text is right.
+- **Status:** only read in the code, in the review of 2026-12-31. Not repaired.
+
 ### The port up to the thirteenth package: after `J`, a replacement over the selection also changes the line below
 
 - **Where:** `update_mark_anchors` in `red/editor/edit/anchors.blood`, since 263d06e5 (2026-12-24), so in every package so far. The end of a selection stays on its character if an edit keeps the number of characters. `gv` needs that after `~` and `r`. `J` puts a space where a line break was, and that keeps the number too. Only the line of the mark wasn't worked out again, and the range `'<,'>` reads that line.
