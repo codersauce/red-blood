@@ -280,9 +280,9 @@ Drawing never holds up the editor for more than about 0.2 seconds at a time.
 If a file or conversation needs longer, the remaining diagrams stay as source
 until the next change to the text or the window.
 
-Diagrams are off by default for now, because some can still end red, and
-others lose an arrow or a label. `:markdown-mermaid` toggles them in the
-current split. Set `markdown_mermaid = true` to draw every diagram.
+Diagrams are off by default for now, because some still stay source text, and
+others don't look as tidy as they should. `:markdown-mermaid` toggles them in
+the current split. Set `markdown_mermaid = true` to draw diagrams everywhere.
 
 The agent's conversation draws Mermaid blocks too, as soon as a block is
 complete. Copying rows of a diagram gives its Mermaid source. A selection
