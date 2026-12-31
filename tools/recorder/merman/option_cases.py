@@ -95,6 +95,27 @@ CASES = {
     ("class", "classDiagram\n "): {
         "nested": ['namespace P["Long Layer"] {\nnamespace F {\nclass D\nclass Q\n}\nnamespace C {\nclass R\n}\n}\nP.F.D --> P.C.R : calls\nP.F.Q --> P.C.R : calls'],
     },
+    # Each date format needs dates that fit it, also under excludes and includes.
+    ("gantt", "gantt\n"): {
+        "date_format": [
+            "dateFormat YYYY年MM月DD日\nexcludes 2024年03月06日\nA : 2024年03月05日, 3d",
+            "dateFormat MMM Do YYYY\nA : a1, Mar 5th 2024, 3d\nB : 2d",
+            "dateFormat YYYY-MM-DD hh:mm A\nA : 2024-03-05 02:30 PM, 3h",
+            "dateFormat [Tag] D.M.YYYY\nA : Tag 5.3.2024, Tag 9.3.2024",
+            "dateFormat DD.MM.YYYY\nexcludes weekends, 06.03.2024\nincludes 09.03.2024\nA : 05.03.2024, 5d",
+            "dateFormat DD.MM.YYYY\nexcludes 2024-03-06\nA : 05.03.2024, 3d",
+            "dateFormat DMMYYYY\nA : 5032024, 3d",
+            "dateFormat YYYY-MM-DD HH:mm Z\nA : 2024-03-05 16:30 +02:00, 3h",
+            "dateFormat MM-DD\nA : 03-05, 3d",
+        ],
+        "other_date": [
+            "dateFormat DD.MM.YYYY\nA : 2024-03-05, 3d",
+            "dateFormat DD.MM.YYYY\nA : 05.03.2024, 2024-03-08",
+            "dateFormat DD.MM.YYYY\nA : 03-05-24-14:30, 3h",
+            "dateFormat DD.MM.YYYY\nA : 2024-02-30, 3d",
+            "dateFormat YYYY-MM-DD\nA : größe, 2024-03-05, 3d\nB : after größe, 2d",
+        ],
+    },
 }
 
 for (family, head), options in CASES.items():
