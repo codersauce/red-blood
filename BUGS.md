@@ -819,7 +819,7 @@ On a drive that doesn't number its files, red asks before it repairs a file that
 - **Way out:** `u` brings it back.
 - **Status:** tried on 2026-12-30 with a stand-in for a server, the finished fifteenth package and 881ac1915, both the same.
 - **In red:** Red's `main` has a repair since 51d669179 (#673), later than 0.18.1. Read in its change on 2026-12-31, not tried. Enter edits only what it changes, and on a selected place it replaces that place.
-- **Fix:** let the places follow the line break that Enter adds, or end the snippet.
+- **In the port,** repaired on `later-edits` in red's way. Test: `red/editor/edit/compound_edits_tests.blood`.
 
 ### red and the port: after a crash during "save as", the text can have the old name
 
