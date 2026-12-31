@@ -1,6 +1,6 @@
 # Questions for the next stop
 
-As of 2026-12-31. Six are open, and none is urgent. Everything else is below as "I'd do it like this unless you object".
+As of 2026-12-31. Six are open: 1, 2, 3, 4, 6 and 7. None of them is urgent. Everything else is below as "I'd do it like this unless you object".
 
 ## Please decide
 
@@ -18,8 +18,18 @@ As of 2026-12-31. Six are open, and none is urgent. Everything else is below as 
 12. *Answered: yes, see "Decided" below.*
 13. *Answered: yes, see "Decided" below.*
 14. *Answered: yes, see "Decided" below.*
+15. *Answered: yes, see "Decided" below.*
+16. *Answered: yes, see "Decided" below.*
+17. *Answered: yes, see "Decided" below.*
 
 ## I'd do it like this unless you object
+
+**The twentieth package**
+- **Mermaid diagrams: count the work instead of the time.** Rust red stops drawing after 200 ms. The port would count its steps and stop after a fixed number of them, chosen so that it takes less than 200 ms on this Mac. Then the same file looks the same on every computer. A diagram that needs more stays visible as source text, as in Rust red.
+- **Helix mode: `:earlier 3` goes back three steps.** Rust red only goes back one, whatever the number is.
+- **Helix mode: a click into another window while typing.** Rust red ends there. In the port, you go on typing in the other file, and each file gets its own undo step.
+- **Searches: `.*foo|.*bar` finds the first half first.** In `a foo bar`, `s` in Helix mode selects `a foo` and ` bar` in the port, as Perl's rules say. Rust red selects the whole line, because of a mistake in Rust's regex library. It takes two halves with the same start, and a start that can have several lengths.
+- **`:!` and filters: Ctrl-c also stops a program that the command left behind,** as long as it still holds the output. Rust red ignores Ctrl-c then, and only quitting ends the wait. The port has always done it this way.
 
 **The beta**
 - It comes as a package, not as a build on your Mac as `PLAN.md` says.
@@ -51,6 +61,14 @@ As of 2026-12-31. Six are open, and none is urgent. Everything else is below as 
 - Quitting keeps saving the settings and then the session. Doing both at once would save up to 10 of 65 ms (estimate) and touches crash safety.
 
 ## Decided
+
+On 2026-12-31, in the afternoon, by you directly:
+
+- **The nineteenth package goes to you exactly as it was tested: yes** (question 15), without Helix mode and Mermaid diagrams, although it isn't in `main` in that form. The twentieth joins them.
+- **320 recorded conversations with Claude Code change: yes** (question 16). In `claude_sessions.jsonl`, one settings request gets added before each message, 1,473 in all, and the later request numbers move on. Nothing else changes, and a script checks that.
+- **The port gets merman's own way of drawing arrows: yes** (question 17), and its layout where the comparison needs it. Port plugins builds it on a branch of its own, and no package waits for it.
+- **Mermaid diagrams are off by default in `main`: yes,** until they're right. `markdown_mermaid = true` or `:markdown-mermaid` still switches them on.
+- **The repairs for the Mermaid crashes and for Helix's `]g` get pushed before a package has them: yes.**
 
 On 2026-12-31, through your other Claude session:
 

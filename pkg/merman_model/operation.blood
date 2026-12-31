@@ -167,12 +167,16 @@ pub fn AsciiResourcePolicy.value(policy: AsciiResourcePolicy, id: AsciiResourceL
     }
 }
 
-/// Pure, deterministic operation control (cancellation, checkpoint count, resource policy).
+/// Pure, deterministic operation control (cancellation, checkpoint count, step limit, resource policy).
 @derive(Eq)
 pub struct OperationControl {
     pub cancelled: bool = false
     pub cancel_after_checkpoints: Option<u64> = .None
     pub checkpoints: u64 = 0
+    /// What parsing, layout and drawing may cost together. Merman has a deadline here. The port counts instead,
+    /// so that a diagram looks the same on every computer, and because its layout has no clock.
+    pub max_steps: Option<u64> = .None
+    pub steps: u64 = 0
     pub resources: AsciiResourcePolicy = AsciiResourcePolicy {}
 }
 
@@ -184,21 +188,22 @@ pub fn OperationControl.with_resources(
     control: OperationControl,
     resources: AsciiResourcePolicy
 ) -> OperationControl {
-    OperationControl {
-        cancelled: control.cancelled,
-        cancel_after_checkpoints: control.cancel_after_checkpoints,
-        checkpoints: control.checkpoints,
-        resources: resources.clone(),
-    }
+    let changed = control.clone()
+    changed.resources = resources.clone()
+    move changed
 }
 
 pub fn OperationControl.with_cancel_after(control: OperationControl, limit: u64) -> OperationControl {
-    OperationControl {
-        cancelled: control.cancelled,
-        cancel_after_checkpoints: .Some(limit),
-        checkpoints: control.checkpoints,
-        resources: control.resources.clone(),
-    }
+    let changed = control.clone()
+    changed.cancel_after_checkpoints = .Some(limit)
+    move changed
+}
+
+/// Without a value there's no limit.
+pub fn OperationControl.with_max_steps(control: OperationControl, limit: Option<u64>) -> OperationControl {
+    let changed = control.clone()
+    changed.max_steps = limit
+    move changed
 }
 
 pub fn OperationControl.checkpoint(mut control: OperationControl) fails { AsciiError } {
@@ -221,6 +226,10 @@ pub struct ResourceLedger {
     pub cancelled: bool = false
     pub cancel_after_checkpoints: Option<u64> = .None
     pub checkpoints: u64 = 0
+    pub max_steps: Option<u64> = .None
+    pub steps: u64 = 0
+    /// What the last drawing lacks, see merman_ascii's `complete`. If a list takes the drawing's place, it doesn't count.
+    pub lost: Option<str> = .None
 }
 
 pub fn ResourceLedger.from_control(control: OperationControl) -> ResourceLedger {
@@ -229,6 +238,8 @@ pub fn ResourceLedger.from_control(control: OperationControl) -> ResourceLedger 
         cancelled: control.cancelled,
         cancel_after_checkpoints: control.cancel_after_checkpoints,
         checkpoints: control.checkpoints,
+        max_steps: control.max_steps,
+        steps: control.steps,
     }
 }
 
@@ -243,6 +254,30 @@ pub fn ResourceLedger.checkpoint(mut ledger: ResourceLedger) fails { AsciiError 
         ledger.cancelled = true
         fail AsciiError.Cancelled
     }
+}
+
+/// Counts work that merman has no limit of its own for. One step is about what a small loop body costs, and
+/// whatever grows with the diagram has to come through here, `charge_layout_work` or one of the other limits.
+pub fn ResourceLedger.charge_steps(mut ledger: ResourceLedger, steps: u64) fails { AsciiError } {
+    ledger.steps = ledger.steps.saturating_add(steps)
+    if ledger.max_steps is .Some(limit) && ledger.steps > limit { fail AsciiError.Cancelled }
+}
+
+/// Ends the drawing because the next piece of work needs more steps than are left.
+pub fn ResourceLedger.out_of_steps(mut ledger: ResourceLedger) -> AsciiError {
+    ledger.steps = ledger.max_steps ?? ledger.steps
+    .Cancelled
+}
+
+/// The same for the parsers, which have errors of their own.
+pub fn ResourceLedger.charge_parse_steps(mut ledger: ResourceLedger, steps: u64) fails { ParseError } {
+    ledger.charge_steps(steps) catch { _ => fail ParseError.Cancelled }
+}
+
+/// How many steps are left, or None without a limit.
+pub fn ResourceLedger.steps_left(ledger: ResourceLedger) -> Option<u64> {
+    let limit = ledger.max_steps?
+    .Some(limit.saturating_sub(ledger.steps))
 }
 
 pub fn ResourceLedger.charge_layout_work(mut ledger: ResourceLedger, units: u64) fails { AsciiError } {
@@ -266,6 +301,7 @@ pub fn ResourceLedger.charge_layout_work(mut ledger: ResourceLedger, units: u64)
         })
     }
     ledger.layout_work_used = next
+    ledger.charge_steps(units)?
 }
 
 pub fn ResourceLedger.check_grid_cells(ledger: ResourceLedger, width: u64, height: u64) fails { AsciiError } {
@@ -284,6 +320,22 @@ pub fn ResourceLedger.check_grid_cells(ledger: ResourceLedger, width: u64, heigh
             phase: .Layout,
             actual: cells,
             maximum: max,
+            cause: .Ceiling,
+        })
+    }
+}
+
+/// Rows that aren't written yet may hold a few times as many cells as the finished drawing, because their empty
+/// ends go away.
+pub fn ResourceLedger.check_buffered_cells(ledger: ResourceLedger, cells: u64) fails { AsciiError } {
+    let .Some(max) = ledger.policy.value(.MaxDocumentCells) else { return }
+    let maximum = max.saturating_mul(8)
+    if cells > maximum {
+        fail AsciiError.ResourceLimitExceeded(AsciiResourceLimitExceeded {
+            id: .MaxDocumentCells,
+            phase: .Document,
+            actual: cells,
+            maximum,
             cause: .Ceiling,
         })
     }
@@ -309,6 +361,7 @@ pub fn ResourceLedger.charge_document_cells(mut ledger: ResourceLedger, cells: u
         })
     }
     ledger.document_cells_used = next
+    ledger.charge_steps(cells)?
 }
 
 pub fn ResourceLedger.charge_output_bytes(mut ledger: ResourceLedger, bytes: u64) fails { AsciiError } {
@@ -331,6 +384,7 @@ pub fn ResourceLedger.charge_output_bytes(mut ledger: ResourceLedger, bytes: u64
         })
     }
     ledger.output_bytes_used = next
+    ledger.charge_steps(bytes)?
 }
 
 pub fn ResourceLedger.check_grapheme_bytes(ledger: ResourceLedger, bytes: u64) fails { AsciiError } {
@@ -355,4 +409,23 @@ pub fn ResourceLedger.check_nesting_depth(ledger: ResourceLedger, depth: u64) fa
             cause: .Ceiling,
         })
     }
+}
+
+/// What a sum or product of grid positions beyond a u64 fails with.
+pub fn ResourceLedger.grid_overflow(ledger: ResourceLedger) -> AsciiError {
+    AsciiError.ResourceLimitExceeded(AsciiResourceLimitExceeded {
+        id: .MaxGridCells,
+        phase: .Layout,
+        actual: std.u64.MAX,
+        maximum: ledger.policy.value(.MaxGridCells) ?? std.u64.MAX,
+        cause: .ArithmeticOverflow,
+    })
+}
+
+pub fn ResourceLedger.grid_add(ledger: ResourceLedger, left: u64, right: u64) -> u64 fails { AsciiError } {
+    left.checked_add(right) catch { _ => fail ledger.grid_overflow() }
+}
+
+pub fn ResourceLedger.grid_mul(ledger: ResourceLedger, left: u64, right: u64) -> u64 fails { AsciiError } {
+    left.checked_mul(right) catch { _ => fail ledger.grid_overflow() }
 }
