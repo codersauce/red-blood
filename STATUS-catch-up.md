@@ -4,7 +4,7 @@ Port core owns `STATUS.md`, `main` and all merges. Last updated 2026-12-31. What
 
 **In `main`:** the pin on red 881ac1915, and everything of mine up to the eighteenth package (9152f89e, PR 59).
 
-**Ready to merge:** nothing.
+**Ready to merge:** `claude-rules-hold` at 4ba0782ab2f011a828893c8384106c409a018ba3, once the package before it is through. It has `with-helix` of the morning, not c2614db1.
 
 ## Now, in this order
 
@@ -15,11 +15,20 @@ The user said yes to questions 9 to 14 and 16 in `QUESTIONS.md`.
 2. **Claude Code's rules for Bash** (question 9), a package of its own: `claude-rules-hold` 35a9a746, with `with-helix` merged. Notes in `CATCHUP.md` there.
    - **Passed:** all 164 tests in `red/providers`, with the 320 conversations that have red's new request (question 16), and most of the editor's tests with agents.
    - **Reviewed** by Port core and Port agents. One mistake was found on the way and is repaired: a broken entry in the list of terminals hid the folder of the others.
-   - **Missing:** the finished program with the new check `rules_of_claude`, and all of the editor's tests with agents after the merge. They run on the second Mac after Port speed's measurements.
-3. **The 12 open seeds** of the comparison with Rust red: 8402, 8253, 8369, 8480, 8491, 8232, 8306, 8454, 8323, 8342, 8396, 8457.
+   - **Passed on the second Mac:** the finished program in 14 checks of `check-editor`, `rules_of_claude` among them, and all 151 of the editor's tests with agents. The check itself was wrong twice, and the port was right both times (89740978, 4ba0782a).
+   - **The program was built from 35a9a746.** Only that check has changed since.
+3. **The 12 open seeds** of the comparison with Rust red. Eight are explained, all of them known differences or known mistakes of Rust red:
+   - **8323, 8342, 8457, 8396:** after `gc` or `gJ` over a selection, Rust red loses a `q` or `@` (`BUGS.md`).
+   - **8402:** `'>` after two undos goes to the selection from before, as in Neovim (`PLAN.md`).
+   - **8232:** the last line is taller than the window (`PLAN.md`).
+   - **8480:** an edit that changes nothing leaves the other windows alone (`PLAN.md`).
+   - **8491:** `.` after `V j J` is an error in Rust red (`BUGS.md`).
+   - **8306, 8454, 8253, 8369** ran out of time while they were shortened, and run once more. `compare-keys` on `pin-red-0181` now keeps what it has after each round.
+   - **8204, a correction:** only its first difference was shown, the window's first line. What comes after it wasn't looked at.
 4. **The pin to red 0.18.1** (questions 10 and 11): `pin-red-0181`, on top of `claude-rules-hold`. The plan is in its `CATCHUP.md`, "The pin to 0.18.1: what it takes".
    - **In:** the version, manuals, change log, stories, and all changed recordings, one commit per reason. New ones, too: 91 sessions in `editing`, 20 in `lib`, 13 in `found`, 10 with Flare, and 320 conversations with Claude Code.
-   - **Passed:** every package outside the editor, and the recordings of `found` and `editing`.
+   - **Passed:** every package outside the editor, all recordings of the editor, and Flare's.
+   - **A program's last output** (#653) had a small gap in the port, too. Closed at a20738ab.
    - **For the user:** 6 of red's own new sessions end with `gv` after a join, where the port differs on purpose, as Neovim (`PLAN.md`). They're left out until there's a yes to 6 rows in `later.tsv`.
    - **The format of detached sessions changes:** the last picture has a new field, `stopped`, as in red (#637). Old and new packages understand each other. `check-sessions` has a new check for that, a running session with unsaved text across an update.
    - **Missing:** the rest of the editor's tests, the complete round, and `with-helix` once the twentieth package is through.
@@ -28,7 +37,7 @@ The user said yes to questions 9 to 14 and 16 in `QUESTIONS.md`.
 ## Files I'm changing
 
 - **`claude-rules-hold`:** `tools/recorder/check-rules-request`, `red/providers/claude/`, `red/providers/shared/{agent_files,commands,tools}.blood` with their tests, `red/providers/{starts,fixtures}_tests.blood`, `red/providers/codex/conversations_tests.blood`, `red/terminal/approval/claude.blood` (moved to `red/providers/claude/terminal.blood`), `red/shared_terminals/mentions.blood`, `red/editor/agent/service.blood`, `red/editor/agent/shared_terminals/`, `tools/check-editor`.
-- **`pin-red-0181`:** all recordings in `red/**/fixtures`, `tools/recorder/`, `tools/{compare-keys,compare-terminals,check-sessions}`, `red/assets/bundled`, `red/detach/`, `red/session/{session_ipc,messages}.blood`, `red/editor/recordings/`, and one place each in `red/editor/{selection,terminals/keys}.blood`
+- **`pin-red-0181`:** all recordings in `red/**/fixtures`, `tools/recorder/`, `tools/{compare-keys,compare-terminals,check-sessions}`, `red/assets/bundled`, `red/detach/`, `red/session/{session_ipc,messages}.blood`, `red/editor/recordings/`, `red/terminal/{session,session_output,emulator,layers}.blood`, `red/terminal/programs/{inspection,scripted}.blood`, and one place each in `red/editor/{selection,terminals/keys}.blood`
 
 **Hands off:** `red/editor/edit`, and everything of Mermaid and Helix.
 
@@ -36,4 +45,4 @@ The user said yes to questions 9 to 14 and 16 in `QUESTIONS.md`.
 
 - **`compare-packs` stays as it is:** treating `red-blood` and `red` as the same folder would loosen a comparison, which needs the user's yes.
 - **`compare-keys` stops a recording after five seconds.** Seeds 132, 8112 and 8206 only differ because of that.
-- **Not tried yet:** whether the programs of language servers and plugins stop when a detached owner is ended with `kill`, the last picture of #637, and a program's last output on a very busy computer (#653).
+- **Not tried yet:** whether the programs of language servers and plugins stop when a detached owner is ended with `kill`, and the last picture of #637.
