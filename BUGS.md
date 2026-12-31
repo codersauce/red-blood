@@ -43,9 +43,11 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **This fills the memory:** `space:99999999999` in `block-beta`. It passed 4 GB within 4 seconds. The original stops at 200,000 entries.
 - **This keeps red from answering keys for 2 seconds:** a `gantt` chart of 6.7 KB with 300 excluded days and 120 tasks.
 - **Why:** numbers from the diagram are used without a check. Rust red gives each drawing a deadline that can stop it in the middle (`OperationControl::with_deadline` in `src/mermaid.rs`), but the port has no such limit. `Source.text_timed` would at least measure the time afterwards, but only tests call it. The editor and the conversations call `Source.text`, which doesn't.
-- **Status:** tried on 2026-12-31 with a small program that draws one diagram, as red does (6409fdd7). Not tried in the whole editor yet, so it's open what happens to unsaved text, and whether red ends again when it restores the session.
-- **Off by default** since 2026-12-31, in Markdown files and in conversations, until this is repaired. A build of `main` from before needs `markdown_mermaid = false` in the settings.
-- **No installed package draws diagrams yet.** This has to be repaired before the twentieth package.
+- **Repaired on 2026-12-31** for the twentieth package (d3d68b2d and the commits before it). Numbers are checked, one budget of steps covers all diagrams of a layout, and a drawing that would lose an edge, a label or a frame shows its source instead. 100,000 broken diagrams from random changes didn't end the program.
+- **One more way to end red was found and repaired the same day** (8923e833), before the twentieth package: a `gantt` chart whose `dateFormat` has letters outside ASCII, such as `YYYY年MM月DD日`, with a date that fits it. Since then, 1.8 million random diagrams with such letters in their settings didn't end the program.
+- **Still wrong in gantt charts:** `hh:mm A` draws 02:30 PM as 02:30, and a date with the name of a month is refused. The repair comes with the twenty-first package.
+- **Still off by default,** in Markdown files and in conversations, because some ordinary diagrams stay source text and others are drawn less tidily than by the original. Builds of `main` from before PR 60 need `markdown_mermaid = false` in the settings.
+- **No installed package has had this mistake.**
 
 ### The port up to the fourteenth package, and red 881ac1915: after undo in Insert mode, a crash loses what comes after it
 
@@ -82,22 +84,82 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 
 ### red 881ac1915 and the port: after `VjI`, a click into another file in Insert mode types into that file
 
-- **Where:** `pending_select_action`, the actions that Escape repeats in the other lines of the selection. It doesn't know which file it belongs to. In the port, `follow_insertion` in `red/editor/insert_keys/stop.blood` could end it.
+- **Where:** `pending_select_action`, the actions that Escape repeats in the other lines of the selection. It doesn't know which file it belongs to.
 - **How it happens:** no key of your own is needed. File A has `one`, `two` and `six`, and B is open in a split with `other`, `last` and `end`. Select `two` and `six` with `Vj`, press `I`, type `cd`, click behind `end` in B, type `y` and press Escape. B's third line is `cdeyndy` instead of `endy`, and `six` gets nothing.
 - **With a key of your own for `NextWindow`,** A is affected too: its first selected line gets the `y` from B, because Escape also repeats the change of window. After going back to A before Escape, A is right, but B has the `y` twice.
 - **Only after `V` and `I`.** After `I` or `A` on a Ctrl-V block, the other file only gets what was typed there, and the second line of the block stays without the text.
 - **What's lost:** nothing, but there's text that nobody typed, and a save writes it to the disk. `u` in B takes it back in both, one letter at a time.
 - **Way out:** press Escape before you click into another file or go there.
 - **In the same file,** a click after `VjI` does something similar: `cd`, a click behind `one`, `y` and Escape give `oneyy`. No repair is planned for that.
-- **Status:** tried on 2026-12-31 by Port agents in real windows with homes of their own, 881ac1915 and the installed eighteenth package: the same text in all 19 cases. The repair is planned right after the nineteenth package: once you're in B, Escape types nothing for A's other lines any more, also not after going back to A.
+- **Status:** tried on 2026-12-31 by Port agents in real windows with homes of their own, 881ac1915 and the installed eighteenth package: the same text in all 19 cases.
+- **Repaired in the port** after the nineteenth package, on `rows-in-own-file`: once you're in B, Escape types nothing for A's other lines any more, also not after going back to A. So `six` doesn't get `cdz` then. `follow_insertion` in `red/editor/insert_keys/stop.blood` ends them. A look at a terminal still changes nothing. Test: `red/editor/edit/rows_in_own_file_tests.blood`.
 
-### The port up to the eighteenth package: a change from outside moves a selection off its text, and Ctrl-U with several cursors deletes older text
+### red 881ac1915 and the port up to the fifteenth package: if a file changes on disk while you're in Insert mode, your next letters can go into another line
+
+- **Where:** `reload_changed_file` in `src/editor/file_watch.rs` and `red/editor/file_watch/conflicts.blood`. red reloads a file without unsaved text by itself, and puts the cursor back on its old line number.
+- **How it happens:** open a file with `file one two`, press `A`, and let another program add the line `above` before it. Then type `two`: the file says `abovetwo`. It needs neither a key of your own nor a plugin, only Insert mode without unsaved letters, for example after `A` while an agent or a formatter works on the same file. Ctrl-U there deletes the old text of that line.
+- **Way out:** press `u`, or look where the cursor is before you type.
+- **An external formatter on save does the same** (`replace_document_text` in `red/editor/save/before_format.blood`, `format_current_buffer_with_external` in `src/editor/save.rs`): with `on_save = true` and a key for saving in Insert mode, a formatter that adds or removes lines above sends the next letters into another line. With `"Ctrl-x" = "Save"` in `[keys.insert]`, a file with the line `file`, and a formatter that puts `above` in front: `Aone`, Ctrl-x, `two` gives `abovetwo` and `fileone`. One that a language server runs doesn't, because the cursor follows that.
+- **Ctrl-U, Ctrl-W and Backspace go on in that other line:** right after the change, they delete old text there. `u` brings it back. Tried on 2026-12-30 with the finished fifteenth package and 881ac1915, both the same.
+- **Ctrl-U after an edit by a language server,** by a formatter, or by a completion that adds a line above: it deletes the whole line, also the old text in it. `u` brings that back.
+- **Status:** tried on 2026-12-29 with the finished fourteenth package and 881ac1915, both the same.
+- **Repaired in the port** on `edits-while-typing`: in Insert mode, the cursor stays with its text, and so does the start of the insertion. Ctrl-U then deletes what was typed, before and after such an edit, and nothing older. Outside of Insert mode, since `selection-after-reload`: after a reload, a formatter or trimming, cursor, running selection and window follow the text. After an agent's or a server's edit, they're as in Rust red 881ac1915. Tests: `outside_edits_tests.blood`, `outside_edits_random_tests.blood` and `edits_while_typing_tests.blood` in `red/editor/edit`.
+
+### red 881ac1915 and the port: after a key to another file in Insert mode, Ctrl-U can delete older text there
+
+- **Where:** `insertion_stop` in `src/editor/insert_keys.rs` and `red/editor/insert_keys/stop.blood`. It keeps the place where the insertion started in the old file.
+- **How it happens:** it needs a key of your own in `[keys.insert]`, such as `"Ctrl-x" = "NextBuffer"` or `"NextWindow"`. Type `X` at the end of a line in one file, press the key, and type `abc` in front of `words` in the line `two words` of the other. Ctrl-U then leaves `words`: `two ` is gone as well.
+- **What's lost:** nothing for good, `u` brings it back.
+- **Status:** tried on 2026-12-30 with the finished fifteenth package and 881ac1915, both the same.
+- **In the port,** `edits-while-typing` starts the insertion anew in the other file. Test: `red/editor/edit/outside_edits_tests.blood`.
+- **A terminal isn't such a file:** the insertion waits while one is in front, as in Rust red (recording `random_8` in `terminal_windows.jsonl`), and so do its undo step and several cursors. If an agent, a server, a reload, a formatter or a revert changes the file meanwhile, the insertion ends and starts anew when you come back. Then Ctrl-U and Ctrl-W delete only what you type from there. Several cursors go on as one, and `I` in Visual mode no longer writes into the other rows. If Insert mode ends in the terminal, the undo step in the file ends, too. Tests: `red/editor/edit/waiting_insertion_tests.blood`.
+
+### red 881ac1915: after a language server's rename while you type, the cursor is behind the word instead of in front of it
+
+- **Where:** a server's edit in the file you're typing in, here through an agent's `lsp_apply_edit`.
+- **How it happens:** a file with the lines `old` and `old = old`. Press `i` in front of the first `old`, and let an agent rename all three to `renamed`. The cursor is on the last letter of the new word (column 6). The next letter would go in there.
+- **In Neovim 0.12.2,** with `vim.lsp.util.apply_text_edits` and the same edits, the cursor stays in front of the word: `x` gives `xrenamed`.
+- **What's lost:** nothing.
+- **Status:** read from the recording (row 239, step 12 in `red/editor/fixtures/agent_servers.jsonl`), not tried in 881ac1915. Whether red's pull request 677 changes it isn't known. With the pin that contains it, the row gets recorded again.
+- **In the port,** the cursor stays in front of the word since `edits-while-typing`. For that, the recording changed in this one place, with the user's yes (`QUESTIONS.md`, "Decided").
+
+### red 881ac1915 and the port: reverting a step with several Backspaces puts the letters back in the wrong order
+
+- **Where:** `revert_transaction` in `src/editor.rs:9511` and `red/editor/edit_history.blood`. It puts several deletions at one place back in the reverse of the order in which they happened. That's right for a deletion and a new text at one place, but not for one Backspace after the other.
+- **How it happens:** in `xyfoo`, move to the `f`, press `i` and Backspace twice, then Escape. Open the edit history with `:AgentHistory` and press `r` on that step: the line is `yxfoo`. If the cursor starts one letter further right (`a` instead of `i`), it's `xfyoo`.
+- **Way out:** `u` takes the revert back. Undo itself always gives the right text, so press `u` instead if the step is the newest one.
+- **Status:** tried on 2026-12-30 with the finished fifteenth package and 881ac1915, both the same.
+- **Fix:** work out each place in the text as it is after the reverts before it, newest first, as undo does. The port still does the same as Rust red.
+
+### red 881ac1915 and the port: after `I` in Visual mode, a line added above sends the letters into the wrong rows
+
+- **Where:** `pending_select_action` in `src/editor.rs` and `red/editor/edit/blocks.blood`. It keeps the numbers of the selected rows until Escape.
+- **How it happens:** press `vjI` on two lines, and let another program add a line above before you type. Then `XY` and Escape: the letters are in the new line and the first of the two, not in the second.
+- **What's lost:** nothing, `u` takes the letters out again.
+- **Status:** tried on 2026-12-30 with the finished fifteenth package and 881ac1915, both the same.
+- **Repaired in the port** on `selection-after-reload`, as in red's pull request 677: the other rows move along with their lines, and only rows whose line is gone are given up. Tests: `outside_cases_tests.blood` and `outside_edits_places_tests.blood` in `red/editor/edit`.
+- **A reload by a key of your own** after `VjI` counts as something you typed, so the port repeated it for each row, and it took the letters away again. The port leaves it out now. Rust red has the same code. Not tried there.
+
+### red 881ac1915 and the port: a completion that also edits lines above can empty a line that has only spaces
+
+- **Where:** `generated_indent` in `src/editor.rs` and `red/editor/completion/apply.blood`. It remembers the line whose indent nobody has touched by its number, and a completion doesn't change it.
+- **How it happens:** a line with only spaces, an indented line below it, and `o` there. Take a suggestion before you type a letter, one that adds two lines above, such as an import. When you leave Insert mode or the line, the old line with the spaces is now at that number and loses them. The same happens if the completion removes lines above.
+- **What's lost:** only spaces, never a line with letters. `u` brings them back. It's easy to miss, because the line looks the same.
+- **Status:** tried on 2026-12-30 with the finished fifteenth package and 881ac1915: Escape, an arrow and a click, all the same.
+- **The same behind the command line:** open it with a key of your own in Insert mode, right after `o` on an indented line. If an agent, another program, a forced reload, a formatter or a language server adds or removes a line above in the meantime, another line with only spaces can lose them as soon as you type somewhere else in Insert mode. Tried on 2026-12-31 for a changed file, with the finished seventeenth package and 881ac1915, both the same (`behind_command_line.py` in `.jobs/undo-trials`).
+- **Repaired in the port** on `edits-while-typing`, both. Tests: `outside_edits_tests.blood` and `outside_edits_endings_tests.blood` in `red/editor/edit`.
+
+### The port: a change from outside moves a running selection off its text (open for agents and servers), and up to the eighteenth package, Ctrl-U with several cursors deletes older text
 
 - **A running selection** (`v`, `V`, Ctrl-V) keeps its line numbers when a reload, a formatter, an agent or a language server changes the file. In a file with the lines a, b, c and d, `jVj` selects b and c. If a line arrives above them after that, `d` deletes a and b after a reload, and one line too many after an agent's or a server's edit. In Normal mode, the cursor keeps its line number after a reload or a formatter, so `dd` hits another line.
 - **Several cursors in Insert mode:** if the file changes while you type, only one cursor goes on, and the others are dropped without a word. It has also lost the place where the typing started, so Ctrl-U deletes back to the start of the line and Ctrl-W to the start of the word. With aa, bb and cc, cursors in column 1 of the first two lines, `i`, a new line above, `XY` and Ctrl-U, the old `a` in front is gone, too. Without a change from outside, both keys stop at the right place.
 - **What's lost:** nothing for good, `u` brings it back.
 - **Way out:** press Escape and select again if the file changed. With several cursors, no Ctrl-U or Ctrl-W after such a change.
-- **Status:** tried on 2026-12-31 in tests. The several cursors on 56ba4f75, whose program is the eighteenth package's, after a reload and an agent's edit; a formatter and a server weren't tried. The selection on the branch `selection-after-reload`, with all six ways that a file can change. Rust red repairs both in its pull request 677. The port's repair is meant for the nineteenth package.
+- **Status:** tried on 2026-12-31 in tests. The several cursors on 56ba4f75, whose program is the eighteenth package's, after a reload and an agent's edit. The selection on the branch `selection-after-reload`, with all six: an agent, a changed file, a forced reload, a formatter by hand and on save, and a language server. Rust red's pull request 677 repairs both, but for a running selection I only found a new text from a file, a formatter or an agent there, no server's edit (read, not run).
+- **Still open after an agent's or a language server's edit:** in Normal and Visual mode, the cursor and a running selection are as in Rust red 881ac1915, so `d` can delete one line too many. Recordings of agents and servers say where the cursor is then. The finished repair for these two is on the branch `front-follows-text` (2f21114d). It comes with the pin that contains red's pull request 677, with new recordings.
+- **Repaired in the port** for the nineteenth package, on `selection-after-reload`:
+  - After a reload, a formatter or trimming, cursor, running selection and window stay with their text (`red/editor/edit/front_places.blood`). The selection always ends at the cursor, also if a line got shorter. A window at the start of the file goes on showing it while the cursor is visible, as Rust red's recording `a_program_moves_the_lines` wants it. A file that isn't in front opens where it did before this package. Tests: `front_places_tests.blood`, "the cursor and a running selection stay at their text after a reload or a formatter" in `outside_cases_tests.blood`, and "a file that isn't in front keeps its line number, and after an agent's edit its line" in `waiting_insertion_tests.blood`.
+  - For all six: all cursors go on, and Ctrl-U and Ctrl-W stop where the typing started (`move_inserting_cursors` in `red/editor/multi_cursor/insert_keys.blood`). Tests: "every cursor stays at its text" and "cursors in lines that become one line delete no older text" in `outside_cases_tests.blood`.
 
 ### red 881ac1915 and the port: an agent's edit or a forced reload while you type lands in your own undo step
 
@@ -107,7 +169,63 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **A plugin's edit above a new line with an indent:** if you open a line with `o` above a line that has only whitespace, a plugin deletes a line above both, and you press Escape, then red can delete the whitespace of the old line instead of the new one's. `u` brings it back. Read in the code, in the port.
 - **An external program that undoes its own edit in the file you're typing in:** Ctrl-U still counts from where you started typing before, so it can delete old text. Read in the code, in the port.
 - **Way out:** press Escape before a reload, or when you see that the agent edits the same file.
-- **Not repaired yet.** It's planned for the sixteenth package.
+- **Formatting by hand while you type** does the same: one `u` takes back the letters and the formatting. The text is right. Tried on 2026-12-30 with the finished fifteenth package and 881ac1915.
+- **After an arrow key and such an edit,** each letter is an undo step of its own.
+- **Repaired in the port** on `edits-while-typing`: `edit_while_typing` in `red/editor/edit/outside.blood` ends the open step, gives the edit one of its own and lets the typing go on in a new one. An edit that changes nothing leaves everything as it was. A plugin's edit still behaves as in Rust red (question 7 in QUESTIONS.md). Tests: `outside_edits_tests.blood` and `edits_while_typing_tests.blood` in `red/editor/edit`.
+
+### red 881ac1915 and the port: after a formatter or another program has changed the file, `gv` and `:'<,'>` can cover all of it
+
+- **Where:** `src/undo.rs:157` and `update_mark_anchors` in `red/editor/edit/anchors.blood`. If an edit replaces the text around a selection, the start of the selection goes to the start of the new text, and its end behind it. A reload and a formatter program replace the whole text at once, also if only one line is different.
+- **What happens:** you select a line and leave Visual mode. Then the file changes on disk, you reload it with `:e!`, or a formatter program changes it on save. It doesn't matter which line it changes. After that, `:'<,'>s/…` works on the whole file, and `gv` selects all of it. If nothing in the file changes, the range stays right.
+- **Less far:** a language server that replaces the selected line, also when it formats on save, makes the range one line too long. If it changes another line, the range stays right. An agent's edit does the same in the port's tests. Rust red also replaces whole lines there (`src/editor.rs:9000`), but that's only read in the code.
+- **Mode:** the same in Normal and Insert mode.
+- **Shortest test:** a file with `one`, `two words`, `three`, `four` and `five`. Press `jV` and Escape, let another program turn `four` into `four more`, wait for the reload, and type `:'<,'>s/^/>/`. All five lines get a `>`. In Neovim 0.12.2 it's only the second line, after `:e`, with `autoread`, and if a script replaces the line.
+- **Way out:** select the lines again right before `gv` or `:'<,'>`. One `u` takes the replacement back. In the seventeenth package, a second `u` takes back the outside change too, and then the range is right again. In Rust red it stays too long.
+- **Only in the port:** if the new text has as many characters as the old one, the range stays right.
+- **Status:** tried on 2026-12-31 with the finished seventeenth package and 881ac1915 (`selection_ends.py` in `.jobs/undo-trials`), found by a test on `edits-while-typing`.
+- **Marks and the jump list, too:** `'a`, `` `a ``, `'A` and Ctrl-O go to the last line after a changed file, a forced reload or a formatter program, and `` `. `` to the first one. `d'a` then deletes everything between. After a server has replaced the marked line, they are one line too low. Tried in the same way (`places_after.py`).
+- **Repaired in the port** on `selection-after-reload`: `red/editor/edit/kept_places.blood` compares the old and the new text of such a replacement, and the selection, marks and jumps stay with their lines, also after undo, redo and a revert. Tests: `places_after_outside_edits_tests.blood` in the same folder. The expected lines come from Neovim 0.12.2.
+
+### The port: if somebody else splits or joins the line you're in, the cursor or a running selection can end up in the other half
+
+- **Where:** `red/editor/edit/outside.blood` for typing and `red/editor/edit/front_places.blood` for the other modes. Both know where whole lines went, but not that one line has become two.
+- **What happens while you type:** a file has the line `abcd`. Press `i` in front of the `c`, and let a formatter or an agent turn the line into `ab` and `cd` before you type a letter. The next letter goes behind `ab`, not in front of `cd`. It only happens right at the new line break.
+- **In Normal and Visual mode:** if a formatter splits or joins the line, the cursor and the start of a running selection stay in the first half's line, so `x` or `d` hits another text. After an agent's or a server's edit, a running selection stays as in Rust red 881ac1915, and so does the cursor after an agent's.
+- **What's right:** marks, the last selection (`gv`), and text that you've started to type, also with Ctrl-U.
+- **What's lost:** nothing for good, `u` brings it back.
+- **Status:** tried on 2026-12-31 on `with-helix` with 560 cases: eight ways to split or join, an agent, a changed file, a forced reload, a formatter by hand and on save, and a language server in two ways. Of 112 each, the cursor is wrong in 15 if nothing is typed yet and in 50 in Normal mode, and a running selection in 70. Rust red wasn't tried.
+- **No repair yet:** it waits for red's pull request 677, which gets one of its own. `red/editor/edit/split_lines_tests.blood` has all cases and the numbers of the wrong ones, which a repair has to bring down to 0.
+
+### The port: after an edit from outside that changes nearly every line of a long file, a second window can be off by a line
+
+- **Where:** `paired_lines` in `red/editing/paired_lines.blood`. If comparing the texts takes longer than 250 ms, the changed lines pair by their place. If lines were also added or removed, a place is off by as many.
+- **What happens:** with 2 MB, every line changed and two lines added above, the other window went along by one line instead of two. The text is right. Before `selection-after-reload`, the window jumped to the end of the file.
+- **Status:** measured on 2026-12-31, in one run each. Not tried in Rust red.
+
+### The port: a mark whose line is gone from the end of the file shows the next line that's added there
+
+- **What happens:** delete the last two lines from outside, one with the mark `a`. `'a` goes to the last line that's left. If somebody then adds a line at the end, `'a` goes to that one. `u` brings the mark back to its old line with the text.
+- **Way out:** set the mark again.
+- **Status:** found on 2026-12-31 by red's random test (`lines_random_tests.blood`) with other seeds, such as 210, 565 and 938. Not repaired: moving the mark to a line that's still there would make undo lose its old place. Neovim 0.12.2 keeps the line number after a reload, so its mark also ends up on new lines, and `u` brings it back, too.
+- **Red's pull request 677** does it the other way (read, not run): `move_marks` puts such a mark on the last line that's left, with its place and its fallback. It stays there when a line is added, but `u` probably can't bring it back to its old line.
+
+### red 881ac1915 and the port: a file that another program empties and writes again is shown empty in between
+
+- **Where:** `OpenFileWatcher` in `src/editor/file_watch.rs` and `red/editor/file_watch/watcher.blood`. It reported the empty file at once.
+- **What happens:** all marks and the cursor went to the first line, because the empty text had no other place.
+- **Repaired in the port** on `selection-after-reload`, as in red's pull request 677: an emptied file has 0.75 s to get its new text. A file that stays empty is shown empty after that. Test: `red/editor/edit/outside_marks_tests.blood`.
+
+### The port: `u` of a reload can bring back an older selection although a newer one is still there
+
+- **Where:** `replay_replacements` in `red/editor/edit/replace_range.blood`. `removes_text` looks at the whole replaced text, and a reload in Normal mode replaces all of it. So the newer selection counts as gone.
+- **What happens:** `gv` and `:'<,'>` have the selection from before the reload. No text changes.
+- **Status:** only read in the code, in the review of 2026-12-31. `main` does the same, and Neovim always goes back to the older selection there. Not repaired.
+
+### The port: some edits from outside are compared twice
+
+- **Where:** `commit_agent_edit` in `red/editor/agent/write.blood` compares the text for the places and again for the lines that change, both within the same 250 ms. If one comparison takes 125 to 250 ms, the second one can give up, and places then only keep their line. Undo and redo compare once in `replay_replacements` and once for the windows, each with 250 ms of its own.
+- **What happens:** very long files take longer than necessary, up to half a second for `u`. The text is right.
+- **Status:** only read in the code, in the review of 2026-12-31. Not repaired.
 
 ### The port up to the thirteenth package: after `J`, a replacement over the selection also changes the line below
 
@@ -692,6 +810,15 @@ On a drive that doesn't number its files, red asks before it repairs a file that
 - **Status:** confirmed with a recording of Rust red and a stand-in server.
 - **Fix:** end the snippet when an edit from outside reaches over the edge of one of its places.
 - **The port** does that. Found by Ada in the review `syntax-completion-review`.
+- **Text right beside a place counts as part of it, too:** if somebody inserts text exactly where the selected place starts or ends, such as a line above a place at the start of its line, your next letter replaces that text as well. `u` brings it back. Read in the code of both, and repaired in the port on `edits-while-typing`. Test: `red/editor/edit/outside_edits_snippet_tests.blood`. What changes inside a place still belongs to it.
+
+### red 881ac1915 and the port: after Enter inside a snippet, Tab and a letter replace the whole line
+
+- **Where:** Enter in Insert mode replaces the whole line with two, and `transform_snippet_anchors` in `src/editor/snippet.rs:384` (`follow_snippet` in `red/editor/snippet/session.blood`) then moves all places to the edges of that line.
+- **How it happens:** at the end of `head `, take a suggestion with places, so that the line is `head f(one, two)`. Press Enter, Tab and `b`: the line is `b`, and `head` is gone as well.
+- **Way out:** `u` brings it back.
+- **Status:** tried on 2026-12-30 with a stand-in for a server, the finished fifteenth package and 881ac1915, both the same.
+- **Fix:** let the places follow the line break that Enter adds, or end the snippet.
 
 ### red and the port: after a crash during "save as", the text can have the old name
 
@@ -727,6 +854,19 @@ Nothing gets lost in any of these, and only the last one was tried.
 - **What's lost:** nothing on the disk, the journal is in `failed-journals`. But red doesn't bring back what was typed after the snapshot, although the journal is fine.
 - **Where:** the two `errdefer` lines with `clear_marker` in `begin_replay`, `red/session/journal/set_aside.blood`. They drop the second error. `recover_session_journal` already tells of it for the time after that.
 - **Status:** found by Ada in the review of `resume-goes-on`, only read, not tried. It was there before that branch. Rust red has no journal.
+
+### The port: if a `red --resume` ends early, the last seconds of typing are only in the archive, and red says so once
+
+- **When:** red ended with unsaved text, and the next `red --resume` ends too, before it has drawn the text and saved a new snapshot. That can be a crash or a `kill -9`. In the trial, this moment was about 0.1 seconds long.
+- **What happens:** the `--resume` after that opens the last snapshot and moves the journal to `failed-journals`. This is on purpose, because a text that ends red would otherwise do it again each time (`PLAN.md`, "If repeating the journal goes wrong"). A message says that later edits are missing and where the journal is. Later starts don't say it again.
+- **What's missing on the screen:** what was typed after the last snapshot. Red saves one every five seconds, and in the trial up to 4.8 seconds were missing. Nothing gets lost on the disk.
+- **Rust red** has no journal, so after every crash it brings back the last snapshot only, not just after a second one. In the same trial, up to 4.8 seconds were missing there too, and they weren't on the disk either.
+- **How to get the text back:** tried four times, each time complete.
+  1. Close red. In red's folder, copy the session's folder `sessions/editor-…` to another place, because these steps replace what's in it.
+  2. Delete `previous.json` in the session's folder. The folder must not have a `replaying.json` any more.
+  3. Copy `base.json` from `failed-journals/failed-…` over `latest.json`, and `journal` from there over `journal`.
+  4. Start `red --resume` and save the text. If it was the text itself that ended red, it does so again.
+- **Status:** tried on 2026-12-31 with the eighteenth package, stopped with `kill -9` while `replaying.json` was there, and with Rust red 881ac1915.
 
 ### The port: `red --resume` can name a session that it can't read only once
 
@@ -780,6 +920,13 @@ Both found by Ada in `red/editor/session/before_stop.blood` and only read, not t
 ## red and vimlet
 
 - **The other seven of the 12 problems** are in the same table.
+
+### red 881ac1915, in Helix mode: a click behind the end of a wrapped line can put the cursor on its last letter
+
+- **When:** the window starts inside a wrapped line, a row above the visible ones has a tab, and the click goes behind the end of the line's last row. Anywhere else, the cursor goes behind the last letter.
+- **What happens:** `i` and `X` make `enXd` out of `end`. The port gives `endX`, and so does red without the tab. Tried in eight small cases, with one line of 306 letters in a window 57 columns wide.
+- **Where:** `src/editor/display_layout.rs`, lines 1228 to 1246. The changes of columns of the hidden rows stay in the list for the first visible one.
+- **The port** stays as it is. A click there is the only difference.
 
 ### red after 0.18 (881ac1915): after your first message to the agent, the focus jumps back to the pane while you type in the file
 
@@ -1261,6 +1408,7 @@ None of them loses work, and the port does the same unless noted.
 | `src/editor.rs:9345` | If a plugin's or language server's notification fails while red reverts a change in another file, that file stays on the screen. |
 | `src/editor.rs:27922` | A crash session with fields that red doesn't know, for example from an older plugin, may lose them the next time it's saved. |
 | `src/editor.rs:23296` | Insert before a block (`VjI`), paste two lines and press Escape: red repeats the paste on the rows that the block had before, although the paste moved them. `a` and `b` turn into `X`, `X`, `YYa`, `b`. Seen in the port, which has the same loop. |
+| `src/editor.rs:18749`, `leave_insert` in the port | If you leave a file in Insert mode without Escape and come back, a Backspace over the start of a line and then Escape leave the cursor one column too far right. With `one` and `two`, `ji`, Backspace and Escape put it on the `e` (`x` gives `ontwo`), as in Neovim 0.12.2. With `NextWindow` and back in between, it's on the `t` (`x` gives `onewo`). In a file that you only entered that way, it's the same: with `above` and `other`, Neovim is on the `e` (column 4 from 0), and red one further. Tried with a key of your own for the other window. After such a change, vimlet's insertion doesn't go on. red's own way out of Insert mode only steps left if the cursor is behind the place where the insertion started, and here it's in the line above. Tried on 2026-12-31 in real windows with 881ac1915 and the port, both the same. The port stays like that. |
 | `src/editor.rs:19287` | The action `ReplaceLineAt` counts what's seen as one character but cuts by code points, so an accented line keeps some of its end. red binds no key to it. |
 | `src/editor.rs:28013` | While an agent's spinner turns, red saves the whole session again every five seconds, even without a change. The port only saves what changed (improvement 28). |
 | `src/editor.rs`, file watching | If another program changes a file between the moment red reads it and the moment it notes the file's state, red doesn't notice. The moment is very short. |
@@ -1306,6 +1454,12 @@ None of them loses work, and the port does the same unless noted.
 | `src/undo.rs:874`, `red/text/undo/revert.blood` | A step made with `cw`, `cc` or `s` can't be reverted, neither with `r` in red's edit history (`:AgentHistory`) nor by a plugin, even if nothing was edited after it. The message says "later edits changed the same text", which isn't true: the step's own insertion stands where its deletion was, and that counts as a conflict. `r`, `dw` and `i` can be reverted. Nothing is lost, and `u` works. Confirmed in both reds with `cwA`, `ccA` and `sA`. |
 | `src/editor.rs:12675`, `red/editor/repeat/record.blood` | `.` also repeats an undo in Insert mode, if you have a key for it. After `iA`, Escape, `i`, undo, `B`, Escape, a `.` in another line takes back the last change, wherever it is, before it types `B`. `u` brings that back. Confirmed in both reds. |
 | `red/editor/file_vim.blood` (`leave_file_insert`) | A key of your own that runs a command in Insert mode cancels the repeats of a count: `3iX`, that key and Escape gives one `X`, not three. This also happens if the command changes nothing, or if a revert has a conflict or belongs to another file. Tried on 2026-12-29 with the finished fourteenth package and 881ac1915, both the same. |
+| `src/editor.rs` (`revert_transaction`) | If a plugin reverts its edit while you type right in front of the changed word, Rust red changes the wrong text and the next letter goes into the word. A plugin turns `file` into `A`, you type `A ` before it, and the revert and `z` give `fizle A`. The port gives `A zfile`. In the fifteenth package it was `A filez`, and there Escape after an undo or a revert while typing left the cursor one place too far right. Both are repaired on `edits-while-typing`. Test: `red/editor/edit/undo_in_insert_tests.blood`. |
+| `src/editor/multi_cursor.rs:139` | If somebody else edits the file while you type with several cursors, such as an agent or another program, only one of them goes on. The others are gone, and what you type next is missing there. In `ab`, `ab`, type `1` with two cursors, save with a key of your own, let another program add a line above, and type `Y`. That gives `1Yab`, `1ab`: Rust red's cursor keeps its line number, so it types in the other cursor's line. `u` takes back everything. Repaired in the port on `selection-after-reload`: every cursor goes on at its text. Test: `red/editor/edit/outside_cases_tests.blood`. Tried on 2026-12-30 in 881ac1915 and in the port (`cursors_typing.py` in `.jobs/undo-trials`). |
+| `src/editor/multi_cursor.rs:139` | After such an edit, Ctrl-U with several cursors can delete older text, too. In `ab`, `ab`, type `xy` at the end of both lines with two cursors, save with a key of your own, let another program add a line above, and press Ctrl-U: that gives an empty line and `abxy`. Without the added line, both lines are `ab` again. `u` brings everything back. Tried on 2026-12-30 in 881ac1915 and the finished fifteenth package, both the same (`cursors_ctrl_u.py` in `.jobs/undo-trials`). `main` still did it on 2026-12-31, after a reload or an agent's edit, and Ctrl-W does it, too. Repaired in the port on `selection-after-reload`, with the entry above. |
+| `src/editor/multi_cursor.rs` | If a key of your own opens another file while you type with several cursors, the undo step in the old file stays open, and each letter in the new file is a step of its own. Nothing is lost, and `u` works in both files. The steps are from a trial on 2026-12-31 with 881ac1915 and the finished seventeenth package, both the same (`behind_command_line.py` in `.jobs/undo-trials`). The open step is from a test of the port. Repaired in the port on `edits-while-typing`. Test: `red/editor/edit/outside_edits_endings_tests.blood`. |
+| `src/editor.rs`, inline help | With a key of your own for `InlineAssist` in Insert mode, the agent's result joins the undo step of the letters you just typed, and the step carries your name. `u` takes back both, and your letters only come back together with the result. In Normal mode, the result is a step of its own, in the agent's name. Type `abc`, press the key, ask for a change, and let the result arrive. Tried on 2026-12-30 with the stand-in agent in 881ac1915 and the finished fifteenth package, both the same (`inline_key.py` in `.jobs/undo-trials`). |
+| `red/editor/file_vim.blood` (`leave_file_insert`) | The same edits cancel the repeats of a count: `3iX`, a line added above, `Y` and Escape give `XY` once, not three times. This belongs to the entry about `3iX` and a key of your own. Tried in the port on 2026-12-30. |
 | `src/editor.rs`, marks of a selection | After `Vrf` or `V~`, the range `'<,'>` covers one line too many. `Vrf` and then `:'<,'>s/x*/Z/` change two lines, in Neovim one, and so with `V~`. Confirmed. The port changes one. It's the same after a replacement with a line break that keeps the length: with `one two`, `v$h`, Escape, `:s/(\w)(\w)$/a\r/` and then `:'<,'>s/^/#/`, Rust red changes two lines, the port and Neovim one. |
 | `src/undo.rs:157`, marks of a selection | After deleting a selection and `u`, the end of the selection comes back one character too far, because undo puts the text in front of the mark. After `Vd` that's the start of the next line. So `2GVd`, `u`, `gvd` deletes two lines, and `:'<,'>` changes two, where Neovim takes one. The shortest keys: `v`, `x`, `u` on an empty line, then `:'<,'>s/\w//` takes a letter from the next line. A macro does it too: Ctrl-v, Escape, `qa:'<,'>s/^/x/`, Enter, `q`, `2cc`, Escape, `u`, `@a` also changes line 2. After `wved`, `u`, `gvd`, the space behind the word goes as well. It's the same if the selected line gets deleted later with `dd` and comes back. If the line above it does (`3GV`, Escape, `2Gdd`, `u`), the range starts one line too early. After `c`, `p`, `>` and `yp`, `u` leaves the range right. Confirmed with 881ac1915 and Neovim 0.12.2. **The port** did the same up to the fifteenth package. Since the seventeenth, it remembers both ends for every state that undo and redo reach, as Neovim does, because following Rust red would delete a line that nobody selected (decided by the first session, 2026-12-29). Way out in red: select again instead of `gv` or `:'<,'>`, and one `u` takes the change back. |
 | `src/undo.rs:157`, text right above a selection | A new line directly above a selected one becomes part of the range: `3GV`, Escape, then `O`, `2Go` or `2Gyy3GP`. `:'<,'>` then changes the new line too, and in Neovim it doesn't. Text that comes in exactly at the start of a selection goes behind the mark `'<`. Confirmed with 881ac1915 and Neovim 0.12.2. The port does the same as red. It also brings such a range back with `u`, together with the older selection: after `ggyy2GVj`, Escape, `2GP`, `Gonew`, Escape, `V`, Escape, `u`, the port's range has the pasted line and the two selected ones. Neovim has the two, and in red `:'<,'>` changes nothing there. |
@@ -1670,6 +1824,14 @@ Read in `src/editor/terminal_windows.rs` and `src/editor/agent_watch.rs` by the 
 - **Status:** confirmed by the recorded folds in `pkg/cmark/fixtures/tables.json`. Found by Astra in the job `cmark-scan-words`.
 - **The port** keeps it.
 
+### regex-syntax 0.8.10: two halves that start the same can find another match
+
+- **Where:** `src/hir/mod.rs:3027`, `lift_common_prefix`. It turns `.*foo|.*bar` into `.*(?:foo|bar)`. That isn't the same: now `.*` takes as much as it can before the two halves get their turn, so the first half no longer comes first.
+- **What happens:** in `a foo bar`, `.*foo|.*bar` finds all of it. The first half matches, so it should find `a foo`, as in Perl. With a group around each half, `(.*foo)|(.*bar)`, Rust finds that as well. It takes a common start that can have several lengths, such as `.*`, `a?` or `\w+`.
+- **Shortest test:** `a?a|a?b` in `ab` finds `ab` instead of `a`.
+- **Status:** confirmed with `regex` 1.12.3 and `regex-automata` 0.4.14. All their engines get the same changed pattern.
+- **The port** finds `a foo` and stays that way. In Helix mode with `s`, Rust red then selects the whole line, and the port selects `a foo` and ` bar`. Found with 60,000 random searches in selections, where this was the only difference: `.*\A|[^\n]*.+?` and `n` in `foobar_fooéfoofoobarfoobarab`, with characters 4 to 28 selected backwards. Rust red goes to 0–28, and the port finds nothing, because the first half matches the empty text at the start.
+
 ## Blood
 
 Found in 0.0.19. Issues #917, #717 and #1610 are still open. Tried again with 0.0.25 on 2026-12-28 and with 0.0.28 on 2026-12-30: #917 and #717 still give the wrong result there, and #1610 is still refused. #403 and the loop over pairs are fixed.
@@ -1842,6 +2004,15 @@ Found in 0.0.19. Issues #917, #717 and #1610 are still open. Tried again with 0.
 
 - **Status:** confirmed in 0.0.25, still so in 0.0.28. No issue filed.
 - **The port** works around it: `T: Storable` says that `T` borrows nothing (`red/lsp`, `red/providers/shared/tools.blood`).
+
+### Seen with 0.0.28: a release build can depend on what's in the cache
+
+The same commit gives two different programs, depending on which commits were built before with the same cache. Both work, and both have the same size, strings and symbols. 340 instructions differ, only in the address of a C variable, and thread variables are stored in another order.
+
+- **Example:** `tools/package` at f08f0af4 on a Mac with an Apple processor. With an empty cache, the program is `57cad3e9…`, each time, also from another commit that differs only in documents, and with eight busy loops beside it. After `tools/package` at 34240f3b and `blood build red` at ae4233e4 with the same cache, it's `fae099e6…`. That happened in the round for the sixteenth package, and again when the three builds were repeated from an empty cache on 2026-12-31.
+- **Expected:** the same program from the same source.
+- **Status:** confirmed. It's not known which of the two earlier builds does it, or which part of Blood. It's rare: with the fifteenth and the seventeenth package, builds with a used cache and from the merge commit gave the same file. No issue filed.
+- **The port** gives the user the very file that passed the checks, not a new build. To compare a build with it, start from an empty cache (`BLOOD_CACHE_DIR`). If the sums differ then, look at the used cache first.
 
 ### New in 0.0.25: a map inside a map can't be changed through `values_view_mut`
 

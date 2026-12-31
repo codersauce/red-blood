@@ -8,6 +8,8 @@ namespace red.editing.window
 pub enum FollowEdits {
     Siblings
     All { inserting: bool }
+    /// Only the focused view, while the user types there.
+    Focused
 }
 
 /// Track ordered replacements against the view each window still displays.
@@ -77,9 +79,32 @@ pub fn WindowManager.adjust_views(
     mut buffer: red.text.buffer.Buffer,
     move views: Option<TrackedViews>
 ) needs { std.sys.Clock } {
+    let limit = red.editing.DiffLimit.new()
+    let compared: Vec<Option<Vec<red.text.undo.AppliedTextEdit>>> = []
+    manager.adjust_views_within(mut buffer, move views, mut compared, mut limit)
+}
+
+pub fn WindowManager.adjust_views_within(
+    mut manager: WindowManager,
+    mut buffer: red.text.buffer.Buffer,
+    move views: Option<TrackedViews>,
+    mut compared: Vec<Option<Vec<red.text.undo.AppliedTextEdit>>>,
+    mut limit: red.editing.DiffLimit
+) needs { std.sys.Clock } {
     let .Some(tracked) = move views else { return }
-    adjust_tracked_views(mut manager, buffer, tracked)
-    let TrackedViews { hold, .. } = move tracked
+    let moves = text_moves(buffer.held_changes(tracked.hold), mut compared, mut limit)
+    manager.adjust_views_by(mut buffer, move tracked, moves)
+}
+
+/// The same for somebody who already knows the `text_moves` of all changes since `track_views`.
+pub fn WindowManager.adjust_views_by(
+    mut manager: WindowManager,
+    mut buffer: red.text.buffer.Buffer,
+    move views: TrackedViews,
+    moves: [red.text.undo.AppliedTextEdit]
+) {
+    adjust_tracked_views(mut manager, buffer, views, moves)
+    let TrackedViews { hold, .. } = move views
     buffer.release_changes(move hold)
 }
 
@@ -94,7 +119,15 @@ priv fn FollowEdits.includes(
     window: Window,
     buffer_id: red.text.buffer.BufferId
 ) -> bool {
-    window.buffer_id == buffer_id && (!window.active || scope != .Siblings)
+    window.buffer_id == buffer_id && match scope {
+        .Siblings => !window.active,
+        .All { .. } => true,
+        .Focused => window.active,
+    }
+}
+
+priv fn FollowEdits.types_in(scope: FollowEdits, window: Window) -> bool {
+    window.active && (scope == .All(true) || scope == .Focused)
 }
 
 /// Localize each replacement once in revision order, using anchor_edits
@@ -102,14 +135,10 @@ priv fn FollowEdits.includes(
 priv fn adjust_tracked_views(
     mut manager: WindowManager,
     buffer: red.text.buffer.Buffer,
-    views: TrackedViews
-) needs { std.sys.Clock } {
-    let changes = buffer.held_changes(views.hold)
-    let anchors: Vec<red.text.undo.AppliedTextEdit> = []
-    for change in changes {
-        if change is .Replace(edit) { observe(mut anchors, edit) }
-    }
-    let before = OriginalText { changes }
+    views: TrackedViews,
+    anchors: [red.text.undo.AppliedTextEdit]
+) {
+    let before = OriginalText { changes: buffer.held_changes(views.hold) }
 
     for tracked in views.windows {
         let .Some(index) = manager.window_index(tracked.id) else { continue }
@@ -118,12 +147,42 @@ priv fn adjust_tracked_views(
     }
 }
 
+/// How these replacements move the text around them, in revision order. A replacement of whole lines only moves what is
+/// behind the letters that differ. `compared` has the moves of each replacement that somebody has already compared, and
+/// gets the others. For edits of somebody else than the user, `by_lines` keeps each place in its line.
+pub fn text_moves(
+    changes: [red.text.buffer.Change],
+    mut compared: Vec<Option<Vec<red.text.undo.AppliedTextEdit>>>,
+    mut limit: red.editing.DiffLimit,
+    by_lines: bool = false
+) -> Vec<red.text.undo.AppliedTextEdit> needs { std.sys.Clock } {
+    let replacements: u64 = 0
+    for change in changes { if change is .Replace(_) { replacements += 1 } }
+    // Of other changes, they are no use.
+    if compared.len() != replacements { compared = [.None for _ in 0..replacements] }
+    let all: Vec<red.text.undo.AppliedTextEdit> = []
+    let next: u64 = 0
+    for change in changes {
+        let .Replace(edit) = change else { continue }
+        if compared[next].is_none() {
+            let moves: Vec<red.text.undo.AppliedTextEdit> = []
+            observe(mut moves, edit, mut limit, by_lines)
+            compared[next] = .Some(move moves)
+        }
+        if compared.get_view(next) is .Some(.Some(moves)) { for one in moves { all.push(one) } }
+        next += 1
+    }
+    all
+}
+
 /// Improvement 1 replaces src/window.rs:1432 observe. Append one scalar edit
 /// for an insertion, deletion or one-for-one scalar replacement. Otherwise
 /// append anchor_edits in its returned order, including an empty result.
 priv fn observe(
     mut anchors: Vec<red.text.undo.AppliedTextEdit>,
-    edit: red.text.buffer.RecentEdit
+    edit: red.text.buffer.RecentEdit,
+    mut limit: red.editing.DiffLimit,
+    by_lines: bool
 ) needs { std.sys.Clock } {
     let start_char = edit.start.char_index
     let end_char = edit.old_end.char_index
@@ -131,8 +190,10 @@ priv fn observe(
     let single = end_char - start_char == 1 && new_char_len == 1
     if edit.removed.is_empty() || edit.inserted.is_empty() || single {
         anchors.push(red.text.undo.AppliedTextEdit { start_char, end_char, new_char_len })
+    } else if by_lines {
+        anchors.append_move(red.editing.paired_line_edits(start_char, edit.removed, edit.inserted, mut limit))
     } else {
-        anchors.append_move(red.editing.anchor_edits(start_char, edit.removed, edit.inserted))
+        anchors.append_move(red.editing.anchor_edits_within(start_char, edit.removed, edit.inserted, mut limit))
     }
 }
 
@@ -177,7 +238,7 @@ priv fn follow_cursor(
     mut before: OriginalText,
     anchors: [red.text.undo.AppliedTextEdit]
 ) -> u64 {
-    let inserting = window.active && views.scope == .All(true)
+    let inserting = views.scope.types_in(window)
     let last = last_row(buffer, inserting)
     if shifted_line(original, anchors, buffer) is .Some(row) && row <= last { return row }
 

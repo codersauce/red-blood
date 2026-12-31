@@ -8,7 +8,8 @@ import time
 import typing
 from pathlib import Path
 
-from .files import ACCENTS, BIG_RUST, BIG_TEXT, END, LETTERS, LONG_ACCENTS, LONG_LINES, LUA, MARKDOWN, RUST, SIGNS, TEXT
+from .files import ACCENTS, BIG_RUST, BIG_TEXT, END, LETTERS, LONG_ACCENTS, LONG_LINES, LUA, MANY_SIGNS, MARKDOWN, RUST, SIGNS, TEXT
+from .terminal import QUIET
 
 TYPED = "let total = count + first_line(window) * 2; // the rest of it "
 BLOCK = "if ready {\rwork(count);\rlet next = Some(1);\r}\r"  # one key at a time, so every line is unfinished for a while
@@ -64,15 +65,17 @@ def start_and_jump(editor):
     editor.first, editor.done = [sum(editor.first)], [sum(editor.done)]
 
 
-def keys(file, before, presses, plugins=True):
-    """Opens a file, presses some keys that don't count, and then times each of the others."""
+def keys(file, before, presses, plugins=True, quiet=QUIET):
+    """Opens a file, presses some keys that don't count, and then times each of the others.
+
+    What comes more than `quiet` seconds after the last picture doesn't count, such as a late list of suggestions."""
     def play(editor):
         editor.open(file, plugins=plugins)
         for each in before:
             editor.press(each, quiet=0.2)
         editor.measure()
         for each in presses:
-            editor.press(each)
+            editor.press(each, quiet=quiet)
         editor.rest(0.2)
     return play
 
@@ -250,10 +253,19 @@ SCENARIOS = {
     "terminal-type": Scenario("Type beside a program that prints", beside_a_printing_program(TEXT, type_letters), terminal=True),
     "terminal-scroll": Scenario("Scroll with j beside a program that prints", beside_a_printing_program(SIGNS, scroll_lines), terminal=True),
     "terminal-idle": Scenario("Four seconds without a key beside 10,000 lines of output", idle_terminal, terminal=True, timed=False),
+    # Each key keeps the cursor far to the right, where red has to count nearly all of the line.
+    "spare-line-end": Scenario("Move and type at the end of a very long line with é, 漢 and 👋",
+        keys(LONG_ACCENTS, ["5G", "$"], [*"hhhhllllbbbbwww" * 2, "A", *"some words"], quiet=0.1), spare=True),  # with a late picture
+    "spare-type-signs": Scenario("Type in a text file with many Chinese characters and emoji",
+        keys(MANY_SIGNS, ["100G", "o"], TYPED, quiet=0.1), spare=True),  # the suggestions come 25 to 35 ms after a letter
     "spare-start-lua": Scenario("Start with a Lua file", start(LUA), runs=3, spare=True),
     "spare-type-lua": Scenario("Type in a Lua file", keys(LUA, ["50G", "o"], "local name = other.value "), spare=True),
     "spare-select": Scenario("Select lines and words", keys(RUST, ["300G"], ["v", *"wwwwjjjjjjjjbbbb", ESCAPE, "V", *"jjjjjjjjjjkkkk", ESCAPE]), spare=True),
     "spare-macro": Scenario("Repeat a macro", keys(RUST, ["300G", "qaA;", ESCAPE, "jq"], ["40@a", "u", "10@a", "."]), spare=True),
     "spare-replace": Scenario("Replace in the whole file", keys(RUST, ["jgg"], [":%s/window/frame/g\r", "u", ":%s/self/this/g\r", "u"]), spare=True),
     "spare-split": Scenario("Scroll in one of two windows", keys(RUST, [":vsplit\r", "60G"], ["j"] * 60 + ["\x04"] * 10), spare=True),
+    # Both windows show the same file, far apart. Each needs its own colors after every letter.
+    "spare-split-type": Scenario("Type in one of two windows", keys(RUST, [":vsplit\r", "100G", "o"], TYPED), spare=True),
+    "spare-split-big": Scenario("Type and scroll in one of two windows with 2 MB of Rust",
+        keys(BIG_RUST, [":vsplit\r", "20000G", "o"], [*TYPED[:30], ESCAPE, *["j"] * 60]), spare=True),
 }

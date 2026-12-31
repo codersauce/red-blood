@@ -1,0 +1,497 @@
+// Splits an ER diagram into tokens, one at a time.
+// Ported from merman-core-graph-0.13.1/src/er/lexer.rs, without the positions that only an editor needs.
+namespace merman_parse
+
+/// In the order in which an error lists what it expected.
+@derive(Eq, Copy, Show)
+priv enum ErKind {
+    Newline
+    ErDiagram
+    Name
+    Num
+    Str
+    IdList
+    RestOfLine
+    AccTitle
+    AccDescr
+    AccDescrMultiline
+    Direction
+    BlockStart
+    BlockStop
+    SquareStart
+    SquareStop
+    StyleSeparator
+    Colon
+    Comma
+    Question
+    StyleKw
+    ClassDefKw
+    ClassKw
+    SubgraphKw
+    EndKw
+    ZeroOrOne
+    ZeroOrMore
+    OneOrMore
+    OnlyOne
+    MdParent
+    Identifying
+    NonIdentifying
+    AttrWord
+    AttrKey
+    Comment
+}
+
+priv struct ErToken {
+    priv kind: ErKind
+    priv text: str = ""
+}
+
+@derive(Eq, Copy)
+priv enum ErMode {
+    Default
+    Block
+    /// The names behind `:::`.
+    IdListOnly
+    /// The names behind `style` or `classDef`, and then the styles.
+    IdListThenLineRest
+    ClassFirstIdList
+    ClassSecondIdList
+    LineRest
+}
+
+priv struct ErLexer {
+    priv src: str
+    priv pos: u64 = 0
+    priv mode: ErMode = .Default
+    /// Up to here, nothing begins a direction, or an attribute type with `~`. So no line is searched again and again.
+    priv direction_scan_end: u64 = 0
+    priv generic_scan_end: u64 = 0
+}
+
+priv fn er_error(message: str) -> merman_model.ParseError {
+    merman_model.ParseError.DiagramParse { diagram_type: "er", message: message.clone() }
+}
+
+/// The next token, or None at the end of the text.
+priv fn next_er_token(mut lex: ErLexer) -> Option<ErToken> fails { merman_model.ParseError } {
+    while true {
+        if lex.mode is .Default | .IdListOnly | .ClassFirstIdList | .ClassSecondIdList {
+            let before = lex.pos
+            if lex.read_accessibility()? is .Some(token) { return .Some(move token) }
+            if lex.pos != before { continue }
+            if lex.read_direction() is .Some(token) { return .Some(move token) }
+        }
+        let before_blanks = lex.pos
+        lex.skip_blanks()
+        if lex.pos != before_blanks { continue }
+        if lex.pos >= lex.src.len() {
+            if lex.mode == .Block { fail er_error("EOF inside attribute block") }
+            return .None
+        }
+        if lex.src[lex.pos..].starts_with("%%") {
+            lex.pos = lex.line_end()
+            continue
+        }
+        if lex.mode == .Block && lex.src[lex.pos..].starts_with("``") {
+            lex.pos += 2
+            continue
+        }
+        if lex.mode == .Block && lex.src.byte(lex.pos) != '}' { return .Some(lex.read_attribute_token()?) }
+        if lex.mode == .LineRest { return .Some(lex.read_styles()?) }
+        if lex.read_newline() is .Some(token) { return .Some(move token) }
+        // Behind `style` and `classDef`, a name can be spelled like a keyword.
+        if lex.mode == .IdListThenLineRest {
+            if lex.read_id_list() is .Some(token) { return .Some(move token) }
+        } else {
+            if lex.read_keyword() is .Some(token) { return .Some(move token) }
+            if lex.read_id_list() is .Some(token) { return .Some(move token) }
+        }
+        if lex.read_punctuation() is .Some(token) { return .Some(move token) }
+        if lex.read_relation_token() is .Some(token) { return .Some(move token) }
+        return .Some(lex.read_name()?)
+    }
+    .None
+}
+
+priv fn ErLexer.skip_blanks(mut lex: ErLexer) {
+    let every_blank = lex.mode == .Block
+        || (lex.mode is .IdListThenLineRest | .LineRest && line_ending_len(lex.src, lex.pos) == 0)
+    if every_blank {
+        lex.pos = skip_ecmascript_blanks(lex.src, lex.pos)
+    } else {
+        lex.pos = skip_er_ws(lex.src, lex.pos)
+    }
+}
+
+priv fn skip_er_ws(s: str, start: u64) -> u64 {
+    let i = start
+    while i < s.len() && s.byte(i) is ' ' | '\t' { i += 1 }
+    i
+}
+
+priv fn skip_ecmascript_blanks(s: str, start: u64) -> u64 {
+    let i = start
+    while i < s.len() {
+        let letter = s.decode_char(i)
+        if !merman_model.is_ecmascript_whitespace(letter.c) { break }
+        i += letter.len
+    }
+    i
+}
+
+priv fn line_ending_len(s: str, pos: u64) -> u64 {
+    if pos >= s.len() { return 0 }
+    if s.byte(pos) == '\r' && pos + 1 < s.len() && s.byte(pos + 1) == '\n' { return 2 }
+    if s.byte(pos) is '\r' | '\n' { 1 } else { 0 }
+}
+
+priv fn ErLexer.line_end(lex: ErLexer) -> u64 {
+    let end = lex.pos
+    while end < lex.src.len() && line_ending_len(lex.src, end) == 0 { end += 1 }
+    end
+}
+
+/// Whether `word`, in ASCII and lower case, stands at `pos` in any case.
+priv fn has_word_ci(s: str, pos: u64, word: str) -> bool {
+    if pos + word.len() > s.len() { return false }
+    for i in 0..word.len() {
+        let b = s.byte(pos + i)
+        let lower = if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+        if lower != word.byte(i) { return false }
+    }
+    true
+}
+
+/// The same, and no ASCII letter, digit or `_` follows.
+priv fn ErLexer.at_word(lex: ErLexer, word: str) -> bool {
+    let end = lex.pos + word.len()
+    has_word_ci(lex.src, lex.pos, word) && (end >= lex.src.len() || !is_word_byte(lex.src.byte(end)))
+}
+
+/// `accTitle:` and `accDescr:` with the rest of the line, or `accDescr` with a text in braces. An empty one is skipped.
+priv fn ErLexer.read_accessibility(mut lex: ErLexer) -> Option<ErToken> fails { merman_model.ParseError } {
+    let is_title = has_word_ci(lex.src, lex.pos, "acctitle")
+    if !is_title && !has_word_ci(lex.src, lex.pos, "accdescr") { return .None }
+    let after = skip_ecmascript_blanks(lex.src, lex.pos + "accTitle".len())
+    if after >= lex.src.len() { return .None }
+    if lex.src.byte(after) == ':' {
+        lex.pos = skip_ecmascript_blanks(lex.src, after + 1)
+        let start = lex.pos
+        lex.pos = lex.line_end()
+        return .Some(ErToken {
+            kind: if is_title { .AccTitle } else { .AccDescr }, text: trim_ecmascript_ws(lex.src[start..lex.pos]).to_owned()
+        })
+    }
+    if is_title || lex.src.byte(after) != '{' { return .None }
+    let start = skip_ecmascript_blanks(lex.src, after + 1)
+    let end = start
+    while end < lex.src.len() && lex.src.byte(end) != '}' { end += 1 }
+    if end >= lex.src.len() { fail er_error("Unterminated accDescr block; missing '}'") }
+    lex.pos = end + 1
+    if end == start { return .None }
+    .Some(ErToken { kind: .AccDescrMultiline, text: trim_ecmascript_ws(lex.src[start..end]).to_owned() })
+}
+
+/// Mermaid looks for `direction TB` anywhere in the line, then for BT, RL and LR, and takes the whole line with it.
+priv fn ErLexer.read_direction(mut lex: ErLexer) -> Option<ErToken> {
+    if lex.pos < lex.direction_scan_end { return .None }
+    let end = lex.line_end()
+    for wanted in ["TB", "BT", "RL", "LR"] {
+        let i = end
+        while i > lex.pos {
+            i -= 1
+            if !has_word_ci(lex.src, i, "direction") { continue }
+            let value = skip_ecmascript_blanks(lex.src, i + "direction".len())
+            if value == i + "direction".len() || !has_word_ci(lex.src, value, ascii_lowercase(wanted)) { continue }
+            lex.pos = value
+            while lex.pos < lex.src.len() && lex.src.byte(lex.pos) != '\n' { lex.pos += 1 }
+            return .Some(ErToken { kind: .Direction, text: wanted.clone() })
+        }
+    }
+    lex.direction_scan_end = end
+    .None
+}
+
+priv fn ErLexer.read_newline(mut lex: ErLexer) -> Option<ErToken> {
+    if lex.mode == .Block || line_ending_len(lex.src, lex.pos) == 0 { return .None }
+    while line_ending_len(lex.src, lex.pos) > 0 { lex.pos += line_ending_len(lex.src, lex.pos) }
+    if lex.mode is .IdListThenLineRest | .LineRest { lex.mode = .Default }
+    .Some(ErToken { kind: .Newline })
+}
+
+priv fn ErLexer.read_keyword(mut lex: ErLexer) -> Option<ErToken> {
+    let (kind, len): (ErKind, u64) = if lex.at_word("erdiagram") {
+        (.ErDiagram, 9)
+    } else if lex.at_word("style") {
+        (.StyleKw, 5)
+    } else if lex.at_word("classdef") {
+        (.ClassDefKw, 8)
+    } else if lex.at_word("class") {
+        (.ClassKw, 5)
+    } else if lex.at_word("subgraph") {
+        (.SubgraphKw, 8)
+    } else if lex.at_word("end") {
+        (.EndKw, 3)
+    } else {
+        return .None
+    }
+    match kind {
+        .StyleKw | .ClassDefKw => lex.mode = .IdListThenLineRest,
+        .ClassKw => lex.mode = .ClassFirstIdList,
+        _ => {},
+    }
+    lex.pos += len
+    .Some(ErToken { kind })
+}
+
+/// Names with commas between them. Only whether there is one counts here, because styles aren't drawn.
+priv fn ErLexer.read_id_list(mut lex: ErLexer) -> Option<ErToken> {
+    if lex.mode is .Default | .Block | .LineRest { return .None }
+    let is_style = lex.mode == .IdListThenLineRest
+    let first = id_in_list_end(lex.src, lex.pos, is_style)
+    if first == lex.pos {
+        lex.mode = .Default
+        return .None
+    }
+    lex.pos = first
+    while true {
+        let comma = lex.after_blanks()
+        if comma >= lex.src.len() || lex.src.byte(comma) != ',' { break }
+        let last = lex.pos
+        lex.pos = comma + 1
+        let next = lex.after_blanks()
+        let end = id_in_list_end(lex.src, next, is_style)
+        // The parser refuses the comma.
+        if end == next { lex.pos = last; break }
+        lex.pos = end
+    }
+    lex.mode = match lex.mode {
+        .IdListThenLineRest => .LineRest,
+        .ClassFirstIdList => .ClassSecondIdList,
+        _ => .Default,
+    }
+    .Some(ErToken { kind: .IdList })
+}
+
+priv fn ErLexer.after_blanks(mut lex: ErLexer) -> u64 {
+    let before = lex.pos
+    lex.skip_blanks()
+    let after = lex.pos
+    lex.pos = before
+    after
+}
+
+priv fn id_in_list_end(s: str, start: u64, is_style: bool) -> u64 {
+    if start >= s.len() || (!is_style && s.byte(start) >= '0' && s.byte(start) <= '9') { return start }
+    let end = start
+    while end < s.len() {
+        let b = s.byte(end)
+        if !(b >= 0x80 || is_word_byte(b) || b is '-' | '*' || (!is_style && b == '.')) { break }
+        end += 1
+    }
+    end
+}
+
+/// Styles aren't drawn, but one that Mermaid can't read refuses the diagram.
+priv fn ErLexer.read_styles(mut lex: ErLexer) -> ErToken fails { merman_model.ParseError } {
+    let has_component = false
+    let separator: Option<u64> = .None
+    while lex.pos < lex.src.len() && line_ending_len(lex.src, lex.pos) == 0 {
+        let after = skip_ecmascript_blanks(lex.src, lex.pos)
+        if after > lex.pos { lex.pos = after; continue }
+        if separator.is_some() { fail er_error("Invalid ER style payload") }
+        match lex.src.byte(lex.pos) {
+            ';' => separator = .Some(lex.pos),
+            ',' => {
+                if !has_component { fail er_error("Invalid ER style payload") }
+                has_component = false
+            },
+            b if b >= 0x80 || is_word_byte(b) || b is ':' | '#' | '-' | '*' => has_component = true,
+            _ => fail er_error("Invalid ER style payload"),
+        }
+        lex.pos += lex.src.decode_char(lex.pos).len
+    }
+    lex.mode = .Default
+    if separator is .Some(at) && lex.pos == lex.src.len() && lex.pos > at + 1 { fail er_error("Invalid ER style payload") }
+    if !has_component { fail er_error("Expected ER style payload") }
+    ErToken { kind: .RestOfLine }
+}
+
+priv fn ErLexer.read_punctuation(mut lex: ErLexer) -> Option<ErToken> {
+    if lex.src[lex.pos..].starts_with(":::") {
+        lex.pos += 3
+        lex.mode = .IdListOnly
+        return .Some(ErToken { kind: .StyleSeparator })
+    }
+    let kind: ErKind = match lex.src.byte(lex.pos) {
+        '{' => .BlockStart,
+        '}' if lex.mode == .Block => .BlockStop,
+        '[' => .SquareStart,
+        ']' => .SquareStop,
+        ':' => .Colon,
+        ',' => .Comma,
+        _ => return .None,
+    }
+    if kind == .BlockStart { lex.mode = .Block }
+    if kind == .BlockStop { lex.mode = .Default }
+    lex.pos += 1
+    .Some(ErToken { kind })
+}
+
+priv const RELATION_PHRASES: Vec<(str, ErKind)> = [
+    ("optionally to", .NonIdentifying), ("one or zero", .ZeroOrOne), ("zero or one", .ZeroOrOne),
+    ("one or more", .OneOrMore), ("one or many", .OneOrMore), ("zero or more", .ZeroOrMore),
+    ("zero or many", .ZeroOrMore), ("only one", .OnlyOne),
+]
+
+priv const RELATION_SIGNS: Vec<(str, ErKind)> = [
+    ("||", .OnlyOne), ("|o", .ZeroOrOne), ("o|", .ZeroOrOne), ("|{", .OneOrMore), ("o{", .ZeroOrMore),
+    ("}|", .OneOrMore), ("}o", .ZeroOrMore),
+]
+
+/// Words count only if they end there, so `tokens` and `oneshot` stay names.
+priv fn ErLexer.read_relation_token(mut lex: ErLexer) -> Option<ErToken> {
+    for (words, kind) in RELATION_PHRASES {
+        if lex.at_word(words) { return .Some(lex.take(kind, words.len())) }
+    }
+    if has_word_ci(lex.src, lex.pos, "many(0)") { return .Some(lex.take(.ZeroOrMore, 7)) }
+    if has_word_ci(lex.src, lex.pos, "many(1)") { return .Some(lex.take(.OneOrMore, 7)) }
+    let rest = lex.src[lex.pos..]
+    if rest.starts_with("0+") { return .Some(lex.take(.ZeroOrMore, 2)) }
+    if rest.starts_with("1+") { return .Some(lex.take(.OneOrMore, 2)) }
+    if lex.at_word("many") { return .Some(lex.take(.ZeroOrMore, 4)) }
+    if lex.at_word("one") { return .Some(lex.take(.OnlyOne, 3)) }
+    if one_is_cardinality(rest) { return .Some(lex.take(.OnlyOne, 1)) }
+    if lex.at_word("to") { return .Some(lex.take(.Identifying, 2)) }
+    for (sign, kind) in RELATION_SIGNS {
+        if !has_word_ci(lex.src, lex.pos, sign) || (sign.ends_with("o") && !lex.at_word(sign)) { continue }
+        return .Some(lex.take(kind, sign.len()))
+    }
+    if rest.starts_with("..") || rest.starts_with(".-") || rest.starts_with("-.") {
+        return .Some(lex.take(.NonIdentifying, 2))
+    }
+    if rest.starts_with("--") { return .Some(lex.take(.Identifying, 2)) }
+    if rest.len() > 1 && rest.byte(0) is 'u' | 'U' && rest.byte(1) is '.' | '-' | '|' {
+        return .Some(lex.take(.MdParent, 1))
+    }
+    .None
+}
+
+priv fn ErLexer.take(mut lex: ErLexer, kind: ErKind, len: u64) -> ErToken {
+    lex.pos += len
+    ErToken { kind }
+}
+
+/// `1` in front of a line, or in front of a name with a blank between them.
+priv fn one_is_cardinality(rest: str) -> bool {
+    if !rest.starts_with("1") { return false }
+    let after = rest[1..]
+    for line in ["--", "..", ".-", "-."] {
+        if after.starts_with(line) { return true }
+    }
+    let next = skip_ecmascript_blanks(after, 0)
+    next > 0 && next < after.len() && (is_word_byte(after.byte(next)) || after.byte(next) is '"' | '\'')
+}
+
+priv fn ErLexer.read_name(mut lex: ErLexer) -> ErToken fails { merman_model.ParseError } {
+    let start = lex.pos
+    if lex.src.byte(start) == '"' {
+        let end = start + 1
+        while end < lex.src.len() && lex.src.byte(end) != '"' { end += 1 }
+        if end >= lex.src.len() { fail er_error("Unterminated string literal; missing '\"'") }
+        lex.pos = end + 1
+        let text = lex.src[start + 1..end].clone()
+        let is_name = !text.is_empty()
+        for i in 0..text.len() {
+            if text.byte(i) is '%' | '\\' | '\r' | '\n' | 0x08 | 0x0b { is_name = false }
+        }
+        return ErToken { kind: if is_name { .Name } else { .Str }, text }
+    }
+    let digits = digits_len(lex.src[start..])
+    if digits > 0 {
+        lex.pos += digits
+        if lex.pos < lex.src.len() && lex.src.byte(lex.pos) == '.' {
+            let decimals = digits_len(lex.src[lex.pos + 1..])
+            if decimals > 0 { lex.pos += 1 + decimals }
+        }
+        return ErToken { kind: .Num, text: lex.src[start..lex.pos].clone() }
+    }
+    while lex.pos < lex.src.len() {
+        let b = lex.src.byte(lex.pos)
+        if !(b >= 0x80 || is_word_byte(b) || b is '-' | '*' | '.') { break }
+        lex.pos += 1
+    }
+    if lex.pos == start { fail er_error("Unexpected character at $start") }
+    ErToken { kind: .Name, text: lex.src[start..lex.pos].clone() }
+}
+
+/// One token between the braces of an entity. Blanks are already skipped, and it isn't the closing brace.
+priv fn ErLexer.read_attribute_token(mut lex: ErLexer) -> ErToken fails { merman_model.ParseError } {
+    let start = lex.pos
+    let rest = lex.src[start..]
+    let is_new_word = start == 0 || !is_word_byte(lex.src.byte(start - 1))
+    if is_new_word && (lex.at_word("pk") || lex.at_word("fk") || lex.at_word("uk")) {
+        lex.pos += 2
+        return ErToken { kind: .AttrKey, text: rest[..2].clone() }
+    }
+    if lex.generic_type_end() is .Some(end) {
+        lex.pos = end
+        return ErToken { kind: .AttrWord, text: lex.src[start..end].clone() }
+    }
+    let first = rest.decode_char(0)
+    match rest.byte(0) {
+        ',' => return lex.take(.Comma, 1),
+        '?' => return lex.take(.Question, 1),
+        '"' => return ErToken { kind: .Comment, text: lex.read_quoted('"', "Unterminated comment string; missing '\"'")? },
+        '`' => return ErToken { kind: .AttrWord, text: lex.read_quoted('`', "Unterminated attribute word; missing '`'")? },
+        b if is_attribute_letter(first.c) || b is '*' | '_' => {},
+        _ => fail er_error("Unexpected character inside attribute block at $start"),
+    }
+    while lex.pos < lex.src.len() {
+        let letter = lex.src.decode_char(lex.pos)
+        let b = lex.src.byte(lex.pos)
+        if !(is_attribute_letter(letter.c) || is_word_byte(b) || b is '*' | '-' | '.' | ',' | '[' | ']' | '(' | ')') { break }
+        lex.pos += letter.len
+    }
+    ErToken { kind: .AttrWord, text: lex.src[start..lex.pos].clone() }
+}
+
+priv fn is_attribute_letter(c: u32) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == 0xb5 || c >= 0xc0
+}
+
+priv fn ErLexer.read_quoted(mut lex: ErLexer, quote: u8, missing: str) -> str fails { merman_model.ParseError } {
+    let start = lex.pos + 1
+    let end = start
+    while end < lex.src.len() && lex.src.byte(end) != quote { end += 1 }
+    if end >= lex.src.len() { fail er_error(missing) }
+    lex.pos = end + 1
+    lex.src[start..end].clone()
+}
+
+/// Where a type such as `List~String, int~` ends: from a `~` in the first word to the last one of the line.
+priv fn ErLexer.generic_type_end(mut lex: ErLexer) -> Option<u64> {
+    if lex.pos < lex.generic_scan_end { return .None }
+    let word_end = attribute_word_end(lex.src, lex.pos)
+    let first = lex.pos
+    while first < word_end && lex.src.byte(first) != '~' { first += 1 }
+    if first < word_end {
+        let last = lex.line_end()
+        while last > first + 1 {
+            last -= 1
+            if lex.src.byte(last) == '~' { return .Some(attribute_word_end(lex.src, last + 1)) }
+        }
+    }
+    lex.generic_scan_end = word_end
+    .None
+}
+
+priv fn attribute_word_end(s: str, start: u64) -> u64 {
+    let end = start
+    while end < s.len() {
+        let letter = s.decode_char(end)
+        if merman_model.is_ecmascript_whitespace(letter.c) { break }
+        end += letter.len
+    }
+    end
+}

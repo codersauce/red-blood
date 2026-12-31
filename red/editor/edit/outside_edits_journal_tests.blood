@@ -1,0 +1,78 @@
+// What `--resume` would bring back after a crash while somebody else edits the text or a save is waiting.
+namespace red.editor
+
+/// Starts a journal for all open documents. It never writes to disk: its frames wait until `resume_is_live` replays them.
+priv fn start_test_journal(mut editor: Editor, services: Services) -> JournalReplay fails { red.session.Error } {
+    let journal = test_action_journal()
+    journal.retry_at = .Some(std.u64.MAX)
+    let indices: Map<red.text.buffer.BufferId, u64> = Map.new()
+    let images: Vec<red.session.SessionBufferSnapshot> = []
+    for i in 0..editor.documents.buffers.len() {
+        let buffer: view red.text.buffer.Buffer = editor.documents.buffers[i]
+        indices.insert(buffer.id(), i)
+        remember_journal_document(mut journal, buffer, journal.next_buffer_id, false)
+        journal.next_buffer_id += 1
+        images.push(journal_image(buffer, i, journal_disk_contents(buffer)))
+    }
+    journal.changed.clear()
+    editor.documents.journal = .Some(move journal)
+    let binding = session_journal_checkpoint(editor.documents, indices, test_journal_position())
+    binding.generation = binding.position.stream.base_generation
+    let layout = red.editing.window.WindowManagerSnapshot {
+        active_window_id: 0,
+        root: .Window { buffer_index: 0, vtop: 0, vleft: 0, cx: 0, cy: 0, vx: 0 }
+    }
+    let base = red.session.SessionSnapshot.editor_view(move ".", 0, move images, 0, move layout, move .None)
+    base.generation = binding.generation
+    base.journal = .Some(move binding)
+    begin_journal_replay(services.buffer_ids, mut base)?
+}
+
+/// Replays what the journal has got since, and compares every document with the open one.
+priv fn resume_is_live(mut editor: Editor, mut replay: JournalReplay, services: Services) fails { red.session.Error } {
+    let assert .Some(journal) = editor.documents.journal.take()
+    seal_journal_action(mut journal, editor.documents)
+    assert journal.failure.is_none()
+    while journal.waiting.pop_front() is .Some(frame) {
+        let action = decode_staged_action(frame, next_journal_position(replay.position)?)?
+        apply_journal_action(mut replay, services.buffer_ids, move action)?
+    }
+    editor.documents.journal = .Some(move journal)
+    assert_live_journal(editor.documents, replay)
+}
+
+test "letters typed while a save waits for a formatter are saved, and undo and a crash know it" {
+    provide { SaveTestHost } {
+        let dir = save_test_directory()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let services = save_test_services()
+        let path = dir.join("a.rs")?
+        let editor = save_test_editor(services, [save_test_file(services, path, "value\n", "")?])?
+        let replay = start_test_journal(mut editor, services)?
+        wait_for_test_formatter(mut editor, 0, PendingLspFormatSave {
+            save_as: .None, previous_file: .None, retry_invalid_edits: true
+        })?
+        let _ = editor.execute(.App(.EnterMode(.Insert)), services)?
+        for letter in "ab".chars() { let _ = editor.execute(.Edits(.InsertCharAtCursorPos(std.text.Char(letter))), services)? }
+        let id = current_buffer(editor.documents).id()
+        let assert .Some(save) = pending_format_save(editor.servers, id)
+        forget_format_saves(mut editor.servers, id)
+        let assert .Some(uri) = learn_uri(mut editor.servers, current_buffer(editor.documents))?
+        let step = begin_action(editor, .Files(.Save), false)
+        complete_lsp_format_save(mut editor, id, uri, save, .None, services, mut step)
+        assert std.sys.Fs.read_text(path)? == "abvalue\n" && !current_buffer(editor.documents).is_dirty()
+        resume_is_live(mut editor, mut replay, services)?
+
+        let _ = editor.execute(.Edits(.InsertCharAtCursorPos('c')), services)?
+        let _ = editor.execute(.App(.EnterMode(.Normal)), services)?
+        text_is(editor, "abcvalue\n", "typed on")
+        resume_is_live(mut editor, mut replay, services)?
+        // The letters before and after such a save are one step. The text decides whether the file counts as unsaved.
+        for (action, text) in [(red.config.Edits.Undo, "value\n"), (.Redo, "abcvalue\n")] {
+            let _ = editor.execute(.Edits(action.clone()), services)?
+            text_is(editor, text, "undo and redo")
+            assert current_buffer(editor.documents).is_dirty()
+            resume_is_live(mut editor, mut replay, services)?
+        }
+    }
+}
