@@ -264,4 +264,8 @@ SCENARIOS = {
     "spare-macro": Scenario("Repeat a macro", keys(RUST, ["300G", "qaA;", ESCAPE, "jq"], ["40@a", "u", "10@a", "."]), spare=True),
     "spare-replace": Scenario("Replace in the whole file", keys(RUST, ["jgg"], [":%s/window/frame/g\r", "u", ":%s/self/this/g\r", "u"]), spare=True),
     "spare-split": Scenario("Scroll in one of two windows", keys(RUST, [":vsplit\r", "60G"], ["j"] * 60 + ["\x04"] * 10), spare=True),
+    # Both windows show the same file, far apart. Each needs its own colors after every letter.
+    "spare-split-type": Scenario("Type in one of two windows", keys(RUST, [":vsplit\r", "100G", "o"], TYPED), spare=True),
+    "spare-split-big": Scenario("Type and scroll in one of two windows with 2 MB of Rust",
+        keys(BIG_RUST, [":vsplit\r", "20000G", "o"], [*TYPED[:30], ESCAPE, *["j"] * 60]), spare=True),
 }
