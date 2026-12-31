@@ -8,6 +8,11 @@ priv struct ErParser {
     priv has_ahead: bool = false
     priv model: merman_model.ErDiagramModel = merman_model.ErDiagramModel {}
     priv index: Map<str, u64> = Map.new()
+    /// The groups that are open, from the outside in.
+    priv open: Vec<merman_model.ErGroup> = []
+    /// The names that already stand in a finished group. A name counts only there.
+    priv placed: Set<str> = Set.new()
+    priv finished: Set<str> = Set.new()
 }
 
 /// Parses an `erDiagram` Mermaid source string into a canonical `ErDiagramModel`.
@@ -59,10 +64,10 @@ priv fn ErParser.document(mut parser: ErParser) fails { merman_model.ParseError 
     }
     let _ = parser.require(header)?
 
-    let depth: u64 = 0
     let skipped_newline = false
     while true {
         let next = parser.peek()?
+        let depth = parser.open.len()
         if depth == 0 && next is .None { return }
         let follow = STATEMENT_START.clone()
         if depth > 0 { follow.push(.EndKw) }
@@ -79,16 +84,17 @@ priv fn ErParser.document(mut parser: ErParser) fails { merman_model.ParseError 
         skipped_newline = token.kind == .Newline
         match token.kind {
             .Newline => {},
-            .SubgraphKw => {
-                parser.subgraph_header()?
-                depth += 1
-            },
-            .EndKw => depth -= 1,
+            .SubgraphKw => parser.subgraph_header()?,
+            .EndKw => parser.finish_group(),
             .Name | .Num => parser.named_statement(token.text, follow)?,
             .AccTitle => parser.model.acc_title = .Some(token.text.clone()),
             .AccDescr | .AccDescrMultiline => parser.model.acc_descr = .Some(token.text.clone()),
             // One inside a group only counts there.
-            .Direction => if depth == 0 { parser.model.direction = token.text.clone() },
+            .Direction => if depth == 0 {
+                parser.model.direction = token.text.clone()
+            } else {
+                parser.open[depth - 1].direction = token.text.clone()
+            },
             .ClassKw => for _ in 0..2 { let _ = parser.require([.IdList])? },
             _ => {
                 let _ = parser.require([.IdList])?
@@ -100,13 +106,48 @@ priv fn ErParser.document(mut parser: ErParser) fails { merman_model.ParseError 
 
 priv fn ErParser.subgraph_header(mut parser: ErParser) fails { merman_model.ParseError } {
     let id = parser.require(ENTITY_NAME)?.text
+    let title = id.clone()
     if parser.require([.Newline, .SquareStart])?.kind == .SquareStart {
-        let _ = parser.require(ENTITY_NAME)?
-        while parser.require([.Name, .Num, .SquareStop])?.kind != .SquareStop {}
+        title = parser.require(ENTITY_NAME)?.text
+        while true {
+            let part = parser.require([.Name, .Num, .SquareStop])?
+            if part.kind == .SquareStop { break }
+            title.push(" ${part.text}")
+        }
         let _ = parser.require([.Newline])?
     }
-    parser.model.groups.push(move id)
+    merman_model.check_model_nesting_depth(parser.open.len() + 1)?
+    parser.open.push(merman_model.ErGroup {
+        id: merman_model.trim_unicode(id).to_owned(), title: merman_model.trim_unicode(title).to_owned(),
+    })
 }
+
+/// Everything that a finished group doesn't have yet goes into this one.
+priv fn ErParser.finish_group(mut parser: ErParser) {
+    let group = parser.open.pop() catch { std.NotFound => return }
+    let named = std.mem.take(mut group.members)
+    let seen: Set<str> = Set.new()
+    for name in named {
+        let trimmed = merman_model.trim_unicode(name).to_owned()
+        if trimmed.is_empty() || !seen.insert(trimmed) { continue }
+        if parser.placed.insert(name.clone()) { group.members.push(name.clone()) }
+    }
+    parser.place(group.id)
+    parser.finished.insert(group.id.clone())
+    parser.model.groups.push(move group)
+}
+
+/// Notes a name for the group that's open.
+priv fn ErParser.place(mut parser: ErParser, name: str) {
+    if !parser.open.is_empty() { parser.open[parser.open.len() - 1].members.push(name.clone()) }
+}
+
+/// A name means the group, once that's finished.
+priv fn ErParser.endpoint(parser: ErParser, name: str) -> str {
+    if parser.finished.contains(name) { name.clone() } else { er_entity_id(name) }
+}
+
+priv fn er_entity_id(name: str) -> str { "entity-$name" }
 
 /// Whether `:::` and names of classes were next.
 priv fn ErParser.inline_classes(mut parser: ErParser) -> bool fails { merman_model.ParseError } {
@@ -130,6 +171,7 @@ priv fn ErParser.named_statement(
     let next = parser.peek()?
     if !has_alias && next is .Some(kind) && CARDINALITY.contains(kind) { return parser.relationship(name)? }
     let entity = parser.ensure_entity(name, alias)
+    parser.place(name)
     if parser.accept(.BlockStart)? {
         while true {
             let token = parser.require(ATTRIBUTE_BOUNDARY)?
@@ -161,8 +203,10 @@ priv fn ErParser.relationship(mut parser: ErParser, from: str) fails { merman_mo
     let role = parser.require([.Name, .Str])?.text
     let _ = parser.ensure_entity(from, "")
     let _ = parser.ensure_entity(to, "")
+    parser.place(from)
+    parser.place(to)
     parser.model.relationships.push(merman_model.ErRelationship {
-        entity_a: from.clone(), role_a: move role, entity_b: move to,
+        entity_a: parser.endpoint(from), role_a: move role, entity_b: parser.endpoint(to),
         rel_spec: merman_model.ErRelSpec {
             card_a: move card_a, card_b: move card_b,
             rel_type: if line == .Identifying { "IDENTIFYING" } else { "NON_IDENTIFYING" },
@@ -214,7 +258,9 @@ priv fn ErParser.ensure_entity(mut parser: ErParser, name: str, alias: str) -> u
     let at = parser.model.entities.len()
     parser.index.insert(name.clone(), at)
     parser.model.entity_names.push(name.clone())
-    parser.model.entities.push(merman_model.ErEntity { id: name.clone(), label: name.clone(), alias: alias.clone() })
+    parser.model.entities.push(merman_model.ErEntity {
+        id: er_entity_id(name), label: name.clone(), alias: alias.clone(),
+    })
     at
 }
 
