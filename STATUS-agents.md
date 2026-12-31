@@ -1,9 +1,130 @@
 # The fourth port session: phase 10, "Agents"
 
-**Ready to merge: `leftovers` 0bb9d27e,** which contains `agent-handoff` dc9bcf99. The agent hears what the user answers about their own terminal, `:dt` works, and a test runs every action once. The new tests pass, and without the two repairs the test names exactly `AgentTerminalAccess` and `DumpTimers`. `asked_for_a_terminal` and `agent_questions` passed 3 of 3 times in a finished program with the same editor code. Lint: only the two known advices in other files. The complete tests didn't run.
-**Ready to merge: `refused-mentions` bb6032c3.** A message that the agent's queue refuses shares no terminal, as in red #643. The new test fails with the old code and passes with the repair, all 12 tests of the file passed on the second Mac with three trial tests among them, and check and lint ran on the commit itself.
-**Ready to merge: `message-mentions` 5d6b6b64,** on top of it. Each message shares only the terminals it mentions, when it goes out. `calls_tests` 15 of 15, and 4 of them fail with the code before the repair. `tools/check-editor waiting_mention` passes in the finished program and fails with the package from before. The agent pane, conversations and shared terminals match their recordings. The three trial tests are on `mentions-taken`, 4aba2341.
-**Waits for the user, through Port core:** whether Rust red gets that repair too. Nothing is changed there.
+**Merged: `undo-in-open-step` and the list for ten recordings,** with the fifteenth package (fbf1b8b0, pull request 56). The user said yes to the ten.
+
+**Ready to merge: 8a985bc6** (`selection-after-reload`), for the nineteenth package, on top of a6d65e5b. Sent to Port core on 2026-12-31. Port core has it in `nineteenth-bundle`, with a repair of its own on top (79dac629), which I read and tried without finding a mistake. All its test files have run; `edit_history_tests` passes in three parts. As a whole with `--dev`, it went over 24 GB: from 8 tests in one folder right below the package, Blood builds the whole folder, also on 9152f89e. The round's run with `--release` shows whether anything is new. Port core changes question 12's test itself, after the user's yes. **Nothing of mine is open for it.** `main` has b878aac4 (Helix and Mermaid) now: no merge and no branch from it until Port core writes. The complete round on a6d65e5b (bundled as 366bc52c) had found six failures from this branch.
+- **An agent's and a server's edit leave the cursor and a running selection as in Rust red 881ac1915 again** (4004991d), because their recordings say so. The version for both is on `front-follows-text` (2f21114d) and waits for the pin with red's pull request 677. A reload, a formatter and trimming still take cursor, selection and window along.
+- **A look at a terminal while typing** (bc91389a, 8a985bc6): the insertion, its undo step and several cursors wait, as `random_8` wants it. If somebody else edits the file meanwhile, the insertion starts anew on the way back, so no older text gets deleted. A revert counts, too: without that, Ctrl-U took an old letter along. `in_front` in `Documents` knows the file that the user sees while an agent's call selects another one.
+- **Row 239, step 12 of `agent_servers.jsonl`** has another cursor (b7716b2f). It's the only changed field, and all 278 rows match. The user said yes to it (question 13, passed on by Port core on 2026-12-31).
+- **Files that aren't in front** open where they did before the package, tried with all six and also on daa93c92.
+- **My own tests that changed:** the cursor and a running selection are only expected to move after a reload or a formatter (`outside_cases_tests`, `front_places_tests`), and `outside_edits_tests` uses the agent's real way to select a file. New: `waiting_insertion_tests`.
+- **Still as before:** a plugin's edit in the file behind the terminal doesn't end the insertion. Only read in the port's code. It belongs to question 7.
+- **Compared with red's pull request 677 on 2026-12-31:** marks and selections stay in their lines (21e91ee5), `I` over several rows and several cursors go on after an edit from outside, and an emptied file is shown after 0.75 seconds. Red's cases and its random test are in the port, unchanged.
+- **Outside of Insert mode (df991ee4), after a reload or a formatter:** cursor, running selection and window stay with their text. A window at the start of the file goes on showing it while the cursor is visible, so no recording changes.
+- **Tests:** ten recording files without a difference, `lib` with the known 27 (26 Helix, 1 Mermaid). My random test passes for 21,000 runs. On 81de263c, it finds 13 failures in about 2,000.
+- **Differences from 677 that stay:** in `BUGS.md`, and in my message to Port core on 2026-12-31.
+- **An older mistake, also in Rust red 881ac1915:** after `VjI`, a change to another file in Insert mode puts typed text into a row of that file. A click into another window is enough, and `u` takes it back in both reds. No recording contains it. **First item of the later small branch,** which starts from `main` after the nineteenth package: `follow_insertion` drops the rows when another file is in front. Tests with NextBuffer, NextWindow and a click, for `VjI` and `I`/`A` on a block, the way back, and that the first file's first row doesn't get the other file's letters.
+- **Escape after a change of file in Insert mode** and a Backspace over a line end leaves the cursor one column further right than Neovim, in both reds: vimlet's insertion doesn't go on there, so red's older path is used. Port core agreed that it stays. **For the later branch:** a BUGS.md entry with both cases (`ji`, Backspace, Escape on `one`, `two`: column 2 without leaving the file, column 3 after NextWindow and back) and Neovim's column (one to the left: 4 with `above`, `other`).
+- **Split and joined lines** (red's pull request 677 gets a repair for them), tried on 79dac629 with 560 cases, nothing repaired: marks, the last selection and typed text are right. In Normal and Visual mode, a reload and a formatter leave the cursor and the selection's start in the first half's line. In Insert mode, a cursor right at the break stays at the end of the first half. The trial is in `.jobs/undo-trials/split`. The repair waits for red's finished version. **For the later branch:** a BUGS.md entry with the numbers (15 of 112 in Insert mode, 50 in Normal, 70 in Visual) and the example, and the test as the check for the repair.
+- **After the merge:** tell Port catch-up about `follow_insertion` in `red/editor/events/process.blood` and about the wait for emptied files.
+
+**`with-helix` (6409fdd7), read and tried on `helix-outside`, 2026-12-31:** Port core joined the nineteenth package with Helix mode and Mermaid. No mistake found in how my code was joined. Eight new tests in `red/editor/felix/outside_selections_tests.blood`: several selections, Select mode, typing at several places, a revert, a second window, a file that isn't in front, a snippet with two cursors, and that an edit of the user's own never counts as one from outside.
+- **Merged into `with-helix`** by Port core.
+
+**Ready to merge: 793b0dfd** (`rows-in-own-file`), the small branch after the nineteenth package, four commits on top of with-helix ab4cec24. Port core is merging it into `with-helix`:
+- **9800684a:** after `VjI`, another file no longer gets the text for the other rows on Escape, also not after going back. Tests: `rows_in_own_file_tests`. Port terminals builds on this one for the click in Helix mode.
+- **5bf62ee8:** two entries in `BUGS.md` (the cursor after Backspace and Escape in a file that you left in Insert mode, and split or joined lines), and `split_lines_tests` with 560 cases. It holds the numbers of cases that are still wrong (15, 50 and 70), and fails if they change.
+- **cc8b0ddc:** if somebody replaces a snippet's own line in Helix mode, the next letters go in front of the place (`XYa1`), as in Vim mode, no longer into it (`aXY1`).
+- **793b0dfd:** one more test, for a change of file without typing anything there.
+- **Tests:** its own and the ones around it, on this Mac, `blood check` and lint.
+- **Recordings on 793b0dfd:** all 3,421 in 38 files match. Of the plugins' 454, only `indent_guides_dashboard_lua` differs, which `recordings_tests.blood` expects (`CATCHUP.md`). Not played: `terminal_windows`, `flare_terminals` and `red/fixtures/next`. `VjI` with a change of file isn't in any recording.
+
+**A cheap way to play recordings,** for everybody. The tests need up to 16 GB, the player only 0.1 GB once it's built:
+1. Put the stand-in for `open` first in `PATH` (`tools/stand_ins`).
+2. Build the player: `blood build --dev red.recording_player.play -o FILE`. That takes 7.9 GB in a worktree that has compiled most of red before, and over 10 GB in a new one. `red/play_recordings.blood` is only the launcher.
+3. Play one file with `FILE --file NAME --all`, the plugins with `FILE --plugins --all`, and some of them with `--name PART`. All 38 files take about three minutes.
+
+It doesn't play `terminal_windows` and `flare_terminals` (they need `red/terminal_recordings`), nor `red/fixtures/next` (the tests in `red/editor/recordings/changes_tests.blood` do, one test per call to stay below 10 GB).
+
+**`claude-rules-hold` (63af9c88), read against red 0.18.1 and tried, 2026-12-31:** no mistake found in the port. The answers went to Port core and Port catch-up. Nothing changed on that branch.
+
+**Before that, up to 5da9dbaa:**
+- **Speed, asked for by Port core:** a whole new text is compared once (311c4d1b), the window uses that comparison (c962e552), and all comparisons of an edit share 250 ms (d3bb174f). While typing, 2 MB with every line changed take 256 ms instead of 1,047, and an added line in 60 MB takes 11 instead of 442. Three runs each on this Mac. The final numbers come from the second Mac.
+- **`kept_line`:** in a long file whose every line changes, the cursor went to the end of the text (line 80 to 199 in 90 KB), also before the speed steps. Now it keeps its line (7d604468). Port core found two mistakes in that, both repaired in d5affe76: deleted lines, and a block that gets shorter.
+- **`kept_places`:** after an edit from outside, the last selection, marks and the jump list stay with their lines, in every mode, also after undo, redo and a revert. Expected lines from Neovim. In both reds, they went to the start or the end of the text (`BUGS.md`).
+- **Port core's reading of it:** a second window could jump because the marks used up its time (measured: 51,725 lines with 6 MB), and two edits in one scope mixed up their comparisons, which could end red. That happens on a save behind the command line. Both repaired, each comparison is made once and shared.
+- **Decided by Port core:** without a line break at the end of the file, a range whose lines are all gone changes the last line. For the later small branch: a second window when the time runs out (`BUGS.md`), and undo and redo of such an edit, which compare twice.
+- **Tests:** d5affe76 in the side lane, 247 tests and 263 recordings, no failure. ce2c9da9: no difference in eleven recording files; in `lib` 27 fail, and whether these are the same as on `main` is being compared.
+- **One test of `main` fails on this branch, waiting for an answer:** "a step of an agent, seen from two windows" expects that new lines right above a selected line belong to the range (lines 2 to 4). The branch and Neovim have line 4, the selected one. Nothing changed until the answer is here.
+- **Not run yet:** all recordings with `--all` and `--plugins`. They're part of the complete round. The recordings of `multi_cursor` pass on 21e91ee5 (15.8 GB).
+
+**Earlier, about `edits-while-typing`:**
+- **The shape:** one function, `edit_while_typing` in `red/editor/edit/outside.blood`, for an agent, a changed file, a forced reload, formatters, language servers and a revert. It does nothing if the text stays the same. It only works for the document that the user types in. Outside of Insert mode, each caller does what it does in `main`, but first ends a step that's still open behind the command line.
+- **First round (Ada, eight findings):** repaired in f76c9c58.
+- **Second round on f76c9c58:** seven findings by a fresh Claude and one by Port core, each with a failing test first. OpenAI stopped Ada's second round, and nobody starts it again.
+
+| Finding | Result |
+|---|---|
+| Another file without leaving Insert mode | Repaired: the insertion starts anew there. Both reds have it (`BUGS.md`) |
+| 1. A line break that arrives at the cursor | Repaired: it goes behind the cursor |
+| 2. A revert with several edits at one place | Repaired: the order of Rust red again. With two Backspaces, both reds are wrong (`BUGS.md`) |
+| 3. Text beside a snippet's selected place | Repaired: it isn't part of the place. A change inside a place still is |
+| 4. An open list after an agent's edit | Repaired: the list is stale |
+| 5. `I` over several rows in Visual mode | Repaired: only the row with the cursor gets letters. Both reds have it (`BUGS.md`) |
+| 6. A revert that only takes out `\r` | Repaired |
+| 7. A save that waits for a formatter | No mistake found, nothing changed. A test replays the journal, with undo and redo |
+
+- **Found on the way:** a formatter that adds an empty line above the changed line of the cursor, with an old empty line below, sent the next letters into the new empty line. Repaired.
+- **Not mistakes, tried in the fifteenth package and 881ac1915:** a filter that ends while somebody types (no key reaches the text while it runs), `.` after `dd`, `i`, Escape (the same without an edit from outside), and an inline result in the user's step (four ways, never happens).
+- **New in `BUGS.md`, both reds:** Enter inside a snippet, then Tab and a letter, replaces the whole line.
+- **The second random test** has no model, only rules: nobody's text gets lost, undo and redo give the same texts, and `--resume` would bring back what's on the screen. It notices findings 1 and 3 if their repairs are taken out.
+- **After Port core's reading of 71bf632e:** text that replaces some right in front of the cursor, from the start of the line on, sent the typing behind its line break. Repaired, with a failing test first.
+- **With the selections:** each edit notes the selection once, in `with_document_edit`. `outside_edits_selection_tests.blood` has both together. Whoever replaces a whole line still takes both ends of a selection in it to the start of that line and behind it, also in Normal mode; `u` brings the right ends back.
+- **Found with it, both reds, tried on 2026-12-31:** after a reload or a formatter program has changed any line, `gv` and `:'<,'>` cover the whole file. Repaired on `selection-after-reload`.
+- **Tests on fb90a8bb,** side lane, 2026-12-30: 234 of 234 of its own, around it and of the selections, and 263 of 263 recordings in the same four files.
+- **Tests on 71bf632e,** side lane, 2026-12-30: 193 of 193 of its own and around it, and 263 of 263 recordings in `completions`, `reloads`, `formatters` and `server_edits`.
+- **Third round, on 99652ae4,** by a fresh Claude and Port core, each finding with a failing test first:
+  - F1: a line added beside the user's line that starts or ends like it drew the cursor into it. Now only whole lines count as unchanged.
+  - F2: if the text right in front of the cursor becomes one with a line break, typing goes on in front of the break.
+  - F3: a list of actions that opens another file and types there left the old undo step open. F4: a revert outside of typing went into the step of the letters. F5: after such a revert, a line with only spaces could lose them. F7: text added right behind a snippet took the last Tab along. All repaired.
+  - F6, Ctrl-U with several cursors, and an inline result asked for with a key in Insert mode: only in `BUGS.md`, both reds do it.
+  - Left open: if one edit changes the user's line and adds or removes one beside it that looks almost the same, the cursor can land at a wrong column. No comparison can be sure there.
+- **Port core's reading of d057aa1b:** two findings, both with a failing test first and repaired in 99652ae4. After a change before and inside the typed letters, Ctrl-U left some of them. And letters with a line break behind them, arriving at the cursor, took the cursor to the next line. `edits-while-typing` tests and random tests pass on this Mac; the recordings and the tests around it wait until the second Mac is free again.
+- **Later, on a small branch of their own, once Port core writes:** a revert of several Backspaces, and Enter inside a snippet.
+- **Tests on d057aa1b,** side lane, 2026-12-30: 186 of 186 of its own and around it, and 263 of 263 recordings in `completions`, `reloads`, `formatters` and `server_edits`. `blood check` is fine for the whole branch, and lint has nothing in the changed files.
+- **What it does:** if somebody else edits the text while the user types, that's an undo step of its own, and typing goes on in the right place. In Insert mode, the cursor stays with its text after a changed file and after an external formatter. Outside of Insert mode, all is as in Rust red.
+- **Still open:** the time of the whole reload with 60 MB for `SPEED.md`, `reload_crash.py`, `agent_typing.py`, `others_typing.py` and `servers_typing.py` with a finished program, and moving undo, redo and the revert to the same helper after the fifteenth package is merged.
+- **Replacing 60 MB on the second Mac:** with one more line 30 ms by lines, 9 to 24 ms at once. If every line changed, 284 ms by lines, 9 ms at once. Only in Insert mode.
+- **Waits for the user, question 7 in `QUESTIONS.md`:** a plugin's edit, because two recordings from Rust red expect today's behavior.
+- **Who edits the text while the user types,** tried in the fourteenth package and in Rust red 881ac1915, which do the same:
+
+| Who | What happens in both | On `edits-while-typing` |
+|---|---|---|
+| A file that changes on disk | The cursor keeps its line number, so the next letters can go into another line | Repaired |
+| External formatter on save | The same | Repaired |
+| The agent writes a file | One `u` takes back both, the step counts as the user's, and each later letter is a step of its own | Repaired |
+| Forced reload, `ReloadFile(true)` | The letters typed just before are gone, `u` and redo don't bring them back | Repaired |
+| Language server, also as a formatter | Only Ctrl-U is wrong: it also deletes old text | Repaired |
+| Completion with a line added above | The same | Repaired. The completed word still goes with the letters |
+| A plugin's edit in Lua | As with the agent, and the cursor stays at its old place | Waits for the user |
+| Result of an inline request | Refused as soon as the user types in the text | Nothing to do |
+| Shell filter | Keys don't reach the text while it runs | Nothing to do |
+| Keys of one's own in Insert mode: swap, comment, shift, task, substitute | One step for both, all of it by the user. Only read in the code | Nothing to do |
+
+- **Files I'm changing:** `red/session/journal/damaged_*`, `red/editor/session/replay_journal.blood`, `red/editor/edit/{outside,transactions}.blood`, `red/editor/insert_keys/stop.blood`, `red/editor/input/enter_mode.blood`, `red/editing/window/follow_edits.blood`, `red/editor/documents/open.blood`, `red/editor/save/write.blood`, `red/editor/edit_history.blood`, `red/editor/plugins/documents.blood`, `red/editor/agent/write.blood`, `red/editor/actions/files.blood`, `red/editor/file_watch/conflicts.blood`, `red/editor/save/before_format.blood`, `red/editor/language_servers/edits.blood`, `red/editor/completion/apply.blood`, and their tests.
+
+- **Parked: `undo-read-guard` ce8480a2,** a draft: a damaged undo history costs only undo, not the text. It waits for the user's yes, because two tests ported from Rust red expect the older snapshot. Missing: a test that the journal's later actions go on from the empty history, and the same guard while writing.
+
+**Merged: `names-damaged-sessions` 740d4190,** on `main` 17859026, for the next package, with the repairs from both of Ada's reviews. Port core reads the last difference.
+- **What it does:** every `red --resume` names the sessions with unsaved text that can never be opened, also if it opens another one first (`BUGS.md`, "can name a session that it can't read only once"). And a disk error on the way back to an older snapshot ends `--resume` with that error, instead of opening an older text. It only does so if going back could have worked.
+- **Shown on the second Mac:** `red/session` 278 tests, the start's 27, `check-unsaved` 17 of 17, on cb9cd719. The commit after it only adds a line to `BUGS.md`. The new check fails with the program from before the repair. Each new condition has a test that fails without it, except the one for a folder that gets replaced between the two looks.
+- **Time to the first picture beside 300 older sessions,** measured on 06811684: all good 386 → 422 ms. All without a journal 335 → 636 ms, because each suspicious session is read a second time under its lock, about 1 ms each.
+- **Not run:** `crash-red` and `crash-files`. They come with the package's round.
+- **Known limits:** in `BUGS.md`.
+- **Files I'm changing:** `red/session/{generation,old_sessions,resume,write_directory,unopenable_tests}.blood`, `red/session/journal/set_aside.blood`, `red/system/file_io.blood`, `red/startup_resume.blood` and its tests, `tools/check-unsaved`.
+
+**Handed over: `list-of-prefix-keys-2` ceca6f5f,** one commit on `next-bundle` 0eef93c0. Port core has reviewed it, and Port syntax puts it into the ninth package's new final commit.
+- **What it does:** two checks expect the new line "Enter  Take or return control" in the list of keys after Ctrl-w, as Rust red's `main` draws it (e03a7092): step 4 of the recording `prefix_shows_its_keys`, and one step of the scene `windows` in `tools/compare-terminals`. The user said yes on 2026-12-28 (`QUESTIONS.md`).
+- **Shown:** all nine scenes are the same, and on that step's whole screen, the port draws what e03a7092 draws. The tool fails with a red that already has the line, and without the line in the port. A test shows the same for the recording's rows. Check and lint of the whole branch are fine.
+- **Not run by me:** the 145 recordings with terminals on this commit. Port core asked me to withdraw that run, because Port plugins runs all recordings on the new final commit. I hear from them if one fails.
+- **For the next pin:** both exceptions have to go. The homes of the checks have to say 0.18 as the last version seen, or red's release notes cover the screen.
+- `list-of-prefix-keys` is the same on an older base, and isn't needed any more.
+- **Next time I touch `tools/compare-terminals`:** say at the top that it only runs on the Macs. The rows contain the prompt `sh-3.2$`, so on Linux it would ask to take the exception away for the wrong reason.
+
+**Merged into `next-bundle` (e34ec8bc): `mentions-as-red` 5c4a9a71.** It follows red #651 (b8c1e59f8) and the key from #653 and #654 (d9c5bcd4, e03a7092): a message shares only the terminals it mentions, once the agent has it, and Ctrl-w Enter works in every terminal of the user's own. Port catch-up has read it, up to the last small change.
+- **For the next pin:** Ctrl-w Tab in frozen output (`PLAN.md`).
+
+**Merged with PR 49:** `leftovers`, `refused-mentions` and `message-mentions`. The user said yes to the repair in Rust red, and it's in there as #651.
 
 | Decided on the way | Why | Commit |
 |---|---|---|
@@ -407,6 +528,10 @@ Parts 6 and 7 run on the program service, against scripted stand-ins with a home
 
 | What | Why | Commit |
 |---|---|---|
+| Undo, redo and a plugin's revert in Insert mode end the open step first. Rust red doesn't | Following it hits the wrong letters, and a crash then loses text | 26ab0eaa, 7ce0516d |
+| The card of an agent's change has no `u` while there are newer letters. Rust red shows it | `u` would take back the letters, not the agent's change | 26ab0eaa |
+| `--resume` copies a newest snapshot that it can't read, and ends if it can't | Rust red's next save deletes it without a word | ecebf56e, 667a0aed |
+| In a macro, undo in Insert mode takes back as much as `u` in Normal mode | The whole macro is one step, that's red's own rule | none |
 | Two editor tests of the terminals look at something else than before, with the same expectations. "control changes hands only when the user says so" checks the hint right after the key, as `control_changes_hands_only_when_the_user_says_so` does in `agent_terminals_tests.rs:1003`. "closing the terminal answers a call that waits for it" reads the error from the object that the agent gets (`shared_terminals.rs:72-78`, no Rust test). | The first looked after the refresh, which deletes the hint in Rust red too (see `BUGS.md`). The second expected plain text, but the provider wraps errors. | 7052126d |
 | red wakes ten times a second as long as an agent's command runs in a shared terminal, also after the user took it back | The command may ask something, and its end decides when the user's own commands copy again. Rust red wakes a hundred times a second all the time (`editor.rs:9706`). | 9a001a52 |
 | `tools/run-bodies` runs the bodies of tests as a program | Some test files need more memory than a Mac here may use. It only helps to find mistakes and replaces no test run. | this one |
