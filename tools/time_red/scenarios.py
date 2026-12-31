@@ -255,7 +255,7 @@ SCENARIOS = {
     "terminal-idle": Scenario("Four seconds without a key beside 10,000 lines of output", idle_terminal, terminal=True, timed=False),
     # Each key keeps the cursor far to the right, where red has to count nearly all of the line.
     "spare-line-end": Scenario("Move and type at the end of a very long line with é, 漢 and 👋",
-        keys(LONG_ACCENTS, ["5G", "$"], [*"hhhhllllbbbbwww" * 2, "A", *"some words"]), spare=True),
+        keys(LONG_ACCENTS, ["5G", "$"], [*"hhhhllllbbbbwww" * 2, "A", *"some words"], quiet=0.1), spare=True),  # with a late picture
     "spare-type-signs": Scenario("Type in a text file with many Chinese characters and emoji",
         keys(MANY_SIGNS, ["100G", "o"], TYPED, quiet=0.1), spare=True),  # the suggestions come 25 to 35 ms after a letter
     "spare-start-lua": Scenario("Start with a Lua file", start(LUA), runs=3, spare=True),
