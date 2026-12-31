@@ -2,7 +2,7 @@
 
 **Merged: `undo-in-open-step` and the list for ten recordings,** with the fifteenth package (fbf1b8b0, pull request 56). The user said yes to the ten.
 
-**`main` (dfc221c4, the seventeenth package) is merged in, tests running, not to merge yet: `edits-while-typing` fb90a8bb,** for the sixteenth package, with `main` 89119c76 and Blood 0.0.28 in it. Not to merge yet.
+**Ready for the next fresh reading, not to merge yet: `edits-while-typing` fb90a8bb, with `main` dfc221c4 (the seventeenth package) in it,** for the sixteenth package, with `main` 89119c76 and Blood 0.0.28 in it. Not to merge yet.
 - **The shape:** one function, `edit_while_typing` in `red/editor/edit/outside.blood`, for an agent, a changed file, a forced reload, formatters, language servers and a revert. It does nothing if the text stays the same. It only works for the document that the user types in. Outside of Insert mode, each caller does what it does in `main`, but first ends a step that's still open behind the command line.
 - **First round (Ada, eight findings):** repaired in f76c9c58.
 - **Second round on f76c9c58:** seven findings by a fresh Claude and one by Port core, each with a failing test first. OpenAI stopped Ada's second round, and nobody starts it again.
@@ -24,6 +24,7 @@
 - **The second random test** has no model, only rules: nobody's text gets lost, undo and redo give the same texts, and `--resume` would bring back what's on the screen. It notices findings 1 and 3 if their repairs are taken out.
 - **After Port core's reading of 71bf632e:** text that replaces some right in front of the cursor, from the start of the line on, sent the typing behind its line break. Repaired, with a failing test first.
 - **With the selections:** each edit notes the selection once, in `with_document_edit`. `outside_edits_selection_tests.blood` has both together. Whoever replaces a whole line still takes both ends of a selection in it to the start of that line and behind it, also in Normal mode; `u` brings the right ends back.
+- **Tests on fb90a8bb,** side lane, 2026-12-30: 234 of 234 of its own, around it and of the selections, and 263 of 263 recordings in the same four files.
 - **Tests on 71bf632e,** side lane, 2026-12-30: 193 of 193 of its own and around it, and 263 of 263 recordings in `completions`, `reloads`, `formatters` and `server_edits`.
 - **Third round, on 99652ae4,** by a fresh Claude and Port core, each finding with a failing test first:
   - F1: a line added beside the user's line that starts or ends like it drew the cursor into it. Now only whole lines count as unchanged.
