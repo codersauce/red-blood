@@ -3,7 +3,8 @@
 The new version opens two files in two windows, in Helix mode, with diagrams on and with a key that only Helix mode has. The
 older one resumes the session, types and ends, and so on in turns. Each time, no text is lost, both windows are there,
 preferences.json keeps what was in it, and nobody writes into config.toml. The older version starts in Vim mode and says that
-it doesn't know two of the settings. An older version that has Helix mode itself is left out. From Port syntax.
+it has no Helix mode. It ignores the setting for diagrams. An older version that has Helix mode itself is left out. From Port
+syntax.
 """
 import json
 import random
