@@ -93,7 +93,7 @@ for number in ("0", "5", "1e3", "-1", "1e30", "99999999999999999999999999", "nan
     case(f"journey_score_{number}", "journey", f"journey\nsection S\nT: {number}: A\nU: 3: A, B\n")
     case(f"pie_value_{number}", "pie", f'pie\n"a" : {number}\n"b" : 2\n')
     case(f"xychart_value_{number}", "xychart", f"xychart-beta\nx-axis [a, b]\nbar [{number}, 2]\n")
-for number in ("0", "1", "1000", "18446744073709551615", "18446744073709551616", "-1"):
+for number in ("0", "1", "1000", "1.25", ".5", "99999999999999999999999", "18446744073709551615", "18446744073709551616", "-1"):
     case(f"sequence_autonumber_{number}", "sequence", f"sequenceDiagram\nautonumber {number}\nA->>B: x\nB->>A: y\n")
 
 # Letters with more than one byte, wherever a parser looks at single bytes.
