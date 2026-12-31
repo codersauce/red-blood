@@ -95,7 +95,9 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **Shortest test:** a file with `one`, `two words`, `three`, `four` and `five`. Press `jV` and Escape, let another program turn `four` into `four more`, wait for the reload, and type `:'<,'>s/^/>/`. All five lines get a `>`. In Neovim 0.12.2 it's only the second line, after `:e`, with `autoread`, and if a script replaces the line.
 - **Way out:** select the lines again right before `gv` or `:'<,'>`. One `u` takes the replacement back. In the seventeenth package, a second `u` takes back the outside change too, and then the range is right again. In Rust red it stays too long.
 - **Only in the port:** if the new text has as many characters as the old one, the range stays right.
-- **Status:** tried on 2026-12-31 with the finished seventeenth package and 881ac1915 (`selection_ends.py` in `.jobs/undo-trials`), found by a test on `edits-while-typing`. Not repaired. That branch only makes it smaller, for edits that arrive while you type in the file: then all of them replace just the changed lines.
+- **Status:** tried on 2026-12-31 with the finished seventeenth package and 881ac1915 (`selection_ends.py` in `.jobs/undo-trials`), found by a test on `edits-while-typing`.
+- **Marks and the jump list, too:** `'a`, `` `a ``, `'A` and Ctrl-O go to the last line after a changed file, a forced reload or a formatter program, and `` `. `` to the first one. `d'a` then deletes everything between. After a server has replaced the marked line, they are one line too low. Tried in the same way (`places_after.py`).
+- **Repaired in the port** on `selection-after-reload`: `red/editor/edit/kept_places.blood` compares the old and the new text of such a replacement, and the selection, marks and jumps stay with their lines, also after undo, redo and a revert. Tests: `places_after_outside_edits_tests.blood` in the same folder. The expected lines come from Neovim 0.12.2.
 
 ### The port up to the thirteenth package: after `J`, a replacement over the selection also changes the line below
 
