@@ -30,6 +30,15 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **Known gap:** if the newest snapshot has both a journal block of a newer red and a damaged undo history, the port treats it as damaged. It makes the copy and then replaces the file, so the text isn't lost. Read in the code.
 - **Another known gap:** if `--resume` has set a journal aside and red crashes again during its first save, the next `--resume` can stop with "missing journal". That takes two different snapshots with the same number, which only a made-up test has. The journal is in `failed-journals`, with a copy of the newest snapshot, so no text is lost. Read in the code. The ordinary way goes on: tried on 2026-12-29 with the finished fourteenth package, with a crash at 14 moments around that save.
 
+### red 881ac1915 and the port: after `I` or `A` on several lines, going to another file in Insert mode types into that file
+
+- **Where:** `pending_select_action`, the actions that Escape repeats in the other lines of the selection. It doesn't know which file it belongs to. In the port, `follow_insertion` in `red/editor/insert_keys/stop.blood` could end it.
+- **How it happens:** `VjI` in file A, type `cd`, go to file B without leaving Insert mode, and press Escape there. Red types into a line of B, and the other lines of A don't get the text. In the port, after one more letter `y` in B, a line of B gets `cdy`. In Rust red, a line of B gets `cd`.
+- **What you need for it:** a key of your own in `[keys.insert]` that goes to another file or window. A click into another window may be enough, but nobody has tried that yet.
+- **What's lost:** nothing, but B has text that nobody typed there, and a save writes it to the disk. In the port, `u` in B takes it back. For Rust red, there's no reliable result for `u`.
+- **Way out:** press Escape before you go to another file.
+- **Status:** tried on 2026-12-31 by Port agents: Rust red 881ac1915 in a real window with a home of its own, with keys for `NextBuffer` and `NextWindow`, and the port at 79dac629 in a test. The repair is planned: Escape then types nothing into B.
+
 ### red 881ac1915 and the port up to the fifteenth package: if a file changes on disk while you're in Insert mode, your next letters can go into another line
 
 - **Where:** `reload_changed_file` in `src/editor/file_watch.rs` and `red/editor/file_watch/conflicts.blood`. red reloads a file without unsaved text by itself, and puts the cursor back on its old line number.
