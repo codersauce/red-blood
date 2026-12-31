@@ -9,6 +9,7 @@
 - **Port core's reading of it:** a second window could jump because the marks used up its time (measured: 51,725 lines with 6 MB), and two edits in one scope mixed up their comparisons, which could end red. That happens on a save behind the command line. Both repaired, each comparison is made once and shared.
 - **Decided by Port core:** without a line break at the end of the file, a range whose lines are all gone changes the last line. For the later small branch: a second window when the time runs out (`BUGS.md`), and undo and redo of such an edit, which compare twice.
 - **Tests:** d5affe76 in the side lane, 247 tests and 263 recordings, no failure. ce2c9da9: no difference in eleven recording files; in `lib` 27 fail, and whether these are the same as on `main` is being compared.
+- **One test of `main` fails on this branch, waiting for an answer:** "a step of an agent, seen from two windows" expects that new lines right above a selected line belong to the range (lines 2 to 4). The branch and Neovim have line 4, the selected one. Nothing changed until the answer is here.
 - **Not run yet:** the five tests in `red/editor/multi_cursor` (over 14 GB), all recordings with `--all` and `--plugins`, and the finished program. They need the big lane, asked for on 2026-12-31.
 
 **Earlier, about `edits-while-typing`:**
