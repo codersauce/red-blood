@@ -37,43 +37,72 @@ priv fn query_label(kind: Query) -> str {
     }
 }
 
-priv fn query_compile(pattern: str) -> Option<regex.Pike> {
+/// A pattern that's ready to search in a part of a text. The part ends the search, but `$`, `\b` and the like still see what
+/// comes behind it.
+priv struct QueryPattern {
+    priv prog: regex.Pike
+    /// Only for a pattern that can look behind its end: group 1 is the first match that ends in time.
+    priv in_time: Option<regex.Pike> = .None
+}
+
+priv struct QueryWork {
+    priv prog: regex.PikeWork
+    priv in_time: Option<regex.PikeWork>
+}
+
+priv fn query_compile(pattern: str) -> Option<QueryPattern> {
     if pattern.is_empty() { return .None }
     let ci = !pattern_has_uppercase(pattern)
     let wrapped = if ci { "(?uim:$pattern)" } else { "(?um:$pattern)" }
-    let .Ok(parsed) = try regex.parse_runtime_bytes(wrapped) else { return .None }
+    let prog = query_program(wrapped)?
+    if !pattern_sees_its_end(pattern) { return .Some(QueryPattern { prog }) }
+    let in_time = query_program("(?us:.)*?($wrapped)(?us:.)*")?
+    .Some(QueryPattern { prog, in_time: .Some(move in_time) })
+}
+
+priv fn in_time_work(query: QueryPattern) -> Option<regex.PikeWork> {
+    let .Some(prog) = query.in_time else { return .None }
+    .Some(prog.work())
+}
+
+priv fn query_program(pattern: str) -> Option<regex.Pike> {
+    let .Ok(parsed) = try regex.parse_runtime_bytes(pattern) else { return .None }
     // Rust regex-automata has no lookaround.
     if parsed.info().has_lookaround { return .None }
     let .Ok(prog) = try regex.pike_from_parsed(parsed) else { return .None }
     .Some(prog)
 }
 
+/// A match can depend on what follows it. A wrong yes, as for `[$$]`, only costs time.
+priv fn pattern_sees_its_end(pattern: str) -> bool {
+    ["$$", "\\b", "\\B", "\\z", "\\<", "\\>"].any { sign => pattern.contains(sign) }
+}
+
 priv fn query_apply(
     kind: Query,
     text: rope.Slice,
     initial: Selections,
-    prog: regex.Pike,
+    query: QueryPattern,
     extend: bool
 ) -> Option<Selections> {
     let owned = text.to_str()
     let bytes: [u8] = owned
-    let work = prog.work()
+    let work = QueryWork { prog: query.prog.work(), in_time: in_time_work(query) }
     if kind is .Forward | .Backward {
-        return query_apply_directional(kind, text, bytes, initial, prog, mut work, extend)
+        return query_apply_directional(kind, text, bytes, initial, query, mut work, extend)
     }
     let ranges: Vec<Range> = []
     for r in initial.ranges {
         let start_b = text.char_to_byte(r.start())
         let end_b = text.char_to_byte(r.end())
-        let scope: [u8] = bytes[..end_b]
         if kind is .Keep | .Remove {
-            let matched = regex.find_first_bytes(prog, mut work, scope, start_b).is_some()
+            let matched = find_in_span(query, mut work, bytes, start_b, end_b).is_some()
             if matched != (kind == .Remove) { ranges.push(r) }
             continue
         }
         let start = r.start()
-        let hits = find_all_in_span(prog, mut work, scope, start_b, end_b)
-        for hit in hits {
+        let search = SpanSearch { from: start_b, end: end_b }
+        while search.next(query, mut work, bytes) is .Some(hit) {
             let from = text.byte_to_char(hit.0)
             let to = text.byte_to_char(hit.1)
             if kind == .Split {
@@ -95,20 +124,19 @@ priv fn query_apply_directional(
     text: rope.Slice,
     bytes: [u8],
     initial: Selections,
-    prog: regex.Pike,
-    mut work: regex.PikeWork,
+    query: QueryPattern,
+    mut work: QueryWork,
     extend: bool
 ) -> Option<Selections> {
     let primary = initial.primary()
     let found = if kind == .Forward {
         let from_b = text.char_to_byte(primary.end())
-        let first = regex.find_first_bytes(prog, mut work, bytes, from_b)
-        let hit = first ?? regex.find_first_bytes(prog, mut work, bytes, 0)?
-        (hit.lo, hit.hi)
+        find_in_span(query, mut work, bytes, from_b, bytes.len())
+            ?? find_in_span(query, mut work, bytes, 0, bytes.len())?
     } else {
         let before = text.char_to_byte(primary.start())
-        let prev = find_last_in_span(prog, mut work, bytes[..before], 0, before)
-        prev ?? find_last_in_span(prog, mut work, bytes, before, bytes.len())?
+        find_last_in_span(query, mut work, bytes, 0, before)
+            ?? find_last_in_span(query, mut work, bytes, before, bytes.len())?
     }
     if found.1 == 0 { return .None }
     let range = range_with_bounds(primary, text.byte_to_char(found.0), text.byte_to_char(found.1))
@@ -123,61 +151,60 @@ priv fn query_apply_directional(
     Selections.new(text, move ranges, index)
 }
 
-priv fn find_all_in_span(
-    prog: regex.Pike,
-    mut work: regex.PikeWork,
-    scope: [u8],
-    start_b: u64,
-    end_b: u64
-) -> Vec<(u64, u64)> {
-    let hits: Vec<(u64, u64)> = []
-    let from = start_b
-    let last_end: Option<u64> = .None
-    while from <= end_b {
-        let .Some(hit) = regex.find_first_bytes(prog, mut work, scope, from) else { break }
-        if hit.hi > end_b { break }
-        if hit.lo == hit.hi {
-            if last_end != .Some(hit.hi) {
-                hits.push((hit.lo, hit.hi))
-                last_end = .Some(hit.hi)
-            }
-            if hit.hi >= end_b { break }
-            from = hit.hi + 1
-        } else {
-            hits.push((hit.lo, hit.hi))
-            last_end = .Some(hit.hi)
-            from = hit.hi
-        }
+/// The first match in `from..end`.
+priv fn find_in_span(
+    query: QueryPattern, mut work: QueryWork, bytes: [u8], from: u64, end: u64
+) -> Option<(u64, u64)> {
+    let .Some(in_time) = query.in_time else {
+        let hit = regex.find_first_bytes(query.prog, mut work.prog, bytes[..end], from)?
+        return .Some((hit.lo, hit.hi))
     }
-    move hits
+    // One more letter is all that `$$` and `\b` can see at the end.
+    let seen = if end < bytes.len() { next_scalar(bytes, end) } else { end }
+    let hit = regex.find_first_bytes(query.prog, mut work.prog, bytes[..seen], from)?
+    if hit.hi <= end { return .Some((hit.lo, hit.hi)) }
+    if hit.lo > end { return .None }
+    // The best match takes that letter, too. No match starts earlier, but a shorter one can end in time.
+    let shorter = work.in_time.take() ?? in_time.work()
+    let found = regex.captures_bytes_span(in_time, mut shorter, bytes[..seen], regex.Span { lo: hit.lo, hi: end })
+    work.in_time = .Some(move shorter)
+    let span = found?.get(1)?
+    .Some((span.lo, span.hi))
+}
+
+priv fn next_scalar(bytes: [u8], at: u64) -> u64 {
+    let next = at + 1
+    while next < bytes.len() && bytes[next] & 0xc0 == 0x80 { next += 1 }
+    next
+}
+
+/// One match after the other in `from..end`. As in Rust, an empty one right behind the last match doesn't count.
+@derive(Copy)
+priv struct SpanSearch {
+    priv from: u64
+    priv end: u64
+    priv last_end: Option<u64> = .None
+}
+
+priv fn SpanSearch.next(
+    mut search: SpanSearch, query: QueryPattern, mut work: QueryWork, bytes: [u8]
+) -> Option<(u64, u64)> {
+    while search.from <= search.end {
+        let (start, end) = find_in_span(query, mut work, bytes, search.from, search.end)?
+        search.from = if start == end { next_scalar(bytes, end) } else { end }
+        if start == end && search.last_end == .Some(end) { continue }
+        search.last_end = .Some(end)
+        return .Some((start, end))
+    }
+    .None
 }
 
 priv fn find_last_in_span(
-    prog: regex.Pike,
-    mut work: regex.PikeWork,
-    scope: [u8],
-    start_b: u64,
-    end_b: u64
+    query: QueryPattern, mut work: QueryWork, bytes: [u8], from: u64, end: u64
 ) -> Option<(u64, u64)> {
+    let search = SpanSearch { from, end }
     let last: Option<(u64, u64)> = .None
-    let from = start_b
-    let last_end: Option<u64> = .None
-    while from <= end_b {
-        let .Some(hit) = regex.find_first_bytes(prog, mut work, scope, from) else { break }
-        if hit.hi > end_b { break }
-        if hit.lo == hit.hi {
-            if last_end != .Some(hit.hi) {
-                last = .Some((hit.lo, hit.hi))
-                last_end = .Some(hit.hi)
-            }
-            if hit.hi >= end_b { break }
-            from = hit.hi + 1
-        } else {
-            last = .Some((hit.lo, hit.hi))
-            last_end = .Some(hit.hi)
-            from = hit.hi
-        }
-    }
+    while search.next(query, mut work, bytes) is .Some(hit) { last = .Some(hit) }
     last
 }
 
