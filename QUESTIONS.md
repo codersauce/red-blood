@@ -26,7 +26,7 @@ As of 2026-12-31. Eight are open: 1, 2, 3, 4, 6, 7, 18 and 19. Question 19 is th
     - **One more try:** the next `--resume` repeats your newest edits again. Only if that ends twice in a row do they go to the archive.
     - **A careful start:** if restoring worked but the first picture ended red twice, red shows your newest text without colors, diagrams, pictures and plugins, and says so.
 
-    For that, red writes a small new file beside the session, which older packages should ignore. That gets tested with them. A text that ends red then does so once more than today, before it's shown plainly. My advice is yes, for the twenty-first package. Rust red has no such record of each key, so it's a decision of the port alone.
+    For that, red writes a small new file beside the session, which older packages should ignore. That gets tested with them. A text that ends red then does so once more than today, before it's shown plainly. My advice is yes, for the twenty-second package. Rust red has no such record of each key, so it's a decision of the port alone.
 
 ## I'd do it like this unless you object
 
