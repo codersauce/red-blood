@@ -657,7 +657,7 @@ The rows are counted without `calm_blood` and the configurations' names. "Flare"
 | **The release's stories, #659** | `welcomes` 61, `whats_new` 7, `lib` 1 |
 | **The manuals, #635, #636, #648, #650 to #652 and #662** | `manual` 16, `sights` 25, `flare` 16, `flare_terminals` 72. In Flare only the parts of the manual that go to the model change |
 | **`calm_blood`, #635** | `settings` 14 new rows, `default.json` one line |
-| **The end of a detached session, #652** | `session_ipc` 15, a new field |
+| **The end of a detached session, #637** | `session_ipc` 15, a new field |
 | **Resuming, #648** | `split_views` 22, a new field in `.back` |
 | **The color in Blood files, #649** | `colors` 2, `color_edits` 1, `viewports` 1, all from `samples/blood.txt` |
 | **Ctrl-w Tab in frozen output, #653 and #654** | `terminal_windows` 3: `prefix_shows_its_keys`, `random_14`, `random_69` |
