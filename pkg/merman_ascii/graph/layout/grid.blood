@@ -23,10 +23,11 @@ pub fn layout_graph(
         let layout = GraphLayout { nodes: [], groups: [] }
         return MeasuredLayout { layout: move layout, reversed_edge_indices: [], group_directions: [] }
     }
-    ledger.charge_layout_work(graph.nodes.len() + graph.edges.len() + graph.groups.len())?
+    let items = graph.nodes.len() + graph.edges.len() + graph.groups.len()
+    ledger.charge_layout_work(items + graph.groups.len() * items)?
     let topology = GraphGroupTopology.try_new(graph, mut ledger)?
     for group in 0..graph.groups.len() { topology.group_depth(group, mut ledger)? }
-    let demand = SceneDemand.try_new(graph, mut ledger)?
+    let demand = SceneDemand.try_new(graph, policy, mut ledger)?
     let ranked = rank_levels(graph, topology, mut ledger)?
     let placements = place_ranked_nodes(ranked, graph.direction, mut ledger)?
     let group_directions: Vec<Option<GraphDirection>> = []
@@ -37,25 +38,30 @@ pub fn layout_graph(
     let axes = AxisSizes { columns: Map.new(), rows: Map.new() }
     let overheads = external_incoming_overheads(graph, placements, topology, mut ledger)?
     reserve_nodes(placements, sizes, overheads, policy, mut axes)
-    reserve_leaf_groups(graph, ranked.leaf_groups, policy, mut axes)
+    reserve_leaf_groups(graph, ranked.leaf_groups.levels, policy, mut axes, mut ledger)?
     if policy.expands_routing_space() { reserve_self_loop_lanes(graph, placements, mut axes, mut ledger)? }
     reserve_edges(graph, topology, placements, group_directions, policy, mut axes, mut ledger)?
 
-    let nodes = build_node_layouts(graph, placements, axes, mut ledger)?
+    let columns = AxisProjection.build(axes.columns, mut ledger)?
+    let rows = AxisProjection.build(axes.rows, mut ledger)?
+    let nodes = build_node_layouts(graph, placements, columns, rows, mut ledger)?
     let layout = if graph.groups.is_empty() {
         compact_flat_nodes(graph, mut nodes, sizes, demand, policy, mut ledger)?
         GraphLayout { nodes: move nodes, groups: [] }
     } else {
         let leaves = ranked.leaf_groups
-        fit_node_contours(mut nodes, sizes, axes, mut ledger)?
+        fit_node_contours(mut nodes, sizes, columns, rows, mut ledger)?
         reserve_compound_axis_spacing(graph, nodes, topology, policy, demand, leaves, mut axes, mut ledger)?
-        fit_node_contours(mut nodes, sizes, axes, mut ledger)?
+        let wider_columns = AxisProjection.build(axes.columns, mut ledger)?
+        let higher_rows = AxisProjection.build(axes.rows, mut ledger)?
+        fit_node_contours(mut nodes, sizes, wider_columns, higher_rows, mut ledger)?
         let frames = layout_scene_groups(graph, mut nodes, topology, policy, leaves, mut ledger)?
         GraphLayout { nodes: move nodes, groups: frames.items, group_background_order: frames.background_order }
     }
     if policy.expands_routing_space() {
         reserve_exterior_routing(graph, mut layout.nodes, mut layout.groups, mut ledger)?
     }
+    for node in layout.nodes { ledger.charge_layout_work(node.label.compartments_work())? }
     MeasuredLayout {
         layout: move layout,
         reversed_edge_indices: ranked.reversed_edge_indices,
@@ -107,11 +113,13 @@ priv fn reserve_leaf_groups(
     graph: AsciiGraph,
     leaf_levels: Vec<Option<u64>>,
     policy: merman_model.GraphLayoutPolicy,
-    mut axes: AxisSizes
-) {
+    mut axes: AxisSizes,
+    mut ledger: merman_model.ResourceLedger
+) fails { merman_model.AsciiError } {
+    ledger.charge_layout_work(leaf_levels.len())?
     for index in 0..leaf_levels.len() {
         let .Some(level) = leaf_levels[index] else { continue }
-        let (width, height) = empty_group_minimum_size(graph.groups[index], policy)
+        let (width, height) = empty_group_minimum_size(graph.groups[index], policy, mut ledger)?
         if graph.direction.canonical() == .LeftRight {
             reserve_leaf_group(mut axes.columns, level, width, policy.rank_gap_x)
         } else {
@@ -136,7 +144,10 @@ priv fn reserve_edges(
     mut axes: AxisSizes,
     mut ledger: merman_model.ResourceLedger
 ) fails { merman_model.AsciiError } {
-    let (outgoing, incoming) = visible_node_degrees(graph, topology, mut ledger)?
+    let finds_branches = policy.expands_routing_space()
+    let outgoing: Vec<u64> = []
+    let incoming: Vec<u64> = []
+    if finds_branches { count_visible_ends(graph, topology, mut outgoing, mut incoming, mut ledger)? }
     let occupied = NodeAxisBands.try_new(placements, mut ledger)?
     let horizontal = graph.direction.canonical() == .LeftRight
     for edge in graph.edges {
@@ -153,8 +164,8 @@ priv fn reserve_edges(
         if !horizontal || across {
             apply_vertical_edge_spacing(edge, from, to, policy, occupied, mut axes, mut ledger)?
         }
-        let branches = outgoing[from_index] > 1 || incoming[to_index] > 1
-        if policy.expands_routing_space() && branches && edge.stroke.is_visible() {
+        let is_branch = finds_branches && (outgoing[from_index] > 1 || incoming[to_index] > 1)
+        if is_branch && edge.stroke.is_visible() {
             let direction = branch_direction(graph, topology, edge, group_directions, mut ledger)?
             reserve_branch_rank_spacing(direction, from, to, occupied, mut axes, mut ledger)?
         }
@@ -162,14 +173,14 @@ priv fn reserve_edges(
 }
 
 /// How many lines leave and reach each box, without those from a box to itself.
-priv fn visible_node_degrees(
+priv fn count_visible_ends(
     graph: AsciiGraph,
     topology: GraphGroupTopology,
+    mut outgoing: Vec<u64>,
+    mut incoming: Vec<u64>,
     mut ledger: merman_model.ResourceLedger
-) -> (Vec<u64>, Vec<u64>) fails { merman_model.AsciiError } {
+) fails { merman_model.AsciiError } {
     ledger.charge_layout_work(graph.nodes.len() + graph.edges.len())?
-    let outgoing: Vec<u64> = []
-    let incoming: Vec<u64> = []
     for _ in graph.nodes {
         outgoing.push(0)
         incoming.push(0)
@@ -181,18 +192,16 @@ priv fn visible_node_degrees(
         outgoing[from] += 1
         incoming[to] += 1
     }
-    (move outgoing, move incoming)
 }
 
 /// Boxes that fill their three columns and rows.
 priv fn build_node_layouts(
     graph: AsciiGraph,
     placements: Vec<GridCoord>,
-    axes: AxisSizes,
+    columns: AxisProjection,
+    rows: AxisProjection,
     mut ledger: merman_model.ResourceLedger
 ) -> Vec<NodeLayout> fails { merman_model.AsciiError } {
-    let columns = AxisProjection.build(axes.columns, mut ledger)?
-    let rows = AxisProjection.build(axes.rows, mut ledger)?
     ledger.charge_layout_work(placements.len())?
     let mirror = !graph.direction.output_transform().is_identity()
     let nodes: Vec<NodeLayout> = []
@@ -217,11 +226,10 @@ priv fn build_node_layouts(
 priv fn fit_node_contours(
     mut nodes: Vec<NodeLayout>,
     sizes: Vec<GraphNodeShapeSize>,
-    axes: AxisSizes,
+    columns: AxisProjection,
+    rows: AxisProjection,
     mut ledger: merman_model.ResourceLedger
 ) fails { merman_model.AsciiError } {
-    let columns = AxisProjection.build(axes.columns, mut ledger)?
-    let rows = AxisProjection.build(axes.rows, mut ledger)?
     ledger.charge_layout_work(nodes.len())?
     for index in 0..nodes.len() {
         let at = nodes[index].grid
