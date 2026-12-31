@@ -32,14 +32,15 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 
 ### red 881ac1915 and the port: after `VjI`, a click into another file in Insert mode types into that file
 
-- **Where:** `pending_select_action`, the actions that Escape repeats in the other lines of the selection. It doesn't know which file it belongs to. In the port, `follow_insertion` in `red/editor/insert_keys/stop.blood` could end it.
+- **Where:** `pending_select_action`, the actions that Escape repeats in the other lines of the selection. It doesn't know which file it belongs to.
 - **How it happens:** no key of your own is needed. File A has `one`, `two` and `six`, and B is open in a split with `other`, `last` and `end`. Select `two` and `six` with `Vj`, press `I`, type `cd`, click behind `end` in B, type `y` and press Escape. B's third line is `cdeyndy` instead of `endy`, and `six` gets nothing.
 - **With a key of your own for `NextWindow`,** A is affected too: its first selected line gets the `y` from B, because Escape also repeats the change of window. After going back to A before Escape, A is right, but B has the `y` twice.
 - **Only after `V` and `I`.** After `I` or `A` on a Ctrl-V block, the other file only gets what was typed there, and the second line of the block stays without the text.
 - **What's lost:** nothing, but there's text that nobody typed, and a save writes it to the disk. `u` in B takes it back in both, one letter at a time.
 - **Way out:** press Escape before you click into another file or go there.
 - **In the same file,** a click after `VjI` does something similar: `cd`, a click behind `one`, `y` and Escape give `oneyy`. No repair is planned for that.
-- **Status:** tried on 2026-12-31 by Port agents in real windows with homes of their own, 881ac1915 and the installed eighteenth package: the same text in all 19 cases. The repair is planned right after the nineteenth package: once you're in B, Escape types nothing for A's other lines any more, also not after going back to A.
+- **Status:** tried on 2026-12-31 by Port agents in real windows with homes of their own, 881ac1915 and the installed eighteenth package: the same text in all 19 cases.
+- **Repaired in the port** after the nineteenth package, on `rows-in-own-file`: once you're in B, Escape types nothing for A's other lines any more, also not after going back to A. So `six` doesn't get `cdz` then. `follow_insertion` in `red/editor/insert_keys/stop.blood` ends them. A look at a terminal still changes nothing. Test: `red/editor/edit/rows_in_own_file_tests.blood`.
 
 ### red 881ac1915 and the port up to the fifteenth package: if a file changes on disk while you're in Insert mode, your next letters can go into another line
 
