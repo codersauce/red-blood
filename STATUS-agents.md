@@ -2,10 +2,10 @@
 
 **Merged: `undo-in-open-step` and the list for ten recordings,** with the fifteenth package (fbf1b8b0, pull request 56). The user said yes to the ten.
 
-**Ready to merge: 8a985bc6** (`selection-after-reload`), for the nineteenth package, on top of a6d65e5b. Sent to Port core on 2026-12-31. **Still running or queued:** `macros_tests`, `fixes_input_tests`, `edit_history_tests` and eight files in `red/editor/terminals`. Question 12's test fails and waits for the user. The complete round on a6d65e5b (bundled as 366bc52c) had found six failures from this branch.
+**Ready to merge: 8a985bc6** (`selection-after-reload`), for the nineteenth package, on top of a6d65e5b. Sent to Port core on 2026-12-31. Port core has it in `nineteenth-bundle`, with a repair of its own on top (79dac629), which I read and tried without finding a mistake. **Still running or queued:** `edit_history_tests` and five files in `red/editor/terminals`. Question 12's test fails and waits for the user. The complete round on a6d65e5b (bundled as 366bc52c) had found six failures from this branch.
 - **An agent's and a server's edit leave the cursor and a running selection as in Rust red 881ac1915 again** (4004991d), because their recordings say so. The version for both is on `front-follows-text` (2f21114d) and waits for the pin with red's pull request 677. A reload, a formatter and trimming still take cursor, selection and window along.
 - **A look at a terminal while typing** (bc91389a, 8a985bc6): the insertion, its undo step and several cursors wait, as `random_8` wants it. If somebody else edits the file meanwhile, the insertion starts anew on the way back, so no older text gets deleted. A revert counts, too: without that, Ctrl-U took an old letter along. `in_front` in `Documents` knows the file that the user sees while an agent's call selects another one.
-- **Row 239, step 12 of `agent_servers.jsonl`** has another cursor (b7716b2f), decided by Port core. It's the only changed field, and all 278 rows match.
+- **Row 239, step 12 of `agent_servers.jsonl`** has another cursor (b7716b2f). It's the only changed field, and all 278 rows match. **It waits for the user as question 13:** Port core had decided it, but wasn't allowed to. If the answer is no, I take the row back in a commit of its own.
 - **Files that aren't in front** open where they did before the package, tried with all six and also on daa93c92.
 - **My own tests that changed:** the cursor and a running selection are only expected to move after a reload or a formatter (`outside_cases_tests`, `front_places_tests`), and `outside_edits_tests` uses the agent's real way to select a file. New: `waiting_insertion_tests`.
 - **Still as before:** a plugin's edit in the file behind the terminal doesn't end the insertion. Only read in the port's code. It belongs to question 7.
@@ -13,6 +13,7 @@
 - **Outside of Insert mode (df991ee4), after a reload or a formatter:** cursor, running selection and window stay with their text. A window at the start of the file goes on showing it while the cursor is visible, so no recording changes.
 - **Tests:** ten recording files without a difference, `lib` with the known 27 (26 Helix, 1 Mermaid). My random test passes for 21,000 runs. On 81de263c, it finds 13 failures in about 2,000.
 - **Differences from 677 that stay:** in `BUGS.md`, and in my message to Port core on 2026-12-31.
+- **An older mistake, also in Rust red 881ac1915:** after `VjI`, a change to another file in Insert mode puts typed text into a row of that file. Reported to Port core on 2026-12-31, nothing changed yet.
 - **After the merge:** tell Port catch-up about `follow_insertion` in `red/editor/events/process.blood` and about the wait for emptied files.
 
 **Before that, up to 5da9dbaa:**
