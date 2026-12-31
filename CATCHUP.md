@@ -685,6 +685,11 @@ The rows are counted without `calm_blood` and the configurations' names. "Flare"
 
 **New:** 320 other conversations, as an additional file. Without the change in the recorder's `note()`, red 0.18.1 takes another course in 314 of the 320, because the request moves the random steps. They replace nothing.
 
+**Mermaid and Helix between the two pins,** as work of their own, since both are in the port now:
+
+- **Mermaid:** nothing changed in red.
+- **Helix:** one change, #627 (4dc3eb854). Compiling a query for a language no longer counts against the time that a structural command may take, so the first one in a large language doesn't fail with "Syntax query exceeded its time budget". In the port, that's `red/syntax/textobjects/felix/structure.blood` and `layers.blood`. Not compared yet.
+
 ### 4. What goes with the pin
 
 **More than the two exceptions.** Each of these is only there because the pin was older:
