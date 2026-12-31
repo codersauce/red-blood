@@ -27,6 +27,7 @@ Port core owns `STATUS.md`, `main` and all merges. Last updated 2026-12-31. What
 - **`no-browser` (bb289960) is in the bundle:** no tool of ours can open the browser any more. Mine did on 2026-12-30, with red's release page.
 - **Until Port core writes,** no recording into the project (questions 10 and 11 are open). The big lane only after asking Port plugins.
 - **Not to build:** D and E, until the user's yes (question 9).
+- **Hands off Mermaid and Helix mode:** the user adds both in a session of their own (`mermaid`, `helix`, `integrate`, `harden-mermaid`, `harden-helix`, worktrees in `.jobs/harden*`). They aren't part of the pin, and nothing of them gets merged until the user says so.
 - **Files I'm changing on `pin-red-0181`:** `tools/recorder/{setup,save-patch,copy-terminals,record-terminals,shared_terminals.rs,red-rules.patch,red-removed.patch}` and two files in `red_parts/`.
 
 **Everything before that is in `main`,** `resume-goes-on` and `newer-bash-rules` with the twelfth package (PR 53).
