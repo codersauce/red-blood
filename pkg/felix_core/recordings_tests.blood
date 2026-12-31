@@ -1,0 +1,487 @@
+// Replays all 6 locked Helix 25.07.1 reference suites (196 cases, 4,948 events) from fixtures/.
+namespace felix_core
+
+priv struct FixtureVisualLines {
+    priv text: rope.Slice
+    priv width: u64
+}
+
+impl VisualLines for FixtureVisualLines {
+    fn position(layout: view FixtureVisualLines, line_start: u64, line_end: u64, offset: u64) -> (u64, u64) {
+        let rows = fixture_line_rows(layout.text, line_start, line_end, layout.width)
+        let row = rows.view_of().partition_point { r => r[0].0 <= offset } - 1
+        let cell = rows[row].view_of().partition_point { item => item.0 <= offset } - 1
+        (row, rows[row][cell].1)
+    }
+
+    fn offset(layout: view FixtureVisualLines, line_start: u64, line_end: u64, row: u64, col: u64) -> u64 {
+        let rows = fixture_line_rows(layout.text, line_start, line_end, layout.width)
+        let idx = std.num.min(row, rows.len() - 1)
+        let target = rows[idx].view_of()
+        let cell = target.partition_point { item => item.1 <= col } - 1
+        target[cell].0
+    }
+}
+
+priv fn fixture_line_rows(text: rope.Slice, start: u64, end: u64, width: u64) -> Vec<Vec<(u64, u64)>> {
+    let rows: Vec<Vec<(u64, u64)>> = [[]]
+    let col: u64 = 0
+    let pos = start
+    while pos < end {
+        let next = boundary(text, pos, true)
+        let grapheme = text.slice(pos, next).to_str()
+        let cells = cell_width(grapheme, col, 4)
+        if col > 0 && col + cells > width {
+            rows.push([])
+            col = 0
+            cells = cell_width(grapheme, col, 4)
+        }
+        let last_idx = rows.len() - 1
+        let row = std.mem.take(mut rows[last_idx])
+        row.push((pos, col))
+        rows[last_idx] = move row
+        col += cells
+        pos = next
+    }
+    let last_idx = rows.len() - 1
+    let row = std.mem.take(mut rows[last_idx])
+    row.push((end, col))
+    rows[last_idx] = move row
+    move rows
+}
+
+priv fn fixture_macro_key(token: str, shift: bool) -> MacroKey {
+    let name: str = match token {
+        "<enter>" => "ret",
+        "<delete>" => "del",
+        "<backtab>" => "S-tab",
+        _ if token.starts_with("<") && token.ends_with(">") && token.len() > 2 => {
+            token[1..token.len() - 1].clone()
+        },
+        _ => token.clone(),
+    }
+    let normalized = name.replace("c-", "C-").replace("a-", "A-")
+    let assert .Ok(key) = try MacroKey.parse(normalized)
+    if shift { key.shift = true }
+    key
+}
+
+priv fn fixture_document_key(key: MacroKey) -> str {
+    let name = match key.code {
+        .Char(ch) => {
+            let s = std.text.from_scalar(ch)
+            if key.control { return "<c-$s>" }
+            if key.alt { return "<a-$s>" }
+            return s
+        },
+        .Named(.Enter) => "enter",
+        .Named(.Delete) => "delete",
+        .Named(.Tab) if key.shift => "backtab",
+        .Named(code) => code.name(),
+        .Function(n) => return "<f$n>",
+    }
+    "<$name>"
+}
+
+priv fn mode_name(mode: Mode) -> str {
+    match mode {
+        .Normal => "Normal",
+        .Select => "Select",
+        .Insert => "Insert",
+    }
+}
+
+priv struct RepeatItem {
+    priv event: InsertEvent
+    priv begin: History
+    priv commit: History
+}
+
+priv struct UndoEntry {
+    priv before_text: rope.Rope
+    priv before_sel: Selections
+    priv after_text: rope.Rope
+    priv after_sel: Selections
+}
+
+priv fn replay_reference_file(filename: str) -> (u64, u64)
+    needs { std.sys.Fs, std.r#test.Asserts }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad, NotFound, MacroError } {
+    let content = std.sys.Fs.read_text("pkg/felix_core/fixtures/$filename")?
+    let cases: u64 = 0
+    let events: u64 = 0
+    for line in content.lines() {
+        if line.is_empty() { continue }
+        let case = std.json.Value.parse(line)?
+        events += replay_reference_case(case)?
+        cases += 1
+    }
+    (cases, events)
+}
+
+priv fn replay_reference_case(case: std.json.Value) -> u64
+    needs { std.r#test.Asserts }
+    fails { NotFound, MacroError } {
+    let name = case.get_view("name").get()?.as_str().get()?
+    let initial_text = case.get_view("text").get()?.as_str().get()?
+    let wrap_width: Option<u64> = match case.get_view("wrap_width") {
+        .Some(v) => v.as_u64(),
+        .None => .None,
+    }
+    let text = rope.Rope.from_str(initial_text)
+    let indent = detect_indent(text.slice(0, text.len_chars())) ?? "    "
+    let sel = Selections.single(text.slice(0, text.len_chars()), Range.at(text.slice(0, text.len_chars()), 0))
+    let session = Session.default()
+    let registers = Registers.default()
+    let jumps: Jumps<u8> = Jumps.default()
+    let viewport_start: u64 = 0
+    let before: Option<(rope.Rope, Selections)> = .None
+    let last_insert = LastInsert.default()
+    let recorder = MacroRecorder.default()
+    let macros = MacroReplay.default()
+    let undo: Vec<UndoEntry> = []
+    let redo: Vec<UndoEntry> = []
+
+    let .Some(.List { items: ev_arr }) = case.get_view("events") else {
+        assert false
+        return 0
+    }
+    for i in 0..ev_arr.len() {
+        let event = ev_arr[i]
+        let key = event.get_view("key").get()?.as_str().get()?
+        let paste_val: Option<str> = match event.get_view("paste") {
+            .Some(v) => if v.as_str() is .Some(s) { .Some(s.clone()) } else { .None },
+            .None => .None,
+        }
+        let shift = match event.get_view("shift") {
+            .Some(v) => v.as_bool() ?? false,
+            .None => false,
+        }
+        let repeat_steps: Vec<RepeatItem> = []
+        let repeat_pos: u64 = 0
+        let status: Option<str> = .None
+        if paste_val.is_none() {
+            recorder.record { => fixture_macro_key(key, shift) }
+        }
+        let physical: Option<InsertEvent> = .Some(.Key(key.clone()))
+        loop {
+            let step: Option<RepeatItem> = if repeat_pos < repeat_steps.len() {
+                let item = RepeatItem {
+                    event: repeat_steps[repeat_pos].event.clone(),
+                    begin: repeat_steps[repeat_pos].begin,
+                    commit: repeat_steps[repeat_pos].commit,
+                }
+                repeat_pos += 1
+                .Some(move item)
+            } else {
+                .None
+            }
+            let input: InsertEvent = if step is .Some(ref_step) {
+                ref_step.event.clone()
+            } else if std.mem.take(mut physical) is .Some(phys) {
+                move phys
+            } else if macros.next_key(10_000)? is .Some(mk) {
+                .Key(fixture_document_key(mk))
+            } else {
+                break
+            }
+            let slice = text.slice(0, text.len_chars())
+            let layout = FixtureVisualLines { text: slice, width: wrap_width ?? 1 }
+            let plan = run_ref_step(
+                session, slice, sel, input, paste_val, step.is_some(),
+                registers, wrap_width.is_some(), layout, viewport_start, indent
+            )
+            plan.apply_macro_recording(mut recorder)
+            status = plan.message.clone()
+            if step is .Some(st) {
+                plan.history = match plan.history {
+                    .Begin => st.begin,
+                    .Commit => st.commit,
+                    other => other,
+                }
+            } else if paste_val.is_none() && !session.awaiting_register_argument() {
+                if input is .Key(k) {
+                    last_insert.record(k, session.mode, plan.next.mode)
+                }
+            }
+            viewport_start = std.num.min(plan.viewport_start ?? viewport_start, text.len_chars())
+            if plan.save_jump is .Some(saved) {
+                jumps.save(0, saved)
+            }
+            if plan.history == .InsertPaste {
+                if std.mem.take(mut before) is .Some((orig_text, orig_sel)) {
+                    if text != orig_text {
+                        undo.push(UndoEntry {
+                            before_text: move orig_text,
+                            before_sel: move orig_sel,
+                            after_text: text.clone(),
+                            after_sel: sel.clone(),
+                        })
+                        redo.clear()
+                    }
+                }
+            }
+            if !plan.edits.is_empty() && before.is_none() {
+                let hist_sel = std.mem.take(mut plan.history_selection) ?? sel.clone()
+                before = .Some((text.clone(), move hist_sel))
+            }
+            let ei = plan.edits.len()
+            while ei > 0 {
+                ei -= 1
+                let edit = plan.edits[ei]
+                if edit.end > edit.start { text.remove(edit.start, edit.end) }
+                if !edit.insert.is_empty() { text.insert(edit.start, edit.insert) }
+                let rebased_edits: [(u64, u64, u64); 1] = [(edit.start, edit.end, edit.insert.char_count())]
+                jumps.rebase(0, text.slice(0, text.len_chars()), rebased_edits)
+            }
+            sel = plan.selections(text.slice(0, text.len_chars()))
+            session = move plan.next
+            if plan.search is .Some(q) { registers.push_query(plan.search_name, q.clone()) }
+            if plan.register is .Some(vals) { registers.write(plan.register_name, vals.clone()) }
+            if plan.history is .Commit | .Atomic | .Checkpoint | .InsertPaste {
+                if std.mem.take(mut before) is .Some((orig_text, orig_sel)) {
+                    if text != orig_text {
+                        undo.push(UndoEntry {
+                            before_text: move orig_text,
+                            before_sel: move orig_sel,
+                            after_text: text.clone(),
+                            after_sel: sel.clone(),
+                        })
+                        redo.clear()
+                    }
+                }
+            }
+            match plan.host {
+                .Some(.Undo(cnt)) => {
+                    for _ in 0..cnt {
+                        if undo.is_empty() { break }
+                        let assert .Ok(prev) = try undo.pop()
+                        text = prev.before_text.clone()
+                        sel = prev.before_sel.clone()
+                        redo.push(move prev)
+                    }
+                },
+                .Some(.Redo(cnt)) => {
+                    for _ in 0..cnt {
+                        if redo.is_empty() { break }
+                        let assert .Ok(next_entry) = try redo.pop()
+                        text = next_entry.after_text.clone()
+                        sel = next_entry.after_sel.clone()
+                        undo.push(move next_entry)
+                    }
+                },
+                .Some(.Jump { forward, count: jc }) => {
+                    if jumps.navigate(0, sel, forward, jc) is .Some((_, saved)) {
+                        sel = move saved
+                    }
+                },
+                .Some(.RepeatInsert(cnt)) => {
+                    for rs in last_insert.replay(cnt) {
+                        let b = rs.history(.Begin)
+                        let c = rs.history(.Commit)
+                        repeat_steps.push(RepeatItem { event: rs.event.clone(), begin: b, commit: c })
+                    }
+                },
+                .Some(.ReplayMacro { register: reg, count: mc }) => {
+                    let vals: Option<Vec<str>> = if registers.exists(reg) {
+                        .Some(registers.read(reg, text.slice(0, text.len_chars()), sel, "~/example.txt"))
+                    } else {
+                        .None
+                    }
+                    let res = match vals {
+                        .Some(v) => try macros.start(reg, .Some(v.view_of()), mc),
+                        .None => try macros.start(reg, .None, mc),
+                    }
+                    status = match res {
+                        .Ok(_) => .None,
+                        .Err(MacroError { message }) => .Some(move message),
+                    }
+                },
+                .None => {},
+                .Some(_) => { assert false },
+            }
+        }
+        verify_ref_event(name, i + 1, key, event, text, session, sel, registers, recorder, last_insert, status, viewport_start)?
+    }
+    ev_arr.len()
+}
+
+priv fn run_ref_step(
+    session: Session,
+    slice: rope.Slice,
+    sel: Selections,
+    input: InsertEvent,
+    paste_val: Option<str>,
+    is_replay: bool,
+    registers: Registers,
+    has_wrap: bool,
+    layout: view FixtureVisualLines,
+    viewport_start: u64,
+    indent: view str
+) -> Plan {
+    if paste_val is .Some(val) {
+        return session.bracketed_paste(slice, sel, val)
+    }
+    match input {
+        .Key(raw_token) => {
+            let token = if raw_token == "<f12>" { "<copy-between-registers>" } else { raw_token.clone() }
+            let reg_vals: Vec<str> = []
+            let has_reg = false
+            if session.register_to_read(token) is .Some(reg) && registers.exists(reg) {
+                reg_vals = registers.read(reg, slice, sel, "~/example.txt")
+                has_reg = true
+            }
+            let ctx: Context<FixtureVisualLines, NoSyntaxPairs> = Context {
+                search_history: .Some(registers.search_history()),
+                register: if has_reg { .Some(reg_vals.view_of()) } else { .None },
+                visual_lines: if has_wrap { .Some(layout) } else { .None },
+                viewport_start,
+                indent: .Some(indent),
+            }
+            if is_replay {
+                session.replay_key(slice, sel, token, ctx)
+            } else {
+                session.plan(slice, sel, token, ctx)
+            }
+        },
+        .Completion(change) => session.replay_completion(slice, sel, change),
+    }
+}
+
+priv fn verify_ref_event(
+    name: str,
+    step_num: u64,
+    key: str,
+    event: std.json.Value,
+    text: rope.Rope,
+    session: Session,
+    sel: Selections,
+    registers: Registers,
+    recorder: MacroRecorder,
+    last_insert: LastInsert,
+    status: Option<str>,
+    viewport_start: u64
+) needs { std.r#test.Asserts } fails { NotFound } {
+    let tag = "$name input $step_num ($key)"
+    std.r#test.assert_msg(text.to_str() == event.get_view("text").get()?.as_str().get()?, "$tag text")
+    std.r#test.assert_msg(mode_name(session.mode) == event.get_view("mode").get()?.as_str().get()?, "$tag mode")
+    std.r#test.assert_msg(sel.primary_index() == event.get_view("primary").get()?.as_u64().get()?, "$tag primary")
+
+    let actual_ranges = encode_ranges(sel)
+    std.r#test.assert_msg(actual_ranges == event.get_view("ranges").get()?.encode(), "$tag ranges: $actual_ranges")
+    std.r#test.assert_msg(std.json.encode(session.pending_keys()) == event.get_view("pending").get()?.encode(), "$tag pending")
+    std.r#test.assert_msg(std.json.encode(session.count()) == event.get_view("count").get()?.encode(), "$tag count")
+
+    let search_val: Option<Vec<str>> = if registers.exists(std.text.Char('/')) {
+        let rev: Vec<str> = []
+        let hist = registers.search_history()
+        let hi = hist.len()
+        while hi > 0 {
+            hi -= 1
+            rev.push(hist[hi].clone())
+        }
+        .Some(move rev)
+    } else {
+        .None
+    }
+    std.r#test.assert_msg(std.json.encode(search_val) == event.get_view("search").get()?.encode(), "$tag search")
+    let unnamed: Option<Vec<str>> = match registers.stored(std.text.Char('"')) {
+        .Some(s) => .Some(s.to_vec()),
+        .None => .None,
+    }
+    std.r#test.assert_msg(std.json.encode(unnamed) == event.get_view("unnamed").get()?.encode(), "$tag unnamed")
+
+    if event.get_view("last_insert") is .Some(expected) {
+        std.r#test.assert_msg(std.json.encode(last_insert.keys()) == expected.encode(), "$tag last_insert")
+    }
+    if event.get_view("surround_error") is .Some(expected) {
+        std.r#test.assert_msg(std.json.encode(status) == expected.encode(), "$tag surround_error")
+    }
+    if event.get_view("macro_recording") is .Some(expected) {
+        let rec_str: Option<str> = match recorder.register() {
+            .Some(c) => .Some(std.text.from_scalar(c)),
+            .None => .None,
+        }
+        std.r#test.assert_msg(std.json.encode(rec_str) == expected.encode(), "$tag macro_recording")
+        if event.get_view("macro_status") is .Some(exp_st) {
+            std.r#test.assert_msg(std.json.encode(status) == exp_st.encode(), "$tag macro_status")
+        }
+    }
+    if event.get_view("last_search_register") is .Some(expected) {
+        let lsr = std.text.from_scalar(session.last_search_register())
+        std.r#test.assert_msg(std.json.encode(lsr) == expected.encode(), "$tag last_search_register")
+    }
+    if event.get_view("registers") is .Some(.Object { keys: slot_keys, values: slot_vals }) {
+        let sel_reg: Option<str> = match session.selected_register() {
+            .Some(c) => .Some(std.text.from_scalar(c)),
+            .None => .None,
+        }
+        std.r#test.assert_msg(std.json.encode(sel_reg) == event.get_view("selected_register").get()?.encode(), "$tag selected_register")
+        std.r#test.assert_msg(std.json.encode(session.register_prompt()) == event.get_view("register_prompt").get()?.encode(), "$tag register_prompt")
+        for si in 0..slot_keys.len() {
+            let slot_name = slot_keys[si]
+            let slot_ch = slot_name.decode_char(0).c
+            let stored: Option<Vec<str>> = match registers.stored(slot_ch) {
+                .Some(s) => .Some(s.to_vec()),
+                .None => .None,
+            }
+            std.r#test.assert_msg(std.json.encode(stored) == slot_vals[si].encode(), "$tag register $slot_name")
+        }
+    }
+    if event.get_view("prompt") is .Some(expected) {
+        let actual_prompt: str = match session.prompt() {
+            .Some((_, line, cursor)) => {
+                let (cands, selected) = session.prompt_completions().get()?
+                "{\"candidates\":${std.json.encode(cands)},\"cursor\":$cursor,\"line\":${std.json.encode(line.to_owned())},\"selected\":${std.json.encode(selected)}}"
+            },
+            .None => "null",
+        }
+        std.r#test.assert_msg(actual_prompt == expected.encode(), "$tag prompt: $actual_prompt vs ${expected.encode()}")
+    }
+    if event.get_view("viewport") is .Some(expected) {
+        let actual_vp = "{\"anchor\":$viewport_start,\"height\":${Context.default().page_height}}"
+        std.r#test.assert_msg(actual_vp == expected.encode(), "$tag viewport")
+    }
+}
+
+test "reference motions suite matches Helix 25.07.1" {
+    provide { std.sys.Host } {
+        let (cases, events) = replay_reference_file("ref_motions.jsonl")?
+        assert cases == 137 && events == 4044
+    }
+}
+
+test "reference navigation suite matches Helix 25.07.1" {
+    provide { std.sys.Host } {
+        let (cases, events) = replay_reference_file("ref_navigation.jsonl")?
+        assert cases == 7 && events == 79
+    }
+}
+
+test "reference registers suite matches Helix 25.07.1" {
+    provide { std.sys.Host } {
+        let (cases, events) = replay_reference_file("ref_registers.jsonl")?
+        assert cases == 16 && events == 366
+    }
+}
+
+test "reference increments suite matches Helix 25.07.1" {
+    provide { std.sys.Host } {
+        let (cases, events) = replay_reference_file("ref_increments.jsonl")?
+        assert cases == 10 && events == 85
+    }
+}
+
+test "reference macros suite matches Helix 25.07.1" {
+    provide { std.sys.Host } {
+        let (cases, events) = replay_reference_file("ref_macros.jsonl")?
+        assert cases == 17 && events == 230
+    }
+}
+
+test "reference surrounds suite matches Helix 25.07.1" {
+    provide { std.sys.Host } {
+        let (cases, events) = replay_reference_file("ref_surrounds.jsonl")?
+        assert cases == 9 && events == 144
+    }
+}

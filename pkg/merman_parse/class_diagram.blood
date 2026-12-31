@@ -1,0 +1,366 @@
+// Class diagram (`classDiagram`) parser.
+// Ported from merman-core-graph-0.13.1/src/class/{mod,lexer,parser,db}.rs.
+namespace merman_parse
+
+/// Parses a `classDiagram` Mermaid source string into a canonical `ClassDiagramModel`.
+pub fn parse_class_diagram(
+    input: str
+) -> merman_model.ClassDiagramModel fails { merman_model.ParseError } {
+    let cleaned = normalize_crlf(strip_bom(input).to_owned())
+    let (_, after_fm) = strip_frontmatter(cleaned)
+    let after_dir = remove_directives(after_fm)
+    let source = strip_comments(after_dir)
+
+    let model = merman_model.ClassDiagramModel {}
+    let class_index: Map<str, u64> = Map.new()
+    let header_seen = false
+    let in_class: Option<u64> = .None
+    let ns_stack: Vec<u64> = []
+    let note_counter: u64 = 0
+
+    let lines = split_class_lines(source)
+    for raw_line in lines {
+        let trimmed = merman_model.trim_unicode(raw_line)
+        if trimmed.is_empty() || trimmed.starts_with("%%") { continue }
+
+        if !header_seen {
+            if trimmed == "classDiagram" || trimmed == "classDiagram-v2"
+                || trimmed.starts_with("classDiagram ") || trimmed.starts_with("classDiagram-v2 ")
+            {
+                header_seen = true
+                continue
+            }
+            fail merman_model.ParseError.DiagramParse {
+                diagram_type: "classDiagram",
+                message: "Expected classDiagram header",
+            }
+        }
+
+        if in_class is .Some(cidx) {
+            if trimmed == "}" {
+                in_class = .None
+                continue
+            }
+            add_class_body_line(mut model.classes[cidx], trimmed.to_owned())
+            continue
+        }
+
+        if trimmed == "}" {
+            if !ns_stack.is_empty() {
+                let _ = ns_stack.pop() catch { std.NotFound => 0 }
+            }
+            continue
+        }
+        if trimmed.starts_with("direction ") || trimmed.starts_with("direction\t") {
+            model.direction = merman_model.trim_unicode(trimmed[10..]).to_owned()
+            continue
+        }
+        if trimmed.starts_with("accTitle:") {
+            model.acc_title = .Some(merman_model.trim_unicode(trimmed[9..]).to_owned())
+            continue
+        }
+        if trimmed.starts_with("accDescr:") {
+            model.acc_descr = .Some(merman_model.trim_unicode(trimmed[9..]).to_owned())
+            continue
+        }
+        if trimmed.starts_with("namespace ") || trimmed.starts_with("namespace\t") {
+            let ns_rest = merman_model.trim_unicode(trimmed[10..]).to_owned()
+            let ns_opens = ns_rest.ends_with("{")
+            let ns_head = if ns_opens {
+                merman_model.trim_unicode(ns_rest[0..ns_rest.len() - 1]).to_owned()
+            } else {
+                ns_rest
+            }
+            let ns_name = ns_head.clone()
+            if find_class_byte(ns_head, 0, '[') is .Some(lb) {
+                if find_class_byte(ns_head, lb + 1, ']') is .Some(rb) {
+                    let lbl = unquote_class_str(merman_model.trim_unicode(ns_head[lb + 1..rb]).to_owned())
+                    if !lbl.is_empty() { ns_name = move lbl }
+                }
+            }
+            if !ns_name.is_empty() {
+                let ns_idx = ensure_class_namespace(mut model, ns_name)
+                if ns_opens { ns_stack.push(ns_idx) }
+            }
+            continue
+        }
+        if trimmed.starts_with("classDef ") || trimmed.starts_with("cssClass ")
+            || trimmed.starts_with("style ") || trimmed.starts_with("link ")
+            || trimmed.starts_with("click ")
+        {
+            continue
+        }
+        if trimmed.starts_with("note ") {
+            note_counter += 1
+            if parse_class_note(trimmed.to_owned(), note_counter) is .Some(n) {
+                model.notes.push(move n)
+            }
+            continue
+        }
+        if trimmed.starts_with("<<") {
+            if parse_standalone_annotation(trimmed.to_owned(), mut model, mut class_index) {
+                continue
+            }
+        }
+
+        if trimmed.starts_with("class ") || trimmed.starts_with("class\t") {
+            let rest = merman_model.trim_unicode(trimmed[6..]).to_owned()
+            let opens = rest.ends_with("{")
+            let head = if opens {
+                merman_model.trim_unicode(rest[0..rest.len() - 1]).to_owned()
+            } else {
+                rest
+            }
+            let (cid, ctext, cgen) = parse_class_decl_header(head)
+            let idx = ensure_class_node(mut model, mut class_index, cid, ctext, cgen)
+            if !ns_stack.is_empty() {
+                let ns_idx = ns_stack[ns_stack.len() - 1]
+                add_class_to_namespace(mut model.namespaces[ns_idx], model.classes[idx].id)
+            }
+            if opens { in_class = .Some(idx) }
+            continue
+        }
+
+        if try_parse_class_relation(trimmed.to_owned(), mut model, mut class_index) {
+            continue
+        }
+
+        if find_class_byte(trimmed.to_owned(), 0, ':') is .Some(colon) {
+            let cname = merman_model.trim_unicode(trimmed[0..colon]).to_owned()
+            let member_raw = merman_model.trim_unicode(trimmed[colon + 1..]).to_owned()
+            if !cname.is_empty() && !member_raw.is_empty() {
+                let (cid, ctext, cgen) = parse_class_decl_header(cname)
+                let idx = ensure_class_node(mut model, mut class_index, cid, ctext, cgen)
+                add_class_body_line(mut model.classes[idx], member_raw)
+                continue
+            }
+        }
+    }
+
+    if !header_seen {
+        fail merman_model.ParseError.DiagramParse {
+            diagram_type: "classDiagram",
+            message: "Missing classDiagram header",
+        }
+    }
+    move model
+}
+
+priv fn split_class_lines(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0
+    for i in 0..s.len() {
+        if s.byte(i) == '\n' {
+            out.push(s[start..i].clone())
+            start = i + 1
+        }
+    }
+    out.push(s[start..].clone())
+    move out
+}
+
+priv fn ensure_class_node(
+    mut model: merman_model.ClassDiagramModel,
+    mut index: Map<str, u64>,
+    id: str,
+    text: str,
+    type_param: str
+) -> u64 {
+    if index.get_view(id) is .Some(existing) {
+        if !text.is_empty() && text != id && model.classes[existing].text == id {
+            model.classes[existing].text = text.clone()
+        }
+        if !type_param.is_empty() && model.classes[existing].type_param.is_empty() {
+            model.classes[existing].type_param = type_param.clone()
+        }
+        return existing
+    }
+    let idx = model.classes.len()
+    let _ = index.insert(id.clone(), idx)
+    model.classes.push(merman_model.ClassNode {
+        id: id.clone(),
+        text: if text.is_empty() { id.clone() } else { text.clone() },
+        type_param: type_param.clone(),
+    })
+    idx
+}
+
+priv fn parse_class_decl_header(head: str) -> (str, str, str) {
+    let work = head.clone()
+    let label = ""
+    if find_class_byte(work, 0, '[') is .Some(lb) {
+        if find_class_byte(work, lb + 1, ']') is .Some(rb) {
+            label = unquote_class_str(merman_model.trim_unicode(work[lb + 1..rb]).to_owned())
+            work = merman_model.trim_unicode(work[0..lb]).to_owned()
+        }
+    }
+    let type_param = ""
+    if find_class_byte(work, 0, '~') is .Some(t1) {
+        if find_class_byte(work, t1 + 1, '~') is .Some(t2) {
+            type_param = work[t1 + 1..t2].clone()
+            work = merman_model.trim_unicode(work[0..t1]).to_owned()
+        }
+    }
+    // Strip trailing `:::styleClass` if present.
+    if find_class_substr(work, ":::") is .Some(sc) {
+        work = merman_model.trim_unicode(work[0..sc]).to_owned()
+    }
+    let id = unquote_class_str(work)
+    let text = if !label.is_empty() {
+        label
+    } else if !type_param.is_empty() {
+        "$id&lt;${replace_class_generics_escaped(type_param)}&gt;"
+    } else {
+        id.clone()
+    }
+    (move id, move text, move type_param)
+}
+
+priv fn ensure_class_namespace(mut model: merman_model.ClassDiagramModel, name: str) -> u64 {
+    for i in 0..model.namespaces.len() {
+        if model.namespaces[i].name == name { return i }
+    }
+    let idx = model.namespaces.len()
+    model.namespaces.push(merman_model.ClassNamespace { name: name.clone(), classes: [] })
+    idx
+}
+
+priv fn add_class_to_namespace(mut ns: merman_model.ClassNamespace, class_id: str) {
+    for existing in ns.classes {
+        if existing == class_id { return }
+    }
+    ns.classes.push(class_id.clone())
+}
+
+priv fn replace_class_generics(s: str) -> str {
+    let out = ""
+    let depth: u64 = 0
+    let i: u64 = 0
+    let len = s.len()
+    while i < len {
+        let d = s.decode_char(i)
+        if d.c == '~' {
+            if depth == 0 {
+                out.push("<")
+                depth += 1
+            } else {
+                out.push(">")
+                depth -= 1
+            }
+        } else {
+            out.push(s[i..i + d.len])
+        }
+        i += d.len
+    }
+    move out
+}
+
+priv fn replace_class_generics_escaped(s: str) -> str {
+    let out = ""
+    let depth: u64 = 0
+    let i: u64 = 0
+    let len = s.len()
+    while i < len {
+        let d = s.decode_char(i)
+        if d.c == '~' {
+            if depth == 0 {
+                out.push("&lt;")
+                depth += 1
+            } else {
+                out.push("&gt;")
+                depth -= 1
+            }
+        } else {
+            out.push(s[i..i + d.len])
+        }
+        i += d.len
+    }
+    move out
+}
+
+priv fn add_class_body_line(mut node: merman_model.ClassNode, line: str) {
+    if line.starts_with("<<") && line.ends_with(">>") && line.len() >= 4 {
+        let ann = merman_model.trim_unicode(line[2..line.len() - 2]).to_owned()
+        if !ann.is_empty() { node.annotations.push(move ann) }
+        return
+    }
+    let is_method = line.contains("(") && line.contains(")")
+    if is_method {
+        let (disp, cls) = format_class_method_member(line)
+        node.methods.push(merman_model.ClassMember {
+            id: line.clone(),
+            display_text: move disp,
+            is_method: true,
+            classifier: move cls,
+        })
+    } else {
+        let (disp, cls) = format_class_field_member(line)
+        node.members.push(merman_model.ClassMember {
+            id: line.clone(),
+            display_text: move disp,
+            is_method: false,
+            classifier: move cls,
+        })
+    }
+}
+
+priv fn format_class_field_member(raw: str) -> (str, str) {
+    let s = merman_model.trim_unicode(raw).to_owned()
+    let vis = ""
+    let body = s.clone()
+    if !s.is_empty() && (s.byte(0) is '+' | '-' | '#' | '~') {
+        vis = s[0..1].clone()
+        body = s[1..].clone()
+    }
+    let cls = ""
+    if !body.is_empty() && (body.byte(body.len() - 1) is '*' | '$') {
+        cls = body[body.len() - 1..].clone()
+        body = merman_model.trim_unicode(body[0..body.len() - 1]).to_owned()
+    }
+    let disp = "$vis${replace_class_generics(body)}"
+    (move disp, move cls)
+}
+
+priv fn format_class_method_member(raw: str) -> (str, str) {
+    let s = merman_model.trim_unicode(raw).to_owned()
+    let .Some(lp) = find_class_byte(s, 0, '(') else {
+        return (replace_class_generics(s), "")
+    }
+    let rp: Option<u64> = .None
+    let i = s.len()
+    while i > lp {
+        i -= 1
+        if s.byte(i) == ')' {
+            rp = .Some(i)
+            break
+        }
+    }
+    let .Some(close_p) = rp else {
+        return (replace_class_generics(s), "")
+    }
+    let head_part = s[0..lp].clone()
+    let vis = ""
+    let mname = head_part.clone()
+    if !head_part.is_empty() && (head_part.byte(0) is '+' | '-' | '#' | '~') {
+        vis = head_part[0..1].clone()
+        mname = head_part[1..].clone()
+    }
+    let params = replace_class_generics(s[lp + 1..close_p].clone())
+    let tail = merman_model.trim_unicode(s[close_p + 1..]).to_owned()
+    let cls = ""
+    if !tail.is_empty() && (tail.byte(0) is '*' | '$') {
+        cls = tail[0..1].clone()
+        tail = merman_model.trim_unicode(tail[1..]).to_owned()
+    }
+    if cls.is_empty() && !tail.is_empty() && (tail.byte(tail.len() - 1) is '*' | '$') {
+        cls = tail[tail.len() - 1..].clone()
+        tail = merman_model.trim_unicode(tail[0..tail.len() - 1]).to_owned()
+    }
+    let ret = replace_class_generics(tail)
+    let disp = "$vis$mname($params)"
+    if !ret.is_empty() {
+        disp.push(" : ")
+        disp.push(ret)
+    }
+    (move disp, move cls)
+}

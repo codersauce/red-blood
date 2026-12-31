@@ -1,0 +1,343 @@
+// Per-rank layer hierarchy and subgraph ordering workspace from dugong-0.13.1/src/order/workspace.rs.
+namespace dugong
+
+@derive(Copy)
+priv struct WeightedNeighbor {
+    priv original_ix: u64
+    priv weight: f64
+}
+
+priv struct LayerNode {
+    priv original_ix: Option<u64>
+    priv parent: Option<u64>
+    priv children: Vec<u64>
+    priv use_original_order: bool
+    priv border_left: Option<u64>
+    priv border_right: Option<u64>
+}
+
+priv fn layer_node_root() -> LayerNode {
+    LayerNode {
+        original_ix: .None,
+        parent: .None,
+        children: [],
+        use_original_order: false,
+        border_left: .None,
+        border_right: .None,
+    }
+}
+
+priv fn layer_node_original(original_ix: u64) -> LayerNode {
+    LayerNode {
+        original_ix: .Some(original_ix),
+        parent: .None,
+        children: [],
+        use_original_order: true,
+        border_left: .None,
+        border_right: .None,
+    }
+}
+
+priv struct LayerRank {
+    priv nodes: Vec<LayerNode>
+    priv local_by_original: Map<u64, u64>
+    priv root: u64
+    priv hierarchy_link_visits: u64
+    priv child_sort_work: u64
+}
+
+priv fn layer_rank_build(g: Graph, rank: i32, nodes_with_rank: [u64]) -> LayerRank fails { WorkError } {
+    let layer = LayerRank {
+        nodes: [layer_node_root()],
+        local_by_original: [],
+        root: 0,
+        hierarchy_link_visits: 0,
+        child_sort_work: 0,
+    }
+    for orig_ix in nodes_with_rank {
+        let .Some(lbl) = g.node_label_by_ix(orig_ix) else { continue }
+        let has_min = node_min_rank(lbl).is_some()
+        let bl: Option<u64> = match node_border_left_at(lbl, rank) {
+            .Some(b_id) => g.node_ix(b_id),
+            .None => .None,
+        }
+        let br: Option<u64> = match node_border_right_at(lbl, rank) {
+            .Some(b_id) => g.node_ix(b_id),
+            .None => .None,
+        }
+        let parent_orig = g.parent_by_ix(orig_ix)
+        let local_ix = layer_rank_ensure(mut layer, orig_ix)
+        let parent_local = match parent_orig {
+            .Some(p_ix) => layer_rank_ensure(mut layer, p_ix),
+            .None => layer.root,
+        }
+        layer.nodes[local_ix].use_original_order = !has_min
+        layer.nodes[local_ix].border_left = bl
+        layer.nodes[local_ix].border_right = br
+        layer_rank_set_parent(mut layer, local_ix, parent_local)
+    }
+
+    let n = layer.nodes.len()
+    let visited: Vec<bool> = Vec.with_capacity(n)
+    for _ in 0..n { visited.push(false) }
+    let stack: Vec<(u64, u64)> = [(layer.root, 0)]
+    while (try stack.pop()) is .Ok((local_ix, depth)) {
+        if local_ix >= n || visited[local_ix] { continue }
+        visited[local_ix] = true
+        layer.hierarchy_link_visits = checked_add(layer.hierarchy_link_visits, depth)?
+        let child_len = layer.nodes[local_ix].children.len()
+        layer.child_sort_work = checked_add(layer.child_sort_work, checked_n_log_n(child_len)?)?
+        let child_depth = checked_add(depth, 1)?
+        let k = child_len
+        while k > 0 {
+            k -= 1
+            stack.push((layer.nodes[local_ix].children[k], child_depth))
+        }
+    }
+    layer
+}
+
+priv fn layer_rank_ensure(mut layer: LayerRank, original_ix: u64) -> u64 {
+    if (try layer.local_by_original.get(original_ix)) is .Ok(ix) {
+        return ix
+    }
+    let local_ix = layer.nodes.len()
+    layer.nodes.push(layer_node_original(original_ix))
+    layer.local_by_original.insert(original_ix, local_ix)
+    local_ix
+}
+
+priv fn layer_rank_set_parent(mut layer: LayerRank, child: u64, parent: u64) {
+    let prev = layer.nodes[child].parent
+    if prev == .Some(parent) { return }
+    if prev is .Some(p) {
+        let kept: Vec<u64> = []
+        for c in layer.nodes[p].children {
+            if c != child { kept.push(c) }
+        }
+        layer.nodes[p].children = move kept
+    }
+    layer.nodes[child].parent = .Some(parent)
+    layer.nodes[parent].children.push(child)
+}
+
+priv fn layer_rank_original_ix(layer: LayerRank, local_ix: u64) -> Option<u64> {
+    if local_ix >= layer.nodes.len() { return .None }
+    layer.nodes[local_ix].original_ix
+}
+
+priv fn layer_rank_local_ix(layer: LayerRank, original_ix: u64) -> Option<u64> {
+    match try layer.local_by_original.get(original_ix) {
+        .Ok(ix) => .Some(ix),
+        .Err(_) => .None,
+    }
+}
+
+priv fn layer_rank_order_by_original(
+    layer: LayerRank,
+    g: Graph,
+    tracked_orders: [bool],
+    original_ix: u64
+) -> Option<u64> {
+    if original_ix >= tracked_orders.len() || !tracked_orders[original_ix] { return .None }
+    if layer_rank_local_ix(layer, original_ix) is .Some(local_ix) {
+        if !layer.nodes[local_ix].use_original_order { return .None }
+    }
+    match g.node_label_by_ix(original_ix) {
+        .Some(n) => n.order,
+        .None => .None,
+    }
+}
+
+priv struct OrderWorkspace {
+    priv layers: Vec<LayerRank>
+    priv in_neighbors: Vec<Vec<WeightedNeighbor>>
+    priv out_neighbors: Vec<Vec<WeightedNeighbor>>
+    priv tracked_orders: Vec<bool>
+    priv constraints: ConstraintGraph
+    priv scratch: SortScratch
+    priv in_work_prefix: Vec<u64>
+    priv out_work_prefix: Vec<u64>
+}
+
+priv fn order_workspace_new(
+    g: Graph,
+    nodes_by_rank: [Vec<u64>],
+    max_rank: i32
+) -> OrderWorkspace fails { WorkError } {
+    let node_slots: u64 = 0
+    for v_ix in g.node_indices_in_object_key_order() {
+        node_slots = std.num.max(node_slots, v_ix + 1)
+    }
+    let tracked: Vec<bool> = Vec.with_capacity(node_slots)
+    for _ in 0..node_slots { tracked.push(false) }
+    for v_ix in g.node_indices_in_object_key_order() {
+        if g.node_label_by_ix(v_ix) is .Some(n) && n.order.is_some() {
+            tracked[v_ix] = true
+        }
+    }
+
+    let in_nb = build_weighted_neighbors(g, node_slots, .InEdges)
+    let out_nb = build_weighted_neighbors(g, node_slots, .OutEdges)
+    let rank_count = checked_u64_from_i64(max_rank.to_i64() + 1)?
+    let layers: Vec<LayerRank> = Vec.with_capacity(rank_count)
+    for r_idx in 0..rank_count {
+        let empty: Vec<u64> = []
+        let nodes = if r_idx < nodes_by_rank.len() { nodes_by_rank[r_idx].view_of() } else { empty.view_of() }
+        layers.push(layer_rank_build(g, r_idx.to_i32(), nodes)?)
+    }
+
+    let in_pref: Vec<u64> = Vec.with_capacity(rank_count + 1)
+    let out_pref: Vec<u64> = Vec.with_capacity(rank_count + 1)
+    in_pref.push(0)
+    out_pref.push(0)
+    for i in 0..layers.len() {
+        let in_vis: u64 = 0
+        let out_vis: u64 = 0
+        for node in layers[i].nodes {
+            let .Some(orig) = node.original_ix else { continue }
+            if orig < in_nb.len() { in_vis = checked_add(in_vis, in_nb[orig].len())? }
+            if orig < out_nb.len() { out_vis = checked_add(out_vis, out_nb[orig].len())? }
+        }
+        let hier = checked_mul(layers[i].hierarchy_link_visits, 3)?
+        let common = checked_add(layers[i].nodes.len(), checked_add(hier, layers[i].child_sort_work)?)?
+        let prev_in = in_pref[in_pref.len() - 1]
+        let prev_out = out_pref[out_pref.len() - 1]
+        in_pref.push(checked_add(prev_in, checked_add(common, in_vis)?)?)
+        out_pref.push(checked_add(prev_out, checked_add(common, out_vis)?)?)
+    }
+
+    OrderWorkspace {
+        layers: move layers,
+        in_neighbors: move in_nb,
+        out_neighbors: move out_nb,
+        tracked_orders: move tracked,
+        constraints: constraint_graph_new(),
+        scratch: sort_scratch_new(),
+        in_work_prefix: move in_pref,
+        out_work_prefix: move out_pref,
+    }
+}
+
+priv fn order_workspace_iter_work(
+    ws: OrderWorkspace,
+    ranks: [i32],
+    rel: Relationship
+) -> u64 fails { WorkError } {
+    if ranks.is_empty() { return 0 }
+    let first = ranks[0]
+    let last = ranks[ranks.len() - 1]
+    let start = checked_u64_from_i64(std.num.min(first, last).to_i64())?
+    let end = checked_add(checked_u64_from_i64(std.num.max(first, last).to_i64())?, 1)?
+    let pref = match rel {
+        .InEdges => ws.in_work_prefix.view_of(),
+        .OutEdges => ws.out_work_prefix.view_of(),
+    }
+    if start >= pref.len() || end >= pref.len() { fail WorkError.ArithmeticOverflow }
+    checked_sub(pref[end], pref[start])?
+}
+
+priv fn build_weighted_neighbors(
+    g: Graph,
+    node_slots: u64,
+    rel: Relationship
+) -> Vec<Vec<WeightedNeighbor>> {
+    let result: Vec<Vec<WeightedNeighbor>> = Vec.with_capacity(node_slots)
+    let pos_by_nb: Vec<u64> = Vec.with_capacity(node_slots)
+    for _ in 0..node_slots {
+        result.push([])
+        pos_by_nb.push(std.u64.MAX)
+    }
+    let touched: Vec<u64> = []
+    let directed = g.is_directed()
+
+    for node_ix in g.node_indices_in_object_key_order() {
+        for nb in touched { pos_by_nb[nb] = std.u64.MAX }
+        touched.clear()
+
+        if directed && rel == .InEdges {
+            let cnt = g.in_edge_count_ix(node_ix)
+            for c in 0..cnt {
+                let .Some(e_ix) = g.in_edge_slot_at(node_ix, c) else { continue }
+                let .Some((from_ix, _)) = g.edge_endpoints_by_ix(e_ix) else { continue }
+                let .Some(lbl) = g.edge_label_by_ix(e_ix) else { continue }
+                add_weighted_neighbor(mut result[node_ix], mut pos_by_nb, mut touched, node_slots, from_ix, lbl.weight)
+            }
+        } else if directed {
+            let cnt = g.out_edge_count_ix(node_ix)
+            for c in 0..cnt {
+                let .Some(e_ix) = g.out_edge_slot_at(node_ix, c) else { continue }
+                let .Some((_, to_ix)) = g.edge_endpoints_by_ix(e_ix) else { continue }
+                let .Some(lbl) = g.edge_label_by_ix(e_ix) else { continue }
+                add_weighted_neighbor(mut result[node_ix], mut pos_by_nb, mut touched, node_slots, to_ix, lbl.weight)
+            }
+        } else {
+            let cnt = g.undirected_edge_count_ix(node_ix)
+            for c in 0..cnt {
+                let .Some(e_ix) = g.undirected_edge_slot_at(node_ix, c) else { continue }
+                let .Some((u, w)) = g.edge_endpoints_by_ix(e_ix) else { continue }
+                let nb_ix = if rel == .InEdges { u } else { w }
+                let .Some(lbl) = g.edge_label_by_ix(e_ix) else { continue }
+                add_weighted_neighbor(mut result[node_ix], mut pos_by_nb, mut touched, node_slots, nb_ix, lbl.weight)
+            }
+        }
+    }
+    result
+}
+
+priv fn add_weighted_neighbor(
+    mut list: Vec<WeightedNeighbor>,
+    mut pos_by_nb: Vec<u64>,
+    mut touched: Vec<u64>,
+    node_slots: u64,
+    nb_ix: u64,
+    weight: f64
+) {
+    if nb_ix >= node_slots { return }
+    let pos = pos_by_nb[nb_ix]
+    if pos == std.u64.MAX {
+        let p = list.len()
+        list.push(WeightedNeighbor { original_ix: nb_ix, weight })
+        pos_by_nb[nb_ix] = p
+        touched.push(nb_ix)
+    } else {
+        list[pos].weight += weight
+    }
+}
+
+priv fn order_workspace_add_constraints(mut ws: OrderWorkspace, rank: u64, sorted: [u64]) {
+    if rank >= ws.layers.len() { return }
+    let prev_by_parent: Map<u64, u64> = []
+    let prev_root: Option<u64> = .None
+    for local_ix in sorted {
+        let child = ws.layers[rank].nodes[local_ix].parent
+        while child is .Some(current) {
+            let parent = ws.layers[rank].nodes[current].parent
+            let previous: Option<u64> = match parent {
+                .Some(p) => {
+                    let old = match try prev_by_parent.get(p) {
+                        .Ok(v) => .Some(v),
+                        .Err(_) => .None,
+                    }
+                    prev_by_parent.insert(p, current)
+                    old
+                },
+                .None => {
+                    let old = prev_root
+                    prev_root = .Some(current)
+                    old
+                },
+            }
+            if previous is .Some(prev) && prev != current {
+                if layer_rank_original_ix(ws.layers[rank], prev) is .Some(from_o)
+                    && layer_rank_original_ix(ws.layers[rank], current) is .Some(to_o)
+                {
+                    constraint_graph_insert(mut ws.constraints, from_o, to_o)
+                }
+                break
+            }
+            child = parent
+        }
+    }
+}
+

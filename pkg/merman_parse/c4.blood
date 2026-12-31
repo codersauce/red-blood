@@ -1,0 +1,436 @@
+// C4 diagram parser (C4Context, C4Container, C4Component, C4Dynamic, C4Deployment).
+// Ported from merman-core-graph-0.13.1/src/c4/{parse,db}.rs.
+namespace merman_parse
+
+priv struct C4ParseState {
+    priv c4_type: str
+    priv title: Option<str>
+    priv acc_title: Option<str>
+    priv acc_descr: Option<str>
+    priv shape_in_row: u64 = 4
+    priv boundary_in_row: u64 = 2
+    priv root: merman_model.C4Boundary
+    priv boundaries: Vec<merman_model.C4Boundary> = []
+    priv boundary_parents: Vec<i64> = []
+    priv shapes: Vec<merman_model.C4Shape> = []
+    priv shape_parents: Vec<i64> = []
+    priv rels: Vec<merman_model.C4Relation> = []
+}
+
+/// Parses a C4 Mermaid diagram into a canonical `C4DiagramModel`.
+pub fn parse_c4(input: str) -> merman_model.C4DiagramModel fails { merman_model.ParseError } {
+    let cleaned = normalize_crlf(strip_bom(input).to_owned())
+    let (fm_title, after_fm) = strip_frontmatter(cleaned)
+    let after_dir = remove_directives(after_fm)
+    let source = strip_comments(after_dir)
+
+    let st = C4ParseState {
+        c4_type: "",
+        title: fm_title,
+        acc_title: .None,
+        acc_descr: .None,
+        root: merman_model.C4Boundary {
+            alias: "global",
+            parent_boundary: "",
+            label: "global",
+            ty: .Some("global"),
+        },
+    }
+
+    let boundary_stack: Vec<i64> = [-1]
+    let stmt_counts: Vec<u64> = [0]
+    let header_seen = false
+    let lines = split_lines_raw(source)
+    for raw_line in lines {
+        let trimmed = merman_model.trim_unicode(raw_line)
+        if trimmed.is_empty() || trimmed.starts_with("%%") { continue }
+
+        if !header_seen {
+            let hdr = trimmed.to_owned()
+            if hdr is "C4Context" | "C4Container" | "C4Component" | "C4Dynamic" | "C4Deployment" {
+                st.c4_type = move hdr
+                header_seen = true
+                continue
+            }
+            fail merman_model.ParseError.DiagramParse {
+                diagram_type: "c4",
+                message: "Expected C4 diagram header",
+            }
+        }
+
+        if trimmed == "}" {
+            if boundary_stack.len() <= 1 {
+                fail merman_model.ParseError.DiagramParse {
+                    diagram_type: "c4",
+                    message: "unexpected '}' without open C4 boundary",
+                }
+            }
+            let _ = boundary_stack.pop() catch { std.NotFound => -1 }
+            let closed_count = stmt_counts.pop() catch { std.NotFound => 0 }
+            if closed_count == 0 {
+                fail merman_model.ParseError.DiagramParse {
+                    diagram_type: "c4",
+                    message: "C4 boundary must contain at least one diagram statement",
+                }
+            }
+            continue
+        }
+
+        if trimmed.starts_with("title ") || trimmed.starts_with("title\t") {
+            st.title = .Some(merman_model.trim_unicode(trimmed[5..]).to_owned())
+            stmt_counts[stmt_counts.len() - 1] += 1
+            continue
+        }
+        if trimmed.starts_with("accTitle:") {
+            st.acc_title = .Some(merman_model.trim_unicode(trimmed[9..]).to_owned())
+            stmt_counts[stmt_counts.len() - 1] += 1
+            continue
+        }
+        if trimmed.starts_with("accDescr:") {
+            st.acc_descr = .Some(merman_model.trim_unicode(trimmed[9..]).to_owned())
+            stmt_counts[stmt_counts.len() - 1] += 1
+            continue
+        }
+
+        let current_parent = boundary_stack[boundary_stack.len() - 1]
+        let (macro_name, args, opens_block) = parse_c4_macro_call(trimmed.to_owned())?
+        stmt_counts[stmt_counts.len() - 1] += 1
+        let prev_depth = boundary_stack.len()
+        apply_c4_macro(mut st, macro_name, args, opens_block, current_parent, mut boundary_stack)?
+        if boundary_stack.len() > prev_depth {
+            stmt_counts.push(0)
+        }
+    }
+
+    if !header_seen {
+        fail merman_model.ParseError.DiagramParse {
+            diagram_type: "c4",
+            message: "Missing C4 diagram header",
+        }
+    }
+    if boundary_stack.len() > 1 {
+        fail merman_model.ParseError.DiagramParse {
+            diagram_type: "c4",
+            message: "expected '}' before end of C4 diagram",
+        }
+    }
+    if stmt_counts[0] == 0 {
+        fail merman_model.ParseError.DiagramParse {
+            diagram_type: "c4",
+            message: "expected at least one C4 statement",
+        }
+    }
+    finalize_c4_model(st)
+}
+
+priv fn finalize_c4_model(st: C4ParseState) -> merman_model.C4DiagramModel {
+    let root = st.root.clone()
+    let root_collision = for b in st.boundaries {
+        if b.alias == root.alias { break true }
+    } else {
+        false
+    }
+    if root_collision || root.alias.is_empty() {
+        let used: Map<str, bool> = Map.new()
+        for b in st.boundaries { let _ = used.insert(b.alias.clone(), true) }
+        for s in st.shapes { let _ = used.insert(s.alias.clone(), true) }
+        for r in st.rels {
+            let _ = used.insert(r.from_alias.clone(), true)
+            let _ = used.insert(r.to_alias.clone(), true)
+        }
+        root.alias = "merman-c4-root"
+        let suffix: u64 = 0
+        while used.get_view(root.alias).is_some() {
+            suffix += 1
+            root.alias = "merman-c4-root-$suffix"
+        }
+    }
+    root.parent_boundary = ""
+
+    let by_alias: Map<str, u64> = Map.new()
+    for i in 0..st.boundaries.len() {
+        if by_alias.get_view(st.boundaries[i].alias).is_none() {
+            let _ = by_alias.insert(st.boundaries[i].alias.clone(), i + 1)
+        }
+    }
+    let parent_keys: Vec<str> = [root.alias.clone()]
+    for i in 0..st.boundaries.len() {
+        let alias = st.boundaries[i].alias
+        let dup = match by_alias.get_view(alias) { .Some(first) => first != i + 1, .None => false }
+        if dup || alias.is_empty() {
+            parent_keys.push("\0${i + 1}")
+        } else {
+            parent_keys.push(alias.clone())
+        }
+    }
+
+    let shapes: Vec<merman_model.C4Shape> = []
+    for i in 0..st.shapes.len() {
+        let s = st.shapes[i].clone()
+        let p = st.shape_parents[i]
+        s.parent_boundary = if p < 0 { parent_keys[0].clone() } else { parent_keys[(p + 1).to_u64()].clone() }
+        shapes.push(move s)
+    }
+    let boundaries: Vec<merman_model.C4Boundary> = [move root]
+    for i in 0..st.boundaries.len() {
+        let b = st.boundaries[i].clone()
+        let p = st.boundary_parents[i]
+        b.parent_boundary = if p < 0 { parent_keys[0].clone() } else { parent_keys[(p + 1).to_u64()].clone() }
+        boundaries.push(move b)
+    }
+    merman_model.C4DiagramModel {
+        c4_type: st.c4_type.clone(),
+        title: st.title.clone(),
+        acc_title: st.acc_title.clone(),
+        acc_descr: st.acc_descr.clone(),
+        shape_in_row: st.shape_in_row,
+        boundary_in_row: st.boundary_in_row,
+        shapes: move shapes,
+        boundaries: move boundaries,
+        rels: st.rels.clone(),
+    }
+}
+
+priv fn ensure_shape_slot(mut st: C4ParseState, alias: str) -> u64 {
+    for i in 0..st.shapes.len() {
+        if st.shapes[i].alias == alias { return i }
+    }
+    let idx = st.shapes.len()
+    st.shapes.push(merman_model.C4Shape { alias: alias.clone(), parent_boundary: "", type_c4_shape: "", label: "" })
+    st.shape_parents.push(-1)
+    idx
+}
+
+priv fn ensure_boundary_slot(mut st: C4ParseState, alias: str) -> u64 {
+    for i in 0..st.boundaries.len() {
+        if st.boundaries[i].alias == alias { return i }
+    }
+    let idx = st.boundaries.len()
+    st.boundaries.push(merman_model.C4Boundary { alias: alias.clone(), parent_boundary: "", label: "" })
+    st.boundary_parents.push(-1)
+    idx
+}
+
+priv fn apply_c4_macro(
+    mut st: C4ParseState,
+    name: str,
+    args: Vec<C4Arg>,
+    opens_block: bool,
+    parent: i64,
+    mut boundary_stack: Vec<i64>
+) fails { merman_model.ParseError } {
+    if c4_person_or_system_type(name) is .Some(shape_ty) {
+        if opens_block {
+            fail merman_model.ParseError.DiagramParse {
+                diagram_type: "c4",
+                message: "unexpected '{' after non-boundary C4 statement",
+            }
+        }
+        let alias = if !args.is_empty() { args[0].value.clone() } else { "" }
+        let idx = ensure_shape_slot(mut st, alias)
+        st.shapes[idx].label = if args.len() > 1 { args[1].value.clone() } else { "" }
+        apply_c4_slot_shape(mut st.shapes[idx], args, 2, "descr", true)
+        for j in 3..args.len() {
+            if args[j].key is .Some(k) { assign_c4_shape_field(mut st.shapes[idx], k, args[j].value) }
+        }
+        st.shapes[idx].type_c4_shape = shape_ty.clone()
+        st.shape_parents[idx] = parent
+        return
+    }
+    if c4_container_or_component_type(name) is .Some(shape_ty) {
+        if opens_block {
+            fail merman_model.ParseError.DiagramParse {
+                diagram_type: "c4",
+                message: "unexpected '{' after non-boundary C4 statement",
+            }
+        }
+        let alias = if !args.is_empty() { args[0].value.clone() } else { "" }
+        let idx = ensure_shape_slot(mut st, alias)
+        st.shapes[idx].label = if args.len() > 1 { args[1].value.clone() } else { "" }
+        apply_c4_slot_shape(mut st.shapes[idx], args, 2, "techn", true)
+        apply_c4_slot_shape(mut st.shapes[idx], args, 3, "descr", true)
+        for j in 4..args.len() {
+            if args[j].key is .Some(k) { assign_c4_shape_field(mut st.shapes[idx], k, args[j].value) }
+        }
+        st.shapes[idx].type_c4_shape = shape_ty.clone()
+        st.shape_parents[idx] = parent
+        return
+    }
+    if name is "Boundary" | "Enterprise_Boundary" | "System_Boundary" | "Container_Boundary" {
+        let alias = if !args.is_empty() { args[0].value.clone() } else { "" }
+        let idx = ensure_boundary_slot(mut st, alias)
+        st.boundaries[idx].label = if args.len() > 1 { args[1].value.clone() } else { "" }
+        let def_ty = if name == "Container_Boundary" { "container" } else { "system" }
+        apply_c4_slot_boundary(mut st.boundaries[idx], args, 2, "type", .Some(def_ty))
+        for j in 3..args.len() {
+            if args[j].key is .Some(k) { assign_c4_boundary_field(mut st.boundaries[idx], k, args[j].value) }
+        }
+        st.boundary_parents[idx] = parent
+        if opens_block { boundary_stack.push(idx.to_i64()) }
+        return
+    }
+    if name is "Node" | "Deployment_Node" | "Node_L" | "Node_R" {
+        let alias = if !args.is_empty() { args[0].value.clone() } else { "" }
+        let idx = ensure_boundary_slot(mut st, alias)
+        st.boundaries[idx].label = if args.len() > 1 { args[1].value.clone() } else { "" }
+        apply_c4_slot_boundary(mut st.boundaries[idx], args, 2, "type", .Some("node"))
+        apply_c4_slot_boundary(mut st.boundaries[idx], args, 3, "descr", .Some(""))
+        for j in 4..args.len() {
+            if args[j].key is .Some(k) { assign_c4_boundary_field(mut st.boundaries[idx], k, args[j].value) }
+        }
+        st.boundaries[idx].node_type = .Some(match name { "Node_L" => "nodeL", "Node_R" => "nodeR", _ => "node" })
+        st.boundary_parents[idx] = parent
+        if opens_block { boundary_stack.push(idx.to_i64()) }
+        return
+    }
+    if c4_rel_type(name) is .Some(rel_ty) {
+        let offset: u64 = if name == "RelIndex" { 1 } else { 0 }
+        if args.len() <= offset + 2 { return }
+        let from_a = args[offset].value.clone()
+        let to_a = args[offset + 1].value.clone()
+        let ridx: Option<u64> = .None
+        for i in 0..st.rels.len() {
+            if st.rels[i].from_alias == from_a && st.rels[i].to_alias == to_a {
+                ridx = .Some(i)
+                break
+            }
+        }
+        let idx = match ridx {
+            .Some(i) => i,
+            .None => {
+                let i = st.rels.len()
+                st.rels.push(merman_model.C4Relation { from_alias: "", to_alias: "", rel_type: "", label: "" })
+                i
+            },
+        }
+        st.rels[idx].rel_type = rel_ty.clone()
+        st.rels[idx].from_alias = move from_a
+        st.rels[idx].to_alias = move to_a
+        st.rels[idx].label = args[offset + 2].value.clone()
+        if offset + 3 < args.len() {
+            let k = args[offset + 3].key ?? "techn"
+            assign_c4_rel_field(mut st.rels[idx], k, args[offset + 3].value)
+        } else if st.rels[idx].techn.is_none() {
+            st.rels[idx].techn = .Some("")
+        }
+        if offset + 4 < args.len() {
+            let k = args[offset + 4].key ?? "descr"
+            assign_c4_rel_field(mut st.rels[idx], k, args[offset + 4].value)
+        } else if st.rels[idx].descr.is_none() {
+            st.rels[idx].descr = .Some("")
+        }
+        for j in (offset + 5)..args.len() {
+            if args[j].key is .Some(k) { assign_c4_rel_field(mut st.rels[idx], k, args[j].value) }
+        }
+        return
+    }
+    if name == "UpdateLayoutConfig" {
+        for i in 0..args.len() {
+            let a = args[i]
+            let param = a.key ?? (if i == 0 { "c4ShapeInRow" } else { "c4BoundaryInRow" })
+            if parse_positive_u64(a.value) is .Some(v) {
+                match param {
+                    "c4ShapeInRow" => st.shape_in_row = v,
+                    "c4BoundaryInRow" => st.boundary_in_row = v,
+                    _ => {},
+                }
+            }
+        }
+        return
+    }
+    if name == "UpdateElementStyle" {
+        apply_update_el_style(mut st, args)
+        return
+    }
+    if name == "UpdateRelStyle" {
+        apply_update_rel_style(mut st, args)
+        return
+    }
+    fail merman_model.ParseError.DiagramParse {
+        diagram_type: "c4",
+        message: "Unknown C4 macro: $name",
+    }
+}
+
+priv fn apply_update_el_style(mut st: C4ParseState, args: Vec<C4Arg>) {
+    if args.is_empty() { return }
+    let elem = args[0].value
+    for i in 0..st.shapes.len() {
+        if st.shapes[i].alias == elem {
+            for j in 1..args.len() {
+                if args[j].key is .Some(k) { assign_c4_shape_field(mut st.shapes[i], k, args[j].value) }
+            }
+            return
+        }
+    }
+    for i in 0..st.boundaries.len() {
+        if st.boundaries[i].alias == elem {
+            for j in 1..args.len() {
+                if args[j].key is .Some(k) { assign_c4_boundary_field(mut st.boundaries[i], k, args[j].value) }
+            }
+            return
+        }
+    }
+    if st.root.alias == elem {
+        for j in 1..args.len() {
+            if args[j].key is .Some(k) { assign_c4_boundary_field(mut st.root, k, args[j].value) }
+        }
+    }
+}
+
+priv fn apply_update_rel_style(mut st: C4ParseState, args: Vec<C4Arg>) {
+    if args.len() < 2 { return }
+    let from_a = args[0].value
+    let to_a = args[1].value
+    for i in 0..st.rels.len() {
+        if st.rels[i].from_alias == from_a && st.rels[i].to_alias == to_a {
+            for j in 2..args.len() {
+                if args[j].key is .Some(k) { assign_c4_rel_field(mut st.rels[i], k, args[j].value) }
+            }
+            return
+        }
+    }
+}
+
+priv fn c4_person_or_system_type(name: str) -> Option<str> {
+    match name {
+        "Person" => .Some("person"), "Person_Ext" => .Some("external_person"),
+        "System" => .Some("system"), "SystemDb" => .Some("system_db"),
+        "SystemQueue" => .Some("system_queue"), "System_Ext" => .Some("external_system"),
+        "SystemDb_Ext" => .Some("external_system_db"), "SystemQueue_Ext" => .Some("external_system_queue"),
+        _ => .None,
+    }
+}
+
+priv fn c4_container_or_component_type(name: str) -> Option<str> {
+    match name {
+        "Container" => .Some("container"), "ContainerDb" => .Some("container_db"),
+        "ContainerQueue" => .Some("container_queue"), "Container_Ext" => .Some("external_container"),
+        "ContainerDb_Ext" => .Some("external_container_db"), "ContainerQueue_Ext" => .Some("external_container_queue"),
+        "Component" => .Some("component"), "ComponentDb" => .Some("component_db"),
+        "ComponentQueue" => .Some("component_queue"), "Component_Ext" => .Some("external_component"),
+        "ComponentDb_Ext" => .Some("external_component_db"), "ComponentQueue_Ext" => .Some("external_component_queue"),
+        _ => .None,
+    }
+}
+
+priv fn c4_rel_type(name: str) -> Option<str> {
+    match name {
+        "Rel" | "RelIndex" => .Some("rel"), "BiRel" => .Some("birel"),
+        "Rel_U" | "Rel_Up" => .Some("rel_u"), "Rel_D" | "Rel_Down" => .Some("rel_d"),
+        "Rel_L" | "Rel_Left" => .Some("rel_l"), "Rel_R" | "Rel_Right" => .Some("rel_r"),
+        "Rel_Back" => .Some("rel_b"), _ => .None,
+    }
+}
+
+priv fn parse_positive_u64(s: str) -> Option<u64> {
+    let t = merman_model.trim_unicode(s)
+    if t.is_empty() { return .None }
+    let val: u64 = 0
+    for i in 0..t.len() {
+        let b = t.byte(i)
+        if b < '0' || b > '9' { break }
+        val = val * 10 + (b - '0').to_u64()
+    }
+    if val >= 1 { .Some(val) } else { .None }
+}

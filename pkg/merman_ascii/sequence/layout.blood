@@ -1,0 +1,280 @@
+// Horizontal participant geometry, message label host intervals, and note gutters.
+// Ported from merman-ascii-sequence-0.13.1/src/sequence/{layout,notes}.rs.
+namespace merman_ascii
+
+/// Computed horizontal geometry for a Sequence diagram.
+pub struct SequenceLayout {
+    pub participant_widths: Vec<u64>
+    pub participant_centers: Vec<u64>
+    pub total_width: u64
+    pub policy: merman_model.SequenceLayoutPolicy
+}
+
+/// Adjacent-lifeline horizontal host interval `[start, end)` for a message label.
+@derive(Copy, Eq, Show)
+pub struct SequenceLabelHost {
+    pub start: u64
+    pub end: u64
+}
+
+pub fn SequenceLabelHost.width(host: SequenceLabelHost) -> u64 {
+    host.end.saturating_sub(host.start)
+}
+
+priv const MESSAGE_LABEL_RIGHT_CLEARANCE: u64 = 1
+
+/// Computes the label host interval for a message (always anchored on `min(from, to)`).
+pub fn SequenceLayout.message_label_host(
+    layout: SequenceLayout,
+    msg: SeqMessage
+) -> SequenceLabelHost fails { merman_model.AsciiError } {
+    let actor = std.num.min(msg.from, msg.to)
+    if actor >= layout.participant_centers.len() {
+        fail seq_unsupported("message label host")
+    }
+    let left = layout.participant_centers[actor]
+    let right = if actor + 1 < layout.participant_centers.len() {
+        layout.participant_centers[actor + 1]
+    } else {
+        layout.total_width
+    }
+    let start = left + layout.policy.message_label_left_margin
+    if right < MESSAGE_LABEL_RIGHT_CLEARANCE || right - MESSAGE_LABEL_RIGHT_CLEARANCE < start {
+        fail seq_unsupported("message label host")
+    }
+    SequenceLabelHost { start, end: right - MESSAGE_LABEL_RIGHT_CLEARANCE }
+}
+
+/// Computes horizontal participant widths, interval spacing, and centers.
+pub fn calculate_sequence_layout(
+    diagram: AsciiSequenceDiagram,
+    policy: merman_model.SequenceLayoutPolicy,
+    mut ledger: merman_model.ResourceLedger
+) -> SequenceLayout fails { merman_model.AsciiError } {
+    let n = diagram.participants.len()
+    if n == 0 { fail seq_unsupported("no participants") }
+    ledger.charge_layout_work(n * 3)?
+
+    let participant_widths: Vec<u64> = []
+    for p in diagram.participants {
+        let w = std.num.max(p.label_width + SEQ_BOX_PADDING_LR, SEQ_MIN_BOX_WIDTH)
+        participant_widths.push(w)
+    }
+
+    let interval_widths: Vec<u64> = []
+    for i in 0..n {
+        let box_w = participant_widths[i] + SEQ_BOX_BORDER_WIDTH
+        let dist = if i + 1 < n {
+            let next_box_w = participant_widths[i + 1] + SEQ_BOX_BORDER_WIDTH
+            (box_w - box_w / 2) + policy.participant_spacing + next_box_w / 2
+        } else {
+            box_w / 2
+        }
+        interval_widths.push(dist)
+    }
+
+    let chars = sequence_chars_for_charset(policy.structural_charset)
+    for item in diagram.body.items {
+        let .Event(.Message(msg)) = item else { continue }
+        ledger.charge_layout_work(1)?
+        if msg.from >= n || msg.to >= n { fail seq_unsupported("message label host") }
+        let actor = std.num.min(msg.from, msg.to)
+        let preferred_w = if actor + 1 < n {
+            std.num.max(
+                interval_widths[actor]
+                    .saturating_sub(policy.message_label_left_margin)
+                    .saturating_sub(MESSAGE_LABEL_RIGHT_CLEARANCE),
+                1,
+            )
+        } else {
+            std.num.max(
+                effective_self_message_width(msg, policy, chars) + policy.message_label_overflow_buffer,
+                1,
+            )
+        }
+        if !msg.label.is_empty() {
+            let wrap_w: Option<u64> = if msg.wrap { .Some(preferred_w) } else { .None }
+            let lines = split_sequence_label(
+                msg.label,
+                .SequenceMessage { wrap: msg.wrap },
+                wrap_w,
+                policy.terminal_width_profile,
+            )
+            let max_w = sequence_label_max_width(lines, policy.terminal_width_profile)
+            let req = policy.message_label_left_margin + max_w + MESSAGE_LABEL_RIGHT_CLEARANCE
+            if req > interval_widths[actor] { interval_widths[actor] = req }
+        }
+        if msg.from == msg.to {
+            let req = effective_self_message_width(msg, policy, chars) + MESSAGE_LABEL_RIGHT_CLEARANCE
+            if req > interval_widths[actor] { interval_widths[actor] = req }
+        }
+    }
+
+    let centers: Vec<u64> = []
+    for i in 0..n {
+        let c = if i == 0 {
+            (participant_widths[0] + SEQ_BOX_BORDER_WIDTH) / 2
+        } else {
+            centers[i - 1] + interval_widths[i - 1]
+        }
+        centers.push(c)
+    }
+    let total_width = centers[n - 1] + interval_widths[n - 1]
+    let resolved_policy = policy
+    if resolved_policy.message_spacing < 1 {
+        resolved_policy.message_spacing = 1
+    }
+    SequenceLayout {
+        participant_widths: move participant_widths,
+        participant_centers: move centers,
+        total_width,
+        policy: resolved_policy,
+    }
+}
+
+/// Expands left margin and inter-lifeline intervals so `left of` / `right of` / `over` notes fit cleanly.
+pub fn apply_note_gutters(
+    diagram: AsciiSequenceDiagram,
+    mut layout: SequenceLayout,
+    mut ledger: merman_model.ResourceLedger
+) fails { merman_model.AsciiError } {
+    let n = layout.participant_centers.len()
+    let left_gutter: u64 = 0
+    let expansions: Vec<u64> = []
+    for _ in 0..n.saturating_sub(1) {
+        expansions.push(0)
+    }
+
+    for item in diagram.body.items {
+        let .Event(.Note(note)) = item else { continue }
+        ledger.charge_layout_work(1)?
+        if note.from >= n || note.to >= n { fail seq_unsupported("note geometry") }
+        let from = layout.participant_centers[note.from]
+        let to = layout.participant_centers[note.to]
+        let inner_w = note_inner_width(note, layout)
+        let note_w = inner_w + SEQ_BOX_BORDER_WIDTH
+        let anchor = match note.placement {
+            .Over => std.num.min(from, to),
+            .LeftOf | .RightOf => from,
+        }
+        let req_offset = match note.placement {
+            .LeftOf => note_w + layout.policy.note_side_gutter,
+            .Over => if note.from == note.to { note_w / 2 } else { 1 },
+            .RightOf => 0,
+        }
+        if req_offset > anchor {
+            let need = req_offset - anchor
+            if need > left_gutter { left_gutter = need }
+        }
+        match note.placement {
+            .LeftOf => {
+                if note.from > 0 {
+                    let prev = note.from - 1
+                    let gap = from.saturating_sub(layout.participant_centers[prev])
+                    let req = note_w + layout.policy.note_side_gutter + 2
+                    if req > gap && req - gap > expansions[prev] {
+                        expansions[prev] = req - gap
+                    }
+                }
+            },
+            .RightOf => {
+                if note.from + 1 < n {
+                    let gap = layout.participant_centers[note.from + 1].saturating_sub(from)
+                    let req = note_w + layout.policy.note_side_gutter + 1
+                    if req > gap && req - gap > expansions[note.from] {
+                        expansions[note.from] = req - gap
+                    }
+                }
+            },
+            .Over => {},
+        }
+    }
+
+    let has_shift = left_gutter > 0
+    if !has_shift {
+        for e in expansions {
+            if e > 0 { has_shift = true; break }
+        }
+    }
+    if !has_shift { return }
+
+    let shift = left_gutter
+    for i in 0..n {
+        if i > 0 { shift += expansions[i - 1] }
+        layout.participant_centers[i] += shift
+    }
+    layout.total_width += shift
+}
+
+pub fn note_label_lines(note: SeqNote, layout: SequenceLayout) -> Vec<str> {
+    let wrap_w: Option<u64> = if note.wrap {
+        let from = layout.participant_centers[note.from]
+        let to = layout.participant_centers[note.to]
+        let diff = if from >= to { from - to } else { to - from }
+        .Some(std.num.max(diff, layout.policy.note_wrap_width))
+    } else {
+        .None
+    }
+    split_sequence_label(
+        note.label,
+        .MermaidLabelBreaks,
+        wrap_w,
+        layout.policy.terminal_width_profile,
+    )
+}
+
+pub fn note_inner_width(note: SeqNote, layout: SequenceLayout) -> u64 {
+    let lines = note_label_lines(note, layout)
+    let label_w = sequence_label_max_width(lines, layout.policy.terminal_width_profile)
+    let inner_w = std.num.max(label_w + SEQ_BOX_PADDING_LR, SEQ_MIN_BOX_WIDTH)
+    if note.placement == .Over && note.from != note.to {
+        let from = layout.participant_centers[note.from]
+        let to = layout.participant_centers[note.to]
+        let diff = if from >= to { from - to } else { to - from }
+        inner_w = std.num.max(inner_w, diff + 1)
+    }
+    inner_w
+}
+
+pub fn effective_self_message_width(
+    msg: SeqMessage,
+    policy: merman_model.SequenceLayoutPolicy,
+    chars: SequenceChars
+) -> u64 {
+    let src_stem = match chars.arrow_left(msg.source_marker) {
+        .Some(g) => g.lineward_stem.is_some(),
+        .None => false,
+    }
+    let tgt_stem = match chars.arrow_left(msg.target_marker) {
+        .Some(g) => g.lineward_stem.is_some(),
+        .None => false,
+    }
+    if src_stem || tgt_stem {
+        std.num.max(policy.self_message_width, 4)
+    } else {
+        policy.self_message_width
+    }
+}
+
+pub fn participant_left(
+    layout: SequenceLayout,
+    index: u64
+) -> u64 fails { merman_model.AsciiError } {
+    if index >= layout.participant_widths.len() || index >= layout.participant_centers.len() {
+        fail seq_unsupported("participant geometry")
+    }
+    let box_w = layout.participant_widths[index] + SEQ_BOX_BORDER_WIDTH
+    let half = box_w / 2
+    if layout.participant_centers[index] < half {
+        fail seq_unsupported("participant geometry")
+    }
+    layout.participant_centers[index] - half
+}
+
+pub fn initial_visible_actors(diagram: AsciiSequenceDiagram) -> Vec<bool> {
+    let out: Vec<bool> = []
+    for lc in diagram.lifecycles {
+        out.push(lc.created_at.is_none())
+    }
+    move out
+}

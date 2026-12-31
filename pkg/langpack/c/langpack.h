@@ -49,7 +49,7 @@ typedef struct {
 enum { LP_BYTES = 1, LP_ROWS = 2, LP_LIMIT = 4, LP_TIMEOUT = 8 };
 enum { LP_LIBRARY = 1, LP_SYMBOL, LP_VERSION };
 enum { LP_NAMED = 1, LP_MISSING = 2, LP_EXTRA = 4, LP_HAS_ERROR = 8 };
-enum { LP_PARENT, LP_CHILD, LP_FIELD, LP_NEXT, LP_PREV_NAMED, LP_NAMED_DESCENDANT };
+enum { LP_PARENT, LP_CHILD, LP_FIELD, LP_NEXT, LP_PREV_NAMED, LP_NAMED_DESCENDANT, LP_PREV, LP_DESCENDANT };
 enum { LP_DOWN, LP_ACROSS, LP_UP };
 enum { LP_CAPTURE_NAME, LP_STRING };
 enum { LP_EXCEEDED = 1, LP_CANCELLED = 2 };
@@ -76,6 +76,8 @@ uint32_t lp_abi(lp_handle language);
 
 // Borrow a validated language, return an owned parser with that language.
 lp_handle lp_parser_new(lp_handle language);
+// Set included ranges for multi-layer injection parsing. Return 1 on success.
+uint32_t lp_parser_set_included_ranges(lp_handle parser, const lp_range *ranges, size_t count);
 // Consume the parser.
 void lp_parser_delete(lp_handle parser);
 
@@ -118,6 +120,8 @@ void lp_walk_node(lp_handle cursor, lp_node *out);
 uint64_t lp_walk_field(lp_handle cursor, uint8_t *out, size_t capacity);
 // Exclusively borrow cursor. Return 1 if it moved.
 uint32_t lp_walk_move(lp_handle cursor, uint32_t direction);
+// Move to the first child extending beyond byte. Return child index or -1.
+int64_t lp_walk_first_child_for_byte(lp_handle cursor, uint32_t byte);
 // Consume cursor and release its traversal stack.
 void lp_walk_delete(lp_handle cursor);
 

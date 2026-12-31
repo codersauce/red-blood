@@ -1,0 +1,351 @@
+// Helix LSP definition, diagnostic, git hunk, and selected-path target resolution, from src/editor/felix/navigation.rs.
+namespace red.editor
+
+priv fn request_felix_definition(
+    mut editor: Editor,
+    method: str,
+    services: Services
+) needs { ActionServices } fails { Error } {
+    let .Some(owner) = felix_owner(editor) else { return }
+    let index = active_index(editor.documents)
+    let buffer: view red.text.buffer.Buffer = editor.documents.buffers[index]
+    let .Some(uri) = learn_uri(mut editor.servers, buffer)? else { return }
+    open_server_document(mut editor.servers, buffer, uri) catch {
+        error => {
+            set_routine_warning(mut editor.notifications, .Some(error.message()), services.now.monotonic)
+            return
+        },
+    }
+    let params = std.json.object()
+    let doc_obj = std.json.object()
+    doc_obj.push("uri", .Str(uri.clone()))
+    params.push("textDocument", doc_obj.finish())
+    let pos = cursor_lsp_position(editor)
+    let pos_obj = std.json.object()
+    pos_obj.push("line", std.json.Value.from_u64(pos.line))
+    pos_obj.push("character", std.json.Value.from_u64(pos.character))
+    params.push("position", pos_obj.finish())
+    let call = red.lsp.Call { method: method.clone(), params: params.finish() }
+    let sent = editor.servers.manager.send_request(
+        .File(server_file(uri)), move call, task_owner(.FelixDefinition(owner))
+    ) catch {
+        error => {
+            set_routine_warning(mut editor.notifications, .Some(error.message()), services.now.monotonic)
+            return
+        },
+    }
+    if sent is .Some(id) {
+        editor.felix.definition_owners.insert(id, owner)
+    } else {
+        set_routine_warning(
+            mut editor.notifications, .Some("no language server is available for this file"), services.now.monotonic
+        )
+    }
+}
+
+/// Handle an LSP definition/typeDefinition/implementation/declaration response for Felix.
+priv fn felix_definition_response(
+    mut editor: Editor,
+    owner: FelixOwner,
+    outcome: red.system.json_rpc.Outcome<red.lsp.RequestFailure>,
+    reason: Option<view red.lsp.LspError>,
+    services: Services
+) -> Option<red.config.Action> needs { ActionServices } {
+    if !felix_native_owner_is_current(editor, owner) { return .None }
+    let value = match outcome {
+        .Answer(v) => v,
+        _ => return .Some(.Messages(.PrintWarning(failure_message(outcome, reason)))),
+    }
+    let destinations = extract_felix_destinations(value)
+    if destinations.is_empty() {
+        return .Some(.Messages(.PrintWarning("No LSP destination found")))
+    }
+    if destinations.len() == 1 {
+        return .Some(.Files(.OpenLocation(destinations[0].clone(), .Current)))
+    }
+    let items: Vec<red.config.PickerItem> = []
+    let actions: std.BTreeMap<str, red.config.Action> = std.BTreeMap.new()
+    for i in 0..destinations.len() {
+        let loc: view red.config.PluginLocation = destinations[i]
+        let label = "${loc.path}:${loc.line + 1}:${loc.column + 1}"
+        items.push(red.config.PickerItem {
+            id: "$i",
+            label: move label,
+            kind: .Some("FilePath"),
+            preview: .Some(.Location { path: loc.path.clone(), line: .Some(loc.line), column: .None, matches: [] }),
+        })
+        actions.insert("$i", .Files(.OpenLocation(loc.to_owned(), .Current)))
+    }
+    release_current_dialog_callbacks(mut editor, services)
+    let selection = picker_selection(mut editor.dialogs, move actions, "destination is no longer available")
+    let picker = red.ui.Picker.builder().title("LSP destinations").structured_items(move items)
+        .select_action(.Editor(selection.route)).build(editor_picker_view(editor, services))
+    editor.dialogs.picker = .Some(PickerContext { selection: .Some(move selection) })
+    editor.dialogs.current_dialog = .Some(.Picker(move picker))
+    .Some(.App(.ShowDialog))
+}
+
+priv fn extract_felix_destinations(value: std.json.Value) -> Vec<red.config.PluginLocation> {
+    let list: Vec<std.json.Value> = if value.is_array() {
+        let items: Vec<std.json.Value> = []
+        for i in 0..value.len() {
+            if value.at_view(i) is .Some(v) { items.push(v.to_owned()) }
+        }
+        move items
+    } else if value.is_object() {
+        [value.clone()]
+    } else {
+        []
+    }
+    let out: Vec<red.config.PluginLocation> = []
+    for entry in list {
+        let uri_val: Option<view std.json.Value> = match entry.get_view("targetUri") {
+            .Some(v) => .Some(v),
+            .None => entry.get_view("uri"),
+        }
+        let .Some(uri_str) = uri_val.and_then({ move v => v.as_str_view() }) else { continue }
+        let range: Option<view std.json.Value> = match entry.get_view("targetSelectionRange") {
+            .Some(r) => .Some(r),
+            .None => entry.get_view("range"),
+        }
+        let .Some(start) = range.and_then({ move r => r.get_view("start") }) else { continue }
+        let .Some(line) = start.get_view("line").and_then({ move v => v.as_u64() }) else { continue }
+        let .Some(col) = start.get_view("character").and_then({ move v => v.as_u64() }) else { continue }
+        out.push(red.config.PluginLocation {
+            path: server_file(uri_str.to_owned()),
+            line,
+            column: col,
+            column_encoding: .Utf16,
+        })
+    }
+    move out
+}
+
+priv fn navigate_felix_diagnostic(
+    mut editor: Editor,
+    text: rope.Slice,
+    selections: felix_core.Selections,
+    forward: bool,
+    edge: bool
+) -> Option<felix_core.Selections> needs { std.sys.Env, std.sys.Fs } fails { Error } {
+    let .Some(uri) = buffer_uri(editor.documents)? else { return .None }
+    let .Some(doc_reports) = editor.servers.reports.documents.get_view(uri) else { return .None }
+    let cursor = selections.primary().cursor(text)
+    let range = felix_diagnostic_destination(text, doc_reports.merged.view_of(), cursor, forward, edge)?
+    felix_save_jump(mut editor)
+    .Some(felix_core.Selections.single(text, range))
+}
+
+priv fn navigate_felix_change(
+    mut editor: Editor,
+    text: rope.Slice,
+    selections: felix_core.Selections,
+    command: felix_core.Navigation,
+    extend: bool,
+    services: Services
+) -> Option<felix_core.Selections> needs { std.sys.Clock, std.sys.Fs } {
+    let .Some(file) = current_buffer(editor.documents).file else {
+        set_legacy_message(
+            mut editor.notifications, .Some("Diff is not available in current buffer"), services.now.monotonic
+        )
+        return .None
+    }
+    let .Some(hunks) = felix_git_hunks(file, text.to_str(), services) else {
+        set_legacy_message(
+            mut editor.notifications, .Some("Diff is not available in current buffer"), services.now.monotonic
+        )
+        return .None
+    }
+    if command is .Change { edge, .. } && (!edge || !hunks.is_empty()) {
+        felix_save_jump(mut editor)
+    }
+    .Some(felix_hunk_destinations(text, selections, hunks.view_of(), command, extend))
+}
+
+/// Compute line hunks between `HEAD:./name` and the current buffer text via the child worker.
+priv fn felix_git_hunks(
+    file: str,
+    current_text: str,
+    services: Services
+) -> Option<Vec<red.editing.LineHunk>> needs { std.sys.Clock, std.sys.Fs } {
+    let .Some(host) = services.children else { return .None }
+    let resolved = std.sys.Fs.resolve(file) ?? file.clone()
+    let path = std.path.OsPath.from_str(resolved)
+    let parent = path.parent()?
+    let name = path.file_name()?
+    let name_str = std.text.from_utf8_lossy(name)
+    let req = FelixGitHeadRequest {
+        dir: std.path.OsPath.from_bytes(parent.to_vec()),
+        name: move name_str,
+    }
+    if host.felix.git_head_requests.send(move req).is_err() { return .None }
+    let .Ok(.Some(base)) = try host.felix.git_head_replies.recv() else { return .None }
+    .Some(red.editing.line_hunks(base, current_text))
+}
+
+priv fn felix_hunk_destinations(
+    text: rope.Slice,
+    sels: felix_core.Selections,
+    hunks: [red.editing.LineHunk],
+    cmd: felix_core.Navigation,
+    extend: bool
+) -> felix_core.Selections {
+    if cmd is .Change { forward, edge: true, .. } {
+        if hunks.is_empty() { return sels.clone() }
+        let chosen = if forward { hunks[hunks.len() - 1] } else { hunks[0] }
+        return felix_core.Selections.single(text, felix_hunk_range(text, chosen))
+    }
+    sels.transform(text) { r =>
+        let row = text.char_to_line(r.cursor(text))
+        let found: Option<(u64, bool)> = match cmd {
+            .ChangeObject => {
+                let idx = hunks.find_index { h => row >= h.new_lines.start && row < h.new_lines.end }
+                idx.map { move i => (i, r.head >= r.anchor) }
+            },
+            .Change { forward, count, .. } => {
+                let eligible = if forward {
+                    hunks.partition_point { h => h.new_lines.start <= row }
+                } else {
+                    hunks.partition_point { h =>
+                        h.new_lines.end < row || (h.new_lines.end == row && h.new_lines.start < h.new_lines.end)
+                    }
+                }
+                if forward {
+                    if eligible < hunks.len() {
+                        .Some((std.num.min(eligible.saturating_add(count.saturating_sub(1)), hunks.len() - 1), true))
+                    } else { .None }
+                } else if eligible > 0 {
+                    .Some(((eligible - 1).saturating_sub(count.saturating_sub(1)), false))
+                } else { .None }
+            },
+            _ => .None,
+        }
+        let .Some((idx, forward)) = found else { return r }
+        let next = felix_hunk_range(text, hunks[idx])
+        if extend && cmd != .ChangeObject {
+            felix_core.Range {
+                anchor: r.anchor,
+                head: if next.head < r.anchor { next.anchor } else { next.head },
+            }
+        } else if forward {
+            next
+        } else {
+            felix_core.Range { anchor: next.head, head: next.anchor }
+        }
+    }
+}
+
+priv fn felix_hunk_range(text: rope.Slice, h: red.editing.LineHunk) -> felix_core.Range {
+    let lines = text.len_lines()
+    let anchor = text.line_to_char(std.num.min(h.new_lines.start, lines))
+    let head = if h.new_lines.start >= h.new_lines.end {
+        felix_core.boundary(text, anchor, true)
+    } else {
+        text.line_to_char(std.num.min(h.new_lines.end, lines))
+    }
+    felix_core.Range { anchor, head }
+}
+
+/// Extract selected file paths, or the path token under a single caret.
+priv fn felix_selected_paths(text: rope.Slice, sels: felix_core.Selections) -> Vec<str> {
+    let r = sels.primary()
+    if sels.ranges().len() != 1 || r.end() - r.start() != 1 {
+        let out: Vec<str> = []
+        for range in sels.ranges() {
+            let raw = text.slice(range.start(), range.end()).to_str()
+            let trimmed = ex_trim(raw)
+            if !trimmed.is_empty() { out.push(trimmed.to_owned()) }
+        }
+        return move out
+    }
+    let row = text.char_to_line(r.start())
+    let first = std.num.max(text.line_to_char(row), r.start().saturating_sub(1000))
+    let next_row = std.num.min(row + 1, text.len_lines())
+    let last = std.num.min(text.line_to_char(next_row), r.start().saturating_add(1000))
+    let slice = text.slice(first, last)
+    let line = slice.to_str()
+    let cursor = slice.char_to_byte(r.start() - first)
+    match felix_path_token_at(line, cursor) {
+        .Some(token) => [token.replace("\\ ", " ")],
+        .None => [],
+    }
+}
+
+/// Match `(?:\\[ \t]|[\w@./:+#$%?!,;~&=\\-])+` covering `cursor`.
+priv fn felix_path_token_at(line: str, cursor: u64) -> Option<str> {
+    let at: u64 = 0
+    while at < line.len() {
+        let start = at
+        while at < line.len() {
+            if line.byte(at) == '\\' && at + 1 < line.len() && line.byte(at + 1) is ' ' | '\t' {
+                at += 2
+                continue
+            }
+            let d = line.decode_char(at)
+            if felix_is_path_char(d.c) {
+                at += d.len
+            } else {
+                break
+            }
+        }
+        if at > start {
+            if start <= cursor + 1 && at >= cursor {
+                return .Some(line[start..at].clone())
+            }
+        } else {
+            at += line.decode_char(at).len
+        }
+    }
+    .None
+}
+
+priv fn felix_is_path_char(c: std.text.Char) -> bool {
+    if unicode.is_alphanumeric(c) || c == '_' { return true }
+    c is '@' | '.' | '/' | ':' | '+' | '#' | '$' | '%' | '?' | '!' | ',' | ';' | '~' | '&' | '=' | '\\' | '-'
+}
+
+priv fn felix_diagnostic_destination(
+    text: rope.Slice,
+    diagnostics: [red.lsp.Diagnostic],
+    cursor: u64,
+    forward: bool,
+    edge: bool
+) -> Option<felix_core.Range> {
+    let best: Option<felix_core.Range> = .None
+    for d in diagnostics {
+        let range = felix_core.Range {
+            anchor: felix_lsp_char_offset(text, d.range.start),
+            head: felix_lsp_char_offset(text, d.range.end),
+        }
+        let keep = if edge {
+            match best {
+                .None => true,
+                .Some(prev) => if forward { range.anchor >= prev.anchor } else { range.anchor < prev.anchor },
+            }
+        } else if forward {
+            range.anchor > cursor && (best.is_none() || (best is .Some(prev) && range.anchor < prev.anchor))
+        } else {
+            range.anchor < cursor && (best.is_none() || (best is .Some(prev) && range.anchor >= prev.anchor))
+        }
+        if keep { best = .Some(range) }
+    }
+    if !edge && !forward {
+        return best.map { move r => felix_core.Range { anchor: r.head, head: r.anchor } }
+    }
+    best
+}
+
+priv fn felix_lsp_char_offset(text: rope.Slice, pos: red.lsp.Position) -> u64 {
+    if pos.line >= text.len_lines() { return text.len_chars() }
+    let line = text.line(pos.line)
+    let clamped = std.num.min(pos.character, line.len_utf16_cu())
+    let scalar = line.utf16_cu_to_char(clamped)
+    let content_len = felix_line_content_chars(line)
+    text.line_to_char(pos.line) + std.num.min(scalar, content_len)
+}
+
+priv fn felix_line_content_chars(line: rope.Slice) -> u64 {
+    let len = line.len_chars()
+    while len > 0 && line.char(len - 1) is '\n' | '\r' { len -= 1 }
+    len
+}

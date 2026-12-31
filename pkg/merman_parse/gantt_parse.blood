@@ -1,0 +1,414 @@
+// Mermaid Gantt parser and dependency-resolving task scheduler.
+// Ported from merman-core-structured-0.13.1/src/gantt/{parse,model}.rs.
+namespace merman_parse
+
+priv struct GanttRawTask {
+    priv id: str
+    priv task: str
+    priv section: str
+    priv section_index: Option<u64>
+    priv active: bool
+    priv done: bool
+    priv crit: bool
+    priv milestone: bool
+    priv vert: bool
+    priv order: i64
+    priv prev_task_id: Option<str>
+    priv start_is_prev: bool
+    priv start_data: str
+    priv end_data: str
+    priv start_ms: Option<i64> = .None
+    priv end_ms: Option<i64> = .None
+    priv render_end_ms: Option<i64> = .None
+    priv processed: bool = false
+    priv manual_end_time: bool = false
+}
+
+/// Parses a Mermaid Gantt diagram into a canonical `GanttDiagramModel`.
+pub fn parse_gantt(input: str) -> merman_model.GanttDiagramModel fails { merman_model.ParseError } {
+    let (source_title, code) = preprocess_structured_source(input)?
+    let model = merman_model.GanttDiagramModel { source_title }
+    let raw_tasks: Vec<GanttRawTask> = []
+    let task_idx_map: std.Map<str, u64> = std.Map.new()
+    let task_cnt: i64 = 0
+    let last_order: i64 = 0
+    let last_task_id: Option<str> = .None
+    let current_section = ""
+    let current_section_idx: Option<u64> = .None
+    let header_seen = false
+
+    let cursor: u64 = 0
+    let len = code.len()
+    while cursor < len {
+        let line_start = cursor
+        let line_end = gantt_find_lf(code, cursor)
+        let raw_line = code[line_start..line_end]
+        let line = if raw_line.ends_with("\r") { raw_line[0..raw_line.len() - 1] } else { raw_line }
+        cursor = if line_end < len { line_end + 1 } else { len }
+
+        let stripped = strip_gantt_comment(line)
+        let trimmed = trim_start_ecmascript_ws(stripped)
+        if trimmed.is_empty() { continue }
+
+        if !header_seen {
+            if gantt_starts_fixed_kw(trimmed, "gantt") {
+                header_seen = true
+                let rest = trim_start_ecmascript_ws(trimmed[5..])
+                if !rest.is_empty() {
+                    parse_gantt_stmt(
+                        rest.to_owned(),
+                        mut model,
+                        mut raw_tasks,
+                        mut task_idx_map,
+                        mut task_cnt,
+                        mut last_order,
+                        mut last_task_id,
+                        mut current_section,
+                        mut current_section_idx,
+                    )?
+                }
+                continue
+            }
+            fail merman_model.ParseError.DiagramParse {
+                diagram_type: "gantt",
+                message: "expected gantt header",
+            }
+        }
+
+        parse_gantt_stmt(
+            trimmed.to_owned(),
+            mut model,
+            mut raw_tasks,
+            mut task_idx_map,
+            mut task_cnt,
+            mut last_order,
+            mut last_task_id,
+            mut current_section,
+            mut current_section_idx,
+        )?
+    }
+
+    compile_gantt_tasks(mut raw_tasks, task_idx_map, model)?
+    let out_tasks: Vec<merman_model.GanttTask> = []
+    for rt in raw_tasks {
+        let .Some(s_ms) = rt.start_ms else {
+            fail merman_model.ParseError.DiagramParse {
+                diagram_type: "gantt",
+                message: "task `${rt.id}` has unresolved startTime",
+            }
+        }
+        let .Some(e_ms) = rt.end_ms else {
+            fail merman_model.ParseError.DiagramParse {
+                diagram_type: "gantt",
+                message: "task `${rt.id}` has unresolved endTime",
+            }
+        }
+        let start_c: merman_model.GanttStartConstraint = if rt.start_is_prev {
+            .PreviousTaskEnd { dependency_id: rt.prev_task_id.clone() }
+        } else if gantt_relative_ids(rt.start_data, "after") is .Some(ids) {
+            .After { dependency_ids: move ids }
+        } else {
+            .Fixed { value: rt.start_data.clone() }
+        }
+        let end_c = build_gantt_end_constraint(rt.end_data, model.date_format)
+        out_tasks.push(merman_model.GanttTask {
+            id: rt.id.clone(),
+            task: rt.task.clone(),
+            section: rt.section.clone(),
+            section_index: rt.section_index,
+            task_type: rt.section.clone(),
+            active: rt.active,
+            done: rt.done,
+            crit: rt.crit,
+            milestone: rt.milestone,
+            vert: rt.vert,
+            order: rt.order,
+            prev_task_id: rt.prev_task_id.clone(),
+            start_constraint: move start_c,
+            end_constraint: move end_c,
+            processed: rt.processed,
+            manual_end_time: rt.manual_end_time,
+            start_ms: s_ms,
+            end_ms: e_ms,
+            render_end_ms: rt.render_end_ms,
+        })
+    }
+    model.tasks = move out_tasks
+    move model
+}
+
+priv fn parse_gantt_stmt(
+    stmt: str,
+    mut model: merman_model.GanttDiagramModel,
+    mut raw_tasks: Vec<GanttRawTask>,
+    mut task_idx_map: std.Map<str, u64>,
+    mut task_cnt: i64,
+    mut last_order: i64,
+    mut last_task_id: Option<str>,
+    mut current_section: str,
+    mut current_section_idx: Option<u64>
+) fails { merman_model.ParseError } {
+    if parse_gantt_kw_val(stmt, "dateFormat", true) is .Some(v) {
+        model.date_format = move v; return
+    }
+    if gantt_starts_fixed_kw(stmt, "inclusiveEndDates") {
+        model.inclusive_end_dates = true; return
+    }
+    if gantt_starts_fixed_kw(stmt, "topAxis") {
+        model.top_axis = true; return
+    }
+    if parse_gantt_kw_val(stmt, "axisFormat", true) is .Some(v) {
+        model.axis_format = move v; return
+    }
+    if parse_gantt_kw_val(stmt, "tickInterval", true) is .Some(v) {
+        model.tick_interval = .Some(move v); return
+    }
+    if parse_gantt_kw_val(stmt, "includes", true) is .Some(v) {
+        let cur = std.mem.take(mut model.includes)
+        gantt_merge_csv_lower(mut cur, v)
+        model.includes = move cur
+        return
+    }
+    if parse_gantt_kw_val(stmt, "excludes", true) is .Some(v) {
+        let cur = std.mem.take(mut model.excludes)
+        gantt_merge_csv_lower(mut cur, v)
+        model.excludes = move cur
+        return
+    }
+    if parse_gantt_kw_val(stmt, "todayMarker", false) is .Some(v) {
+        model.today_marker = trim_before_semi(v); return
+    }
+    if parse_gantt_kw_val(stmt, "weekday", true) is .Some(v) {
+        model.weekday = ascii_lowercase(trim_ecmascript_ws(v).to_owned()); return
+    }
+    if parse_gantt_kw_val(stmt, "weekend", true) is .Some(v) {
+        model.weekend = ascii_lowercase(trim_ecmascript_ws(v).to_owned()); return
+    }
+    if parse_gantt_kw_val(stmt, "title", false) is .Some(v) {
+        model.title = if v.is_empty() { .None } else { .Some(move v) }; return
+    }
+    if parse_gantt_kw_val(stmt, "section", false) is .Some(v) {
+        let secs = std.mem.take(mut model.sections)
+        current_section_idx = .Some(secs.len())
+        current_section = v.clone()
+        secs.push(move v)
+        model.sections = move secs
+        return
+    }
+    if parse_gantt_colon_dir(stmt, "accTitle") is .Some(v) {
+        model.acc_title = .Some(trim_ecmascript_ws(v).to_owned()); return
+    }
+    if parse_gantt_colon_dir(stmt, "accDescr") is .Some(v) {
+        model.acc_descr = .Some(trim_ecmascript_ws(v).to_owned()); return
+    }
+    if gantt_starts_fixed_kw(stmt, "click") { return }
+
+    // Task statement: `<taskTxt>:<taskData>` (preserving trailing spaces in `taskTxt`).
+    let .Some(colon) = find_byte_gantt_p(stmt, ':') else {
+        fail merman_model.ParseError.DiagramParse {
+            diagram_type: "gantt",
+            message: "unrecognized statement: $stmt",
+        }
+    }
+    let task_txt = stmt[0..colon].clone()
+    let data_raw = split_before_hash_or_semi(stmt[colon + 1..])
+    if task_txt.is_empty() || data_raw.is_empty() {
+        fail merman_model.ParseError.DiagramParse {
+            diagram_type: "gantt",
+            message: "invalid task statement: expected task text and data",
+        }
+    }
+    let fields = split_gantt_csv(data_raw)
+    let active = false
+    let done = false
+    let crit = false
+    let milestone = false
+    let vert = false
+    let off: u64 = 0
+    while off < fields.len() {
+        let f = trim_ecmascript_ws(fields[off])
+        if f == "active" { active = true; off += 1 }
+        else if f == "done" { done = true; off += 1 }
+        else if f == "crit" { crit = true; off += 1 }
+        else if f == "milestone" { milestone = true; off += 1 }
+        else if f == "vert" { vert = true; off += 1 }
+        else { break }
+    }
+    let rem = fields.len() - off
+    let id = ""
+    let start_is_prev = false
+    let start_data = ""
+    let end_data = ""
+    if rem == 1 {
+        task_cnt += 1
+        id = "task$task_cnt"
+        start_is_prev = true
+        end_data = trim_ecmascript_ws(fields[off]).to_owned()
+    } else if rem == 2 {
+        task_cnt += 1
+        id = "task$task_cnt"
+        start_data = trim_ecmascript_ws(fields[off]).to_owned()
+        end_data = trim_ecmascript_ws(fields[off + 1]).to_owned()
+    } else if rem >= 3 {
+        id = trim_ecmascript_ws(fields[off]).to_owned()
+        start_data = trim_ecmascript_ws(fields[off + 1]).to_owned()
+        end_data = trim_ecmascript_ws(fields[off + 2]).to_owned()
+    } else {
+        task_cnt += 1
+        id = "task$task_cnt"
+        start_is_prev = true
+    }
+
+    let order: i64 = if vert {
+        -1
+    } else {
+        let o = last_order
+        last_order += 1
+        o
+    }
+    let pos = raw_tasks.len()
+    let prev_id = last_task_id.clone()
+    last_task_id = .Some(id.clone())
+    task_idx_map.insert(id.clone(), pos)
+    raw_tasks.push(GanttRawTask {
+        id: move id,
+        task: move task_txt,
+        section: current_section.clone(),
+        section_index: current_section_idx,
+        active,
+        done,
+        crit,
+        milestone,
+        vert,
+        order,
+        prev_task_id: move prev_id,
+        start_is_prev,
+        start_data: move start_data,
+        end_data: move end_data,
+    })
+}
+
+priv fn compile_gantt_tasks(
+    mut tasks: Vec<GanttRawTask>,
+    idx_map: std.Map<str, u64>,
+    model: merman_model.GanttDiagramModel
+) fails { merman_model.ParseError } {
+    let iters: u64 = 0
+    let all = false
+    while !all && iters <= 10 {
+        all = true
+        for i in 0..tasks.len() {
+            let ok = compile_one_gantt_task(mut tasks, i, idx_map, model)?
+            if !ok { all = false }
+        }
+        iters += 1
+    }
+}
+
+priv fn compile_one_gantt_task(
+    mut tasks: Vec<GanttRawTask>,
+    pos: u64,
+    idx_map: std.Map<str, u64>,
+    model: merman_model.GanttDiagramModel
+) -> bool fails { merman_model.ParseError } {
+    if tasks[pos].start_is_prev {
+        if tasks[pos].prev_task_id is .Some(pid) {
+            if (try idx_map.get(pid)).ok() is .Some(pidx) {
+                tasks[pos].start_ms = tasks[pidx].end_ms
+            }
+        }
+    } else {
+        let sdata = tasks[pos].start_data.clone()
+        let resolved = resolve_gantt_start(tasks, idx_map, model.date_format, sdata)?
+        if resolved is .Some(ms) {
+            tasks[pos].start_ms = .Some(ms)
+        }
+    }
+    let .Some(s_ms) = tasks[pos].start_ms else { return false }
+    let edata = tasks[pos].end_data.clone()
+    let e_ms_opt = resolve_gantt_end(tasks, idx_map, s_ms, model.date_format, edata, model.inclusive_end_dates)
+    tasks[pos].end_ms = e_ms_opt
+    tasks[pos].processed = e_ms_opt.is_some()
+    if tasks[pos].processed {
+        let manual = gantt_is_strict_yyyy_mm_dd(edata)
+        tasks[pos].manual_end_time = manual
+        if !model.excludes.is_empty() && !manual {
+            if tasks[pos].end_ms is .Some(em) {
+                let (fixed, render_end) = gantt_adjust_excluded_dates(s_ms, em, model.excludes, model.includes, model.weekend)
+                tasks[pos].end_ms = .Some(fixed)
+                tasks[pos].render_end_ms = render_end
+            }
+        }
+    }
+    tasks[pos].processed
+}
+
+priv fn resolve_gantt_start(
+    tasks: Vec<GanttRawTask>,
+    idx_map: std.Map<str, u64>,
+    date_format: str,
+    raw: str
+) -> Option<i64> fails { merman_model.ParseError } {
+    let s = trim_ecmascript_ws(raw).to_owned()
+    if gantt_relative_ids(s, "after") is .Some(ids) {
+        let has_any = false
+        let best: Option<i64> = .None
+        for id in ids {
+            let .Some(pidx) = (try idx_map.get(id)).ok() else { continue }
+            let pend = tasks[pidx].end_ms
+            if !has_any {
+                has_any = true
+                best = pend
+                continue
+            }
+            if best is .Some(b) && pend is .Some(p) && p > b {
+                best = .Some(p)
+            }
+        }
+        if has_any { return best }
+        return .Some(0)
+    }
+    if gantt_parse_date_ms(date_format, s) is .Some(ms) {
+        return .Some(ms)
+    }
+    fail merman_model.ParseError.DiagramParse {
+        diagram_type: "gantt",
+        message: "Invalid date:$s",
+    }
+}
+
+priv fn resolve_gantt_end(
+    tasks: Vec<GanttRawTask>,
+    idx_map: std.Map<str, u64>,
+    start_ms: i64,
+    date_format: str,
+    raw: str,
+    inclusive: bool
+) -> Option<i64> {
+    let s = trim_ecmascript_ws(raw).to_owned()
+    if gantt_relative_ids(s, "until") is .Some(ids) {
+        let has_any = false
+        let best: Option<i64> = .None
+        for id in ids {
+            let .Some(pidx) = (try idx_map.get(id)).ok() else { continue }
+            let pstart = tasks[pidx].start_ms
+            if !has_any {
+                has_any = true
+                best = pstart
+                continue
+            }
+            if best is .Some(b) && pstart is .Some(p) && p < b {
+                best = .Some(p)
+            }
+        }
+        if has_any { return best }
+        return .Some(0)
+    }
+    if gantt_parse_date_ms(date_format, s) is .Some(ms) {
+        return .Some(if inclusive { ms + GANTT_MS_PER_DAY } else { ms })
+    }
+    if gantt_add_duration(start_ms, s) is .Some(ms) {
+        return .Some(ms)
+    }
+    .Some(start_ms)
+}

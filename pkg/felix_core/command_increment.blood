@@ -1,0 +1,289 @@
+// Ctrl-a and Ctrl-x integer increment/decrement with 128-bit arithmetic and digit grouping.
+// From crates/felix-core/src/command/increment.rs.
+namespace felix_core
+
+// Unsigned 128-bit integer represented as (hi, lo) 64-bit words.
+@derive(Copy, Eq)
+priv struct U128 {
+    priv hi: u64
+    priv lo: u64
+}
+
+priv const U128_ZERO: U128 = U128 { hi: 0, lo: 0 }
+priv const U128_MAX: U128 = U128 { hi: u64.MAX, lo: u64.MAX }
+priv const I128_MAX_MAG: U128 = U128 { hi: 0x7fff_ffff_ffff_ffff, lo: u64.MAX }
+priv const I128_MIN_MAG: U128 = U128 { hi: 0x8000_0000_0000_0000, lo: 0 }
+
+priv fn plan_increment(
+    mut plan: Plan,
+    text: rope.Slice,
+    selections: Selections,
+    initial_amount: i64,
+    step_per_selection: i64
+) {
+    let amount = initial_amount
+    let shift: i64 = 0
+    let ranges: Vec<Range> = []
+    for range in selections.ranges {
+        let start = range.start()
+        let end = range.end()
+        let fragment = text.slice(start, end).to_str()
+        let anchor = add_signed_sat(start, shift)
+        let replacement = match increment_integer(fragment, amount) {
+            .Some(s) => Option.Some(move s),
+            .None => increment_date_time(fragment, amount),
+        }
+        if replacement is .Some(insert) {
+            shift += insert.len().to_i64() - (end - start).to_i64()
+            plan.edits.push(Edit { start, end, insert: move insert })
+        }
+        ranges.push(Range { anchor, head: add_signed_sat(end, shift) })
+        amount = amount.saturating_add(step_per_selection)
+    }
+    if !plan.edits.is_empty() {
+        plan.ranges = move ranges
+        plan.next.mode = .Normal
+        plan.history = .Atomic
+    }
+}
+
+priv fn increment_integer(selected: str, amount: i64) -> Option<str> {
+    if selected.is_empty() || selected.ends_with("_") { return .None }
+    let first = selected.byte(0)
+    if !((first >= '0' && first <= '9') || first == '+' || first == '-') { return .None }
+    let (prefix, radix): (str, u64) = if selected.starts_with("0x") {
+        ("0x", 16)
+    } else if selected.starts_with("0b") {
+        ("0b", 2)
+    } else if selected.starts_with("0o") {
+        ("0o", 8)
+    } else {
+        ("", 10)
+    }
+    let digits: view str = selected[prefix.len()..]
+    let ungrouped = strip_underscores(digits)
+    let width = ungrouped.len()
+    let adjusted = if radix == 10 {
+        increment_decimal(digits, ungrouped, width, amount)?
+    } else {
+        increment_radix(ungrouped, radix, width, amount)?
+    }
+    let formatted = if prefix.is_empty() { move adjusted } else { "$prefix$adjusted" }
+    .Some(group_digits(selected, move formatted, prefix.len()))
+}
+
+priv fn increment_decimal(digits: str, ungrouped: str, width: u64, amount: i64) -> Option<str> {
+    let (orig_neg, orig_mag) = parse_i128(ungrouped)?
+    let (val_neg, val_mag) = i128_sat_add_i64(orig_neg, orig_mag, amount)
+    let mag_str = format_u128_radix(val_mag, 10, false)
+    if ungrouped.starts_with("0") || ungrouped.starts_with("-0") {
+        let orig_is_neg = orig_neg && !u128_is_zero(orig_mag)
+        let val_is_neg = val_neg && !u128_is_zero(val_mag)
+        let pad_width = width
+            .saturating_sub(digits.len() - width)
+            .saturating_sub(if orig_is_neg { 1 } else { 0 })
+            + if val_is_neg { 1 } else { 0 }
+        let digit_width = if val_is_neg { pad_width.saturating_sub(1) } else { pad_width }
+        let padded = zero_pad(move mag_str, digit_width)
+        return .Some(if val_is_neg { "-$padded" } else { move padded })
+    }
+    .Some(if val_neg && !u128_is_zero(val_mag) { "-$mag_str" } else { move mag_str })
+}
+
+priv fn increment_radix(ungrouped: str, radix: u64, width: u64, amount: i64) -> Option<str> {
+    let orig = parse_u128_radix(ungrouped, radix)?
+    let step = U128 { hi: 0, lo: abs_i64(amount) }
+    let value = if amount < 0 { u128_sat_sub(orig, step) } else { u128_sat_add(orig, step) }
+    let upper = if radix == 16 {
+        let up: u64 = 0
+        let lo: u64 = 0
+        for i in 0..ungrouped.len() {
+            let b = ungrouped.byte(i)
+            if std.text.is_ascii_upper(b) { up += 1 }
+            if std.text.is_ascii_lower(b) { lo += 1 }
+        }
+        up > lo
+    } else {
+        false
+    }
+    .Some(zero_pad(format_u128_radix(value, radix, upper), width))
+}
+
+/// Reapply underscore groups from right to left.
+priv fn group_digits(original: str, move adjusted: str, prefix_len: u64) -> str {
+    let first_under = original.find("_") catch { NotFound { .. } => return move adjusted }
+    let trailing = original[first_under + 1..].clone()
+    let parts = trailing.split("_")
+    let groups: Vec<str> = []
+    let tail_len = adjusted.len()
+    let width: u64 = 0
+    let idx = parts.len()
+    while idx > 0 {
+        idx -= 1
+        width = parts[idx].len()
+        if tail_len <= width { break }
+        groups.push(adjusted[tail_len - width..tail_len].clone())
+        tail_len -= width
+    }
+    if adjusted.len() + groups.len() > original.len() && width > 0 {
+        while tail_len.saturating_sub(prefix_len) > width {
+            groups.push(adjusted[tail_len - width..tail_len].clone())
+            tail_len -= width
+        }
+    }
+    let out = adjusted[..tail_len].clone()
+    let gi = groups.len()
+    while gi > 0 {
+        gi -= 1
+        out.push("_")
+        out.push(groups[gi])
+    }
+    move out
+}
+
+priv fn strip_underscores(text: str) -> str {
+    let out = std.text.with_capacity(text.len())
+    for c in text.chars() {
+        if c != '_' { out.push_char(std.text.Char(c)) }
+    }
+    move out
+}
+
+priv fn zero_pad(move text: str, width: u64) -> str {
+    if text.len() >= width { return move text }
+    let out = repeat_str("0", width - text.len())
+    out.push(text)
+    move out
+}
+
+priv fn u128_is_zero(v: U128) -> bool {
+    v.hi == 0 && v.lo == 0
+}
+
+priv fn u128_cmp(a: U128, b: U128) -> i32 {
+    if a.hi < b.hi { return -1 }
+    if a.hi > b.hi { return 1 }
+    if a.lo < b.lo { return -1 }
+    if a.lo > b.lo { return 1 }
+    0
+}
+
+priv fn u128_checked_add(a: U128, b: U128) -> Option<U128> {
+    let lo = a.lo.wrapping_add(b.lo)
+    let carry: u64 = if lo < a.lo { 1 } else { 0 }
+    let hi1 = a.hi.checked_add(b.hi) catch { std.Overflow { .. } => return .None }
+    let hi = hi1.checked_add(carry) catch { std.Overflow { .. } => return .None }
+    .Some(U128 { hi, lo })
+}
+
+priv fn u128_sat_add(a: U128, b: U128) -> U128 {
+    u128_checked_add(a, b) ?? U128_MAX
+}
+
+priv fn u128_sat_sub(a: U128, b: U128) -> U128 {
+    if u128_cmp(a, b) <= 0 { return U128_ZERO }
+    let borrow: u64 = if a.lo < b.lo { 1 } else { 0 }
+    U128 { hi: a.hi - b.hi - borrow, lo: a.lo.wrapping_sub(b.lo) }
+}
+
+priv fn u128_checked_mul_small(a: U128, factor: u64) -> Option<U128> {
+    // factor <= 16, so shift-and-add cannot lose bits.
+    let res = U128_ZERO
+    let acc = a
+    let m = factor
+    while m > 0 {
+        if (m & 1) != 0 { res = u128_checked_add(res, acc)? }
+        m = m >> 1
+        if m > 0 { acc = u128_checked_add(acc, acc)? }
+    }
+    .Some(res)
+}
+
+priv fn u128_div_rem_small(a: U128, div: u64) -> (U128, u64) {
+    let q_hi = a.hi / div
+    let rem = a.hi % div
+    let q_lo: u64 = 0
+    // Long division of (rem * 2^64 + a.lo) by div (div <= 16), 4 bits at a time.
+    let shift: u64 = 64
+    while shift > 0 {
+        shift -= 4
+        let nibble = (a.lo >> shift) & 0xf
+        let cur = (rem << 4) | nibble
+        q_lo = (q_lo << 4) | (cur / div)
+        rem = cur % div
+    }
+    (U128 { hi: q_hi, lo: q_lo }, rem)
+}
+
+priv fn parse_u128_radix(digits: str, radix: u64) -> Option<U128> {
+    if digits.is_empty() { return .None }
+    let acc = U128_ZERO
+    for i in 0..digits.len() {
+        let d = parse_radix_digit(digits.byte(i), radix)?
+        acc = u128_checked_mul_small(acc, radix)?
+        acc = u128_checked_add(acc, U128 { hi: 0, lo: d })?
+    }
+    .Some(acc)
+}
+
+priv fn parse_i128(text: str) -> Option<(bool, U128)> {
+    if text.is_empty() { return .None }
+    let neg = text.byte(0) == '-'
+    let start: u64 = if neg || text.byte(0) == '+' { 1 } else { 0 }
+    let mag = parse_u128_radix(text[start..], 10)?
+    let limit = if neg { I128_MIN_MAG } else { I128_MAX_MAG }
+    if u128_cmp(mag, limit) > 0 { return .None }
+    .Some((neg && !u128_is_zero(mag), mag))
+}
+
+priv fn i128_sat_add_i64(neg: bool, mag: U128, delta: i64) -> (bool, U128) {
+    let d_neg = delta < 0
+    let d_mag = U128 { hi: 0, lo: abs_i64(delta) }
+    if neg == d_neg {
+        let sum = u128_sat_add(mag, d_mag)
+        let limit = if neg { I128_MIN_MAG } else { I128_MAX_MAG }
+        if u128_cmp(sum, limit) > 0 { return (neg, limit) }
+        return (neg && !u128_is_zero(sum), sum)
+    }
+    if u128_cmp(mag, d_mag) >= 0 {
+        let diff = u128_sat_sub(mag, d_mag)
+        (neg && !u128_is_zero(diff), diff)
+    } else {
+        let diff = u128_sat_sub(d_mag, mag)
+        (d_neg && !u128_is_zero(diff), diff)
+    }
+}
+
+priv fn parse_radix_digit(b: u8, radix: u64) -> Option<u64> {
+    let val: u64 = if b >= '0' && b <= '9' {
+        (b - '0').to_u64()
+    } else if b >= 'a' && b <= 'f' {
+        10 + (b - 'a').to_u64()
+    } else if b >= 'A' && b <= 'F' {
+        10 + (b - 'A').to_u64()
+    } else {
+        return .None
+    }
+    if val >= radix { return .None }
+    .Some(val)
+}
+
+priv fn format_u128_radix(v: U128, radix: u64, upper: bool) -> str {
+    if u128_is_zero(v) { return "0" }
+    let digits = if upper { "0123456789ABCDEF" } else { "0123456789abcdef" }
+    let rev: Vec<u8> = []
+    let cur = v
+    while !u128_is_zero(cur) {
+        let (q, r) = u128_div_rem_small(cur, radix)
+        rev.push(digits.byte(r))
+        cur = q
+    }
+    let out = std.text.with_capacity(rev.len())
+    let i = rev.len()
+    while i > 0 {
+        i -= 1
+        let b = rev[i]
+        if b < 128 { out.push_byte(b) }
+    }
+    move out
+}

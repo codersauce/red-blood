@@ -1,0 +1,337 @@
+// Class diagram ASCII/Unicode renderer and structured-text fallback.
+// Ported from merman-ascii-graph-0.13.1/src/class/{projection,render,text}.rs and merman-ascii-0.13.1/src/output/relation.rs.
+namespace merman_ascii
+
+/// Renders a parsed `ClassDiagramModel` under `options`, `viewport`, and `control`.
+pub fn render_class_ascii(
+    model: merman_model.ClassDiagramModel,
+    options: merman_model.AsciiRenderOptions,
+    viewport: merman_model.AsciiViewportPolicy,
+    control: merman_model.OperationControl
+) -> merman_model.AsciiOutput fails { merman_model.AsciiError } {
+    options.validate()?
+    validate_viewport_for_profile(options.layout_profile, viewport)?
+    if !merman_model.DiagramFamily.Class.supports_layout_profile(options.layout_profile) {
+        fail merman_model.AsciiError.InvalidOption {
+            field: "layout_profile",
+            message: "is not admitted for this diagram family",
+        }
+    }
+    if !merman_model.DiagramFamily.Class.supports_graph_presentation(options.graph_presentation) {
+        fail merman_model.AsciiError.InvalidOption {
+            field: "graph_presentation",
+            message: "is not admitted for this diagram family",
+        }
+    }
+    let family = "classDiagram"
+    let ledger = merman_model.ResourceLedger.from_control(control)
+    let profile = options.terminal_width_profile
+
+    let text = render_class_primary(model, options, mut ledger)?
+    let ext = measure_text_extent(text, profile)
+    let overflowed = match viewport.max_width {
+        .Some(limit) => ext.width > limit,
+        .None => false,
+    }
+    if !overflowed || viewport.overflow == .Allow {
+        return build_primary_output(family, text, ext, options.layout_profile, options, viewport, false)
+    }
+    if viewport.overflow == .Error {
+        fail merman_model.AsciiError.WidthOverflow {
+            max_width: viewport.max_width ?? 0,
+            actual_width: ext.width,
+            profile,
+        }
+    }
+    let max_w = viewport.max_width ?? 80
+    let fb = render_class_fallback(model, options, max_w, mut ledger)?
+    build_fallback_output(family, fb, .Some(ext), .WidthOverflow, options, viewport, false)
+}
+
+priv fn render_class_primary(
+    model: merman_model.ClassDiagramModel,
+    options: merman_model.AsciiRenderOptions,
+    mut ledger: merman_model.ResourceLedger
+) -> str fails { merman_model.AsciiError } {
+    if model.classes.is_empty() && model.notes.is_empty() { return "" }
+    let profile = options.terminal_width_profile
+    let unicode = options.structural_charset() == .Unicode
+    let direction = parse_relation_direction(model.direction, "class")?
+
+    let policy = merman_model.GraphLayoutPolicy {
+        routing_space: .Expand,
+        node_padding_x: options.box_border_padding,
+        node_padding_y: 0,
+        rank_gap_x: 5,
+        rank_gap_y: 2,
+        group_padding_x: 3,
+        group_padding_y: 3,
+        group_title_clearance: 3,
+        edge_label_lane_radius: 4,
+        structural_charset: options.structural_charset(),
+        terminal_width_profile: profile,
+    }
+
+    let class_by_id: Map<str, u64> = Map.new()
+    for i in 0..model.classes.len() {
+        let _ = class_by_id.insert(model.classes[i].id.clone(), i)
+    }
+
+    // Order nodes by relation appearance when relations exist (matching class/render.rs).
+    let ordered: Vec<u64> = []
+    let seen: Map<u64, bool> = Map.new()
+    for rel in model.relations {
+        let (a_id, b_id) = if rel.type1 == .None && rel.type2 == .Extension {
+            (rel.id2.clone(), rel.id1.clone())
+        } else {
+            (rel.id1.clone(), rel.id2.clone())
+        }
+        if class_by_id.get_view(a_id) is .Some(ia) && seen.get_view(ia).is_none() {
+            let _ = seen.insert(ia, true)
+            ordered.push(ia)
+        }
+        if class_by_id.get_view(b_id) is .Some(ib) && seen.get_view(ib).is_none() {
+            let _ = seen.insert(ib, true)
+            ordered.push(ib)
+        }
+    }
+    for i in 0..model.classes.len() {
+        if seen.get_view(i).is_none() { ordered.push(i) }
+    }
+
+    let all_nodes: Vec<AsciiGraphNode> = []
+    for idx in ordered {
+        let cls = model.classes[idx]
+        let sections = build_class_sections(cls)
+        let gl = GraphLabel.from_sections(sections, profile)
+        all_nodes.push(AsciiGraphNode {
+            id: cls.id.clone(),
+            label: move gl,
+            shape: .Rect,
+        })
+    }
+    for note in model.notes {
+        let header: Vec<str> = ["note"]
+        let split = merman_parse.split_mermaid_label_lines(note.text)
+        let norm_lines = wrap_node_label_lines(split, .None, profile)
+        let lossy = norm_lines.len() != 1 || norm_lines[0] != note.text
+        for nl in norm_lines { header.push(nl.clone()) }
+        if lossy {
+            let safe_raw = merman_model.normalize_terminal_line_text(note.text)
+            header.push("authored: ${safe_raw.len()})=\"$safe_raw\"")
+        }
+        let gl = GraphLabel.from_sections([move header], profile)
+        all_nodes.push(AsciiGraphNode {
+            id: note.id.clone(),
+            label: move gl,
+            shape: .Rect,
+        })
+    }
+
+    let all_edges: Vec<AsciiGraphEdge> = []
+    for rel in model.relations {
+        let swap = rel.type1 == .None && rel.type2 == .Extension
+        let from_id = if swap { rel.id2 } else { rel.id1 }
+        let to_id = if swap { rel.id1 } else { rel.id2 }
+        let m1 = if swap { rel.type2 } else { rel.type1 }
+        let m2 = if swap { rel.type1 } else { rel.type2 }
+        let mult1: Option<str> = if swap { rel.relation_title_2.clone() } else { rel.relation_title_1.clone() }
+        let mult2: Option<str> = if swap { rel.relation_title_1.clone() } else { rel.relation_title_2.clone() }
+
+        let stroke: GraphEdgeStroke = match rel.line_type {
+            .Line => .Normal,
+            .DottedLine => .Dotted,
+        }
+        let lbl: Option<GraphLabel> = if rel.title.is_empty() {
+            .None
+        } else {
+            let lines: Vec<str> = [merman_model.normalize_terminal_line_text(rel.title)]
+            .Some(GraphLabel.from_lines(move lines, profile))
+        }
+        let slbl = make_opt_endpoint_label(mult1, profile)
+        let elbl = make_opt_endpoint_label(mult2, profile)
+        all_edges.push(AsciiGraphEdge {
+            from: from_id.clone(),
+            to: to_id.clone(),
+            label: move lbl,
+            start_label: move slbl,
+            end_label: move elbl,
+            stroke,
+            start_marker: class_rel_marker(m1, unicode),
+            end_marker: class_rel_marker(m2, unicode),
+            length: 1,
+        })
+    }
+    for note in model.notes {
+        if note.class_id is .Some(cid) {
+            all_edges.push(AsciiGraphEdge {
+                from: note.id.clone(),
+                to: cid.clone(),
+                label: .None,
+                stroke: .Dotted,
+                start_marker: .Open,
+                end_marker: .Open,
+                length: 1,
+            })
+        }
+    }
+
+    let all_groups: Vec<AsciiGraphGroup> = []
+    for ns in model.namespaces {
+        if ns.classes.is_empty() { continue }
+        let ns_lines: Vec<str> = [merman_model.normalize_terminal_line_text(ns.name)]
+        let ns_title = GraphLabel.from_lines(move ns_lines, profile)
+        let ns_nodes: Vec<str> = []
+        for cid in ns.classes { ns_nodes.push(cid.clone()) }
+        all_groups.push(AsciiGraphGroup {
+            id: "ns_${ns.name}",
+            title: move ns_title,
+            direction: .None,
+            nodes: move ns_nodes,
+        })
+    }
+
+    render_connected_components(direction, all_nodes, all_edges, all_groups, policy, mut ledger)?
+}
+
+priv fn make_opt_endpoint_label(
+    raw: Option<str>,
+    profile: merman_model.TerminalWidthProfile
+) -> Option<GraphLabel> {
+    let .Some(s) = raw else { return .None }
+    if s.is_empty() { return .None }
+    let lines: Vec<str> = [merman_model.normalize_terminal_line_text(s)]
+    .Some(GraphLabel.from_lines(move lines, profile))
+}
+
+priv fn build_class_sections(cls: merman_model.ClassNode) -> Vec<Vec<str>> {
+    let header: Vec<str> = []
+    for ann in cls.annotations {
+        header.push("<<${merman_model.normalize_terminal_line_text(ann)}>>")
+    }
+    let decoded = merman_model.decode_html_entities_to_unicode(cls.text)
+    let disclose_text = decoded != cls.text
+    let title = merman_model.normalize_terminal_line_text(decoded)
+    if !cls.type_param.is_empty() {
+        title.push("<")
+        title.push(merman_model.normalize_terminal_line_text(cls.type_param))
+        title.push(">")
+    }
+    header.push(move title)
+    if disclose_text {
+        header.push("text: \"${merman_model.normalize_terminal_line_text(cls.text)}\"")
+    }
+    if cls.text != cls.id {
+        header.push("id: \"${merman_model.normalize_terminal_line_text(cls.id)}\"")
+    }
+    let sections: Vec<Vec<str>> = [move header]
+    if !cls.members.is_empty() {
+        let mlines: Vec<str> = []
+        for m in cls.members {
+            let line = merman_model.normalize_terminal_line_text(m.display_text)
+            if !m.classifier.is_empty() { line.push(m.classifier) }
+            if !line.is_empty() { mlines.push(move line) }
+        }
+        if !mlines.is_empty() { sections.push(move mlines) }
+    }
+    if !cls.methods.is_empty() {
+        let mlines: Vec<str> = []
+        for m in cls.methods {
+            let line = merman_model.normalize_terminal_line_text(m.display_text)
+            if !m.classifier.is_empty() { line.push(m.classifier) }
+            if !line.is_empty() { mlines.push(move line) }
+        }
+        if !mlines.is_empty() { sections.push(move mlines) }
+    }
+    move sections
+}
+
+priv fn class_rel_marker(rt: merman_model.ClassRelationType, unicode: bool) -> GraphEdgeMarker {
+    if unicode {
+        return match rt {
+            .None => .Open,
+            .Extension => .Terminal { left: "◁", right: "▷", up: "△", down: "▽" },
+            .Dependency => .Terminal { left: "◀", right: "▶", up: "▲", down: "▼" },
+            .Aggregation => .Terminal { left: "◇", right: "◇", up: "◇", down: "◇" },
+            .Composition => .Terminal { left: "◆", right: "◆", up: "◆", down: "◆" },
+            .Lollipop => .Terminal { left: "○", right: "○", up: "○", down: "○" },
+        }
+    }
+    match rt {
+        .None => .Open,
+        .Extension => .Terminal { left: "<|", right: "|>", up: "^", down: "v" },
+        .Dependency => .Terminal { left: "<", right: ">", up: "^", down: "v" },
+        .Aggregation => .Terminal { left: "o", right: "o", up: "o", down: "o" },
+        .Composition => .Terminal { left: "*", right: "*", up: "*", down: "*" },
+        .Lollipop => .Terminal { left: "()", right: "()", up: "o", down: "o" },
+    }
+}
+
+/// Renders a Class diagram as structured text fallback matching `merman-ascii/src/output/relation.rs`.
+pub fn render_class_fallback(
+    model: merman_model.ClassDiagramModel,
+    options: merman_model.AsciiRenderOptions,
+    max_width: u64,
+    mut ledger: merman_model.ResourceLedger
+) -> str fails { merman_model.AsciiError } {
+    let doc = ReadingDoc.new(max_width, options.terminal_width_profile)?
+    let family = "classDiagram"
+    for cls in model.classes {
+        doc.line(cls.id, family, mut ledger)?
+        if cls.text != cls.id {
+            doc.indented(1, cls.text, family, mut ledger)?
+        }
+        for m in cls.members {
+            let txt = if m.display_text.is_empty() { m.id } else { m.display_text }
+            doc.indented(1, txt, family, mut ledger)?
+        }
+        for m in cls.methods {
+            let txt = if m.display_text.is_empty() { m.id } else { m.display_text }
+            doc.indented(1, txt, family, mut ledger)?
+        }
+    }
+    for note in model.notes {
+        doc.line(note.text, family, mut ledger)?
+    }
+    for rel in model.relations {
+        let start = class_marker_name(rel.type1)
+        let end = class_marker_name(rel.type2)
+        let stroke = match rel.line_type {
+            .DottedLine => "..",
+            .Line => "--",
+        }
+        let parts: Vec<str> = [rel.id1.clone()]
+        if rel.relation_title_1 is .Some(v) && !v.is_empty() {
+            parts.push("\"$v\"")
+        }
+        if start != "none" { parts.push("[$start]") }
+        parts.push(stroke.clone())
+        if end != "none" { parts.push("[$end]") }
+        if rel.relation_title_2 is .Some(v) && !v.is_empty() {
+            parts.push("\"$v\"")
+        }
+        if rel.title.is_empty() {
+            parts.push(rel.id2.clone())
+        } else {
+            parts.push("${rel.id2}: ${rel.title}")
+        }
+        let joined = ""
+        for i in 0..parts.len() {
+            if i > 0 { joined.push(" ") }
+            joined.push(parts[i])
+        }
+        doc.line(joined, family, mut ledger)?
+    }
+    doc.finish()
+}
+
+priv fn class_marker_name(rt: merman_model.ClassRelationType) -> str {
+    match rt {
+        .None => "none",
+        .Extension => "inheritance",
+        .Dependency => "arrow",
+        .Aggregation => "aggregation",
+        .Composition => "composition",
+        .Lollipop => "lollipop",
+    }
+}

@@ -1,0 +1,396 @@
+// High-level Sequence ASCII/Unicode renderer, Auto layout selection, and fallback serializer.
+// Ported from merman-ascii-sequence-0.13.1/src/sequence/{plan,render,row_document}.rs and sequence.rs.
+namespace merman_ascii
+
+/// Renders a parsed `SequenceDiagramModel` under `options`, `viewport`, and `control`.
+pub fn render_sequence_ascii(
+    model: merman_model.SequenceDiagramModel,
+    options: merman_model.AsciiRenderOptions,
+    viewport: merman_model.AsciiViewportPolicy,
+    control: merman_model.OperationControl
+) -> merman_model.AsciiOutput fails { merman_model.AsciiError } {
+    options.validate()?
+    validate_viewport_for_profile(options.layout_profile, viewport)?
+    let family = "sequence"
+    let ledger = merman_model.ResourceLedger.from_control(control)
+    let profile = options.terminal_width_profile
+
+    let automatic = options.layout_profile == .Auto
+    let first_profile = if automatic { merman_model.AsciiLayoutProfile.Canonical } else { options.layout_profile }
+    let first_opts = options.with_layout_profile(first_profile)
+
+    let best_text = render_sequence_primary(model, first_opts, mut ledger)?
+    let best_extent = measure_text_extent(best_text, profile)
+    let best_profile = first_profile
+
+    let fits_first = match viewport.max_width {
+        .Some(limit) => best_extent.width <= limit,
+        .None => true,
+    }
+
+    let compact_attempted = false
+    if automatic && !fits_first {
+        compact_attempted = true
+        let compact_opts = options.with_layout_profile(.Compact)
+        if (try render_sequence_primary(model, compact_opts, mut ledger)) is .Ok(ctext) {
+            let cext = measure_text_extent(ctext, profile)
+            if cext.width < best_extent.width {
+                best_text = move ctext
+                best_extent = cext
+                best_profile = .Compact
+            }
+        }
+    }
+
+    let overflowed = match viewport.max_width {
+        .Some(limit) => best_extent.width > limit,
+        .None => false,
+    }
+    if !overflowed || viewport.overflow == .Allow {
+        return build_primary_output(
+            family,
+            best_text,
+            best_extent,
+            best_profile,
+            options,
+            viewport,
+            compact_attempted,
+        )
+    }
+    if viewport.overflow == .Error {
+        fail merman_model.AsciiError.WidthOverflow {
+            max_width: viewport.max_width ?? 0,
+            actual_width: best_extent.width,
+            profile,
+        }
+    }
+    let max_w = viewport.max_width ?? 80
+    let fb_text = render_sequence_fallback(model, options, max_w, mut ledger)?
+    build_fallback_output(
+        family,
+        fb_text,
+        .Some(best_extent),
+        .WidthOverflow,
+        options,
+        viewport,
+        compact_attempted,
+    )
+}
+
+/// Renders the primary diagrammatic Sequence representation for one resolved layout profile.
+pub fn render_sequence_primary(
+    model: merman_model.SequenceDiagramModel,
+    options: merman_model.AsciiRenderOptions,
+    mut ledger: merman_model.ResourceLedger
+) -> str fails { merman_model.AsciiError } {
+    let policy = merman_model.resolve_sequence_policy(options)
+    let diagram = from_sequence_model(model, policy, mut ledger)?
+    let chars = sequence_chars_for_charset(policy.structural_charset)
+    let layout = calculate_sequence_layout(diagram, policy, mut ledger)?
+    apply_note_gutters(diagram, mut layout, mut ledger)?
+
+    let (rows, footprints, forest, frames) = build_sequence_body_rows(diagram, layout, chars, mut ledger)?
+    let framed = render_sequence_control_frames(move rows, footprints, forest, frames, layout, chars, mut ledger)?
+    let boxed = render_sequence_boxes(move framed, diagram, layout, chars)?
+    let final_rows = prepend_sequence_title(move boxed, model.title, layout.policy)
+    encode_sequence_rows(final_rows, mut ledger)?
+}
+
+priv struct SeqRowBuildState {
+    priv active_counts: Vec<u64>
+    priv visible_actors: Vec<bool>
+    priv created_at_msg: Map<u64, Vec<u64>>
+    priv destroyed_at_msg: Map<u64, Vec<u64>>
+    priv rows: Vec<SequenceLine> = []
+    priv footprints: Vec<SeqRowFootprint> = []
+    priv frames: Vec<SeqControlFrame> = []
+    priv forest: SeqControlFrameForest = SeqControlFrameForest {}
+    priv active_nodes: Vec<u64> = []
+}
+
+priv fn build_sequence_body_rows(
+    diagram: AsciiSequenceDiagram,
+    layout: SequenceLayout,
+    chars: SequenceChars,
+    mut ledger: merman_model.ResourceLedger
+) -> (Vec<SequenceLine>, Vec<SeqRowFootprint>, SeqControlFrameForest, Vec<SeqControlFrame>) fails { merman_model.AsciiError } {
+    let active_counts: Vec<u64> = []
+    for _ in 0..diagram.participants.len() { active_counts.push(0) }
+    let visible_actors = initial_visible_actors(diagram)
+    let created_map: Map<u64, Vec<u64>> = Map.new()
+    let destroyed_map: Map<u64, Vec<u64>> = Map.new()
+    for a_idx in 0..diagram.lifecycles.len() {
+        let lc = diagram.lifecycles[a_idx]
+        if lc.created_at is .Some(midx) {
+            push_u64_to_map(mut created_map, midx, a_idx)
+        }
+        if lc.destroyed_at is .Some(midx) {
+            push_u64_to_map(mut destroyed_map, midx, a_idx)
+        }
+    }
+
+    let state = SeqRowBuildState {
+        active_counts: move active_counts,
+        visible_actors: move visible_actors,
+        created_at_msg: move created_map,
+        destroyed_at_msg: move destroyed_map,
+    }
+
+    let header = render_participant_box_rows(diagram, layout, chars, state.visible_actors, false)?
+    push_rendered_batch(mut state, move header)
+
+    walk_seq_items(diagram, diagram.body.roots, 0, layout, chars, mut state, mut ledger)?
+
+    push_single_lifeline(mut state, layout, chars)
+    if layout.policy.mirror_actors {
+        let footer = render_participant_box_rows(diagram, layout, chars, state.visible_actors, true)?
+        push_rendered_batch(mut state, move footer)
+    }
+
+    (move state.rows, move state.footprints, move state.forest, move state.frames)
+}
+
+priv fn push_u64_to_map(mut map: Map<u64, Vec<u64>>, key: u64, value: u64) {
+    let list = match map.remove(key) {
+        .Some(v) => move v,
+        .None => [],
+    }
+    list.push(value)
+    map.insert(key, move list)
+}
+
+priv fn push_rendered_batch(
+    mut state: SeqRowBuildState,
+    move batch: Vec<(SequenceLine, SeqRowFootprint)>
+) {
+    let profile = if batch.is_empty() { merman_model.TerminalWidthProfile.Unicode } else { batch[0].0.profile }
+    for i in 0..batch.len() {
+        let fp = batch[i].1
+        let line = std.mem.replace(mut batch[i].0, SequenceLine.blank(0, profile))
+        state.rows.push(move line)
+        state.footprints.push(fp)
+    }
+}
+
+priv fn push_single_lifeline(mut state: SeqRowBuildState, layout: SequenceLayout, chars: SequenceChars) {
+    let line = build_lifeline_line(layout, chars, state.active_counts, state.visible_actors)
+    let w = line.len()
+    state.rows.push(move line)
+    state.footprints.push(seq_fp_lifeline(w))
+}
+
+priv fn walk_seq_items(
+    diagram: AsciiSequenceDiagram,
+    item_ids: Vec<u64>,
+    depth: u64,
+    layout: SequenceLayout,
+    chars: SequenceChars,
+    mut state: SeqRowBuildState,
+    mut ledger: merman_model.ResourceLedger
+) fails { merman_model.AsciiError } {
+    for item_id in item_ids {
+        ledger.charge_layout_work(1)?
+        match diagram.body.items[item_id] {
+            .Event(ev) => handle_seq_event(diagram, ev, layout, chars, mut state)?,
+            .Control(ctrl) => handle_seq_control(diagram, ctrl, depth + 1, layout, chars, mut state, mut ledger)?,
+        }
+    }
+}
+
+priv fn handle_seq_event(
+    diagram: AsciiSequenceDiagram,
+    ev: SeqEvent,
+    layout: SequenceLayout,
+    chars: SequenceChars,
+    mut state: SeqRowBuildState
+) fails { merman_model.AsciiError } {
+    match ev {
+        .ActivationStart { actor, model_index: _ } => {
+            if actor >= state.active_counts.len() { fail seq_unsupported("activation actor state") }
+            state.active_counts[actor] += 1
+            return
+        },
+        .ActivationEnd { actor, model_index: _ } => {
+            if actor >= state.active_counts.len() || state.active_counts[actor] == 0 {
+                fail seq_unsupported("activation underflow")
+            }
+            state.active_counts[actor] -= 1
+            return
+        },
+        _ => {},
+    }
+
+    let midx = ev.model_index()
+    let created: Vec<u64> = match state.created_at_msg.get_view(midx) {
+        .Some(v) => copy_u64_vec(v),
+        .None => [],
+    }
+    let destroyed: Vec<u64> = match state.destroyed_at_msg.get_view(midx) {
+        .Some(v) => copy_u64_vec(v),
+        .None => [],
+    }
+    for a in created {
+        if a < state.visible_actors.len() { state.visible_actors[a] = true }
+    }
+
+    for _ in 0..layout.policy.message_spacing {
+        push_single_lifeline(mut state, layout, chars)
+    }
+
+    if !created.is_empty() {
+        let lc_rows = render_lifecycle_participants(
+            diagram,
+            layout,
+            chars,
+            state.active_counts,
+            state.visible_actors,
+            created,
+        )?
+        push_rendered_batch(mut state, move lc_rows)
+    }
+
+    match ev {
+        .Message(msg) => {
+            if msg.from >= state.visible_actors.len() || msg.to >= state.visible_actors.len()
+                || !state.visible_actors[msg.from] || !state.visible_actors[msg.to]
+            {
+                fail seq_unsupported("actor lifecycle visibility")
+            }
+            let batch = if msg.from == msg.to {
+                render_seq_self_message(msg, layout, chars, state.active_counts, state.visible_actors, destroyed)?
+            } else {
+                render_seq_message(msg, layout, chars, state.active_counts, state.visible_actors, destroyed)?
+            }
+            push_rendered_batch(mut state, move batch)
+        },
+        .Note(note) => {
+            let batch = render_seq_note(note, layout, chars, state.active_counts, state.visible_actors)
+            push_rendered_batch(mut state, move batch)
+        },
+        _ => {},
+    }
+
+    for a in destroyed {
+        if a < state.visible_actors.len() { state.visible_actors[a] = false }
+    }
+}
+
+priv fn handle_seq_control(
+    diagram: AsciiSequenceDiagram,
+    ctrl: SeqControl,
+    depth: u64,
+    layout: SequenceLayout,
+    chars: SequenceChars,
+    mut state: SeqRowBuildState,
+    mut ledger: merman_model.ResourceLedger
+) fails { merman_model.AsciiError } {
+    ledger.check_nesting_depth(depth)?
+    let frame_idx = state.frames.len()
+    let node_idx = state.forest.nodes.len()
+    let start_boundary = seq_capture_boundary(state.active_counts, state.visible_actors)
+    state.frames.push(SeqControlFrame {
+        kind: ctrl.kind,
+        label: ctrl.label.clone(),
+        participant_span: ctrl.participant_span,
+        start_boundary: move start_boundary,
+        start_row: state.rows.len(),
+    })
+    state.forest.nodes.push(SeqControlFrameNode { frame_index: frame_idx, depth })
+    if state.active_nodes.is_empty() {
+        state.forest.roots.push(node_idx)
+    } else {
+        let parent = state.active_nodes[state.active_nodes.len() - 1]
+        let kids = std.mem.take(mut state.forest.nodes[parent].children)
+        kids.push(node_idx)
+        state.forest.nodes[parent].children = move kids
+    }
+    state.active_nodes.push(node_idx)
+
+    for s_idx in 0..ctrl.sections.len() {
+        if s_idx > 0 {
+            if current_section_start_row(state.frames[frame_idx]) == state.rows.len() {
+                push_single_lifeline(mut state, layout, chars)
+            }
+            if ctrl.sections[s_idx].separator is .Some(sep) {
+                let sb = seq_capture_boundary(state.active_counts, state.visible_actors)
+                let seps = std.mem.take(mut state.frames[frame_idx].separators)
+                seps.push(SeqControlFrameSeparator {
+                    label: sep.label.clone(),
+                    boundary: move sb,
+                    row: state.rows.len(),
+                })
+                state.frames[frame_idx].separators = move seps
+            }
+        }
+        walk_seq_items(diagram, ctrl.sections[s_idx].children, depth, layout, chars, mut state, mut ledger)?
+    }
+
+    if current_section_start_row(state.frames[frame_idx]) == state.rows.len() {
+        push_single_lifeline(mut state, layout, chars)
+    }
+    let end_boundary = seq_capture_boundary(state.active_counts, state.visible_actors)
+    state.frames[frame_idx].end_boundary = .Some(move end_boundary)
+    state.frames[frame_idx].end_row = .Some(state.rows.len() - 1)
+    if (try state.active_nodes.pop()) is .Err(_) {
+        fail seq_unsupported("control tree")
+    }
+}
+
+priv fn current_section_start_row(frame: SeqControlFrame) -> u64 {
+    if frame.separators.is_empty() {
+        frame.start_row
+    } else {
+        frame.separators[frame.separators.len() - 1].row
+    }
+}
+
+priv fn copy_u64_vec(items: Vec<u64>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for v in items { out.push(v) }
+    move out
+}
+
+priv fn prepend_sequence_title(
+    move lines: Vec<SequenceLine>,
+    title_opt: Option<str>,
+    policy: merman_model.SequenceLayoutPolicy
+) -> Vec<SequenceLine> {
+    let .Some(title) = title_opt else { return move lines }
+    if title.is_empty() { return move lines }
+    let profile = policy.terminal_width_profile
+    let norm = merman_model.normalize_terminal_line_text(title)
+    let content_w: u64 = 0
+    for l in lines {
+        if l.len() > content_w { content_w = l.len() }
+    }
+    let title_w = line_display_width(norm, profile)
+    let left = content_w.saturating_sub(title_w) / 2
+    let tline = SequenceLine.blank(left + title_w, profile)
+    tline.write_text(left, norm)
+    tline.trim_right()
+
+    let out: Vec<SequenceLine> = [move tline]
+    for _ in 0..policy.title_bottom_spacing {
+        out.push(SequenceLine.blank(0, profile))
+    }
+    for i in 0..lines.len() {
+        let taken = std.mem.replace(mut lines[i], SequenceLine.blank(0, profile))
+        out.push(move taken)
+    }
+    move out
+}
+
+priv fn encode_sequence_rows(
+    rows: Vec<SequenceLine>,
+    mut ledger: merman_model.ResourceLedger
+) -> str fails { merman_model.AsciiError } {
+    if rows.is_empty() { return "" }
+    let out = ""
+    for row in rows {
+        ledger.charge_document_cells(row.len())?
+        out.push(row.to_text())
+        out.push("\n")
+    }
+    ledger.charge_output_bytes(out.len())?
+    move out
+}

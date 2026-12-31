@@ -1,0 +1,453 @@
+// Main Session.plan dispatch for Normal and Select modes, from crates/felix-core/src/command.rs.
+namespace felix_core
+
+/// Text keys are literal characters. Special keys use names such as
+/// `<esc>`, `<enter>`, and `<a-;>` to avoid collisions with typed text.
+pub fn Session.plan<V: VisualLines, S: SyntaxPairs>(
+    session: Session,
+    text: rope.Slice,
+    selections: Selections,
+    key: str,
+    context: Context<V, S>
+) -> Plan {
+    let p = session_unchanged(session, selections)
+    let register: [str] = context.register ?? []
+    let count = session.count ?? 1
+    let extend = session.mode == .Select
+    if !(key is "j" | "k" | "<down>" | "<up>" | "<c-d>" | "<c-u>" | "g")
+        && !is_all_ascii_digits(key) {
+        p.next.goals.clear()
+    }
+    if session.mode != .Insert
+        && (session.pending is .None | .Goto | .Match | .Bracket { .. } | .View)
+        && key.len() == 1
+        && p.next.push_count_digit(std.text.Char(key.byte(0).to_u32())) {
+        return p
+    }
+    if !(session.pending is .None) || !(key is "g" | "m" | ".") {
+        p.next.selected_register = .None
+    }
+    if session.pending is .View || (session.sticky_view && session.pending is .None) {
+        return session_view_command(session, text, selections, key, context, move p)
+    }
+    if !(session.pending is .None) {
+        return plan_pending(session, text, selections, key, context, move p, count, extend)
+    }
+    if session.mode == .Insert {
+        if key == "<c-r>" {
+            p.next.pending = .InsertRegister { visible: true }
+        } else {
+            plan_insert_key(mut p, text, selections, key, context)
+        }
+        return p
+    }
+    if key != "g" && key != "m" { p.next.count = .None }
+    if key == "G" && session.count.is_some() { p.save_jump = .Some(selections.clone()) }
+    plan_normal_key(mut p, session, text, selections, key, context, register, count, extend)
+    p
+}
+
+priv fn is_all_ascii_digits(text: str) -> bool {
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b < '0' || b > '9' { return false }
+    }
+    true
+}
+
+priv fn plan_normal_key<V: VisualLines, S: SyntaxPairs>(
+    mut p: Plan,
+    session: Session,
+    text: rope.Slice,
+    selections: Selections,
+    key: str,
+    context: Context<V, S>,
+    register: [str],
+    count: u64,
+    extend: bool
+) {
+    match key {
+        "z" | "Z" => {
+            p.next.count = session.count
+            p.next.sticky_view = key == "Z"
+            p.next.pending = .View
+        },
+        "<a-u>" | "<a-U>" => p.host = .Some(.Navigate(.History { later: key == "<a-U>", count })),
+        "<a-(>" | "<a-)>" => plan_rotate_contents(mut p, text, selections, key == "<a-)>", session.count),
+        "&" => plan_align(mut p, text, selections, context.tab_width),
+        "<c-a>" | "<c-x>" => {
+            let step: i64 = if key == "<c-a>" { 1 } else { -1 }
+            let per: i64 = if session.selected_register is .Some('#') { step } else { 0 }
+            plan_increment(mut p, text, selections, step * count.to_i64(), per)
+        },
+        "<c-s>" => p.save_jump = .Some(selections.clone()),
+        "<c-o>" | "<c-i>" | "<tab>" => p.host = .Some(.Jump { forward: key != "<c-o>", count }),
+        "." => p.host = .Some(.RepeatInsert(count)),
+        "|" | "<a-|>" | "!" | "<a-!>" | "$" => plan_start_shell(mut p, key, context.register),
+        "Q" => p.record_macro = .Some(session.selected_register ?? std.text.Char('@')),
+        "q" => p.host = .Some(.ReplayMacro { register: session.selected_register ?? std.text.Char('@'), count }),
+        "<copy-between-registers>" => p.next.pending = .CopyFrom,
+        "\"" => p.next.pending = .SelectRegister,
+        "[" | "]" => {
+            p.next.count = session.count
+            p.next.pending = .Bracket { forward: key == "]" }
+        },
+        "<a-o>" | "<a-up>" => plan_structure(mut p, .Expand),
+        "<a-i>" | "<a-down>" => plan_structure(mut p, .Shrink),
+        "<a-I>" | "<a-s-down>" => plan_structure(mut p, .Children),
+        "<a-a>" => plan_structure(mut p, .Siblings),
+        "<a-n>" | "<a-right>" => plan_structure(mut p, .Next),
+        "<a-p>" | "<a-left>" => plan_structure(mut p, .Previous),
+        "<a-e>" => plan_structure(mut p, .ParentEnd),
+        "<a-b>" => plan_structure(mut p, .ParentStart),
+        "g" => p.next.pending = .Goto,
+        "m" => p.next.pending = .Match,
+        "/" | "?" | "s" | "S" | "K" | "<a-K>" => plan_start_regex(mut p, key, selections, context, register),
+        "r" => p.next.pending = .Replace,
+        "f" | "F" | "t" | "T" => p.next.pending = .Find { command: std.text.Char(key.byte(0).to_u32()), count },
+        "<a-.>" => plan_repeat_motion(mut p, session, text, selections, context, count),
+        "R" => plan_replace_from_register(mut p, text, selections, register, count),
+        "~" | "`" | "<a-`>" => {
+            let reps: Vec<str> = []
+            for r in selections.ranges { reps.push(transform_case_slice(text.slice(r.start(), r.end()), key)) }
+            plan_replace_selections(mut p, selections, move reps)
+        },
+        "x" | "X" | "<a-x>" => plan_set(mut p, selections.transform(text) { r => motion_select_lines(text, r, key, count) }),
+        "C" | "<a-C>" => plan_set(mut p, motion_copies(text, selections, key == "C", count, context.tab_width)),
+        "<a-_>" => plan_merge_consecutive(mut p, text, selections),
+        "<a-s>" => {
+            if query_compile(r"\r?\n") is .Some(prog) {
+                if query_apply(.Split, text, selections, prog, false) is .Some(split) {
+                    plan_set(mut p, move split)
+                }
+            }
+        },
+        "<a-->" => plan_merge_all(mut p, text, selections),
+        "n" | "N" => plan_search_next(mut p, session, text, selections, key, context, register, count, extend),
+        "p" | "P" => plan_paste(mut p, text, selections, register, if key == "p" { .After } else { .Before }, count),
+        "*" | "<a-*>" => plan_search_selection(mut p, text, selections, key == "*"),
+        "_" => plan_trim_selections(mut p, text, selections),
+        "%" => plan_set(mut p, Selections.single(text, Range { anchor: 0, head: text.len_chars() })),
+        "<a-;>" => plan_set(mut p, selections.transform(text) { r => Range { anchor: r.head, head: r.anchor } }),
+        ";" => plan_set(mut p, selections.transform(text) { r => Range.at(text, r.cursor(text)) }),
+        "," => plan_set(mut p, Selections.single(text, selections.primary())),
+        "<a-:>" => plan_set(mut p, selections.transform(text) { r => Range { anchor: r.start(), head: r.end() } }),
+        "v" => plan_toggle_select(mut p, session, text, selections),
+        "<esc>" => p.next.mode = .Normal,
+        "u" => p.host = .Some(.Undo(count)),
+        "U" => p.host = .Some(.Redo(count)),
+        ":" => p.host = .Some(.CommandLine),
+        ">" | "<" | "J" | "<a-J>" => plan_edit_lines(mut p, text, selections, key, count, context),
+        "o" | "O" => plan_open_lines(mut p, text, selections, key == "o", count, context),
+        "i" | "a" | "I" | "A" => plan_enter_insert(mut p, text, selections, key),
+        "h" | "l" | "<left>" | "<right>" => {
+            let forward = key == "l" || key == "<right>"
+            plan_set(mut p, selections.transform(text) { r =>
+                let target = r.cursor(text)
+                for _ in 0..count {
+                    let moved = boundary(text, target, forward)
+                    if moved == target { break }
+                    target = moved
+                }
+                r.move_to(text, target, extend)
+            })
+        },
+        "j" | "k" | "<up>" | "<down>" => {
+            let dist = std.num.min(count, i64.MAX.to_u64()).to_i64()
+            let delta = if key == "j" || key == "<down>" { dist } else { -dist }
+            plan_vertical(mut p, text, selections, delta, context, false)
+        },
+        "<pageup>" | "<pagedown>" | "<c-f>" | "<c-b>" | "<c-u>" | "<c-d>" => plan_page(mut p, text, selections, key, context),
+        "w" | "W" | "e" | "E" | "b" | "B" => plan_set(mut p, selections.transform(text) { r =>
+            motion_word(text, r, key, count, extend)
+        }),
+        "<home>" | "<end>" => plan_set(mut p, selections.transform(text) { r =>
+            motion_goto(text, r, if key == "<home>" { "h" } else { "l" }, .None, extend)
+        }),
+        "G" if session.count.is_some() => plan_set(mut p, selections.transform(text) { r =>
+            motion_goto(text, r, "g", session.count, false)
+        }),
+        "(" | ")" => {
+            let n = p.ranges.len()
+            let shift = if key == ")" { count % n } else { n.saturating_sub(count) % n }
+            p.primary = (p.primary + shift) % n
+        },
+        "<a-,>" if p.ranges.len() > 1 => {
+            let assert .Ok(_) = try p.ranges.remove(p.primary)
+            p.primary = std.num.min(p.primary, p.ranges.len() - 1)
+        },
+        "<a-,>" => p.message = .Some("no selections remaining"),
+        "y" | "d" | "c" | "<a-c>" | "<a-d>" => plan_yank_delete_change(mut p, text, selections, key, context),
+        _ => p.message = .Some("Unimplemented Helix key: $key"),
+    }
+}
+
+priv fn plan_start_shell(mut p: Plan, key: str, register: Option<[str]>) {
+    let kind = match key {
+        "|" => Shell.Pipe,
+        "<a-|>" => Shell.PipeTo,
+        "!" => Shell.Insert,
+        "<a-!>" => Shell.Append,
+        _ => Shell.Keep,
+    }
+    let items: [str] = register ?? []
+    let history = reverse_strings(items)
+    let prompt = prompt_new_owned(.Select, move history)
+    p.next.pending = .Shell { kind, input: move prompt }
+}
+
+priv fn plan_start_regex<V, S>(
+    mut p: Plan,
+    key: str,
+    selections: Selections,
+    context: Context<V, S>,
+    register: [str]
+) {
+    let kind = match key {
+        "/" => Query.Forward,
+        "?" => Query.Backward,
+        "S" => Query.Split,
+        "K" => Query.Keep,
+        "<a-K>" => Query.Remove,
+        _ => Query.Select,
+    }
+    let prompt = if p.search_name == '/' {
+        prompt_new(kind, context.search_history ?? [])
+    } else {
+        let owned = reverse_strings(register)
+        prompt_new_owned(kind, move owned)
+    }
+    p.next.pending = .Regex {
+        register: p.search_name,
+        kind,
+        original: selections.clone(),
+        viewport_start: context.viewport_start,
+        input: move prompt,
+    }
+}
+
+priv fn reverse_strings(items: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    let i = items.len()
+    while i > 0 {
+        i -= 1
+        out.push(items[i].clone())
+    }
+    move out
+}
+
+priv fn plan_repeat_motion<V: VisualLines, S: SyntaxPairs>(
+    mut p: Plan,
+    session: Session,
+    text: rope.Slice,
+    selections: Selections,
+    context: Context<V, S>,
+    count: u64
+) {
+    if session.last_motion is .Some(.Argument(motion)) {
+        let current = selections.clone()
+        for _ in 0..count {
+            let next = argument_motion_apply(motion, text, current, context)
+            if next == current { break }
+            current = move next
+        }
+        plan_set(mut p, move current)
+    } else if session.last_motion is .Some(.Structure(action)) {
+        p.host = .Some(.Structure { action, repetitions: count })
+    }
+}
+
+priv fn plan_merge_consecutive(mut p: Plan, text: rope.Slice, selections: Selections) {
+    let merged: Vec<Range> = []
+    let primary: u64 = 0
+    for i in 0..selections.ranges.len() {
+        let r = selections.ranges[i]
+        if !merged.is_empty() && merged[merged.len() - 1].end() == r.start() {
+            let last_idx = merged.len() - 1
+            let prev = merged[last_idx]
+            let lo = prev.start()
+            let hi = r.end()
+            merged[last_idx] = if prev.head < prev.anchor && r.head < r.anchor {
+                Range { anchor: hi, head: lo }
+            } else {
+                Range { anchor: lo, head: hi }
+            }
+        } else {
+            merged.push(r)
+        }
+        if i == selections.primary_index() { primary = merged.len() - 1 }
+    }
+    let assert .Some(next) = Selections.new(text, move merged, primary)
+    plan_set(mut p, move next)
+}
+
+priv fn plan_merge_all(mut p: Plan, text: rope.Slice, selections: Selections) {
+    let first = selections.ranges[0]
+    let last = selections.ranges[selections.ranges.len() - 1]
+    let bounds = Range { anchor: first.start(), head: last.end() }
+    let range = if first.head < first.anchor && last.head < last.anchor {
+        Range { anchor: bounds.head, head: bounds.anchor }
+    } else {
+        bounds
+    }
+    plan_set(mut p, Selections.single(text, range))
+}
+
+priv fn plan_search_next<V: VisualLines, S>(
+    mut p: Plan,
+    session: Session,
+    text: rope.Slice,
+    selections: Selections,
+    key: str,
+    context: Context<V, S>,
+    register: [str],
+    count: u64,
+    extend: bool
+) {
+    let kind = if key == "n" { Query.Forward } else { Query.Backward }
+    let name = session.selected_register ?? session.last_search_register()
+    let query: Option<str> = if name == '/' {
+        let hist: [str] = context.search_history ?? []
+        if hist.is_empty() { .None } else { .Some(hist[hist.len() - 1].clone()) }
+    } else if register.is_empty() {
+        .None
+    } else {
+        .Some(register[0].clone())
+    }
+    let .Some(q) = query else { return }
+    let .Some(prog) = query_compile(q) else { return }
+    let state = selections.clone()
+    for _ in 0..count {
+        let .Some(next) = query_apply(kind, text, state, prog, extend) else { break }
+        if next == state { break }
+        state = move next
+    }
+    p.viewport_start = .Some(context_search_viewport(context, text, state.primary().cursor(text)))
+    plan_set(mut p, move state)
+}
+
+priv fn plan_search_selection(mut p: Plan, text: rope.Slice, selections: Selections, bounded: bool) {
+    let alternatives: Vec<str> = []
+    for r in selections.ranges {
+        let pattern = regex_escape(text.slice(r.start(), r.end()).to_str())
+        if bounded {
+            if is_word_at(text, r.start()) && (r.start() == 0 || !is_word_at(text, r.start() - 1)) {
+                let prefixed = "\\b"
+                prefixed.push(pattern)
+                pattern = move prefixed
+            }
+            if r.end() > 0 && r.end() < text.len_chars()
+                && is_word_at(text, r.end() - 1) && !is_word_at(text, r.end()) {
+                pattern.push("\\b")
+            }
+        }
+        let exists = false
+        for alt in alternatives {
+            if alt == pattern { exists = true }
+        }
+        if !exists { alternatives.push(move pattern) }
+    }
+    plan_push_query(mut p, std.text.join(alternatives, "|"))
+    if p.search.is_some() {
+        p.next.last_search_register = .Some(p.search_name)
+    }
+}
+
+priv fn is_word_at(text: rope.Slice, i: u64) -> bool {
+    text.get_char(i) is .Some(c) && (c == '_' || unicode.is_alphanumeric(c))
+}
+
+priv fn plan_trim_selections(mut p: Plan, text: rope.Slice, selections: Selections) {
+    let trimmed: Vec<Range> = []
+    let primary: Option<u64> = .None
+    for i in 0..selections.ranges.len() {
+        let r = selections.ranges[i]
+        let slice = text.slice(r.start(), r.end())
+        if first_non_whitespace(slice) is .Some(first) {
+            let trailing = count_trailing_ws(slice)
+            if i == selections.primary_index() { primary = .Some(trimmed.len()) }
+            trimmed.push(range_with_bounds(r, r.start() + first, r.end() - trailing))
+        }
+    }
+    if trimmed.is_empty() {
+        plan_set(mut p, Selections.single(text, Range.at(text, selections.primary().cursor(text))))
+    } else {
+        let idx = primary ?? (trimmed.len() - 1)
+        let assert .Some(next) = Selections.new(text, move trimmed, idx)
+        plan_set(mut p, move next)
+    }
+}
+
+priv fn plan_toggle_select(mut p: Plan, session: Session, text: rope.Slice, selections: Selections) {
+    if session.mode == .Select {
+        p.next.mode = .Normal
+    } else {
+        plan_set(mut p, selections.transform(text) { r =>
+            if r.anchor == r.head && r.head == text.len_chars() {
+                Range { anchor: boundary(text, r.head, false), head: r.head }
+            } else {
+                r
+            }
+        })
+        p.next.mode = .Select
+    }
+}
+
+priv fn plan_yank_delete_change<V, S>(
+    mut p: Plan,
+    text: rope.Slice,
+    selections: Selections,
+    key: str,
+    context: Context<V, S>
+) {
+    if key == "y" { p.next.mode = .Normal }
+    if !key.starts_with("<a-") && p.register_name != '_' {
+        if p.register_name is '#' | '.' | '%' {
+            let name = std.text.from_scalar(p.register_name)
+            p.message = .Some("Register $name does not support writing")
+            return
+        }
+        let values: Vec<str> = []
+        for r in selections.ranges { values.push(text.slice(r.start(), r.end()).to_str()) }
+        p.register = .Some(move values)
+    }
+    if key == "y" { return }
+    let change = key == "c" || key == "<a-c>"
+    let whole_lines = change && all_whole_multi_lines(text, selections)
+    if whole_lines {
+        let newline = document_newline(text)
+        let removed: u64 = 0
+        let added: u64 = 0
+        p.ranges.clear()
+        for r in selections.ranges {
+            let leading = skip_line_indent(text, r.end()) - r.end()
+            let indent = if context_has_newline_indent(context, r.start()) {
+                context_indentation_at(context, r.start(), 0)
+            } else {
+                context_indent_level_of(context, text.slice(r.end(), r.end() + leading))
+            }
+            let insert = "$indent$newline"
+            let caret = r.start() - removed + added + indent.char_count()
+            p.ranges.push(Range { anchor: caret, head: caret })
+            removed += r.end() - r.start()
+            added += insert.char_count()
+            p.edits.push(Edit { start: r.start(), end: r.end(), insert: move insert })
+        }
+    } else {
+        plan_replace(mut p, selections.ranges(), "")
+    }
+    p.history = if change { .Begin } else { .Atomic }
+    p.next.mode = if change { .Insert } else { .Normal }
+}
+
+priv fn all_whole_multi_lines(text: rope.Slice, selections: Selections) -> bool {
+    for r in selections.ranges {
+        let (first, last) = range_lines(r, text)
+        if text.slice(r.start(), r.end()).len_lines() <= 1
+            || r.start() != text.line_to_char(first)
+            || r.end() != text.line_to_char(last + 1) {
+            return false
+        }
+    }
+    true
+}

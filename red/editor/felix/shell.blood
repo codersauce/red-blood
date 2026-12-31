@@ -1,0 +1,390 @@
+// Background Helix shell pipelines, changed-files Git scan, and shell completion, from src/editor/felix/shell.rs.
+namespace red.editor
+
+/// Maximum bytes read from stdout, stderr, or combined shell outputs per job (8 MiB).
+priv const FELIX_SHELL_OUTPUT_LIMIT: u64 = 8 * 1024 * 1024
+
+priv struct FelixShellRequest {
+    priv job_id: u64
+    priv kind: felix_core.Shell
+    priv command: str
+    priv cwd: std.path.OsPath
+    priv rope: rope.Rope
+    priv selections: felix_core.Selections
+}
+
+priv struct FelixShellReply {
+    priv job_id: u64
+    priv result: Result<Vec<Option<str>>, str>
+}
+
+/// Linear channels and active cancellation handles owned by `ChildHost` outside `Editor`.
+priv struct FelixChildChannels {
+    priv shell_requests: std.sync.Channel<FelixShellRequest>
+    priv shell_replies: std.sync.Channel<FelixShellReply>
+    priv active_shell_child: Mutex<Option<(u64, red.system.children.Id)>>
+    priv cancelled_shell_job: Mutex<Option<u64>>
+    priv changed_requests: std.sync.Channel<FelixChangedFilesRequest>
+    priv changed_replies: std.sync.Channel<FelixChangedFilesReply>
+    priv changed_cancel: Mutex<Option<std.tasks.CancelSource>>
+    priv git_head_requests: std.sync.Channel<FelixGitHeadRequest>
+    priv git_head_replies: std.sync.Channel<Option<str>>
+}
+
+priv fn new_felix_child_channels() -> FelixChildChannels {
+    FelixChildChannels {
+        shell_requests: std.sync.Channel.new(4),
+        shell_replies: std.sync.Channel.new(4),
+        active_shell_child: Mutex.new(.None),
+        cancelled_shell_job: Mutex.new(.None),
+        changed_requests: std.sync.Channel.new(4),
+        changed_replies: std.sync.Channel.new(4),
+        changed_cancel: Mutex.new(.None),
+        git_head_requests: std.sync.Channel.new(2),
+        git_head_replies: std.sync.Channel.new(2),
+    }
+}
+
+priv fn shutdown_felix_child_channels(host: ChildHost) {
+    host.felix.shell_requests.close()
+    host.felix.shell_replies.close()
+    host.felix.changed_requests.close()
+    host.felix.changed_replies.close()
+    host.felix.git_head_requests.close()
+    host.felix.git_head_replies.close()
+    if host.felix.active_shell_child.with({ slot => slot.take() }) is .Some((_, child)) {
+        host.service.stop(child, .Some(.Kill))
+    }
+    cancel_felix_changed_files_on(host)
+}
+
+priv fn close_felix_child_channels(move channels: FelixChildChannels) {
+    let FelixChildChannels {
+        shell_requests, shell_replies, active_shell_child, cancelled_shell_job,
+        changed_requests, changed_replies, changed_cancel,
+        git_head_requests, git_head_replies
+    } = move channels
+    std.sync.Channel.release(move shell_requests)
+    std.sync.Channel.release(move shell_replies)
+    let _ = Mutex.into_inner(move active_shell_child)
+    let _ = Mutex.into_inner(move cancelled_shell_job)
+    std.sync.Channel.release(move changed_requests)
+    std.sync.Channel.release(move changed_replies)
+    std.sync.Channel.release(move git_head_requests)
+    std.sync.Channel.release(move git_head_replies)
+    if Mutex.into_inner(move changed_cancel) is .Some(source) {
+        source.cancel()
+        std.tasks.CancelSource.close(move source)
+    }
+}
+
+/// Worker loop servicing Helix `|`, `!`, `Alt-|`, `Alt-!`, `$` shell pipelines.
+priv fn run_felix_shell_workers(host: ChildHost, waker: tty.Waker) needs { ShellPump } {
+    while run_felix_shell_step(host) { waker.wake() }
+}
+
+priv fn run_felix_shell_workers_headless(host: ChildHost) needs { ShellPump } {
+    while run_felix_shell_step(host) {}
+}
+
+priv fn run_felix_shell_step(host: ChildHost) -> bool needs { ShellPump } {
+    let .Ok(req) = try host.felix.shell_requests.recv() else { return false }
+    let job_id = req.job_id
+    let outcome = try run_felix_shell_batch(host, move req)
+    let _ = host.felix.active_shell_child.with { slot =>
+        if slot is .Some((active_id, _)) && active_id == job_id { slot = .None }
+    }
+    let result: Result<Vec<Option<str>>, str> = match move outcome {
+        .Ok(outputs) => .Ok(move outputs),
+        .Err(Error { message }) => .Err(move message),
+    }
+    host.felix.shell_replies.send(FelixShellReply { job_id, result: move result }).is_ok()
+}
+
+priv fn run_felix_shell_batch(
+    host: ChildHost,
+    move req: FelixShellRequest
+) -> Vec<Option<str>> needs { ShellPump } fails { Error } {
+    let outputs: Vec<Option<str>> = []
+    let cached: Option<str> = .None
+    let total_bytes: u64 = 0
+    for r in req.selections.ranges() {
+        if felix_shell_is_cancelled(host, req.job_id) {
+            fail Error { message: "Shell command cancelled" }
+        }
+        let slice = req.rope.slice(r.start(), r.end())
+        let shared = req.kind is .Insert | .Append
+        let output: Option<str> = if cached is .Some(value) {
+            .Some(value.clone())
+        } else {
+            let input: Option<str> = if !shared { .Some(slice.to_str()) } else { .None }
+            let (success, value) = invoke_felix_shell(host, req.job_id, req.command, req.cwd, input)?
+            if req.kind == .Keep {
+                if success { .Some("") } else { .None }
+            } else {
+                if !success { fail Error { message: move value } }
+                let len = slice.len_chars()
+                let ends_nl = len > 0 && slice.get_char(len - 1) is .Some('\n')
+                if !ends_nl && value.ends_with("\n") {
+                    value = value[..value.len() - 1].clone()
+                    if value.ends_with("\r") { value = value[..value.len() - 1].clone() }
+                }
+                if shared { cached = .Some(value.clone()) }
+                .Some(if req.kind == .PipeTo { "" } else { move value })
+            }
+        }
+        if output is .Some(s) { total_bytes += s.len() }
+        if total_bytes > FELIX_SHELL_OUTPUT_LIMIT {
+            fail Error { message: "Combined shell output exceeds 8 MiB" }
+        }
+        outputs.push(move output)
+    }
+    move outputs
+}
+
+/// Run one shell command in its own process group, enforcing the 8 MiB output cap and cancellation.
+priv fn invoke_felix_shell(
+    host: ChildHost,
+    job_id: u64,
+    command: str,
+    cwd: std.path.OsPath,
+    input: Option<str>
+) -> (bool, str) needs { ShellPump } fails { Error } {
+    // Helix defaults to a POSIX shell on Unix even when the interactive shell is Fish.
+    let (shell, flag) = shell_invocation(.None)
+    let stdin_mode: red.system.children.Input = if input.is_some() {
+        .Pipe { messages: 16, bytes: 64 * 1024 }
+    } else {
+        .Null
+    }
+    let spec = red.system.children.Spec {
+        argv: [move shell, program_argument(flag), program_argument(command)],
+        cwd: .Some(cwd.clone()),
+        group: .Own,
+        stdin: stdin_mode,
+        stop: .Kill,
+        end: .Drained,
+        end_group: true,
+    }
+    let poller = std.sys.Poll.open() catch {
+        error => fail Error { message: "could not open shell poller: ${error.kind.message()}" },
+    }
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    let wake = poller.waker(std.sys.Token { raw: 1 }) catch {
+        error => fail Error { message: "could not wake shell worker: ${error.kind.message()}" },
+    }
+    defer std.sys.Waker.release(move wake)
+    let child = host.service.start(move spec, .Some(wake)) catch {
+        error => fail Error { message: "could not start shell: $error" },
+    }
+    errdefer {
+        host.service.stop(child, .Some(.Kill))
+        host.service.release(child)
+    }
+    host.felix.active_shell_child.with { slot => slot = .Some((job_id, child)) }
+    if felix_shell_is_cancelled(host, job_id) {
+        fail Error { message: "Shell command cancelled" }
+    }
+    let feed = FilterInput {
+        bytes: match input { .Some(text) => std.bytes.of_str(text), .None => [] },
+        sealed: input.is_none(),
+    }
+    let (out, err, report) = drain_felix_shell_child(host, child, job_id, mut feed, mut poller)?
+    if report.error is .Some(.Spawn(code)) {
+        fail Error { message: "could not start shell: ${std.sys.io_of(code, command).kind.message()}" }
+    }
+    if report.error is .Some(.Cancelled) {
+        fail Error { message: "Shell command cancelled" }
+    }
+    let success = report.status == .Some(.Code(0))
+    // Helix treats stderr as output, including on nonzero exit.
+    let has_output = success || !err.is_empty()
+    let message: str = if !err.is_empty() {
+        std.text.from_utf8_lossy(err)
+    } else if success {
+        std.text.from_utf8_lossy(out)
+    } else if report.status is .Some(.Code(code)) {
+        "Shell command failed: status $code"
+    } else {
+        "Shell command failed"
+    }
+    (has_output, move message)
+}
+
+priv fn drain_felix_shell_child(
+    host: ChildHost,
+    child: red.system.children.Id,
+    job_id: u64,
+    mut feed: FilterInput,
+    mut poller: std.sys.Poller
+) -> (Vec<u8>, Vec<u8>, red.system.children.Completion) needs { ShellPump } fails { Error } {
+    let stdout_bytes: Vec<u8> = []
+    let stderr_bytes: Vec<u8> = []
+    let events: Vec<std.sys.PollEvent> = []
+    loop {
+        if felix_shell_is_cancelled(host, job_id) {
+            fail Error { message: "Shell command cancelled" }
+        }
+        feed_shell_input(host, child, mut feed)?
+        let next = host.service.next(child) catch {
+            error => fail Error { message: "could not read shell output: $error" },
+        }
+        let .Some(event) = next else {
+            let _ = std.sys.Poll.wait(mut poller, mut events, .None) catch {
+                error => fail Error { message: "could not wait for shell: ${error.kind.message()}" },
+            }
+            continue
+        }
+        match move event {
+            .Output { stream, message } => {
+                if stream == .Stdout {
+                    for b in message.bytes { stdout_bytes.push(b) }
+                    if stdout_bytes.len() > FELIX_SHELL_OUTPUT_LIMIT {
+                        fail Error { message: "Shell output exceeds 8 MiB" }
+                    }
+                } else {
+                    for b in message.bytes { stderr_bytes.push(b) }
+                    if stderr_bytes.len() > FELIX_SHELL_OUTPUT_LIMIT {
+                        fail Error { message: "Shell output exceeds 8 MiB" }
+                    }
+                }
+            },
+            .InputFailed(_) => feed.sealed = true,
+            .Started | .Written(_) | .Closed { .. } => {},
+            .Finished(report) => return (move stdout_bytes, move stderr_bytes, move report),
+        }
+    }
+}
+
+priv fn felix_shell_is_cancelled(host: ChildHost, job_id: u64) -> bool {
+    host.felix.cancelled_shell_job.with { slot => slot == .Some(job_id) }
+}
+
+/// Start one background Felix shell job against a snapshot of the active buffer.
+priv fn start_felix_shell(
+    mut editor: Editor,
+    kind: felix_core.Shell,
+    move command: str,
+    selections: felix_core.Selections,
+    services: Services
+) fails { Error } {
+    if editor.felix.shell_job.is_some() {
+        fail Error { message: "A shell command is already running" }
+    }
+    let .Some(owner) = felix_owner(editor) else {
+        fail Error { message: "Shell command requires a document window" }
+    }
+    let .Some(host) = services.children else {
+        fail Error { message: "Shell commands are unavailable without a child service" }
+    }
+    let job_id = editor.felix.next_shell_job_id
+    editor.felix.next_shell_job_id += 1
+    let request = FelixShellRequest {
+        job_id,
+        kind,
+        command: move command,
+        cwd: editor.git.working_directory.clone(),
+        rope: current_buffer(editor.documents).contents_snapshot().to_owned(),
+        selections: selections.clone(),
+    }
+    if host.felix.shell_requests.try_send(move request).is_err() {
+        fail Error { message: "Shell command queue is busy" }
+    }
+    editor.felix.shell_job = .Some(FelixShellState {
+        job_id, owner, selections: selections.clone(), kind, tail: .None
+    })
+}
+
+/// Cancel the active Felix shell job and kill its process group.
+priv fn cancel_felix_shell(mut felix: Felix, services: Services) {
+    let .Some(job) = felix.shell_job.take() else { return }
+    let .Some(host) = services.children else { return }
+    host.felix.cancelled_shell_job.with { slot => slot = .Some(job.job_id) }
+    let active: Option<red.system.children.Id> = host.felix.active_shell_child.with { slot =>
+        if slot is .Some((id, child)) && id == job.job_id { .Some(child) } else { .None }
+    }
+    if active is .Some(child) { host.service.stop(child, .Some(.Kill)) }
+}
+
+/// Cancel an active Felix shell job on `Ctrl-c` in its originating document window.
+priv fn interrupt_felix_shell(
+    mut editor: Editor,
+    event: tty.Event,
+    services: Services
+) -> bool {
+    let .Some(job) = editor.felix.shell_job.take() else { return false }
+    let interrupts = match event {
+        .Key(key) => !(key.kind is .Release),
+        .Paste(_) => true,
+        .Mouse(mouse) => !(mouse.kind is .Moved),
+        _ => false,
+    }
+    if interrupts { job.tail = .None }
+    let source_doc = job.owner.doc
+    let source_view = job.owner.view
+    let is_ctrl_c = event is .Key(key) && key.code is .Char('c') && key.modifiers == tty.KeyModifiers.CONTROL
+    if is_ctrl_c
+        && felix_shell_surface(editor)
+        && current_buffer(editor.documents).id() == source_doc
+        && editor.screen.window_manager.active_stable_window_id() == .Some(source_view)
+        && !editor.felix.session.awaiting_input() {
+        editor.felix.shell_job = .Some(move job)
+        cancel_felix_shell(mut editor.felix, services)
+        set_legacy_message(mut editor.notifications, .Some("Shell command cancelled"), services.now.monotonic)
+        return true
+    }
+    editor.felix.shell_job = .Some(move job)
+    false
+}
+
+priv fn felix_shell_surface(editor: Editor) -> bool {
+    editor.dialogs.current_dialog.is_none()
+        && !has_focused_panel(editor)
+        && !workspace_active(editor)
+        && !has_term(editor.input.mode)
+}
+
+/// Drain completed Felix shell job replies during `service_children`.
+priv fn service_felix_shell(
+    mut editor: Editor,
+    host: ChildHost,
+    services: Services
+) -> bool needs { ActionServices } {
+    let changed = false
+    while host.felix.shell_replies.try_recv() is .Ok(reply) {
+        changed = true
+        let .Some(job) = editor.felix.shell_job.take() else { continue }
+        if job.job_id != reply.job_id {
+            editor.felix.shell_job = .Some(move job)
+            continue
+        }
+        let current_sel = felix_active_selection(editor).map { move s => s.to_owned() }
+        if felix_owner(editor) != .Some(job.owner)
+            || current_sel != .Some(job.selections.clone())
+            || !felix_shell_surface(editor) {
+            set_legacy_message(
+                mut editor.notifications,
+                .Some("Discarded shell result because the document or selections changed"),
+                services.now.monotonic
+            )
+            continue
+        }
+        match move reply.result {
+            .Ok(outputs) => {
+                if (try execute_felix(
+                    mut editor, .ShellResult(job.kind, move outputs), job.owner, services
+                )) is .Err(error) {
+                    set_legacy_message(mut editor.notifications, .Some(error.message.clone()), services.now.monotonic)
+                }
+            },
+            .Err(error) => set_legacy_message(mut editor.notifications, .Some(move error), services.now.monotonic),
+        }
+        if move job.tail is .Some(tail) {
+            editor.felix.playback = move tail
+            if (try drain_felix_macro(mut editor, services)) is .Err(error) {
+                set_legacy_message(mut editor.notifications, .Some(error.message.clone()), services.now.monotonic)
+            }
+        }
+    }
+    changed
+}

@@ -1,0 +1,423 @@
+// Paragraph jumps, view mode, window jumps, blank lines, rotation, alignment, and word labels.
+// From crates/felix-core/src/command/navigation.rs.
+namespace felix_core
+
+/// Maximum memory budget for inserted blank lines (8 MiB, matching Rust).
+priv const MAX_BLANK_LINE_BYTES: u64 = 8 * 1024 * 1024
+
+/// Maximum two-letter jump labels (`a`..`z` squared).
+priv const MAX_WORD_LABELS: u64 = 26 * 26
+
+priv fn nav_empty_line(text: rope.Slice, line: u64) -> bool {
+    let chars = text.line(line).chars()
+    if chars.next() is .Some(c) { return c == '\n' || c == '\r' }
+    false
+}
+
+priv fn nav_paragraph(
+    text: rope.Slice,
+    range: Range,
+    forward: bool,
+    count: u64,
+    extend: bool
+) -> Range {
+    let cursor = range.cursor(text)
+    let line = text.char_to_line(cursor)
+    let line_count = text.len_lines()
+    let boundary_line = if forward {
+        nav_empty_line(text, line)
+            && !nav_empty_line(text, std.num.min(line + 1, line_count - 1))
+            && cursor == boundary(text, text.line_to_char(line + 1), false)
+    } else {
+        nav_empty_line(text, line.saturating_sub(1)) && !nav_empty_line(text, line)
+    }
+    let at_start = text.line_to_char(line) == cursor
+    let move_anchor = if forward {
+        if boundary_line {
+            line += 1
+            range.head
+        } else {
+            cursor
+        }
+    } else if boundary_line && at_start {
+        cursor
+    } else {
+        if boundary_line { line += 1 }
+        range.head
+    }
+    for _ in 0..count {
+        let before = line
+        if forward {
+            while line < line_count && !nav_empty_line(text, line) { line += 1 }
+            while line < line_count && nav_empty_line(text, line) { line += 1 }
+        } else {
+            while line > 0 && nav_empty_line(text, line - 1) { line -= 1 }
+            while line > 0 && !nav_empty_line(text, line - 1) { line -= 1 }
+        }
+        if before == line { break }
+    }
+    let head = text.line_to_char(line)
+    let anchor = if extend { range.move_to(text, head, true).anchor } else { move_anchor }
+    Range { anchor, head }
+}
+
+priv fn session_view_command<V: VisualLines, S: SyntaxPairs>(
+    session: Session,
+    text: rope.Slice,
+    sels: Selections,
+    key: str,
+    ctx: Context<V, S>,
+    move p: Plan
+) -> Plan {
+    p.next.pending = .None
+    p.next.count = .None
+    let cursor = sels.primary().cursor(text)
+    let last = std.num.max(ctx.page_height, 1) - 1
+    match key {
+        "z" | "c" | "t" | "b" => {
+            let margin = std.num.min(ctx.scrolloff, last / 2)
+            let rows = match key {
+                "t" => margin,
+                "b" => last - margin,
+                _ => last / 2,
+            }
+            p.viewport_start = .Some(context_row_start(ctx, text, cursor, -(rows.to_i64())))
+        },
+        "m" => p.host = .Some(.Navigate(.CenterHorizontal)),
+        "k" | "<up>" | "j" | "<down>" => {
+            let down = key == "j" || key == "<down>"
+            let n = std.num.min(session.count ?? 1, i64.MAX.to_u64()).to_i64()
+            let top = context_row_start(ctx, text, ctx.viewport_start, if down { n } else { -n })
+            p.viewport_start = .Some(top)
+            let margin = std.num.min(ctx.scrolloff, last / 2)
+            let edge_delta = (if down { margin } else { last - margin }).to_i64()
+            let edge = context_row_start(ctx, text, top, edge_delta)
+            if (down && cursor < edge) || (!down && cursor > edge) {
+                p.ranges[p.primary] = Range {
+                    anchor: if session.mode == .Select { sels.primary().anchor } else { edge },
+                    head: edge,
+                }
+            }
+        },
+        "<c-b>" | "<pageup>" | "<c-f>" | "<pagedown>" | "<c-u>" | "<backspace>" | "<c-d>" | " " => {
+            let mapped = match key {
+                " " => "<c-d>",
+                "<backspace>" => "<c-u>",
+                _ => key,
+            }
+            plan_page(mut p, text, sels, mapped, ctx)
+        },
+        "/" | "?" | "n" | "N" => {
+            let next = session.clone()
+            next.sticky_view = false
+            next.pending = .None
+            p = next.plan(text, sels, key, ctx)
+            p.next.sticky_view = session.sticky_view
+        },
+        "<esc>" => p.next.sticky_view = false,
+        _ => {},
+    }
+    p
+}
+
+priv fn plan_goto_window<V: VisualLines, S>(
+    mut plan: Plan,
+    text: rope.Slice,
+    sels: Selections,
+    key: str,
+    count: u64,
+    ctx: Context<V, S>
+) {
+    let height = std.num.max(ctx.page_height, 1)
+    let margin = std.num.min(ctx.scrolloff, (height - 1) / 2)
+    let last: u64 = 0
+    let row = context_row_start(ctx, text, ctx.viewport_start, 0)
+    for _ in 1..height {
+        let next = context_row_start(ctx, text, row, 1)
+        if row == next { break }
+        last += 1
+        row = next
+    }
+    let offset = match key {
+        "t" => margin.saturating_add(count - 1),
+        "b" => last.saturating_sub(margin.saturating_add(count - 1)),
+        _ => last / 2,
+    }
+    let clamped = std.num.min(std.num.max(offset, margin), last.saturating_sub(margin))
+    let pos = context_row_start(ctx, text, ctx.viewport_start, clamped.to_i64())
+    let extend = plan.next.mode == .Select
+    plan_set(mut plan, sels.transform(text) { r => r.move_to(text, pos, extend) })
+}
+
+priv fn plan_remap_inserts(mut plan: Plan) {
+    let edit_idx: u64 = 0
+    let shift: u64 = 0
+    for i in 0..plan.ranges.len() {
+        let r = plan.ranges[i]
+        let r_start = r.start()
+        while edit_idx < plan.edits.len() && plan.edits[edit_idx].start <= r_start {
+            shift += plan.edits[edit_idx].insert.char_count()
+            edit_idx += 1
+        }
+        let start = r_start + shift
+        let end = if r.start() == r.end() {
+            start
+        } else {
+            let r_end = r.end()
+            while edit_idx < plan.edits.len() && plan.edits[edit_idx].start < r_end {
+                shift += plan.edits[edit_idx].insert.char_count()
+                edit_idx += 1
+            }
+            r_end + shift
+        }
+        plan.ranges[i] = range_with_bounds(r, start, end)
+    }
+    plan.history = .Atomic
+}
+
+priv fn plan_insert_blank_lines(
+    mut plan: Plan,
+    text: rope.Slice,
+    sels: Selections,
+    below: bool,
+    count: u64
+) {
+    let newline = document_newline(text)
+    let limit = MAX_BLANK_LINE_BYTES / sels.ranges().len()
+    let bytes = count.checked_mul(newline.len()) catch {
+        std.Overflow { .. } => {
+            plan.message = .Some("Too many newlines")
+            return
+        }
+    }
+    if bytes > limit {
+        plan.message = .Some("Too many newlines")
+        return
+    }
+    let value = repeat_str(newline, count)
+    for r in sels.ranges {
+        let (start, end) = range_lines(r, text)
+        let pos = text.line_to_char(if below { end + 1 } else { start })
+        plan.edits.push(Edit { start: pos, end: pos, insert: value.clone() })
+    }
+    plan_remap_inserts(mut plan)
+}
+
+priv fn plan_rotate_contents(
+    mut plan: Plan,
+    text: rope.Slice,
+    sels: Selections,
+    forward: bool,
+    count: Option<u64>
+) {
+    let fragments: Vec<str> = []
+    for r in sels.ranges {
+        fragments.push(text.slice(r.start(), r.end()).to_str())
+    }
+    let n = fragments.len()
+    let group = std.num.min(std.num.max(count ?? n, 1), n)
+    let start_i: u64 = 0
+    while start_i < n {
+        let end_i = std.num.min(start_i + group, n)
+        rotate_slice_by_one(mut fragments, start_i, end_i, forward)
+        start_i = end_i
+    }
+    let removed: u64 = 0
+    let added: u64 = 0
+    for i in 0..sels.ranges.len() {
+        let r = sels.ranges[i]
+        let frag = fragments[i].clone()
+        let start = r.start() - removed + added
+        let width = frag.char_count()
+        plan.ranges[i] = range_with_bounds(r, start, start + width)
+        plan.edits.push(Edit { start: r.start(), end: r.end(), insert: move frag })
+        removed += r.end() - r.start()
+        added += width
+    }
+    plan.history = .Atomic
+}
+
+priv fn rotate_slice_by_one(mut items: Vec<str>, lo: u64, hi: u64, right: bool) {
+    if hi <= lo + 1 { return }
+    if right {
+        let last = items[hi - 1].clone()
+        let i = hi - 1
+        while i > lo {
+            items[i] = items[i - 1].clone()
+            i -= 1
+        }
+        items[lo] = move last
+    } else {
+        let first = items[lo].clone()
+        for i in lo..hi - 1 {
+            items[i] = items[i + 1].clone()
+        }
+        items[hi - 1] = move first
+    }
+}
+
+priv fn plan_align(mut plan: Plan, text: rope.Slice, sels: Selections, tab: u64) {
+    let columns: Vec<Vec<(u64, u64)>> = []
+    let last_row: Option<u64> = .None
+    let column: u64 = 0
+    for r in sels.ranges {
+        let row = text.char_to_line(r.head)
+        if row != text.char_to_line(r.anchor) {
+            plan.message = .Some("align cannot work with multi line selections")
+            return
+        }
+        column = if last_row == .Some(row) { column + 1 } else { 0 }
+        last_row = .Some(row)
+        if column == columns.len() { columns.push([]) }
+        let col_pos = column_at(text, text.line_to_char(row), r.head, tab)
+        let bucket = std.mem.take(mut columns[column])
+        bucket.push((r.start(), col_pos))
+        columns[column] = move bucket
+    }
+    let offsets: Vec<u64> = []
+    for _ in 0..columns[0].len() { offsets.push(0) }
+    for col in columns {
+        let target: u64 = 0
+        for i in 0..col.len() {
+            target = std.num.max(target, col[i].1 + offsets[i])
+        }
+        for i in 0..col.len() {
+            let n = target - col[i].1 - offsets[i]
+            if n > 0 {
+                offsets[i] += n
+                plan.edits.push(Edit { start: col[i].0, end: col[i].0, insert: repeat_str(" ", n) })
+            }
+        }
+    }
+    sort_edits_by_start(mut plan.edits)
+    plan_remap_inserts(mut plan)
+    plan.next.mode = .Normal
+}
+
+priv fn plan_start_word_labels<V: VisualLines, S>(
+    mut plan: Plan,
+    text: rope.Slice,
+    primary: Range,
+    ctx: Context<V, S>
+) {
+    let cursor = primary.cursor(text)
+    let start = text.line_to_char(text.char_to_line(ctx.viewport_start))
+    let bottom = context_row_start(ctx, text, ctx.viewport_start, ctx.page_height.to_i64())
+    let end = text.line_to_char(std.num.min(text.char_to_line(bottom) + 1, text.len_lines()))
+    let fwd = Range { anchor: cursor, head: cursor }
+    let bwd = fwd
+    if text.get_char(cursor) is .Some(c) && !std.text.is_whitespace(c) {
+        let e = motion_word(text, fwd, "e", 1, false)
+        if e.anchor == cursor { fwd = e }
+        let b = motion_word(text, bwd, "b", 1, false)
+        if b.anchor == boundary(text, cursor, true) { bwd = b }
+    }
+    let words: Vec<Range> = []
+    loop {
+        let old_len = words.len()
+        if next_word_label(text, mut fwd, true, start, end) is .Some(w) {
+            words.push(w)
+        }
+        if words.len() == MAX_WORD_LABELS { break }
+        if next_word_label(text, mut bwd, false, start, end) is .Some(w) {
+            words.push(w)
+        }
+        if words.len() == old_len || words.len() == MAX_WORD_LABELS { break }
+    }
+    if !words.is_empty() {
+        plan.next.pending = .WordLabels { words: move words, group: .None }
+    }
+}
+
+priv fn next_word_label(
+    text: rope.Slice,
+    mut cursor: Range,
+    forward: bool,
+    start: u64,
+    end: u64
+) -> Option<Range> {
+    while (forward && cursor.head < end) || (!forward && cursor.head > start) {
+        let head = cursor.head
+        cursor = motion_word(text, cursor, if forward { "e" } else { "b" }, 1, false)
+        if cursor.head == head { break }
+        if !word_label_has_two_word_clusters(text, cursor.head, !forward) { continue }
+        if forward {
+            let chars = text.chars_at(cursor.anchor)
+            let skip: u64 = 0
+            while chars.next() is .Some(c) {
+                if is_word_label_char(c) { break }
+                skip += 1
+            }
+            cursor.anchor += skip
+        } else {
+            let chars = text.chars_at(cursor.anchor)
+            chars.reverse()
+            let skip: u64 = 0
+            while chars.next() is .Some(c) {
+                if is_word_label_char(c) { break }
+                skip += 1
+            }
+            cursor.anchor -= skip
+        }
+        return .Some(cursor)
+    }
+    .None
+}
+
+priv fn word_label_has_two_word_clusters(text: rope.Slice, start: u64, dir: bool) -> bool {
+    let pos = start
+    for _ in 0..2 {
+        let other = boundary(text, pos, dir)
+        if other == pos { return false }
+        let lo = std.num.min(other, pos)
+        let hi = std.num.max(other, pos)
+        let chars = text.slice(lo, hi).chars()
+        while chars.next() is .Some(c) {
+            if !is_word_label_char(c) { return false }
+        }
+        pos = other
+    }
+    true
+}
+
+priv fn is_word_label_char(c: std.text.Char) -> bool {
+    c == '_' || unicode.is_alphanumeric(c)
+}
+
+priv fn plan_word_label_key(
+    mut plan: Plan,
+    text: rope.Slice,
+    sels: Selections,
+    words: [Range],
+    group: Option<u64>,
+    key: str
+) {
+    plan.next.pending = .None
+    if key.len() != 1 { return }
+    let b = key.byte(0)
+    if b < 'a' || b > 'z' { return }
+    let idx = (b - 'a').to_u64()
+    if group is .Some(g) {
+        let pos = g * 26 + idx
+        if pos < words.len() {
+            let word = words[pos]
+            plan.save_jump = .Some(sels.clone())
+            let primary = sels.primary()
+            let target = if plan.next.mode != .Select {
+                Range { anchor: word.start(), head: word.end() }
+            } else {
+                let anchor = if word.anchor < word.head {
+                    std.num.min(primary.start(), word.anchor)
+                } else {
+                    std.num.max(primary.end(), word.anchor)
+                }
+                Range { anchor, head: word.head }
+            }
+            plan_set(mut plan, Selections.single(text, target))
+        }
+    } else if idx * 26 < words.len() {
+        let owned: Vec<Range> = []
+        for w in words { owned.push(w) }
+        plan.next.pending = .WordLabels { words: move owned, group: .Some(idx) }
+    }
+}

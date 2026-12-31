@@ -1,0 +1,155 @@
+// Multi-cursor Helix completion application, from src/editor/felix.rs:2162.
+namespace red.editor
+
+priv struct FelixCompletionEdit {
+    priv start: u64
+    priv end: u64
+    priv text: str
+    priv is_main: bool
+}
+
+/// Apply an LSP completion across all Helix selections, restoring any filter savepoint first.
+priv fn apply_felix_completion(
+    mut editor: Editor,
+    savepoint: Option<view FelixFilterSavepoint>,
+    main: red.lsp.TextEdit,
+    additional: [red.lsp.TextEdit],
+    format: Option<red.lsp.InsertTextFormat>,
+    commit_character: Option<red.config.CommitCharacter>,
+    services: Services
+) -> bool needs { ActionServices } {
+    let now = services.now.monotonic
+    let (rope, before) = match savepoint {
+        .Some(filter) if felix_owner(editor) == .Some(filter.owner) =>
+            (filter.text.clone(), filter.selections.clone()),
+        .Some(_) => return false,
+        .None => {
+            let .Some(active) = felix_active_selection(editor) else { return false }
+            (current_buffer(editor.documents).contents_snapshot().to_owned(), active.to_owned())
+        },
+    }
+    let doc = current_buffer(editor.documents).id()
+    let (start, end) = red.lsp.text_edit_char_range(rope, main.range) catch {
+        error => {
+            set_legacy_message(mut editor.notifications, .Some("invalid LSP completion edit: ${error.message()}"), now)
+            return false
+        },
+    }
+    let (ranges, selection) = before.completion_ranges(
+        rope.slice(0, rope.len_chars()), felix_core.CharRange { start, end }
+    )
+    let snippet: Option<ParsedSnippet> = if format == .Some(.Snippet) {
+        .Some(parse_felix_snippet(main.new_text))
+    } else { .None }
+    if commit_character is .Some(typed) && snippet.is_some() {
+        let parsed = snippet.take() ?? ParsedSnippet.default()
+        parsed.insert_commit_character(typed.value)
+        snippet = .Some(move parsed)
+    }
+    let replacement = if snippet is .Some(parsed) { parsed.text.clone() } else { main.new_text.clone() }
+    if snippet.is_none() && commit_character is .Some(typed) {
+        replacement.push_char(typed.value)
+    }
+
+    let edits: Vec<FelixCompletionEdit> = []
+    for r in ranges {
+        edits.push(FelixCompletionEdit { start: r.start, end: r.end, text: replacement.clone(), is_main: true })
+    }
+    for extra in additional {
+        let (s, e) = red.lsp.text_edit_char_range(rope, extra.range) catch {
+            error => {
+                set_legacy_message(mut editor.notifications, .Some("invalid LSP completion edit: ${error.message()}"), now)
+                return false
+            },
+        }
+        edits.push(FelixCompletionEdit { start: s, end: e, text: extra.new_text.clone(), is_main: false })
+    }
+    edits.sort_by_key { edit => (edit.start, edit.end) }
+    let i: u64 = 1
+    while i < edits.len() {
+        if edits[i - 1].end > edits[i].start {
+            set_legacy_message(
+                mut editor.notifications, .Some("invalid LSP completion edit: overlapping ranges"), now
+            )
+            return false
+        }
+        i += 1
+    }
+
+    let bases: Vec<u64> = []
+    if snippet.is_some() {
+        let removed: u64 = 0
+        let inserted: u64 = 0
+        for edit in edits {
+            if edit.is_main { bases.push(edit.start - removed + inserted) }
+            removed += edit.end - edit.start
+            inserted += edit.text.char_count()
+        }
+    }
+    let inverse: Vec<(u64, u64, str)> = if savepoint is .Some(filter) { filter.inverse.clone() } else { [] }
+    let restore_recipe: Option<u64> = if savepoint is .Some(filter) { .Some(filter.recipe) } else { .None }
+
+    with_document_edit(mut editor, doc, .Siblings) { mut target =>
+        if !inverse.is_empty() {
+            let idx = active_index(target.documents)
+            let j = inverse.len()
+            while j > 0 {
+                j -= 1
+                let inv: view (u64, u64, str) = inverse[j]
+                let range = red.text.undo.TextRange.new(
+                    target.documents.buffers[idx].char_idx_to_position(inv.0),
+                    target.documents.buffers[idx].char_idx_to_position(inv.1)
+                )
+                let _ = replace_range(
+                    mut target.documents.buffers[idx], mut target.marks, mut target.screen, range, inv.2
+                )
+            }
+            set_felix_active_selection(mut target, before.clone())
+        }
+        if restore_recipe is .Some(recipe) { target.felix.last_insert.restore(recipe) }
+        target.felix.last_insert.record_completion(
+            ranges.view_of(), before.primary().cursor(rope.slice(0, rope.len_chars())), replacement
+        )
+        commit_felix_transaction(mut target, doc, before)
+        let idx = active_index(target.documents)
+        begin_transaction(mut target.documents.buffers[idx], target.screen, "Helix completion")
+        target.felix.before = .Some(before.clone())
+        let view_key = FelixViewKey { doc, view: window(target.screen).id }
+        let _ = target.felix.selections.remove(view_key)
+        let k = edits.len()
+        while k > 0 {
+            k -= 1
+            let edit: view FelixCompletionEdit = edits[k]
+            let range = red.text.undo.TextRange.new(
+                target.documents.buffers[idx].char_idx_to_position(edit.start),
+                target.documents.buffers[idx].char_idx_to_position(edit.end)
+            )
+            let _ = replace_range(
+                mut target.documents.buffers[idx], mut target.marks, mut target.screen, range, edit.text
+            )
+        }
+    }
+    let primary = selection.primary_index()
+    set_felix_active_selection(mut editor, move selection)
+    if snippet is .Some(parsed) {
+        activate_snippet_instances(mut editor.marks, doc, bases.view_of(), primary, parsed, true)
+        if parsed.placeholders.is_empty() {
+            let text = current_buffer(editor.documents).contents_snapshot()
+            let slice = text.slice(0, text.len_chars())
+            let final_offset = parsed.final_cursor ?? parsed.text.char_count()
+            let cursors: Vec<felix_core.Range> = [
+                felix_core.Range.at(slice, base + final_offset) for base in bases
+            ]
+            if felix_core.Selections.new(slice, move cursors, primary) is .Some(state) {
+                set_felix_active_selection(mut editor, move state)
+            }
+        } else {
+            select_felix_snippet_stop(mut editor, false)
+        }
+    } else if felix_active_selection(editor) is .Some(sel) {
+        let owned = sel.to_owned()
+        place_felix_cursor(mut editor, owned)
+    }
+    notify_change(editor.documents, mut editor.changes)
+    true
+}

@@ -1,0 +1,307 @@
+// Transactional temporary layout graph builder and committer from dugong-0.13.1/src/pipeline/layout.rs.
+namespace dugong
+
+priv const NO_NODE_IX: u64 = std.u64.MAX
+
+priv struct LayoutGraph {
+    priv graph: Graph
+    priv input_nodes: Vec<u64>
+}
+
+priv fn require_finite_val(field: str, value: f64) fails { LayoutError } {
+    if !value.is_finite() {
+        fail LayoutError.NonFiniteGeometry { field: field.clone() }
+    }
+}
+
+priv fn require_finite_opt(field: str, value: Option<f64>) fails { LayoutError } {
+    if value is .Some(v) && !v.is_finite() {
+        fail LayoutError.NonFiniteGeometry { field: field.clone() }
+    }
+}
+
+priv fn directed_copy_array_index_adj_count(input: Graph) -> u64 fails { WorkError } {
+    if input.is_directed() {
+        return input.directed_array_index_adjacency_entry_count()
+    }
+    let pairs: Set<PairKey> = []
+    let count: u64 = 0
+    for e_ix in 0..input.edge_slot_count() {
+        let .Some((tail, head)) = input.edge_endpoints_by_ix(e_ix) else { continue }
+        if pairs.insert(PairKey { a: tail, b: head }) {
+            let inc: u64 = (if input.javascript_array_index_by_node_ix(tail).is_some() { 1 } else { 0 })
+                + (if input.javascript_array_index_by_node_ix(head).is_some() { 1 } else { 0 })
+            count = checked_add(count, inc)?
+        }
+    }
+    count
+}
+
+priv fn layout_graph_build(input: Graph, mut budget: WorkBudget) -> LayoutGraph fails { LayoutError } {
+    let num_adj = if input.is_directed() {
+        input.directed_array_index_adjacency_entry_count()
+    } else {
+        let scan_w = checked_mul(input.edge_slot_count(), 2) catch { w => fail LayoutError.Work(w) }
+        budget.charge(scan_w) catch { w => fail LayoutError.Work(w) }
+        directed_copy_array_index_adj_count(input) catch { w => fail LayoutError.Work(w) }
+    }
+
+    let build_work = layout_build_work_units(input, num_adj) catch { w => fail LayoutError.Work(w) }
+    budget.charge(build_work) catch { w => fail LayoutError.Work(w) }
+
+    let gl = input.graph_label
+    require_finite_val("graph.nodesep", gl.nodesep)?
+    require_finite_val("graph.ranksep", gl.ranksep)?
+    require_finite_val("graph.edgesep", gl.edgesep)?
+    require_finite_val("graph.marginx", gl.marginx)?
+    require_finite_val("graph.marginy", gl.marginy)?
+    require_finite_val("graph.width", gl.width)?
+    require_finite_val("graph.height", gl.height)?
+
+    let layout = Graph.new(GraphOptions { multigraph: true, compound: true, directed: true })
+    layout.set_graph(GraphLabel {
+        rankdir: gl.rankdir,
+        nodesep: gl.nodesep,
+        ranksep: gl.ranksep,
+        edgesep: gl.edgesep,
+        marginx: gl.marginx,
+        marginy: gl.marginy,
+        align: clone_opt_str(gl.align),
+        ranker: clone_opt_str(gl.ranker),
+        acyclicer: clone_opt_str(gl.acyclicer),
+    })
+
+    let in_slots = input.node_slot_count()
+    let input_nodes: Vec<u64> = Vec.with_capacity(in_slots)
+    for _ in 0..in_slots { input_nodes.push(NO_NODE_IX) }
+
+    let parent_assignments: Vec<(u64, u64)> = []
+    let ordinary_root_replays: Vec<u64> = []
+    let num_parent_assigns: u64 = 0
+    let created_unseen_parent = false
+
+    for ix in input.node_indices_in_object_key_order() {
+        let .Some(node) = input.node_label_by_ix(ix) else { continue }
+        require_finite_val("node dimensions", node.width)?
+        require_finite_val("node dimensions", node.height)?
+        require_finite_opt("node position", node.x)?
+        require_finite_opt("node position", node.y)?
+        let id = (input.node_id_by_ix(ix) ?? "").to_owned()
+        let label = NodeLabel { width: node.width, height: node.height }
+        let child_ix = if input_nodes[ix] == NO_NODE_IX {
+            layout.set_node(id, move label)
+        } else {
+            let copied = input_nodes[ix]
+            let w_val = label.width
+            let h_val = label.height
+            layout.update_node_by_ix(copied) { mut dst =>
+                dst.width = w_val
+                dst.height = h_val
+            }
+            copied
+        }
+        input_nodes[ix] = child_ix
+
+        let numeric = input.javascript_array_index_by_node_ix(ix).is_some()
+        if input.parent_by_ix(ix) is .Some(parent) {
+            if input_nodes[parent] == NO_NODE_IX {
+                let p_id = (input.node_id_by_ix(parent) ?? "").to_owned()
+                input_nodes[parent] = layout.set_node(p_id, NodeLabel {})
+                created_unseen_parent = true
+            }
+            parent_assignments.push((child_ix, input_nodes[parent]))
+            if numeric { num_parent_assigns += 1 }
+        } else if !numeric {
+            ordinary_root_replays.push(child_ix)
+        }
+    }
+
+    let rel_work = layout_rel_work_units(
+        layout.node_slot_count(),
+        parent_assignments.len(),
+        num_parent_assigns,
+        created_unseen_parent,
+        ordinary_root_replays.len()
+    ) catch { w => fail LayoutError.Work(w) }
+    if rel_work != 0 {
+        budget.charge(rel_work) catch { w => fail LayoutError.Work(w) }
+    }
+    if !parent_assignments.is_empty() {
+        let ok = (try layout.set_parent_batch_ix(parent_assignments.view_of())) is .Ok(_)
+        assert ok
+    }
+    if created_unseen_parent {
+        for root_ix in ordinary_root_replays {
+            layout.clear_parent_ix(root_ix)
+        }
+    }
+
+    for e_ix in 0..input.edge_slot_count() {
+        let .Some((tail, head)) = input.edge_endpoints_by_ix(e_ix) else { continue }
+        let .Some(edge) = input.edge_label_by_ix(e_ix) else { continue }
+        require_finite_val("edge label", edge.width)?
+        require_finite_val("edge label", edge.height)?
+        require_finite_val("edge label", edge.labeloffset)?
+        require_finite_val("edge label", edge.weight)?
+        require_finite_opt("edge label position", edge.x)?
+        require_finite_opt("edge label position", edge.y)?
+        if !edge.points.is_empty() {
+            budget.charge(edge.points.len()) catch { w => fail LayoutError.Work(w) }
+            for pt in edge.points {
+                require_finite_val("edge route", pt.x)?
+                require_finite_val("edge route", pt.y)?
+            }
+        }
+        let name: Option<str> = match input.edge_name_by_ix(e_ix) {
+            .Some(s) => .Some(s.to_owned()),
+            .None => .None,
+        }
+        let _ = layout.set_edge_by_ix(
+            input_nodes[tail],
+            input_nodes[head],
+            name,
+            EdgeLabel {
+                width: edge.width,
+                height: edge.height,
+                labelpos: edge.labelpos,
+                labeloffset: edge.labeloffset,
+                minlen: edge.minlen,
+                weight: edge.weight,
+            }
+        )
+    }
+
+    LayoutGraph { graph: move layout, input_nodes: move input_nodes }
+}
+
+priv fn layout_build_work_units(input: Graph, num_adj: u64) -> u64 fails { WorkError } {
+    let node_iter = checked_add(
+        input.node_order_slot_count(),
+        std.num.max(input.node_order_slot_count(), input.node_slot_count())
+    )?
+    let num_updates = checked_mul(input.array_index_node_count(), 2)?
+    let num_ord = checked_ordered_key_updates(input.node_count(), num_updates)?
+    let num_adj_w = checked_ordered_key_updates(input.node_count(), num_adj)?
+    checked_add(
+        checked_add(checked_add(1, node_iter)?, input.edge_slot_count())?,
+        checked_add(num_ord, num_adj_w)?
+    )?
+}
+
+priv fn layout_rel_work_units(
+    node_slots: u64,
+    parent_count: u64,
+    num_parents: u64,
+    created_unseen: bool,
+    replays: u64
+) -> u64 fails { WorkError } {
+    let p_work = checked_unparented_parent_batch_work(node_slots, 0, parent_count, num_parents)?
+    let r_work = if created_unseen { checked_mul(replays, 2)? } else { 0 }
+    checked_add(p_work, r_work)?
+}
+
+priv fn layout_graph_commit(
+    move lg: LayoutGraph,
+    mut input: Graph,
+    mut budget: WorkBudget
+) fails { LayoutError } {
+    let layout = move lg.graph
+    let input_nodes = move lg.input_nodes
+
+    budget.charge(layout.edge_slot_count()) catch { w => fail LayoutError.Work(w) }
+    let edge_pt_work: u64 = 0
+    for e_ix in 0..layout.edge_slot_count() {
+        let .Some(edge) = layout.edge_label_by_ix(e_ix) else { continue }
+        require_finite_val("edge label dimensions", edge.width)?
+        require_finite_val("edge label dimensions", edge.height)?
+        require_finite_opt("edge label position", edge.x)?
+        require_finite_opt("edge label position", edge.y)?
+        edge_pt_work = checked_add(edge_pt_work, edge.points.len()) catch { w => fail LayoutError.Work(w) }
+    }
+
+    let commit_w = layout_commit_work_units(input, layout, edge_pt_work) catch { w => fail LayoutError.Work(w) }
+    budget.charge(commit_w) catch { w => fail LayoutError.Work(w) }
+
+    require_finite_val("graph bounds", layout.graph_label.width)?
+    require_finite_val("graph bounds", layout.graph_label.height)?
+    for ix in layout.node_indices_in_object_key_order() {
+        let .Some(n) = layout.node_label_by_ix(ix) else { continue }
+        require_finite_val("node dimensions", n.width)?
+        require_finite_val("node dimensions", n.height)?
+        require_finite_opt("node position", n.x)?
+        require_finite_opt("node position", n.y)?
+    }
+    for e_ix in 0..layout.edge_slot_count() {
+        let .Some(e) = layout.edge_label_by_ix(e_ix) else { continue }
+        for pt in e.points {
+            require_finite_val("edge route", pt.x)?
+            require_finite_val("edge route", pt.y)?
+        }
+    }
+
+    for ix in 0..input_nodes.len() {
+        let .Some(id_view) = input.node_id_by_ix(ix) else { continue }
+        let id = id_view.to_owned()
+        let mapped = input_nodes[ix]
+        let matches = match layout.node_id_by_ix(mapped) {
+            .Some(copy_id) => copy_id == id,
+            .None => false,
+        }
+        if !matches {
+            mapped = layout.node_ix(id) ?? NO_NODE_IX
+            input_nodes[ix] = mapped
+        }
+        let .Some(ln) = layout.node_label_by_ix(mapped) else { continue }
+        let lx = ln.x
+        let ly = ln.y
+        let lw = ln.width
+        let lh = ln.height
+        let is_comp = input.child_count_by_ix(ix) != 0
+        input.update_node_by_ix(ix) { mut dst =>
+            dst.x = lx
+            dst.y = ly
+            if is_comp {
+                dst.width = lw
+                dst.height = lh
+            }
+        }
+    }
+
+    for e_ix in 0..input.edge_slot_count() {
+        let .Some((tail, head)) = input.edge_endpoints_by_ix(e_ix) else { continue }
+        let name: Option<str> = match input.edge_name_by_ix(e_ix) {
+            .Some(s) => .Some(s.to_owned()),
+            .None => .None,
+        }
+        let .Some(l_e_ix) = layout.edge_ix_by_nodes(input_nodes[tail], input_nodes[head], name) else { continue }
+        let .Some(le) = layout.edge_label_by_ix(l_e_ix) else { continue }
+        let pts: Vec<Point> = Vec.with_capacity(le.points.len())
+        for p in le.points { pts.push(p) }
+        let lx = le.x
+        let ly = le.y
+        let pts_opt: Option<Vec<Point>> = .Some(move pts)
+        input.update_edge_by_ix(e_ix) { mut dst =>
+            if std.mem.replace(mut pts_opt, .None) is .Some(v) {
+                dst.points = move v
+            }
+            if lx.is_some() {
+                dst.x = lx
+                dst.y = ly
+            }
+        }
+    }
+
+    input.graph_label.width = layout.graph_label.width
+    input.graph_label.height = layout.graph_label.height
+}
+
+priv fn layout_commit_work_units(input: Graph, layout: Graph, edge_pt_work: u64) -> u64 fails { WorkError } {
+    let node_snap = checked_add(
+        std.num.max(input.node_slot_count(), input.node_order_slot_count()),
+        input.node_count()
+    )?
+    let edge_snap = checked_add(input.edge_slot_count(), input.edge_count())?
+    let work = checked_add(checked_add(checked_add(1, node_snap)?, edge_snap)?, edge_pt_work)?
+    let val = checked_add(layout.node_order_slot_count(), checked_add(layout.edge_slot_count(), edge_pt_work)?)?
+    checked_add(work, val)?
+}

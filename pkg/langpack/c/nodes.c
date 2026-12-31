@@ -45,6 +45,8 @@ uint32_t lp_relative(lp_handle tree, const lp_node *node, uint32_t relation,
         case LP_NEXT: n = ts_node_next_sibling(n); break;
         case LP_PREV_NAMED: n = ts_node_prev_named_sibling(n); break;
         case LP_NAMED_DESCENDANT: n = ts_node_named_descendant_for_byte_range(n, a, b); break;
+        case LP_PREV: n = ts_node_prev_sibling(n); break;
+        case LP_DESCENDANT: n = ts_node_descendant_for_byte_range(n, a, b); break;
         default: abort();
     }
     if (ts_node_is_null(n)) return 0;
@@ -75,6 +77,10 @@ uint32_t lp_walk_move(lp_handle cursor, uint32_t direction) {
         case LP_UP: return ts_tree_cursor_goto_parent(c);
         default: abort();
     }
+}
+
+int64_t lp_walk_first_child_for_byte(lp_handle cursor, uint32_t byte) {
+    return ts_tree_cursor_goto_first_child_for_byte((TSTreeCursor *)cursor, byte);
 }
 
 void lp_walk_delete(lp_handle cursor) {

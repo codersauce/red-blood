@@ -1,0 +1,372 @@
+// Architecture ASCII/Unicode renderer (primary overview via PositionedGraph + structured-text fallback).
+// Ported from merman-ascii-graph-0.13.1/src/architecture/{mod,validate}.rs and merman-ascii-0.13.1/src/output/architecture.rs.
+namespace merman_ascii
+
+priv const ARCH_LABEL_WIDTH: u64 = 18
+
+priv struct ArchPlan {
+    priv children: Vec<Vec<u64>>
+    priv preorder: Vec<u64>
+    priv endpoints: Vec<(u64, u64)>
+    priv anchors: Vec<(Option<u64>, Option<u64>)>
+    priv geometry: ArchLayoutPlan
+}
+
+/// Renders a parsed `ArchitectureDiagramModel` under `options`, `viewport`, and `control`.
+pub fn render_architecture_ascii(
+    model: merman_model.ArchitectureDiagramModel,
+    options: merman_model.AsciiRenderOptions,
+    viewport: merman_model.AsciiViewportPolicy,
+    control: merman_model.OperationControl
+) -> merman_model.AsciiOutput fails { merman_model.AsciiError } {
+    options.validate()?
+    validate_viewport_for_profile(options.layout_profile, viewport)?
+    if !merman_model.DiagramFamily.Architecture.supports_layout_profile(options.layout_profile) {
+        fail merman_model.AsciiError.InvalidOption {
+            field: "layout_profile",
+            message: "is not admitted for this diagram family",
+        }
+    }
+    if !merman_model.DiagramFamily.Architecture.supports_graph_presentation(options.graph_presentation) {
+        fail merman_model.AsciiError.InvalidOption {
+            field: "graph_presentation",
+            message: "is not admitted for this diagram family",
+        }
+    }
+    let family = "architecture"
+    let ledger = merman_model.ResourceLedger.from_control(control)
+    let profile = options.terminal_width_profile
+
+    let primary_opt = render_arch_primary_overview(model, options, viewport, mut ledger)?
+    let text = match primary_opt {
+        .Some(t) => move t,
+        .None => {
+            let fb = render_architecture_fallback(model, options, viewport.max_width ?? 80, mut ledger)?
+            let ext = measure_text_extent(fb, profile)
+            let out = build_primary_output(family, fb, ext, options.layout_profile, options, viewport, false)
+            out.projection = .StructuredText
+            return move out
+        },
+    }
+    let ext = measure_text_extent(text, profile)
+    let overflowed = match viewport.max_width {
+        .Some(limit) => ext.width > limit,
+        .None => false,
+    }
+    if !overflowed || viewport.overflow == .Allow {
+        return build_primary_output(family, text, ext, options.layout_profile, options, viewport, false)
+    }
+    if viewport.overflow == .Error {
+        fail merman_model.AsciiError.WidthOverflow {
+            max_width: viewport.max_width ?? 0,
+            actual_width: ext.width,
+            profile,
+        }
+    }
+    let max_w = viewport.max_width ?? 80
+    let fb = render_architecture_fallback(model, options, max_w, mut ledger)?
+    build_fallback_output(family, fb, .Some(ext), .WidthOverflow, options, viewport, false)
+}
+
+priv fn render_arch_primary_overview(
+    model: merman_model.ArchitectureDiagramModel,
+    options: merman_model.AsciiRenderOptions,
+    viewport: merman_model.AsciiViewportPolicy,
+    mut ledger: merman_model.ResourceLedger
+) -> Option<str> fails { merman_model.AsciiError } {
+    let .Some(plan) = prepare_arch_plan(model, mut ledger)? else { return .None }
+    let diagram = render_arch_topology(model, plan, options, viewport, mut ledger)?
+    if model.title is .Some(t) && !t.is_empty() {
+        let out = "${merman_model.normalize_terminal_line_text(t)}\n$diagram"
+        return .Some(move out)
+    }
+    .Some(move diagram)
+}
+
+priv fn prepare_arch_plan(
+    model: merman_model.ArchitectureDiagramModel,
+    mut ledger: merman_model.ResourceLedger
+) -> Option<ArchPlan> fails { merman_model.AsciiError } {
+    let n = model.nodes.len()
+    let count = n + model.groups.len()
+    if count == 0 { return .None }
+    let hcount = count + 1
+
+    let ids: Map<str, u64> = Map.new()
+    for i in 0..n {
+        let id = model.nodes[i].id
+        if id.is_empty() || ids.get_view(id).is_some() { return .None }
+        let _ = ids.insert(id.clone(), i)
+    }
+    for i in 0..model.groups.len() {
+        let id = model.groups[i].id
+        if id.is_empty() || ids.get_view(id).is_some() { return .None }
+        let _ = ids.insert(id.clone(), n + i)
+    }
+
+    let children: Vec<Vec<u64>> = []
+    for _ in 0..hcount { children.push([]) }
+    let parents: Vec<u64> = []
+    for _ in 0..count { parents.push(count) }
+
+    for i in 0..n {
+        let owner = match model.nodes[i].in_group {
+            .Some(g) => {
+                let .Some(p) = ids.get_view(g) else { return .None }
+                if p < n || p == i { return .None }
+                p
+            },
+            .None => count,
+        }
+        parents[i] = owner
+        children[owner].push(i)
+    }
+    for i in 0..model.groups.len() {
+        let idx = n + i
+        let owner = match model.groups[i].in_group {
+            .Some(g) => {
+                let .Some(p) = ids.get_view(g) else { return .None }
+                if p < n || p == idx { return .None }
+                p
+            },
+            .None => count,
+        }
+        parents[idx] = owner
+        children[owner].push(idx)
+    }
+
+    let .Some(preorder) = collect_virtual_root_preorder(children, count, mut ledger)? else {
+        return .None
+    }
+
+    let endpoints: Vec<(u64, u64)> = []
+    let anchors: Vec<(Option<u64>, Option<u64>)> = []
+    for e in model.edges {
+        if !(e.lhs_dir is 'L' | 'R' | 'T' | 'B') || !(e.rhs_dir is 'L' | 'R' | 'T' | 'B') {
+            return .None
+        }
+        let .Some(fi) = ids.get_view(e.lhs_id) else { return .None }
+        let .Some(ti) = ids.get_view(e.rhs_id) else { return .None }
+        if fi >= n || ti >= n { return .None }
+        if (e.lhs_group == .Some(true) || e.rhs_group == .Some(true))
+            && parents[fi] != count && parents[fi] == parents[ti]
+        {
+            return .None
+        }
+        let (f_end, f_anc): (u64, Option<u64>) = if e.lhs_group == .Some(true) {
+            if parents[fi] == count { return .None }
+            (parents[fi], .Some(fi))
+        } else {
+            (fi, .None)
+        }
+        let (t_end, t_anc): (u64, Option<u64>) = if e.rhs_group == .Some(true) {
+            if parents[ti] == count { return .None }
+            (parents[ti], .Some(ti))
+        } else {
+            (ti, .None)
+        }
+        endpoints.push((f_end, t_end))
+        anchors.push((f_anc, t_anc))
+    }
+
+    let .Some(geom) = prepare_arch_layout_plan(model, ids, children, endpoints) else {
+        return .None
+    }
+
+    .Some(ArchPlan {
+        children: move children,
+        preorder: move preorder,
+        endpoints: move endpoints,
+        anchors: move anchors,
+        geometry: move geom,
+    })
+}
+
+priv fn render_arch_topology(
+    model: merman_model.ArchitectureDiagramModel,
+    plan: ArchPlan,
+    options: merman_model.AsciiRenderOptions,
+    viewport: merman_model.AsciiViewportPolicy,
+    mut ledger: merman_model.ResourceLedger
+) -> str fails { merman_model.AsciiError } {
+    let n = model.nodes.len()
+    let count = n + model.groups.len()
+    let profile = options.terminal_width_profile
+
+    let ids: Vec<str> = []
+    let headings: Vec<str> = []
+    for i in 0..n {
+        ids.push("N${i + 1}")
+        let node = model.nodes[i]
+        if node.node_type == .Junction {
+            headings.push("[+]")
+        } else {
+            let icon_opt: Option<str> = match node.icon {
+                .Some(ic) => .Some(ic.clone()),
+                .None => node.icon_text.clone(),
+            }
+            headings.push(arch_heading(node.title ?? node.id, icon_opt))
+        }
+    }
+    for i in 0..model.groups.len() {
+        ids.push("G${i + 1}")
+        let g = model.groups[i]
+        headings.push(arch_heading(g.title ?? g.id, g.icon))
+    }
+
+    let captions = EdgeCaptions.new(viewport.max_width ?? 80, profile)
+    for i in 0..model.edges.len() {
+        let e = model.edges[i]
+        let cap: u64 = if e.lhs_dir == 'L' || e.lhs_dir == 'R' { 5 } else { 18 }
+        captions.push(e.title ?? "", cap)
+    }
+
+    let policy = merman_model.GraphLayoutPolicy {
+        routing_space: .Expand,
+        node_padding_x: options.node_padding_x ?? options.box_border_padding,
+        node_padding_y: options.node_padding_y ?? 0,
+        rank_gap_x: 9,
+        rank_gap_y: 5,
+        group_padding_x: 3,
+        group_padding_y: 3,
+        group_title_clearance: 3,
+        edge_label_lane_radius: 4,
+        structural_charset: options.structural_charset(),
+        terminal_width_profile: profile,
+    }
+    let pg = PositionedGraph.new("architecture", policy)
+    let elements: Vec<Option<PositionedElement>> = []
+    let minimums: Vec<PositionedSize> = []
+    for _ in 0..count {
+        elements.push(.None)
+        minimums.push(PositionedSize {})
+    }
+
+    for idx in plan.preorder {
+        if idx == count { continue }
+        let split_lines = merman_parse.split_mermaid_label_lines(headings[idx])
+        let wrapped = wrap_node_label_lines(split_lines, .Some(ARCH_LABEL_WIDTH), profile)
+        let gl = GraphLabel.from_lines(move wrapped, profile)
+        if idx < n {
+            let sh: GraphNodeShape = match model.nodes[idx].node_type {
+                .Junction => .Diamond,
+                .Service => .Rect,
+            }
+            let (elem, min_sz) = pg.add_node(ids[idx], move gl, sh)
+            let odd_sz = PositionedSize { width: min_sz.width | 1, height: min_sz.height | 1 }
+            elements[idx] = .Some(elem)
+            minimums[idx] = odd_sz
+        } else {
+            let members: Vec<str> = []
+            for ch in plan.children[idx] { members.push(ids[ch].clone()) }
+            let (elem, min_sz) = pg.add_frame(ids[idx], move gl, move members)
+            elements[idx] = .Some(elem)
+            minimums[idx] = min_sz
+        }
+    }
+
+    for i in 0..model.edges.len() {
+        let e = model.edges[i]
+        let (fi, ti) = plan.endpoints[i]
+        let (fa, ta) = plan.anchors[i]
+        let sm: GraphEdgeMarker = if e.lhs_into == .Some(true) { .Point } else { .Open }
+        let em: GraphEdgeMarker = if e.rhs_into == .Some(true) { .Point } else { .Open }
+        let sp = GraphEndpointPort {
+            side: arch_dir_to_side(e.lhs_dir),
+            anchor: match fa { .Some(a) => .Some(ids[a].clone()), .None => .None },
+        }
+        let tp = GraphEndpointPort {
+            side: arch_dir_to_side(e.rhs_dir),
+            anchor: match ta { .Some(a) => .Some(ids[a].clone()), .None => .None },
+        }
+        pg.add_edge(ids[fi], ids[ti], captions.labels[i], .Normal, sm, em, .Some(move sp), .Some(move tp))
+    }
+
+    let bounds = solve_arch_bounds(plan.geometry, minimums)
+    let all_opposing = for e in model.edges {
+        let ok = (e.lhs_dir == 'R' && e.rhs_dir == 'L')
+            || (e.lhs_dir == 'L' && e.rhs_dir == 'R')
+            || (e.lhs_dir == 'B' && e.rhs_dir == 'T')
+            || (e.lhs_dir == 'T' && e.rhs_dir == 'B')
+        if !ok { break false }
+    } else {
+        true
+    }
+    if all_opposing && !bounds.is_empty() {
+        let min_x = bounds[0].x
+        let min_y = bounds[0].y
+        for b in bounds {
+            if b.x < min_x { min_x = b.x }
+            if b.y < min_y { min_y = b.y }
+        }
+        for i in 0..bounds.len() {
+            bounds[i].x -= min_x
+            bounds[i].y -= min_y
+        }
+    }
+
+    for i in 0..bounds.len() {
+        let .Some(el) = elements[i] else { continue }
+        pg.set_bounds(el, bounds[i])?
+    }
+    let diagram = pg.render(true, mut ledger)?
+    captions.finish(diagram, "architecture", mut ledger)?
+}
+
+priv fn arch_heading(title: str, icon: Option<str>) -> str {
+    match icon {
+        .Some(ic) if !ic.is_empty() => "$title [$ic]",
+        _ => title.clone(),
+    }
+}
+
+priv fn arch_dir_to_side(d: u8) -> GraphNodeSide {
+    match d {
+        'L' => .Left,
+        'R' => .Right,
+        'T' => .Top,
+        _ => .Bottom,
+    }
+}
+
+/// Renders an Architecture diagram as structured text fallback matching `merman-ascii/src/output/architecture.rs`.
+pub fn render_architecture_fallback(
+    model: merman_model.ArchitectureDiagramModel,
+    options: merman_model.AsciiRenderOptions,
+    max_width: u64,
+    mut ledger: merman_model.ResourceLedger
+) -> str fails { merman_model.AsciiError } {
+    let doc = ReadingDoc.new(max_width, options.terminal_width_profile)?
+    let family = "architecture"
+    if model.title is .Some(t) {
+        doc.line(t, family, mut ledger)?
+    }
+    for g in model.groups {
+        let name = g.title ?? g.id
+        doc.line("$name [${g.id}]", family, mut ledger)?
+    }
+    for node in model.nodes {
+        let name = node.title ?? node.id
+        let line = "${node.id}: $name"
+        let icon_opt: Option<str> = match node.icon {
+            .Some(ic) => .Some(ic.clone()),
+            .None => node.icon_text.clone(),
+        }
+        if icon_opt is .Some(ic) {
+            line.push(" [$ic]")
+        }
+        if node.in_group is .Some(grp) {
+            line.push(" in $grp")
+        }
+        doc.line(line, family, mut ledger)?
+    }
+    for e in model.edges {
+        let left = if e.lhs_into == .Some(true) { "<" } else { "" }
+        let right = if e.rhs_into == .Some(true) { ">" } else { "" }
+        let ld = std.text.from_scalar(e.lhs_dir.to_u32())
+        let rd = std.text.from_scalar(e.rhs_dir.to_u32())
+        let t = e.title ?? ""
+        doc.line("${e.lhs_id}.$ld $left--$right ${e.rhs_id}.$rd $t", family, mut ledger)?
+    }
+    doc.finish()
+}

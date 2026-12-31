@@ -1,0 +1,247 @@
+// Sequence control-block tree structures and stack-based builder.
+// Ported from merman-ascii-sequence-0.13.1/src/sequence/tree.rs.
+namespace merman_ascii
+
+/// Participant index span `[first, last]` covered by a control block or section.
+@derive(Copy, Eq, Show)
+pub struct SeqParticipantSpan {
+    pub first: u64
+    pub last: u64
+}
+
+pub fn seq_span_from_event(ev: SeqEvent) -> SeqParticipantSpan {
+    match ev {
+        .Message(m) => SeqParticipantSpan {
+            first: std.num.min(m.from, m.to),
+            last: std.num.max(m.from, m.to),
+        },
+        .Note(n) => SeqParticipantSpan {
+            first: std.num.min(n.from, n.to),
+            last: std.num.max(n.from, n.to),
+        },
+        .ActivationStart { actor, model_index: _ } | .ActivationEnd { actor, model_index: _ } => {
+            SeqParticipantSpan { first: actor, last: actor }
+        },
+    }
+}
+
+pub fn seq_span_include(a: SeqParticipantSpan, b: SeqParticipantSpan) -> SeqParticipantSpan {
+    SeqParticipantSpan {
+        first: std.num.min(a.first, b.first),
+        last: std.num.max(a.last, b.last),
+    }
+}
+
+pub struct SeqControlSeparator {
+    pub model_index: u64
+    pub label: str
+}
+
+pub struct SeqSection {
+    pub separator: Option<SeqControlSeparator> = .None
+    pub children: Vec<u64> = []
+    pub participant_span: Option<SeqParticipantSpan> = .None
+}
+
+pub struct SeqControl {
+    pub model_index: u64
+    pub end_model_index: u64
+    pub kind: merman_model.SequenceControlKind
+    pub label: str
+    pub participant_span: Option<SeqParticipantSpan> = .None
+    pub sections: Vec<SeqSection> = []
+}
+
+pub enum SeqItem {
+    Event(SeqEvent)
+    Control(SeqControl)
+}
+
+pub struct SeqBody {
+    pub items: Vec<SeqItem> = []
+    pub roots: Vec<u64> = []
+    pub max_depth: u64 = 0
+}
+
+@derive(Copy, Eq)
+priv struct OpenSeqControl {
+    priv item: u64
+    priv current_section: u64
+}
+
+priv fn apply_control_record(
+    mut body: SeqBody,
+    mut stack: Vec<OpenSeqControl>,
+    model_idx: u64,
+    csem: merman_model.SequenceControlSemantics,
+    raw_label: str,
+    mut ledger: merman_model.ResourceLedger
+) fails { merman_model.AsciiError } {
+    match csem.role {
+        .Start => {
+            let depth = stack.len() + 1
+            ledger.check_nesting_depth(depth)?
+            let label = if csem.kind == .Rect && is_rect_css_color(raw_label) {
+                ""
+            } else {
+                raw_label.clone()
+            }
+            let item_id = body.items.len()
+            let sections: Vec<SeqSection> = [SeqSection {}]
+            body.items.push(.Control(SeqControl {
+                model_index: model_idx,
+                end_model_index: model_idx,
+                kind: csem.kind,
+                label: move label,
+                sections: move sections,
+            }))
+            attach_body_item(mut body, stack, item_id)?
+            stack.push(OpenSeqControl { item: item_id, current_section: 0 })
+            if depth > body.max_depth { body.max_depth = depth }
+        },
+        .Separator => {
+            if stack.is_empty() { fail seq_unsupported("control block ordering") }
+            let open = stack[stack.len() - 1]
+            let next_sec = add_control_section(mut body, open.item, csem.kind, model_idx, raw_label)?
+            stack[stack.len() - 1].current_section = next_sec
+        },
+        .End => {
+            let .Ok(open) = try stack.pop() else { fail seq_unsupported("control block ordering") }
+            let span = close_control_item(mut body, open.item, csem.kind, model_idx)?
+            if span is .Some(s) {
+                include_open_section_span(mut body, stack, s)?
+            }
+        },
+    }
+}
+
+priv fn push_body_event(
+    mut body: SeqBody,
+    stack: Vec<OpenSeqControl>,
+    move ev: SeqEvent
+) fails { merman_model.AsciiError } {
+    let span = seq_span_from_event(ev)
+    let item_id = body.items.len()
+    body.items.push(.Event(move ev))
+    attach_body_item(mut body, stack, item_id)?
+    include_open_section_span(mut body, stack, span)?
+}
+
+priv fn attach_body_item(
+    mut body: SeqBody,
+    stack: Vec<OpenSeqControl>,
+    item_id: u64
+) fails { merman_model.AsciiError } {
+    if stack.is_empty() {
+        body.roots.push(item_id)
+        return
+    }
+    let open = stack[stack.len() - 1]
+    let slot = std.mem.replace(mut body.items[open.item], move SeqItem.Event(.ActivationStart { actor: 0, model_index: 0 }))
+    let err = false
+    body.items[open.item] = match move slot {
+        .Control(ctrl) => {
+            if open.current_section < ctrl.sections.len() {
+                let kids = std.mem.take(mut ctrl.sections[open.current_section].children)
+                kids.push(item_id)
+                ctrl.sections[open.current_section].children = move kids
+            } else {
+                err = true
+            }
+            .Control(move ctrl)
+        },
+        other => { err = true; move other },
+    }
+    if err { fail seq_unsupported("control tree") }
+}
+
+priv fn include_open_section_span(
+    mut body: SeqBody,
+    stack: Vec<OpenSeqControl>,
+    span: SeqParticipantSpan
+) fails { merman_model.AsciiError } {
+    if stack.is_empty() { return }
+    let open = stack[stack.len() - 1]
+    let slot = std.mem.replace(mut body.items[open.item], move SeqItem.Event(.ActivationStart { actor: 0, model_index: 0 }))
+    let err = false
+    body.items[open.item] = match move slot {
+        .Control(ctrl) => {
+            if open.current_section < ctrl.sections.len() {
+                let next_span = match ctrl.sections[open.current_section].participant_span {
+                    .Some(cur) => seq_span_include(cur, span),
+                    .None => span,
+                }
+                ctrl.sections[open.current_section].participant_span = .Some(next_span)
+            } else {
+                err = true
+            }
+            .Control(move ctrl)
+        },
+        other => { err = true; move other },
+    }
+    if err { fail seq_unsupported("control tree") }
+}
+
+priv fn add_control_section(
+    mut body: SeqBody,
+    ctrl_item: u64,
+    sep_kind: merman_model.SequenceControlKind,
+    model_idx: u64,
+    label: str
+) -> u64 fails { merman_model.AsciiError } {
+    let slot = std.mem.replace(mut body.items[ctrl_item], move SeqItem.Event(.ActivationStart { actor: 0, model_index: 0 }))
+    let next_idx: u64 = 0
+    let ok = false
+    body.items[ctrl_item] = match move slot {
+        .Control(ctrl) => {
+            if ctrl.kind.accepts_separator(sep_kind) {
+                next_idx = ctrl.sections.len()
+                let secs = std.mem.take(mut ctrl.sections)
+                secs.push(SeqSection {
+                    separator: .Some(SeqControlSeparator {
+                        model_index: model_idx,
+                        label: label.clone(),
+                    }),
+                })
+                ctrl.sections = move secs
+                ok = true
+            }
+            .Control(move ctrl)
+        },
+        other => move other,
+    }
+    if !ok { fail seq_unsupported("control block ordering") }
+    next_idx
+}
+
+priv fn close_control_item(
+    mut body: SeqBody,
+    ctrl_item: u64,
+    end_kind: merman_model.SequenceControlKind,
+    model_idx: u64
+) -> Option<SeqParticipantSpan> fails { merman_model.AsciiError } {
+    let slot = std.mem.replace(mut body.items[ctrl_item], move SeqItem.Event(.ActivationStart { actor: 0, model_index: 0 }))
+    let combined: Option<SeqParticipantSpan> = .None
+    let ok = false
+    body.items[ctrl_item] = match move slot {
+        .Control(ctrl) => {
+            if ctrl.kind.accepts_end(end_kind) {
+                for sec in ctrl.sections {
+                    if sec.participant_span is .Some(s) {
+                        combined = match combined {
+                            .Some(c) => .Some(seq_span_include(c, s)),
+                            .None => .Some(s),
+                        }
+                    }
+                }
+                ctrl.end_model_index = model_idx
+                ctrl.participant_span = combined
+                ok = true
+            }
+            .Control(move ctrl)
+        },
+        other => move other,
+    }
+    if !ok { fail seq_unsupported("control block ordering") }
+    combined
+}

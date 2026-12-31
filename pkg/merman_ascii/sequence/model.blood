@@ -1,0 +1,375 @@
+// Sequence ASCII projection model, validation, lifecycle resolution, and autonumbering.
+// Ported from merman-ascii-sequence-0.13.1/src/sequence/{model,validate,lifecycle}.rs.
+namespace merman_ascii
+
+pub const SEQ_BOX_PADDING_LR: u64 = 2
+pub const SEQ_MIN_BOX_WIDTH: u64 = 3
+pub const SEQ_BOX_BORDER_WIDTH: u64 = 2
+
+/// One participant in the Sequence ASCII projection with pre-split label rows.
+pub struct SeqParticipant {
+    pub id: str
+    pub label_lines: Vec<str>
+    pub label_width: u64
+}
+
+/// One `box ... end` participant grouping box.
+pub struct SeqGroupBox {
+    pub actor_indices: Vec<u64>
+    pub label: Option<str>
+    pub wrap: bool
+}
+
+/// One signal message in the Sequence ASCII projection.
+pub struct SeqMessage {
+    pub model_index: u64
+    pub from: u64
+    pub to: u64
+    pub label: str
+    pub wrap: bool
+    pub style: merman_model.SequenceMessageStroke
+    pub source_marker: merman_model.SequenceMessageMarker
+    pub target_marker: merman_model.SequenceMessageMarker
+    pub direction: merman_model.SequenceMessageDirection
+    pub central_decoration: merman_model.SequenceCentralDecoration
+}
+
+/// One note in the Sequence ASCII projection.
+pub struct SeqNote {
+    pub model_index: u64
+    pub from: u64
+    pub to: u64
+    pub label: str
+    pub wrap: bool
+    pub placement: merman_model.SequenceNotePlacement
+}
+
+/// One atomic event in a Sequence control section or root body.
+pub enum SeqEvent {
+    Message(SeqMessage)
+    Note(SeqNote)
+    ActivationStart { actor: u64, model_index: u64 }
+    ActivationEnd { actor: u64, model_index: u64 }
+}
+
+pub fn SeqEvent.model_index(ev: SeqEvent) -> u64 {
+    match ev {
+        .Message(m) => m.model_index,
+        .Note(n) => n.model_index,
+        .ActivationStart { actor: _, model_index } => model_index,
+        .ActivationEnd { actor: _, model_index } => model_index,
+    }
+}
+
+/// Complete ASCII projection of a `SequenceDiagramModel`.
+pub struct AsciiSequenceDiagram {
+    pub participants: Vec<SeqParticipant>
+    pub lifecycles: Vec<merman_model.SequenceActorLifecycle>
+    pub boxes: Vec<SeqGroupBox>
+    pub body: SeqBody
+}
+
+@derive(Copy)
+priv struct SeqAutonumberState {
+    priv active: bool = false
+    priv visible: bool = false
+    priv next: f64 = 1.0
+    priv step: f64 = 1.0
+}
+
+/// Projects and validates a parsed `SequenceDiagramModel` into an `AsciiSequenceDiagram`.
+pub fn from_sequence_model(
+    model: merman_model.SequenceDiagramModel,
+    policy: merman_model.SequenceLayoutPolicy,
+    mut ledger: merman_model.ResourceLedger
+) -> AsciiSequenceDiagram fails { merman_model.AsciiError } {
+    ledger.checkpoint()?
+    validate_sequence_model(model)?
+    let participants = build_seq_participants(model, policy)?
+    if participants.is_empty() {
+        fail seq_unsupported("no participants")
+    }
+    let idx_map: Map<str, u64> = Map.new()
+    for i in 0..participants.len() {
+        idx_map.insert(participants[i].id.clone(), i)
+    }
+    let boxes = build_seq_boxes(model, idx_map)?
+    let lifecycles = resolve_seq_lifecycles(model, idx_map)?
+    let body = build_seq_body(model, idx_map, mut ledger)?
+    AsciiSequenceDiagram {
+        participants: move participants,
+        lifecycles: move lifecycles,
+        boxes: move boxes,
+        body: move body,
+    }
+}
+
+priv fn seq_unsupported(feature: str) -> merman_model.AsciiError {
+    merman_model.AsciiError.UnsupportedFeature {
+        diagram_type: "sequence",
+        feature: feature.clone(),
+    }
+}
+
+priv fn validate_sequence_model(
+    model: merman_model.SequenceDiagramModel
+) fails { merman_model.AsciiError } {
+    if !model.actor_order.is_empty() && model.actor_order.len() != model.actors.len() {
+        fail seq_unsupported("actor order")
+    }
+    for id in model.actor_order {
+        let .Some(actor) = model.actors.get_view(id) else {
+            fail seq_unsupported("actor order")
+        }
+        if !is_supported_actor_type(actor.actor_type) {
+            fail seq_unsupported("actor types")
+        }
+    }
+    for msg in model.messages {
+        let is_auto_kind = msg.semantic_kind() == .Autonumber
+        let is_auto_payload = msg.message is .Autonumber(_)
+        if is_auto_kind != is_auto_payload {
+            fail seq_unsupported("message payload shape")
+        }
+        if msg.semantic_kind() != .Note && msg.placement.is_some() {
+            fail seq_unsupported("message placement")
+        }
+    }
+}
+
+priv fn is_supported_actor_type(actor_type: str) -> bool {
+    match actor_type {
+        "participant" | "actor" | "boundary" | "control"
+        | "entity" | "database" | "collections" | "queue" => true,
+        _ => false,
+    }
+}
+
+priv fn build_seq_participants(
+    model: merman_model.SequenceDiagramModel,
+    policy: merman_model.SequenceLayoutPolicy
+) -> Vec<SeqParticipant> fails { merman_model.AsciiError } {
+    let out: Vec<SeqParticipant> = []
+    for id in model.actor_order {
+        let .Some(actor) = model.actors.get_view(id) else {
+            fail seq_unsupported("actor order")
+        }
+        let raw = if !actor.description.is_empty() {
+            actor.description
+        } else if !actor.name.is_empty() {
+            actor.name
+        } else {
+            id
+        }
+        let wrap_w: Option<u64> = if actor.wrap { .Some(policy.participant_label_wrap_width) } else { .None }
+        let lines = split_sequence_label(raw, .MermaidLabelBreaks, wrap_w, policy.terminal_width_profile)
+        let width = sequence_label_max_width(lines, policy.terminal_width_profile)
+        out.push(SeqParticipant {
+            id: id.clone(),
+            label_lines: move lines,
+            label_width: width,
+        })
+    }
+    move out
+}
+
+priv fn build_seq_boxes(
+    model: merman_model.SequenceDiagramModel,
+    idx_map: Map<str, u64>
+) -> Vec<SeqGroupBox> fails { merman_model.AsciiError } {
+    let out: Vec<SeqGroupBox> = []
+    for b in model.boxes {
+        let indices: Vec<u64> = []
+        for key in b.actor_keys {
+            let .Ok(idx) = try idx_map.get(key) else {
+                fail seq_unsupported("boxes with unknown actors")
+            }
+            indices.push(idx)
+        }
+        let label: Option<str> = match b.name {
+            .Some(n) => if n.is_empty() { .None } else { .Some(n.clone()) },
+            .None => .None,
+        }
+        out.push(SeqGroupBox {
+            actor_indices: move indices,
+            label: move label,
+            wrap: b.wrap,
+        })
+    }
+    move out
+}
+
+priv fn resolve_seq_lifecycles(
+    model: merman_model.SequenceDiagramModel,
+    idx_map: Map<str, u64>
+) -> Vec<merman_model.SequenceActorLifecycle> fails { merman_model.AsciiError } {
+    let out: Vec<merman_model.SequenceActorLifecycle> = []
+    if model.actor_lifecycles is .Some(resolved) {
+        if resolved.len() != model.actor_order.len() {
+            fail seq_unsupported("actor lifecycle actors")
+        }
+        for lc in resolved {
+            if lc.created_at is .Some(c) && lc.destroyed_at is .Some(d) && d <= c {
+                fail seq_unsupported("actor lifecycle order")
+            }
+            out.push(lc)
+        }
+        return move out
+    }
+    let _ = idx_map
+    for _ in 0..model.actor_order.len() {
+        out.push(merman_model.SequenceActorLifecycle {})
+    }
+    move out
+}
+
+priv fn build_seq_body(
+    model: merman_model.SequenceDiagramModel,
+    idx_map: Map<str, u64>,
+    mut ledger: merman_model.ResourceLedger
+) -> SeqBody fails { merman_model.AsciiError } {
+    let body = SeqBody {}
+    let stack: Vec<OpenSeqControl> = []
+    let auto = SeqAutonumberState {}
+
+    for model_idx in 0..model.messages.len() {
+        ledger.charge_layout_work(1)?
+        let msg: view merman_model.SequenceMessage = model.messages[model_idx]
+        if consume_autonumber(msg, mut auto) { continue }
+        let kind = msg.semantic_kind()
+        if kind == .CentralDecorationRecord { continue }
+
+        if msg.control_semantics() is .Some(csem) {
+            if msg.from.is_some() || msg.to.is_some() {
+                fail seq_unsupported("control messages")
+            }
+            apply_control_record(mut body, mut stack, model_idx, csem, msg.message_text(), mut ledger)?
+            continue
+        }
+
+        if kind == .ActivationStart || kind == .ActivationEnd {
+            let .Some(from_id) = msg.from else { fail seq_unsupported("control messages") }
+            let .Ok(actor) = try idx_map.get(from_id) else { fail seq_unsupported("messages with unknown actors") }
+            let ev: SeqEvent = if kind == .ActivationStart {
+                .ActivationStart { actor, model_index: model_idx }
+            } else {
+                .ActivationEnd { actor, model_index: model_idx }
+            }
+            push_body_event(mut body, stack, move ev)?
+            continue
+        }
+
+        let .Some(from_id) = msg.from else { fail seq_unsupported("control messages") }
+        let .Some(to_id) = msg.to else { fail seq_unsupported("control messages") }
+        let .Ok(from) = try idx_map.get(from_id) else { fail seq_unsupported("messages with unknown actors") }
+        let .Ok(to) = try idx_map.get(to_id) else { fail seq_unsupported("messages with unknown actors") }
+
+        if kind == .Note {
+            let .Some(placement) = msg.note_placement() else { fail seq_unsupported("note placement") }
+            push_body_event(mut body, stack, .Note(SeqNote {
+                model_index: model_idx,
+                from,
+                to,
+                label: msg.message_text(),
+                wrap: msg.wrap,
+                placement,
+            }))?
+            continue
+        }
+
+        if kind != .Signal { fail seq_unsupported("message types") }
+        let .Some(sig) = msg.signal_semantics() else { fail seq_unsupported("message types") }
+        let .Some(central) = msg.central_decoration() else { fail seq_unsupported("central connection types") }
+        let label = format_autonumber_label(mut auto, msg.message_text())
+        push_body_event(mut body, stack, .Message(SeqMessage {
+            model_index: model_idx,
+            from,
+            to,
+            label: move label,
+            wrap: msg.wrap,
+            style: sig.stroke,
+            source_marker: sig.source_marker,
+            target_marker: sig.target_marker,
+            direction: sig.direction,
+            central_decoration: central,
+        }))?
+    }
+    if !stack.is_empty() {
+        fail seq_unsupported("control block ordering")
+    }
+    move body
+}
+
+priv fn consume_autonumber(
+    msg: merman_model.SequenceMessage,
+    mut state: SeqAutonumberState
+) -> bool {
+    if msg.semantic_kind() != .Autonumber { return false }
+    let .Autonumber(auto) = msg.message else { return false }
+    if auto.start is .Some(st) { state.next = st }
+    if auto.step is .Some(sp) { state.step = sp }
+    if auto.visible || auto.start.is_some() || auto.step.is_some() {
+        state.active = true
+    }
+    state.visible = auto.visible
+    true
+}
+
+priv fn format_autonumber_label(mut state: SeqAutonumberState, text: str) -> str {
+    if !state.active { return text.clone() }
+    let cur = state.next
+    state.next = advance_sequence_number(cur, state.step)
+    if !state.visible { return text.clone() }
+    let num = format_sequence_number(cur)
+    if text.is_empty() { move num } else { "$num. $text" }
+}
+
+priv fn advance_sequence_number(current: f64, step: f64) -> f64 {
+    let raw = current + step
+    let abs_step = if step < 0.0 { -step } else { step }
+    let scale = 100.0
+    if abs_step > 0.0 {
+        for _ in 0..8 {
+            let scaled = abs_step * scale
+            let rounded = (scaled + 0.5).floor()
+            let diff = scaled - rounded
+            let adiff = if diff < 0.0 { -diff } else { diff }
+            if adiff <= 0.000000001 { break }
+            scale *= 10.0
+        }
+    }
+    let scaled_raw = raw * scale
+    let abs_scaled = if scaled_raw < 0.0 { -scaled_raw } else { scaled_raw }
+    if abs_scaled < 9007199254740992.0 {
+        let r = if scaled_raw >= 0.0 { (scaled_raw + 0.5).floor() } else { (scaled_raw - 0.5).ceil() }
+        let res = r / scale
+        if res == 0.0 { 0.0 } else { res }
+    } else {
+        raw
+    }
+}
+
+priv fn format_sequence_number(value: f64) -> str {
+    if value == 0.0 { return "0" }
+    let iv = value.to_i64()
+    if iv.to_f64() == value {
+        return "$iv"
+    }
+    "$value"
+}
+
+priv fn is_rect_css_color(raw: str) -> bool {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return false }
+    if trimmed == "transparent" { return true }
+    if (trimmed.starts_with("rgb(") || trimmed.starts_with("rgba(")
+        || trimmed.starts_with("hsl(") || trimmed.starts_with("hsla("))
+        && trimmed.ends_with(")")
+    {
+        return true
+    }
+    if trimmed.starts_with("#") && (trimmed.len() == 4 || trimmed.len() == 7 || trimmed.len() == 9) {
+        return true
+    }
+    false
+}
