@@ -1,6 +1,38 @@
 # Where the terminals stand
 
-For a session that starts fresh. Session Port terminals, branch `terminals`, worktree `/Users/fcoury/code/red-port.terminals`. Last updated 2026-12-27. The plan and the list of C functions are in `TERMINALS.md`.
+For a session that starts fresh. Session Port terminals, branch `terminals`. Last updated 2026-12-31. The plan and the list of C functions are in `TERMINALS.md`.
+
+## Helix mode: what the review left open
+
+From the review of `with-helix` against Rust red (881ac1915) on 2026-12-31. The repairs are in `helix-repairs`, one commit each. Nothing below is known to lose text or to end red. Line numbers are from a6a37622.
+
+**Next, in this order:** moving in big files (1), the folders of PATH (12), `Space g` (8).
+
+**Measured:**
+
+1. Every key gets slower with the size of the file. With 20 MB, `l` takes 4.2 ms (Rust red 0.5) and `j` 3.8 ms (0.7). Typing is faster than in Rust red, 3.8 against 9.2 ms. With 1 MB all of them stay under 3 ms. Probable cause, only read: each key copies the whole text (`red/editor/felix/apply.blood` 101, `plan_apply.blood` 155).
+
+**Only read, not tried, with another result than Rust red:**
+
+2. `j` and `k` in rendered Markdown count the rows of the file, not of the screen (`felix/visual.blood` 23). The one case tried was the same in both.
+3. The preview of a completion draws Markdown tables as plain text, and only in the active window (`felix/render.blood` 120).
+4. `gf` stops at combining letters (`felix/navigation_targets.blood` 302).
+5. The patterns `a)|(b`, `(?x)foo # note` and `\0`.
+6. `Ctrl-a` on `0x+ff`.
+7. A paste or replacement above 64 MiB is refused (`pkg/felix_core/command_context.blood` 5 and 191).
+8. `Space g` doesn't cancel older scans, and one of several quick requests can get lost (`felix/git_workers.blood` 118).
+9. A completion list that's open and filtered, and then a second request: Rust red keeps the first request's place in the text, the port takes the new one. That only matters for an answer without a range of its own.
+
+**Only read, slow in extreme cases:**
+
+10. `:sort` and edits with very many selections take quadratic time (`command_typed.blood` 51, `command_surround.blood` 92, `felix_core.blood` 282). `:sort -i` with 20,000 selections finished in the finished program, with the same result.
+11. So do `mm`, `mim`, `mam`, `mdm` and `mrm` with very many cursors (`felix/visual.blood` 123), and the dot with a huge count builds all its steps in memory first (`repeat.blood` 92).
+12. The prompt for shell commands reads all folders of PATH for each key, Rust red once (`felix/shell_complete.blood` 108).
+13. In Vim mode, two windows on the same text compute their colors twice (`rendering/colors.blood` 59), and the Helix keys are parsed at every start.
+
+**The same as in Rust red:** what's yanked in Helix mode is gone after `--resume`. Tried on 2026-12-31 with `y`, `d`, `c`, a named register and several selections: the session's `registers` stay empty. Yanks from Vim mode are kept. `:+5` goes to line 5 and `gf` finds a name next to a file that was opened without a folder, both only read, with a small test of the library calls.
+
+## Flare and the terminals
 
 **`flare-terminals`** (2026-12-27) switches Flare on. The user said yes that day, see `QUESTIONS.md`. It goes into the bundle for the ninth package.
 

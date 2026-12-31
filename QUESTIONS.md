@@ -1,6 +1,6 @@
 # Questions for the next stop
 
-As of 2026-12-31. Eight are open. Question 15 is needed as soon as the nineteenth package is tested, and question 16 for the package with the Bash rules. The others aren't urgent. Everything else is below as "I'd do it like this unless you object".
+As of 2026-12-31. Eight are open: 1, 2, 3, 4, 6, 7, 18 and 19. Question 19 is the most important one. None of them is urgent. Everything else is below as "I'd do it like this unless you object".
 
 ## Please decide
 
@@ -18,15 +18,26 @@ As of 2026-12-31. Eight are open. Question 15 is needed as soon as the nineteent
 12. *Answered: yes, see "Decided" below.*
 13. *Answered: yes, see "Decided" below.*
 14. *Answered: yes, see "Decided" below.*
-15. **May you get the nineteenth package exactly as it was tested, although it isn't in `main` in that form?** `main` has had Helix mode and Mermaid diagrams since 2026-12-31, 13:16 (b878aac4), and the nineteenth was tested without them. Joined, the two need a full review and a complete round of their own, which is planned for the twentieth package. My advice is yes: you'd get the repairs sooner, in the state that was tested. If you say no, the nineteenth and the twentieth become one package.
-16. **May 320 recorded conversations with Claude Code change before the move to red 0.18.1?** With your Bash rules, the port asks Claude Code for its settings before each message, as 0.18.1 does. In all 320 rows of `claude_sessions.jsonl`, this request gets added once before each message, 1,473 times in all, and the numbers of the later requests move on. Nothing else changes: a script compared all rows, and the old red still writes the old rows byte for byte with the changed recorder. They'd be a commit of their own with the reason. At the move, the version number changes in 53 of them. My advice is yes.
+15. *Answered: yes, see "Decided" below.*
+16. *Answered: yes, see "Decided" below.*
+17. *Answered: yes, see "Decided" below.*
+18. **May six of red 0.18.1's own recordings expect something else at their last step?** They're the ones named `a_key_that_only_joins_lines_ends_visual_mode_too`, and they end with `gv` after lines were joined. Rust red then selects the whole joined line, the port only the text that was selected before, as Neovim does (`PLAN.md`). It's the difference that the port already has today. My advice is yes: all steps before the `gv` get compared as usual, and the last one with Neovim's selection. If you say no, the port selects the whole line, as Rust red does. It's only needed for the move to 0.18.1.
+19. **May `red --resume` try again after it ended early, and then show your text plainly?** Today, if red is killed while it restores a crashed session, the next `--resume` opens an older snapshot. What you typed after that snapshot, normally up to five seconds, is only in an archive on the disk. And if the text itself ends red at the first picture, each `--resume` can end again. I'd change two things:
+    - **One more try:** the next `--resume` repeats your newest edits again. Only if that ends twice in a row do they go to the archive.
+    - **A careful start:** if restoring worked but the first picture ended red twice, red shows your newest text without colors, diagrams, pictures and plugins, and says so.
+
+    For that, red writes a small new file beside the session, which older packages should ignore. That gets tested with them. A text that ends red then does so once more than today, before it's shown plainly. My advice is yes, for the twenty-first package. Rust red has no such record of each key, so it's a decision of the port alone.
 
 ## I'd do it like this unless you object
 
 **The twentieth package**
 - **Mermaid diagrams: count the work instead of the time.** Rust red stops drawing after 200 ms. The port would count its steps and stop after a fixed number of them, chosen so that it takes less than 200 ms on this Mac. Then the same file looks the same on every computer. A diagram that needs more stays visible as source text, as in Rust red.
+- **A Mermaid diagram that would lose something stays source text,** and red says what would be missing. Of 2,800 ordinary diagrams, that's 629: none of the sequence and Git diagrams, but about every third flowchart, class, state or ER diagram. It goes away as merman's own way of drawing arrows comes in.
+- **Six of the readers for Mermaid stay simpler than merman's for now:** flowchart, class, state, block, architecture and C4. The valid diagrams that we tried are read right, but of the invalid ones, the port draws some that Rust red refuses. Porting them exactly is about 13,000 lines of Rust more, and I'd decide that after the arrows.
 - **Helix mode: `:earlier 3` goes back three steps.** Rust red only goes back one, whatever the number is.
 - **Helix mode: a click into another window while typing.** Rust red ends there. In the port, you go on typing in the other file, and each file gets its own undo step.
+- **Searches: `.*foo|.*bar` finds the first half first.** In `a foo bar`, `s` in Helix mode selects `a foo` and ` bar` in the port, as Perl's rules say. Rust red selects the whole line, because of a mistake in Rust's regex library. It takes two halves with the same start, and a start that can have several lengths.
+- **`:!` and filters: Ctrl-c also stops a program that the command left behind,** as long as it still holds the output. Rust red ignores Ctrl-c then, and only quitting ends the wait. The port has always done it this way.
 
 **The beta**
 - It comes as a package, not as a build on your Mac as `PLAN.md` says.
@@ -58,6 +69,14 @@ As of 2026-12-31. Eight are open. Question 15 is needed as soon as the nineteent
 - Quitting keeps saving the settings and then the session. Doing both at once would save up to 10 of 65 ms (estimate) and touches crash safety.
 
 ## Decided
+
+On 2026-12-31, in the afternoon, by you directly:
+
+- **The nineteenth package goes to you exactly as it was tested: yes** (question 15), without Helix mode and Mermaid diagrams, although it isn't in `main` in that form. The twentieth joins them.
+- **320 recorded conversations with Claude Code change: yes** (question 16). In `claude_sessions.jsonl`, one settings request gets added before each message, 1,473 in all, and the later request numbers move on. Nothing else changes, and a script checks that.
+- **The port gets merman's own way of drawing arrows: yes** (question 17), and its layout where the comparison needs it. Port plugins builds it on a branch of its own, and no package waits for it.
+- **Mermaid diagrams are off by default in `main`: yes,** until they're right. `markdown_mermaid = true` or `:markdown-mermaid` still switches them on.
+- **The repairs for the Mermaid crashes and for Helix's `]g` get pushed before a package has them: yes.**
 
 On 2026-12-31, through your other Claude session:
 

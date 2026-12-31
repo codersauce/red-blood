@@ -10,9 +10,9 @@ priv const MAX_LINES: u64 = 128
 pub const MAX_DIAGRAMS: u64 = 64
 priv const MIN_WIDTH: u64 = 4
 pub const OUT_OF_TIME: str = "drawing takes too long"
-/// What one Budget allows (200 ms). Common diagrams take a few milliseconds,
-/// and merman's own limits stop the largest ones well below this ceiling.
-pub const LAYOUT_TIME_NS: u64 = 200_000_000
+/// What one Budget allows, in the steps that merman counts. Rust red has 200 ms here. The port counts instead,
+/// because its layout has no clock, and so that a diagram looks the same on every computer.
+pub const LAYOUT_STEPS: u64 = 20_000_000
 /// More than a long conversation holds. With fewer, each change to a streaming
 /// reply could lay out every diagram again.
 priv const CACHE_ENTRIES: u64 = 512
@@ -54,14 +54,15 @@ pub enum Part {
     Arrow
 }
 
-/// The time that one layout of a whole document or conversation may spend on drawing.
+/// The work that one layout of a whole document or conversation may spend on drawing.
 /// Diagrams from the cache are free. What no longer fits stays as source, and the next
 /// layout continues there.
 @derive(Copy, Eq, Show)
 pub struct Budget {
-    /// Remaining nanoseconds, or None when unlimited (for deterministic tests).
-    priv remaining_ns: Option<u64>
-    priv initial_ns: u64
+    /// Steps left.
+    priv remaining: u64
+    /// Whether a diagram stayed as source because others came first. The next layout can draw it.
+    pub skipped: bool = false
 }
 
 @derive(Eq, Show)
@@ -86,24 +87,20 @@ pub struct MermaidCache {
 
 impl Default for Budget {
     fn default() -> Budget {
-        Budget.with_limit(LAYOUT_TIME_NS)
+        Budget.with_limit(LAYOUT_STEPS)
     }
 }
 
-pub fn Budget.unlimited() -> Budget {
-    Budget { remaining_ns: .None, initial_ns: 0 }
+pub fn Budget.with_limit(steps: u64) -> Budget {
+    Budget { remaining: steps }
 }
 
-pub fn Budget.with_limit(limit_ns: u64) -> Budget {
-    Budget { remaining_ns: .Some(limit_ns), initial_ns: limit_ns }
-}
-
-pub fn Budget.remaining_ns(budget: Budget) -> Option<u64> {
-    budget.remaining_ns
+pub fn Budget.remaining(budget: Budget) -> u64 {
+    budget.remaining
 }
 
 pub fn Budget.is_exhausted(budget: Budget) -> bool {
-    budget.remaining_ns == .Some(0)
+    budget.remaining == 0
 }
 
 pub fn MermaidCache.new() -> MermaidCache {
@@ -132,8 +129,7 @@ pub fn Source.new(body: str) -> Option<Source> {
     .Some(Source { body: body.clone() })
 }
 
-/// Draws the diagram without reading a wall clock, or says in one line why it can't.
-/// Cache hits are free; an exhausted budget fails with OUT_OF_TIME without caching.
+/// Draws the diagram, or says in one line why it can't. Diagrams from the cache are free.
 pub fn Source.text(
     source: Source,
     width: u64,
@@ -144,33 +140,26 @@ pub fn Source.text(
     if cache_lookup(mut cache, source.body, width, ascii) is .Some(cached) {
         return unwrap_outcome(move cached)?
     }
-    if budget.is_exhausted() { fail MermaidError { message: OUT_OF_TIME } }
+    if budget.is_exhausted() {
+        budget.skipped = true
+        fail MermaidError { message: OUT_OF_TIME }
+    }
 
     cache.layouts += 1
-    let outcome = run_draw(source.body, width, ascii)
+    let allowed = budget.remaining
+    let control = merman_model.OperationControl.new().with_max_steps(.Some(allowed))
+    let outcome = run_draw(source.body, width, ascii, mut control)
+    budget.remaining = allowed.saturating_sub(control.steps)
+    if budget.is_exhausted() && outcome is .Err(_) {
+        // Only a diagram that had the whole budget is too expensive by itself.
+        if allowed < LAYOUT_STEPS {
+            budget.skipped = true
+            fail MermaidError { message: OUT_OF_TIME }
+        }
+        outcome = .Err(MermaidError { message: OUT_OF_TIME })
+    }
     cache_insert(mut cache, source.body, width, ascii, outcome.clone())
     unwrap_outcome(move outcome)?
-}
-
-/// Draws the diagram while charging elapsed monotonic clock time to `budget`.
-pub fn Source.text_timed(
-    source: Source,
-    width: u64,
-    ascii: bool,
-    mut budget: Budget,
-    mut cache: MermaidCache
-) -> TextDiagram needs { std.sys.Clock } fails { MermaidError } {
-    if cache_lookup(mut cache, source.body, width, ascii) is .Some(cached) {
-        return unwrap_outcome(move cached)?
-    }
-    if budget.is_exhausted() { fail MermaidError { message: OUT_OF_TIME } }
-
-    let limit = budget.remaining_ns
-    let started = std.sys.Clock.now()
-    cache.layouts += 1
-    let outcome = run_draw(source.body, width, ascii)
-    let elapsed = std.sys.Clock.now().saturating_sub(started)
-    finish_timed_draw(mut budget, mut cache, source.body, width, ascii, limit, elapsed, move outcome)?
 }
 
 /// Splits a row into labels, lines and arrows, so that each can have its own color.
@@ -195,32 +184,13 @@ pub fn parts(line: str, ascii: bool) -> Vec<(Part, view str)> from { line } {
     move out
 }
 
-priv fn finish_timed_draw(
-    mut budget: Budget,
-    mut cache: MermaidCache,
-    source: str,
+priv fn run_draw(
+    body: str,
     width: u64,
     ascii: bool,
-    limit: Option<u64>,
-    elapsed_ns: u64,
-    move outcome: CachedOutcome
-) -> TextDiagram fails { MermaidError } {
-    let final_outcome = move outcome
-    if limit is .Some(remaining) {
-        let left = remaining.saturating_sub(elapsed_ns)
-        budget.remaining_ns = .Some(left)
-        if left == 0 && final_outcome is .Err(_) {
-            final_outcome = .Err(MermaidError { message: OUT_OF_TIME })
-            // Only a diagram that had all the time is too slow by itself.
-            if remaining < LAYOUT_TIME_NS { fail MermaidError { message: OUT_OF_TIME } }
-        }
-    }
-    cache_insert(mut cache, source, width, ascii, final_outcome.clone())
-    unwrap_outcome(move final_outcome)?
-}
-
-priv fn run_draw(body: str, width: u64, ascii: bool) -> CachedOutcome {
-    match try draw(body, width, ascii) {
+    mut control: merman_model.OperationControl
+) -> CachedOutcome {
+    match try draw(body, width, ascii, mut control) {
         .Ok(diagram) => .Ok(move diagram),
         .Err(err) => .Err(move err),
     }
@@ -264,7 +234,12 @@ priv fn cache_insert(
     })
 }
 
-priv fn draw(body: str, width: u64, ascii: bool) -> TextDiagram fails { MermaidError } {
+priv fn draw(
+    body: str,
+    width: u64,
+    ascii: bool,
+    mut control: merman_model.OperationControl
+) -> TextDiagram fails { MermaidError } {
     if red.text.unicode_utils.trim_text(body).is_empty() {
         fail MermaidError { message: "empty diagram" }
     }
@@ -272,12 +247,11 @@ priv fn draw(body: str, width: u64, ascii: bool) -> TextDiagram fails { MermaidE
         fail MermaidError { message: "window is too narrow" }
     }
 
-    let control = merman_model.OperationControl.new()
-    let output = layout_diagram(body, width, ascii, control.clone())?
+    let output = layout_diagram(body, width, ascii, mut control)?
     if output.outcome == .Fallback {
         // Top-down often fits where left-to-right doesn't.
         if vertical_flowchart(body) is .Some(vertical) {
-            if (try layout_diagram(vertical, width, ascii, control)) is .Ok(narrower) {
+            if (try layout_diagram(vertical, width, ascii, mut control)) is .Ok(narrower) {
                 if narrower.outcome == .Primary { output = move narrower }
             }
         }
@@ -307,7 +281,7 @@ priv fn layout_diagram(
     body: str,
     width: u64,
     ascii: bool,
-    control: merman_model.OperationControl
+    mut control: merman_model.OperationControl
 ) -> merman_model.AsciiOutput fails { MermaidError } {
     let options = if ascii {
         merman_model.AsciiRenderOptions.ascii()
@@ -330,7 +304,7 @@ priv fn layout_diagram(
         _ => (),
     }
     let viewport = merman_model.AsciiViewportPolicy.with_max_width(width).with_overflow(.Fallback)
-    merman.Renderer.new().render_ascii(body, options, viewport, control) catch {
+    merman.Renderer.new().render_ascii(body, options, viewport, mut control) catch {
         err => fail MermaidError { message: first_error_line(err.message()) }
     }
 }

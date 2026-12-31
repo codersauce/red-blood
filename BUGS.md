@@ -37,15 +37,17 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 
 ### The port with Mermaid diagrams (`main` since b878aac4): a short diagram in a Markdown file can end red or fill the memory
 
-- **Where:** `pkg/merman_parse` and `pkg/merman_ascii`, called by `Source.text` in `red/ui/mermaid`. Red draws diagrams while it lays out the window, and `markdown_mermaid` is on by default. Answers from an agent take the same way.
+- **Where:** `pkg/merman_parse` and `pkg/merman_ascii`, called by `Source.text` in `red/ui/mermaid`. Red draws diagrams while it lays out the window, and Rust red has `markdown_mermaid` on by default. Answers from an agent take the same way.
 - **These end the program at once** (`integer_overflow`): in `block-beta`, `columns 99999999999999999999999` or `a:4000000000000000000 b`. In `gantt`, a duration such as `99999999999999999d`, the start date `9223372036854775807-01-01`, or the same number with `dateFormat X`.
 - **An ordinary class diagram ends it, too,** if a name has a letter outside ASCII, such as `class Größe` (`utf8_boundary` in `merman_parse/class_relations.blood`, `match_class_rel_at`). Umlauts in flowcharts, gantt charts and ER diagrams are fine.
 - **This fills the memory:** `space:99999999999` in `block-beta`. It passed 4 GB within 4 seconds. The original stops at 200,000 entries.
 - **This keeps red from answering keys for 2 seconds:** a `gantt` chart of 6.7 KB with 300 excluded days and 120 tasks.
 - **Why:** numbers from the diagram are used without a check. Rust red gives each drawing a deadline that can stop it in the middle (`OperationControl::with_deadline` in `src/mermaid.rs`), but the port has no such limit. `Source.text_timed` would at least measure the time afterwards, but only tests call it. The editor and the conversations call `Source.text`, which doesn't.
-- **Status:** tried on 2026-12-31 with a small program that draws one diagram, as red does (6409fdd7). Not tried in the whole editor yet, so it's open what happens to unsaved text, and whether red ends again when it restores the session.
-- **Way out:** `markdown_mermaid = false` in the settings switches the diagrams off, in Markdown files and in conversations.
-- **No installed package draws diagrams yet.** This has to be repaired before the twentieth package.
+- **Repaired on 2026-12-31** for the twentieth package (d3d68b2d and the commits before it). Numbers are checked, one budget of steps covers all diagrams of a layout, and a drawing that would lose an edge, a label or a frame shows its source instead. 100,000 broken diagrams from random changes didn't end the program.
+- **One more way to end red was found and repaired the same day** (8923e833), before the twentieth package: a `gantt` chart whose `dateFormat` has letters outside ASCII, such as `YYYY年MM月DD日`, with a date that fits it. Since then, 1.8 million random diagrams with such letters in their settings didn't end the program.
+- **Still wrong in gantt charts:** `hh:mm A` draws 02:30 PM as 02:30, and a date with the name of a month is refused. The repair comes with the twenty-first package.
+- **Still off by default,** in Markdown files and in conversations, because some ordinary diagrams stay source text and others are drawn less tidily than by the original. Builds of `main` from before PR 60 need `markdown_mermaid = false` in the settings.
+- **No installed package has had this mistake.**
 
 ### The port up to the fourteenth package, and red 881ac1915: after undo in Insert mode, a crash loses what comes after it
 
@@ -863,6 +865,19 @@ Nothing gets lost in any of these, and only the last one was tried.
 - **Where:** the two `errdefer` lines with `clear_marker` in `begin_replay`, `red/session/journal/set_aside.blood`. They drop the second error. `recover_session_journal` already tells of it for the time after that.
 - **Status:** found by Ada in the review of `resume-goes-on`, only read, not tried. It was there before that branch. Rust red has no journal.
 
+### The port: if a `red --resume` ends early, the last seconds of typing are only in the archive, and red says so once
+
+- **When:** red ended with unsaved text, and the next `red --resume` ends too, before it has drawn the text and saved a new snapshot. That can be a crash or a `kill -9`. In the trial, this moment was about 0.1 seconds long.
+- **What happens:** the `--resume` after that opens the last snapshot and moves the journal to `failed-journals`. This is on purpose, because a text that ends red would otherwise do it again each time (`PLAN.md`, "If repeating the journal goes wrong"). A message says that later edits are missing and where the journal is. Later starts don't say it again.
+- **What's missing on the screen:** what was typed after the last snapshot. Red saves one every five seconds, and in the trial up to 4.8 seconds were missing. Nothing gets lost on the disk.
+- **Rust red** has no journal, so after every crash it brings back the last snapshot only, not just after a second one. In the same trial, up to 4.8 seconds were missing there too, and they weren't on the disk either.
+- **How to get the text back:** tried four times, each time complete.
+  1. Close red. In red's folder, copy the session's folder `sessions/editor-…` to another place, because these steps replace what's in it.
+  2. Delete `previous.json` in the session's folder. The folder must not have a `replaying.json` any more.
+  3. Copy `base.json` from `failed-journals/failed-…` over `latest.json`, and `journal` from there over `journal`.
+  4. Start `red --resume` and save the text. If it was the text itself that ended red, it does so again.
+- **Status:** tried on 2026-12-31 with the eighteenth package, stopped with `kill -9` while `replaying.json` was there, and with Rust red 881ac1915.
+
 ### The port: `red --resume` can name a session that it can't read only once
 
 - **When:** several crashed sessions have unsaved text, and the journal of the newest one is missing although its snapshot needs it. `--resume` opens the next text and names the folder that it left alone. If that red ends without saving, for example in another crash, the next `--resume` opens the same text again and says nothing about the folder.
@@ -915,6 +930,13 @@ Both found by Ada in `red/editor/session/before_stop.blood` and only read, not t
 ## red and vimlet
 
 - **The other seven of the 12 problems** are in the same table.
+
+### red 881ac1915, in Helix mode: a click behind the end of a wrapped line can put the cursor on its last letter
+
+- **When:** the window starts inside a wrapped line, a row above the visible ones has a tab, and the click goes behind the end of the line's last row. Anywhere else, the cursor goes behind the last letter.
+- **What happens:** `i` and `X` make `enXd` out of `end`. The port gives `endX`, and so does red without the tab. Tried in eight small cases, with one line of 306 letters in a window 57 columns wide.
+- **Where:** `src/editor/display_layout.rs`, lines 1228 to 1246. The changes of columns of the hidden rows stay in the list for the first visible one.
+- **The port** stays as it is. A click there is the only difference.
 
 ### red after 0.18 (881ac1915): after your first message to the agent, the focus jumps back to the pane while you type in the file
 
@@ -1810,6 +1832,14 @@ Read in `src/editor/terminal_windows.rs` and `src/editor/agent_watch.rs` by the 
 - **What happens:** in Markdown, the link label `[ﬃ]` doesn't match a definition written `[ffi]`.
 - **Status:** confirmed by the recorded folds in `pkg/cmark/fixtures/tables.json`. Found by Astra in the job `cmark-scan-words`.
 - **The port** keeps it.
+
+### regex-syntax 0.8.10: two halves that start the same can find another match
+
+- **Where:** `src/hir/mod.rs:3027`, `lift_common_prefix`. It turns `.*foo|.*bar` into `.*(?:foo|bar)`. That isn't the same: now `.*` takes as much as it can before the two halves get their turn, so the first half no longer comes first.
+- **What happens:** in `a foo bar`, `.*foo|.*bar` finds all of it. The first half matches, so it should find `a foo`, as in Perl. With a group around each half, `(.*foo)|(.*bar)`, Rust finds that as well. It takes a common start that can have several lengths, such as `.*`, `a?` or `\w+`.
+- **Shortest test:** `a?a|a?b` in `ab` finds `ab` instead of `a`.
+- **Status:** confirmed with `regex` 1.12.3 and `regex-automata` 0.4.14. All their engines get the same changed pattern.
+- **The port** finds `a foo` and stays that way. In Helix mode with `s`, Rust red then selects the whole line, and the port selects `a foo` and ` bar`. Found with 60,000 random searches in selections, where this was the only difference: `.*\A|[^\n]*.+?` and `n` in `foobar_fooéfoofoobarfoobarab`, with characters 4 to 28 selected backwards. Rust red goes to 0–28, and the port finds nothing, because the first half matches the empty text at the start.
 
 ## Blood
 
