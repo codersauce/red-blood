@@ -139,7 +139,7 @@
     X(132, "red/assets/bundled/queries/grammars/toml.scm", 501, "2fb5c61d33a70389312254c9c392e2c5dd6313d958d6e5f8f74cadd5e0811707") \
     X(133, "red/assets/bundled/queries/grammars/typescript.scm", 515, "e0c35adb819127bfd4f853fac5419e7d8ba44760246201d04a4a5ce0228a10c5") \
     X(134, "red/assets/bundled/queries/grammars/yaml.scm", 962, "2fbfbbd5ca0928d0a7e09e59f8f2964b14a328a7ee0ce799270d9013dcce49a0") \
-    X(135, "red/assets/bundled/queries/highlights/blood.scm", 4398, "6f218be103667174f752f5ed686ad8c4f3d92cb9d6f22db5314cba14413a33e9") \
+    X(135, "red/assets/bundled/queries/highlights/blood.scm", 4563, "3728c21b58daa137bc343fe3c298c8bee42c1dc0429ed6c272ec555f6623692c") \
     X(136, "red/assets/bundled/queries/highlights/python.scm", 898, "6b162ddcd1c2ebfca37edfd2c53648cbf836bbc6ec54a8b137c913c5be026c5e") \
     X(137, "red/assets/bundled/queries/indents/bash.scm", 562, "9ed7af4703ec9e61db08748fc08c43b24770eaa3079644117441fb446b9e02ef") \
     X(138, "red/assets/bundled/queries/indents/blood.scm", 295, "c6bbdb61c7ff3c08b900684e3ec3b10c7b9f6ce09afc2025bcdf566d3b8f72ec") \
