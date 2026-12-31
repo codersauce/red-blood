@@ -1,7 +1,7 @@
 // The worker that reads files for agents: it lists and searches the project, reads Claude's transcripts, and prepares
 // pictures for Claude. It replaces spawn_blocking in src/agent_tools/dispatch.rs, src/claude/{mod,session,content}.rs.
-// Several workers may serve the same queue. The user's rules for Codex have a worker of their own, because Codex can
-// hang while it checks them, and an agent's reads shouldn't wait for that.
+// Several workers may serve the same queue. The user's rules for commands have a worker of their own, because Codex can
+// hang while it checks them, looking for files can take long, and an agent's reads shouldn't wait for that.
 namespace red.providers
 
 @derive(Copy, Eq, Hash, Show)
@@ -13,6 +13,7 @@ pub enum AgentJob {
     InlineContext(InlineContextJob)
     Pictures(PictureJob)
     Rules(RuleJob)
+    ClaudeRules(ClaudeRuleJob)
 }
 
 /// Each kind of job has its own kind of result.
@@ -25,6 +26,7 @@ pub enum AgentAnswer {
     Pictures(Vec<std.json.Value>)
     /// With lines for red's log.
     Rules(red.terminal.approval.Verdict, Vec<str>)
+    ClaudeRules(red.providers.claude.rules.Verdict)
 }
 
 pub struct ProjectJob {
@@ -55,6 +57,18 @@ pub struct RuleJob {
     pub command: str
 }
 
+/// What the user's rules for Claude Code say about a command. Red compares them itself, and looks for files that the
+/// command could mean.
+pub struct ClaudeRuleJob {
+    pub rules: red.providers.claude.rules.Rules
+    pub command: str
+    /// Where the command runs, if that's known. It can start with `~`.
+    pub folder: Option<std.path.OsPath>
+}
+
+/// Checks of rules have a worker of their own.
+priv fn AgentJob.is_check(job: AgentJob) -> bool { job is .Rules(_) | .ClaudeRules(_) }
+
 pub service AgentFiles {
     fn start(move job: AgentJob) -> AgentJobId
     /// None while the worker is at it. A result can be taken once.
@@ -84,11 +98,16 @@ priv linear struct WaitingJob { id: AgentJobId, cancel: std.tasks.CancelSource }
 
 priv linear struct QueuedJob { id: AgentJobId, job: AgentJob, cancel: std.tasks.CancelSource }
 
-pub bundle AgentFileReader = { std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Env, red.system.children.Programs }
+pub bundle AgentFileReader = {
+    std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Env, red.system.children.Programs, langpack.Runtime
+}
 
 pub layer AgentFiles.Queue(queue: AgentFileQueue): AgentFiles {
     fn start(move job: AgentJob) -> AgentJobId {
-        if job is .Rules(_) && queue.verdict is .Some(verdict) { return queue.answer_at_once(.Rules(verdict, [])) }
+        if queue.verdict is .Some(verdict) {
+            if job is .Rules(_) { return queue.answer_at_once(.Rules(verdict, [])) }
+            if job is .ClaudeRules(_) { return queue.answer_at_once(.ClaudeRules(.Clear)) }
+        }
         let cancel = std.tasks.CancelSource.new()
         let id = queue.table.with { table =>
             table.issued += 1
@@ -96,7 +115,7 @@ pub layer AgentFiles.Queue(queue: AgentFileQueue): AgentFiles {
             table.waiting.push_linear(WaitingJob { id, cancel: cancel.share() })
             id
         }
-        let sent = if job is .Rules(_) {
+        let sent = if job.is_check() {
             queue.checks.send(QueuedJob { id, job: move job, cancel: move cancel })
         } else {
             queue.jobs.send(QueuedJob { id, job: move job, cancel: move cancel })
@@ -163,10 +182,15 @@ pub fn AgentFileQueue.serve_rules(
     while (try queue.checks.recv()) is .Ok(queued) {
         defer close_queued(move queued)
         if queued.cancel.is_cancelled() { continue }
-        let .Rules(wanted) = queued.job else { continue }
-        let (id, job) = (queued.id, wanted.clone())
+        let (id, job) = (queued.id, queued.job.clone())
         scope {
-            let check = fork { queue.finish_job(id, run_rule_job(job)) }
+            let check = fork {
+                match job {
+                    .Rules(wanted) => queue.finish_job(id, run_rule_job(wanted)),
+                    .ClaudeRules(wanted) => queue.finish_job(id, run_claude_rule_job(wanted)),
+                    _ => false,
+                }
+            }
             defer std.tasks.Task.cancel(move check)
             // Comes with the end of the check too, because then nobody waits for it anymore.
             queued.cancel.token().wait()
@@ -213,7 +237,23 @@ pub fn run_agent_job(
         .InlineContext(wanted) => .Tool(run_context_job(engine, wanted, cancel)),
         .Pictures(wanted) => .Pictures(image_parts(wanted.files, wanted.used, cancel)),
         .Rules(wanted) => run_rule_job(wanted),
+        .ClaudeRules(wanted) => run_claude_rule_job(wanted),
     }
+}
+
+priv fn run_claude_rule_job(job: ClaudeRuleJob) -> AgentAnswer needs { AgentFileReader } {
+    let folder: Option<std.path.OsPath> = .None
+    if job.folder is .Some(path) { folder = in_home(path) }
+    .ClaudeRules(job.rules.check(job.command, folder))
+}
+
+/// The folder that the user would write with `~`. None without a home, because then nobody knows it.
+priv fn in_home(folder: std.path.OsPath) -> Option<std.path.OsPath> needs { std.sys.Env } {
+    let text = folder.to_str_lossy()
+    if !text.starts_with("~") { return .Some(folder.clone()) }
+    let rest: view str = text[1..]
+    while rest.starts_with("/") { rest = rest[1..] }
+    .Some(red.system.utils.home_dir()?.join_str(rest))
 }
 
 priv fn run_rule_job(job: RuleJob) -> AgentAnswer needs { AgentFileReader } {
