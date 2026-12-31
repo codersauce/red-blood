@@ -931,7 +931,6 @@ From phase 10, the user's terminals and agents:
 
 - **Claude Code's rules for `Bash` in red's terminals are stricter in two places, on purpose:** the port also asks if it can't look up a path that is there, or if it would have to compare a name with more than 20,000 files (`CATCHUP.md`, "Claude Code's rules for `Bash`").
 - **`red --stop` refuses if unsaved text would be lost,** as red does since #662 (69f0af6e4). Two things differ. Red always writes a snapshot before it answers, and refuses if that fails. The port doesn't need one if its journal already has everything, so it also stops on a full disk if no text is lost by that. And its message names the texts, in front of the reason.
-- **The list of keys after Ctrl-w:** until `terminal_windows.jsonl` is recorded with red 0.18.1, one step of `prefix_shows_its_keys` and one of `tools/compare-terminals` are compared with the list as red e03a7092 draws it (`red/fixtures/next/prefix_keys*`). Then both exceptions go.
 
 From phase 10, Flare:
 
