@@ -803,7 +803,7 @@ Nothing gets lost in any of these, and only the last one was tried.
   2. Delete `previous.json` in the session's folder. The folder must not have a `replaying.json` any more.
   3. Copy `base.json` from `failed-journals/failed-…` over `latest.json`, and `journal` from there over `journal`.
   4. Start `red --resume` and save the text. If it was the text itself that ended red, it does so again.
-- **Status:** tried on 2026-12-31 with an installed port, stopped with `kill -9` while `replaying.json` was there, and with Rust red 881ac1915.
+- **Status:** tried on 2026-12-31 with the eighteenth package, stopped with `kill -9` while `replaying.json` was there, and with Rust red 881ac1915.
 
 ### The port: `red --resume` can name a session that it can't read only once
 
