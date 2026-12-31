@@ -99,6 +99,13 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **Marks and the jump list, too:** `'a`, `` `a ``, `'A` and Ctrl-O go to the last line after a changed file, a forced reload or a formatter program, and `` `. `` to the first one. `d'a` then deletes everything between. After a server has replaced the marked line, they are one line too low. Tried in the same way (`places_after.py`).
 - **Repaired in the port** on `selection-after-reload`: `red/editor/edit/kept_places.blood` compares the old and the new text of such a replacement, and the selection, marks and jumps stay with their lines, also after undo, redo and a revert. Tests: `places_after_outside_edits_tests.blood` in the same folder. The expected lines come from Neovim 0.12.2.
 
+### The port: after an edit from outside that changes nearly every line of a long file, a second window can jump to its end
+
+- **Where:** `text_moves` in `red/editing/window/follow_edits.blood`. If comparing the texts takes longer than 250 ms, the rest counts as one replaced block, and the place of another window on the same file goes to the end of it.
+- **What happens:** with 2 MB and every line changed, or all line endings, the other window went from the middle to the end of the 34,482 lines. With every fifth line changed, it stays at its text. With 6 MB, it stays if every 20th line changes, but not if every fifth does. The window with the cursor doesn't move, and the text is right.
+- **Way out:** go back in the other window, for example with a search.
+- **Status:** measured on 2026-12-31 on `selection-after-reload`, in one run each. Not tried in Rust red, and not repaired. The typing already keeps its line in this case (`kept_line`), and the window could do the same.
+
 ### The port up to the thirteenth package: after `J`, a replacement over the selection also changes the line below
 
 - **Where:** `update_mark_anchors` in `red/editor/edit/anchors.blood`, since 263d06e5 (2026-12-24), so in every package so far. The end of a selection stays on its character if an edit keeps the number of characters. `gv` needs that after `~` and `r`. `J` puts a space where a line break was, and that keeps the number too. Only the line of the mark wasn't worked out again, and the range `'<,'>` reads that line.
