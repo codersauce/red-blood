@@ -100,6 +100,14 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **Marks and the jump list, too:** `'a`, `` `a ``, `'A` and Ctrl-O go to the last line after a changed file, a forced reload or a formatter program, and `` `. `` to the first one. `d'a` then deletes everything between. After a server has replaced the marked line, they are one line too low. Tried in the same way (`places_after.py`).
 - **Repaired in the port** on `selection-after-reload`: `red/editor/edit/kept_places.blood` compares the old and the new text of such a replacement, and the selection, marks and jumps stay with their lines, also after undo, redo and a revert. Tests: `places_after_outside_edits_tests.blood` in the same folder. The expected lines come from Neovim 0.12.2.
 
+### The port up to the eighteenth package: after a reload during a selection, `d` deletes lines that you didn't select
+
+- **Where:** `replace_reloaded_contents` and its neighbors. Outside of Insert mode, the cursor and a running selection kept their line numbers.
+- **How it happens:** in a, b, c, d, press `jVj` to select b and c. Another program adds a line above. `d` now deletes a and b. In Normal mode, `dd` deletes the line above yours in the same way.
+- **What's lost:** nothing for good, `u` brings the lines back.
+- **Status:** tried in the port with an agent, a changed file, a forced reload, both ways to format, and a server. An agent or a server only moved the cursor, so the selection was too long. Rust red's pull request 677 repairs the same for files and formatters. Not tried in Rust red.
+- **Repaired** in `red/editor/edit/front_places.blood`: cursor, selection and window stay with their text. A window at the start of the file goes on showing it while the cursor is visible, as Rust red's recording `a_program_moves_the_lines` wants it. Tests: `front_places_tests.blood` and `outside_cases_tests.blood`.
+
 ### The port: after an edit from outside that changes nearly every line of a long file, a second window can be off by a line
 
 - **Where:** `paired_lines` in `red/editing/paired_lines.blood`. If comparing the texts takes longer than 250 ms, the changed lines pair by their place. If lines were also added or removed, a place is off by as many.
