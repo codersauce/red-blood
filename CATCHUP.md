@@ -754,7 +754,7 @@ By Port catch-up on 2026-12-27 and 28: the commits after 0.18.0 up to 69f0af6e4,
 | b8c1e59f8 (#651) | A message shares only the terminals that it names itself, and only once it's sent | On `mentions-as-red`, read against red |
 | 8983d2414 (#650) | Claude Code's rules for `Bash` also hold in red's terminals | **To port,** see below |
 | d9c5bcd40 (#653) | Ctrl-w Enter in every terminal of one's own | On `mentions-as-red` |
-| #653 | A program's end is only reported after its last output | **Done** on `pin-red-0181`. In the port one thread reads and also notices the end, so it took a worker without any time for half a second right between the two. The window now asks the system, as red does, and looks again every 10 ms |
+| #653 | A program's end is only reported after its last output | **Done** on `pin-red-0181`. In the port one thread reads and also notices the end, so it took a worker without any time for half a second right between the two. That can only happen on Linux: macOS keeps the program until its output is read, and in 150 runs with a worker that stands still, nothing came after the end. **Still to see once on Linux,** in the round of the pin. The window now asks the system, as red does, and looks again every 10 ms |
 | #653 | Two gaps in the rules from #650 | Ported together with #650 |
 | e03a7092 (#654) | The user's own Ctrl-w Enter and Ctrl-w Tab stay theirs in a terminal that isn't shared, and so does a prefix that means something else in Normal mode | In the ninth package (0eef93c0) |
 | 2432fabb9 (#655) | A resumed editor no longer drops scratchpads that it never had open | **Never in the port.** Only #648 brought that mistake into red, and no release had it. `unsaved-after-crash` has the repaired form |

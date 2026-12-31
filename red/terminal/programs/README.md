@@ -27,7 +27,8 @@ let status = service.exit(id)
 
 Schedule another tick if the budget expires. Check the foreground after
 reading. Exit and EOF are independent. Report exit once, after draining
-or after 500 ms waiting for output (2 s if output continues). Schedule
+or after 500 ms waiting for output (2 s if output continues), but never
+while `service.has_unread_output(id)` says that the worker is behind. Schedule
 that deadline even if there are no more wakes.
 
 `stop(id)` preserves final output. After exit or launch failure, use
