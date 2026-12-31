@@ -865,6 +865,10 @@ As of 69f0af6e4, compared with `main` at e703b840. The list for 0.18.0 above sti
 - **The color of `provide { app.Host }`** in Blood files (#649).
 - **Ctrl-w Tab in the frozen output** of a terminal of one's own (#653). It comes with the pin.
 
+### After 0.18.1, ahead of the next pin
+
+- **#673 (51d669179) is Port agents' work,** on `later-edits`, for the twenty-first package. Don't port it again with the next pin. Its five repairs: reverting a step with several Backspaces, or one that deletes and types at the same place; an agent's inline change while text is being typed is a step of its own; `.` after the answer to `:s///c`; Enter edits only what it changes, so a snippet keeps its places; and Ctrl-U and Ctrl-W after a key to another file, where the port has a repair of its own that red's tests are played against. #678 (marks after undo) isn't part of it.
+
 ### 0.18.0 or 0.18.1 as the next pin?
 
 **Decided by the user on 2026-12-28: 0.18.1, if it's out by the time the ninth package is done. Otherwise 0.18.0, without waiting.** The reasons:
