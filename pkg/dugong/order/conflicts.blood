@@ -1,0 +1,229 @@
+// Subgraph ordering constraint graph and conflict resolution from
+// dugong-0.13.1/src/order/workspace.rs.
+namespace dugong
+
+priv struct ConstraintGraph {
+    priv outgoing: Map<u64, Vec<u64>>
+    priv seen: Set<PairKey>
+}
+
+priv fn constraint_graph_new() -> ConstraintGraph {
+    ConstraintGraph { outgoing: [], seen: [] }
+}
+
+priv fn constraint_graph_clear(mut cg: ConstraintGraph) {
+    cg.outgoing.clear()
+    cg.seen.clear()
+}
+
+priv fn constraint_graph_insert(mut cg: ConstraintGraph, from: u64, to: u64) {
+    let key = PairKey { a: from, b: to }
+    if !cg.seen.insert(key) { return }
+    let list = match cg.outgoing.remove(from) {
+        .Some(v) => move v,
+        .None => [],
+    }
+    list.push(to)
+    cg.outgoing.insert(from, move list)
+}
+
+priv struct ConflictEntry {
+    priv indegree: u64
+    priv ins: Vec<u64>
+    priv outs: Vec<u64>
+    priv head: Option<u64>
+    priv tail: Option<u64>
+    priv i: u64
+    priv barycenter: Option<f64>
+    priv weight: Option<f64>
+    priv merged: bool
+}
+
+priv struct SortScratch {
+    priv entry_by_original: Vec<Option<u64>>
+    priv touched_originals: Vec<u64>
+    priv conflicts: Vec<ConflictEntry>
+    priv next_in_group: Vec<Option<u64>>
+    priv sources: Vec<u64>
+    priv processed: Vec<u64>
+    priv resolved: Vec<SortEntryIx>
+    priv group_members: Vec<u64>
+    priv sortable: Vec<u64>
+    priv unsortable: Vec<u64>
+    priv assembly: SortAssembly
+}
+
+priv fn sort_scratch_new() -> SortScratch {
+    SortScratch {
+        entry_by_original: [],
+        touched_originals: [],
+        conflicts: [],
+        next_in_group: [],
+        sources: [],
+        processed: [],
+        resolved: [],
+        group_members: [],
+        sortable: [],
+        unsortable: [],
+        assembly: sort_assembly_new(),
+    }
+}
+
+priv fn sort_scratch_prepare_entries(mut s: SortScratch, node_slots: u64) {
+    if s.entry_by_original.len() < node_slots {
+        s.entry_by_original.reserve(node_slots - s.entry_by_original.len())
+        while s.entry_by_original.len() < node_slots {
+            s.entry_by_original.push(.None)
+        }
+    }
+    for orig in s.touched_originals {
+        s.entry_by_original[orig] = .None
+    }
+    s.touched_originals.clear()
+}
+
+priv fn sort_scratch_clear_entries(mut s: SortScratch) {
+    for orig in s.touched_originals {
+        s.entry_by_original[orig] = .None
+    }
+    s.touched_originals.clear()
+}
+
+priv fn resolve_conflicts_ix(
+    layer: LayerRank,
+    entries: [BarycenterEntryIx],
+    constraints: ConstraintGraph,
+    mut scratch: SortScratch,
+    node_slots: u64,
+    mut budget: WorkBudget
+) fails { WorkError } {
+    scratch.group_members.clear()
+    scratch.resolved.clear()
+    sort_scratch_prepare_entries(mut scratch, node_slots)
+    scratch.conflicts.clear()
+    scratch.next_in_group.clear()
+
+    for entry_ix in 0..entries.len() {
+        let entry = entries[entry_ix]
+        if layer_rank_original_ix(layer, entry.v_ix) is .Some(orig) {
+            scratch.entry_by_original[orig] = .Some(entry_ix)
+            scratch.touched_originals.push(orig)
+        }
+        scratch.next_in_group.push(.None)
+        scratch.conflicts.push(ConflictEntry {
+            indegree: 0,
+            ins: [],
+            outs: [],
+            head: .Some(entry_ix),
+            tail: .Some(entry_ix),
+            i: entry_ix,
+            barycenter: entry.barycenter,
+            weight: entry.weight,
+            merged: false,
+        })
+    }
+
+    for from_entry in 0..entries.len() {
+        let .Some(from_orig) = layer_rank_original_ix(layer, entries[from_entry].v_ix) else { continue }
+        let .Ok(outgoing) = try constraints.outgoing.get(from_orig) else { continue }
+        budget.charge(outgoing.len())?
+        for to_orig in outgoing {
+            if to_orig >= scratch.entry_by_original.len() { continue }
+            let .Some(to_entry) = scratch.entry_by_original[to_orig] else { continue }
+            scratch.conflicts[to_entry].indegree += 1
+            scratch.conflicts[from_entry].outs.push(to_entry)
+        }
+    }
+    sort_scratch_clear_entries(mut scratch)
+
+    scratch.sources.clear()
+    scratch.processed.clear()
+    for entry_ix in 0..scratch.conflicts.len() {
+        if scratch.conflicts[entry_ix].indegree == 0 {
+            scratch.sources.push(entry_ix)
+        }
+    }
+
+    while (try scratch.sources.pop()) is .Ok(entry_ix) {
+        scratch.processed.push(entry_ix)
+        let ins = std.mem.take(mut scratch.conflicts[entry_ix].ins)
+        let k = ins.len()
+        while k > 0 {
+            k -= 1
+            let incoming = ins[k]
+            if scratch.conflicts[incoming].merged { continue }
+            let should_merge = match (scratch.conflicts[incoming].barycenter, scratch.conflicts[entry_ix].barycenter) {
+                (.None, _) | (_, .None) => true,
+                (.Some(ib), .Some(cb)) => ib >= cb,
+            }
+            if should_merge {
+                merge_conflict_entries_ix(mut scratch.conflicts, mut scratch.next_in_group, entry_ix, incoming)
+            }
+        }
+        let outs = std.mem.take(mut scratch.conflicts[entry_ix].outs)
+        for outgoing in outs {
+            scratch.conflicts[outgoing].ins.push(entry_ix)
+            scratch.conflicts[outgoing].indegree = scratch.conflicts[outgoing].indegree.saturating_sub(1)
+            if scratch.conflicts[outgoing].indegree == 0 {
+                scratch.sources.push(outgoing)
+            }
+        }
+    }
+
+    for entry_ix in scratch.processed {
+        if scratch.conflicts[entry_ix].merged { continue }
+        let start = scratch.group_members.len()
+        let cur = scratch.conflicts[entry_ix].head
+        while cur is .Some(e_ix) {
+            scratch.group_members.push(entries[e_ix].v_ix)
+            cur = scratch.next_in_group[e_ix]
+        }
+        scratch.resolved.push(SortEntryIx {
+            start,
+            end: scratch.group_members.len(),
+            i: scratch.conflicts[entry_ix].i,
+            barycenter: scratch.conflicts[entry_ix].barycenter,
+            weight: scratch.conflicts[entry_ix].weight,
+        })
+    }
+}
+
+priv fn merge_conflict_entries_ix(
+    mut entries: Vec<ConflictEntry>,
+    mut next_in_group: Vec<Option<u64>>,
+    target: u64,
+    source: u64
+) {
+    if target == source { return }
+    let sum: f64 = 0.0
+    let weight: f64 = 0.0
+    if entries[target].barycenter is .Some(tb) && entries[target].weight is .Some(tw) && tw != 0.0 {
+        sum += tb * tw
+        weight += tw
+    }
+    if entries[source].barycenter is .Some(sb) && entries[source].weight is .Some(sw) && sw != 0.0 {
+        sum += sb * sw
+        weight += sw
+    }
+    let src_head = entries[source].head
+    let src_tail = entries[source].tail
+    let tgt_head = entries[target].head
+    if src_tail is .Some(st) && st < next_in_group.len() {
+        next_in_group[st] = tgt_head
+    }
+    entries[target].head = match src_head {
+        .Some(_) => src_head,
+        .None => tgt_head,
+    }
+    if entries[target].tail.is_none() {
+        entries[target].tail = src_tail
+    }
+    entries[source].head = .None
+    entries[source].tail = .None
+    if weight != 0.0 {
+        entries[target].barycenter = .Some(sum / weight)
+        entries[target].weight = .Some(weight)
+    }
+    entries[target].i = std.num.min(entries[target].i, entries[source].i)
+    entries[source].merged = true
+}

@@ -1,0 +1,300 @@
+// Visual-line layout, syntax-pair precomputation, indentation, and hunk edits for Helix, from src/editor/felix.rs.
+namespace red.editor
+
+/// Display `(line, col)` of scalar `offset` under Helix's width rules.
+priv fn felix_display_col(text: rope.Slice, offset: u64, tab_width: u64) -> (u64, u64) {
+    let clamped = std.num.min(offset, text.len_chars())
+    let line = text.char_to_line(clamped)
+    let prefix = text.slice(text.line_to_char(line), clamped).to_str()
+    let tab = std.num.max(tab_width, 1)
+    (line, red.config.EditingModel.Helix.source_width(prefix) { c => tab - (c % tab) })
+}
+
+/// Visual-line adapter for `felix_core.VisualLines`, matching `FelixVisualLines` in src/editor/felix.rs.
+priv struct FelixVisualLines {
+    priv text: rope.Slice
+    priv width: u64
+    priv tab_width: u64
+    priv wrap: bool
+    priv break_indent: BreakIndentOptions
+    priv editing_model: red.config.EditingModel
+}
+
+priv fn felix_visual_segments(
+    layout: FelixVisualLines,
+    line_start: u64,
+    line_end: u64
+) -> Vec<LineSegment> {
+    let index = layout.text.char_to_line(line_start)
+    let contents = layout.text.slice(line_start, line_end).to_str()
+    if layout.wrap {
+        wrap_line_segments(contents, index, layout.width, 0, layout.break_indent)
+    } else {
+        nowrap_line_segment(contents, index, std.u64.MAX, 0, layout.break_indent)
+    }
+}
+
+priv fn felix_resolve_visual_row(
+    layout: FelixVisualLines,
+    line_start: u64,
+    line_end: u64,
+    segment: LineSegment
+) -> Option<TextDecoration> {
+    if !layout.wrap || layout.editing_model != .Helix || segment.first_segment { return .None }
+    let contents = layout.text.slice(line_start, line_end).to_str()
+    helix_wrapped_column_changes(.Flat(contents), segment, layout.break_indent.tab_width)
+}
+
+impl felix_core.VisualLines for FelixVisualLines {
+    fn position(layout: view FelixVisualLines, line_start: u64, line_end: u64, offset: u64) -> (u64, u64) {
+        let clamped = std.num.min(offset, line_end)
+        let prefix = layout.text.slice(line_start, clamped).to_str()
+        let tab = std.num.max(layout.tab_width, 1)
+        let col = layout.editing_model.source_width(prefix) { c => tab - (c % tab) }
+        let segments = felix_visual_segments(layout, line_start, line_end)
+        if segments.is_empty() { return (0, col) }
+        let row = segments.find_index { s => s.contains_cursor_col(col) } ?? (segments.len() - 1)
+        let segment = segments[row]
+        let dec = felix_resolve_visual_row(layout, line_start, line_end, segment)
+        let resolved = ResolvedRow { segment, payload: .Text(if dec is .Some(d) { .Some(d) } else { .None }) }
+        (row, ResolvedRow.screen_col_for_display_col(resolved, col, layout.width))
+    }
+
+    fn offset(
+        layout: view FelixVisualLines,
+        line_start: u64,
+        line_end: u64,
+        row: u64,
+        column: u64
+    ) -> u64 {
+        let segments = felix_visual_segments(layout, line_start, line_end)
+        if segments.is_empty() { return line_start }
+        let segment = segments[std.num.min(row, segments.len() - 1)]
+        let dec = felix_resolve_visual_row(layout, line_start, line_end, segment)
+        let resolved = ResolvedRow { segment, payload: .Text(if dec is .Some(d) { .Some(d) } else { .None }) }
+        let mapped = ResolvedRow.display_col_for_screen_col(resolved, column)
+        let col = if segment.last_segment {
+            std.num.min(mapped, segment.end_col)
+        } else {
+            std.num.min(mapped, segment.end_col.saturating_sub(1))
+        }
+        let line_slice = layout.text.slice(line_start, line_end)
+        let source = line_slice.to_str()
+        let tab = std.num.max(layout.tab_width, 1)
+        let grapheme = layout.editing_model.source_grapheme(source, col) { c => tab - (c % tab) }
+        let byte = red.text.unicode_utils.grapheme_to_byte(source, grapheme)
+        line_start + line_slice.byte_to_char(std.num.min(byte, line_slice.len_bytes()))
+    }
+}
+
+/// Pre-resolved syntax-pair results bridged from `red.syntax.Trees` without leaking `langpack.Runtime`.
+priv struct PrecomputedSyntaxPairs {
+    priv closest_entries: Vec<(felix_core.Range, u64, Option<(u64, u64)>)> = []
+    priv matching_entries: Vec<(u64, Option<u64>)> = []
+}
+
+impl felix_core.SyntaxPairs for PrecomputedSyntaxPairs {
+    fn closest(
+        pairs: view PrecomputedSyntaxPairs,
+        _text: rope.Slice,
+        range: felix_core.Range,
+        count: u64
+    ) -> Option<(u64, u64)> {
+        for entry in pairs.closest_entries {
+            if entry.0 == range && entry.1 == count { return entry.2 }
+        }
+        .None
+    }
+
+    fn matching(
+        pairs: view PrecomputedSyntaxPairs,
+        _text: rope.Slice,
+        position: u64
+    ) -> Option<u64> {
+        for entry in pairs.matching_entries {
+            if entry.0 == position { return entry.1 }
+        }
+        .None
+    }
+}
+
+/// Pre-resolve syntax pairs for every selection range when `session.syntax_pair_query(key)` is set.
+/// Returns `.None` when no syntax tree is available for `lang` so `felix_core` falls back to plain brackets.
+priv fn precompute_felix_syntax_pairs(
+    buffer: red.text.buffer.Buffer,
+    lang: str,
+    selections: felix_core.Selections,
+    query: felix_core.SyntaxPairQuery
+) -> Option<PrecomputedSyntaxPairs> needs { red.syntax.Trees } fails { red.syntax.highlighter.Error } {
+    let pairs = PrecomputedSyntaxPairs {}
+    let rope = buffer.contents_snapshot()
+    let text = rope.slice(0, rope.len_chars())
+    match query {
+        .Matching => {
+            for r in selections.ranges() {
+                let pos = r.cursor(text)
+                let .Some(target) = red.syntax.Trees.felix_matching_pair(buffer, lang, selections, pos)? else {
+                    return .None
+                }
+                pairs.matching_entries.push((pos, target))
+            }
+        },
+        .Closest(count) => {
+            for r in selections.ranges() {
+                let .Some(found) = red.syntax.Trees.felix_closest_pair(buffer, lang, selections, r, count)? else {
+                    return .None
+                }
+                pairs.closest_entries.push((r, count, found))
+            }
+        },
+    }
+    .Some(move pairs)
+}
+
+/// Helix 25.07.1's default indent unit for the languages Red highlights.
+priv fn helix_indent_unit(language: str) -> Option<str> {
+    match language {
+        "rust" | "python" | "fish" | "php" | "kotlin" | "zig" | "sql" => .Some("    "),
+        "go" | "c-sharp" | "c_sharp" | "csharp" => .Some("\t"),
+        "markdown" | "typescript" | "tsx" | "javascript" | "json" | "toml" | "bash" | "yaml"
+        | "c" | "cpp" | "java" | "lua" | "ruby" | "html" | "css" | "nix" | "elixir" => .Some("  "),
+        _ => .None,
+    }
+}
+
+/// Language comment prefixes used when opening or joining lines in Helix mode.
+priv fn felix_line_comment_tokens(language: str) -> Vec<str> {
+    match language {
+        "rust" => ["///", "//!", "//"],
+        "blood" => ["///", "//"],
+        "javascript" | "typescript" | "jsx" | "tsx" => ["//"],
+        "bash" | "sh" | "fish" | "toml" | "yaml" | "python" | "py" | "powershell" => ["#"],
+        "lua" => ["--"],
+        _ => [],
+    }
+}
+
+/// Evaluate Red's indentation queries on speculative line breaks without touching the live buffer.
+priv fn felix_break_indents(
+    editor: Editor,
+    rope: rope.Rope,
+    initial: felix_core.Selections,
+    key: str,
+    language: str,
+    indent: Indentation,
+    buffer_ids: red.text.buffer.BufferIds
+) -> Vec<(u64, u64)> needs { red.syntax.Trees } {
+    let text = rope.slice(0, rope.len_chars())
+    let change = (key == "c" || key == "<a-c>")
+        && editor.felix.session.mode != .Insert
+        && felix_all_full_lines(text, initial)
+    if !(change || key is "<enter>" | "<c-j>" | "o" | "O")
+        || rope.len_bytes() > red.syntax.syntax_indent.MAX_BYTES {
+        return []
+    }
+    if change {
+        let source = rope.clone()
+        let ranges = initial.ranges()
+        let i = ranges.len()
+        while i > 0 {
+            i -= 1
+            let r = ranges[i]
+            source.remove(r.start(), r.end())
+            source.insert(r.start(), "\n")
+        }
+        let removed: u64 = 0
+        let sites: Vec<(u64, u64)> = []
+        for r in ranges {
+            let line = source.char_to_line(r.start() - removed)
+            removed += r.end() - r.start() - 1
+            sites.push((r.start(), line))
+        }
+        return felix_line_indents(editor, source, sites, language, indent, buffer_ids)
+    }
+    let sites: Vec<u64> = []
+    for r in initial.ranges() {
+        let site = if key == "o" || key == "O" {
+            felix_core.open_line_site(text, r, key == "o").0
+        } else {
+            r.cursor(text)
+        }
+        sites.push(site)
+    }
+    sites.sort()
+    let unique: Vec<u64> = []
+    for s in sites {
+        if unique.is_empty() || unique[unique.len() - 1] != s { unique.push(s) }
+    }
+    let source = rope.clone()
+    let i = unique.len()
+    while i > 0 {
+        i -= 1
+        source.insert(unique[i], "\n")
+    }
+    let lines: Vec<(u64, u64)> = []
+    for idx in 0..unique.len() {
+        lines.push((unique[idx], source.char_to_line(unique[idx] + idx + 1)))
+    }
+    felix_line_indents(editor, source, lines, language, indent, buffer_ids)
+}
+
+priv fn felix_all_full_lines(text: rope.Slice, initial: felix_core.Selections) -> bool {
+    for r in initial.ranges() {
+        let start_ok = text.line_to_char(text.char_to_line(r.start())) == r.start()
+        let end_ok = text.line_to_char(text.char_to_line(r.end())) == r.end()
+        if !(r.end() > r.start() && start_ok && end_ok) { return false }
+    }
+    true
+}
+
+priv fn felix_line_indents(
+    editor: Editor,
+    source: rope.Rope,
+    sites: Vec<(u64, u64)>,
+    language: str,
+    indent: Indentation,
+    buffer_ids: red.text.buffer.BufferIds
+) -> Vec<(u64, u64)> needs { red.syntax.Trees } {
+    let id = current_buffer(editor.documents).id()
+    let unit = editor.felix.indent.get_view(id).map { move s => s.to_owned() } ?? "    "
+    let shift_width = if unit == "\t" { indent.tab_width } else { std.num.max(unit.len(), 1) }
+    let shift_stops = red.text.tab_stops.TabStops.from_width(shift_width)
+    let temp = red.text.buffer.Buffer.embedded(buffer_ids, source.to_str())
+    defer red.syntax.Trees.forget(temp.id())
+    let out: Vec<(u64, u64)> = []
+    for (at, line) in sites {
+        let syntax = red.syntax.Trees.indent(red.syntax.syntax_indent.IndentRequest {
+            buffer: temp, language, line, shift_stops, tab_width: indent.tab_stops, reason: .NewLine
+        })
+        let decision = if syntax == .Keep {
+            red.text.indent.indent_for_line(.Some(language), source, line, shift_stops, indent.tab_stops)
+        } else {
+            syntax
+        }
+        if decision is .Columns(columns) { out.push((at, columns)) }
+    }
+    move out
+}
+
+/// Apply reloaded/formatted line hunks to the active buffer and re-sync the Helix cursor.
+priv fn replace_felix_hunks(
+    mut editor: Editor,
+    hunks: [red.editing.LineHunk]
+) needs { red.filetype.Callback } {
+    let index = active_index(editor.documents)
+    let i = hunks.len()
+    while i > 0 {
+        i -= 1
+        let hunk: view red.editing.LineHunk = hunks[i]
+        let start = editor.documents.buffers[index].char_idx_to_position(hunk.old_chars.start)
+        let end = editor.documents.buffers[index].char_idx_to_position(hunk.old_chars.end)
+        let range = red.text.undo.TextRange.new(start, end)
+        let _ = replace_range(
+            mut editor.documents.buffers[index], mut editor.marks, mut editor.screen, range, hunk.new_text
+        )
+    }
+    if editor.screen.window_manager.active_window() is .Some(win)
+        && win.buffer_id == editor.documents.buffers[index].id() {
+        sync_felix_cursor(mut editor)
+    }
+}

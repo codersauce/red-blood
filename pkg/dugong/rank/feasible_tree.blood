@@ -1,0 +1,295 @@
+// Feasible tight spanning tree construction from dugong-0.13.1/src/rank/feasible_tree.rs.
+namespace dugong
+
+priv struct FeasibleTreeSeed {
+    priv discovery_order: Vec<u64>
+    priv edges: Vec<(u64, u64)>
+    priv numeric_positions: std.BTreeMap<u32, u64>
+    priv ordinary_positions: Vec<u64>
+}
+
+priv fn feasible_tree_seed_new() -> FeasibleTreeSeed {
+    FeasibleTreeSeed {
+        discovery_order: [],
+        edges: [],
+        numeric_positions: std.BTreeMap.new(),
+        ordinary_positions: [],
+    }
+}
+
+priv fn feasible_tree_seed_ordered_nodes(seed: FeasibleTreeSeed) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = Vec.with_capacity(seed.discovery_order.len())
+    seed.numeric_positions.for_each { _, pos =>
+        out.push((pos, seed.discovery_order[pos]))
+    }
+    for pos in seed.ordinary_positions {
+        out.push((pos, seed.discovery_order[pos]))
+    }
+    out
+}
+
+priv fn feasible_tree_seed_insert(
+    mut seed: FeasibleTreeSeed,
+    g_ix: u64,
+    parent_ix: Option<u64>,
+    array_index: Option<u32>,
+    position: u64
+) {
+    if array_index is .Some(num) {
+        let _ = seed.numeric_positions.insert(num, position)
+    } else {
+        seed.ordinary_positions.push(position)
+    }
+    if parent_ix is .Some(p_ix) {
+        seed.edges.push((p_ix, g_ix))
+    }
+}
+
+priv fn feasible_tree_seed_extend_roots(seed: FeasibleTreeSeed, mut roots: Vec<u64>) {
+    seed.numeric_positions.for_each { _, pos =>
+        roots.push(seed.discovery_order[pos])
+    }
+    for pos in seed.ordinary_positions {
+        roots.push(seed.discovery_order[pos])
+    }
+}
+
+@derive(Copy)
+priv struct TightTreeFrame {
+    priv v_ix: u64
+    priv next_incoming: u64
+    priv incoming_end: u64
+    priv next_outgoing: u64
+    priv outgoing_end: u64
+}
+
+priv fn tight_tree_frame(view: RankView, v_ix: u64) -> TightTreeFrame {
+    if view.directed {
+        TightTreeFrame {
+            v_ix,
+            next_incoming: 0,
+            incoming_end: rank_csr_count(view.incoming, v_ix),
+            next_outgoing: 0,
+            outgoing_end: rank_csr_count(view.outgoing, v_ix),
+        }
+    } else {
+        let inc = rank_csr_count(view.undirected, v_ix)
+        TightTreeFrame {
+            v_ix,
+            next_incoming: 0,
+            incoming_end: inc,
+            next_outgoing: 0,
+            outgoing_end: inc,
+        }
+    }
+}
+
+priv fn next_tight_tree_arc(view: RankView, mut frame: TightTreeFrame) -> Option<RankArc> {
+    if view.directed {
+        if frame.next_incoming < frame.incoming_end {
+            let pos = frame.next_incoming
+            frame.next_incoming += 1
+            let .Some(ix) = rank_csr_slot(view.incoming, frame.v_ix, pos) else { return .None }
+            return .Some(view.arcs[ix])
+        }
+        if frame.next_outgoing < frame.outgoing_end {
+            let pos = frame.next_outgoing
+            frame.next_outgoing += 1
+            let .Some(ix) = rank_csr_slot(view.outgoing, frame.v_ix, pos) else { return .None }
+            return .Some(view.arcs[ix])
+        }
+        return .None
+    }
+    while frame.next_incoming < frame.incoming_end {
+        let pos = frame.next_incoming
+        frame.next_incoming += 1
+        let .Some(ix) = rank_csr_slot(view.undirected, frame.v_ix, pos) else { return .None }
+        let arc = view.arcs[ix]
+        if arc.head == frame.v_ix { return .Some(arc) }
+    }
+    while frame.next_outgoing < frame.outgoing_end {
+        let pos = frame.next_outgoing
+        frame.next_outgoing += 1
+        let .Some(ix) = rank_csr_slot(view.undirected, frame.v_ix, pos) else { return .None }
+        let arc = view.arcs[ix]
+        if arc.tail == frame.v_ix { return .Some(arc) }
+    }
+    .None
+}
+
+priv fn feasible_tree_setup_work(view: RankView) -> u64 fails { WorkError } {
+    let n = view.source_slots.len()
+    let node_work = checked_mul(view.orig_node_slot_count, 10)?
+    let edge_work = if view.adj_ready {
+        view.orig_edge_slot_count
+    } else {
+        checked_add(checked_mul(view.orig_edge_slot_count, 3)?, checked_mul(view.arcs.len(), 2)?)?
+    }
+    let num_node = checked_ordered_key_updates(n, view.numeric_nodes)?
+    let num_adj = checked_ordered_key_updates(n, view.numeric_entries)?
+    checked_add(checked_add(node_work, edge_work)?, checked_add(num_node, num_adj)?)?
+}
+
+priv fn feasible_tree_iter_work(view: RankView) -> u64 fails { WorkError } {
+    let node_work = checked_mul(view.source_slots.len(), 4)?
+    let mult: u64 = if view.directed { 2 } else { 4 }
+    let adj_work = checked_mul(view.arcs.len(), mult)?
+    let edge_work = checked_add(view.orig_edge_slot_count, adj_work)?
+    checked_add(node_work, edge_work)?
+}
+
+priv fn feasible_tree_seed_controlled(
+    mut view: RankView,
+    mut budget: WorkBudget
+) -> FeasibleTreeSeed fails { WorkError } {
+    let seed = feasible_tree_seed_new()
+    let setup = feasible_tree_setup_work(view)?
+    budget.charge(setup)?
+    rank_view_validate_arcs(view)?
+    view.adj_ready = false
+    rank_view_prepare_adj(mut view)?
+
+    let n = view.source_slots.len()
+    if n == 0 { return seed }
+    let rank_by_ix: Vec<i64> = Vec.with_capacity(n)
+    let in_tree: Vec<bool> = Vec.with_capacity(n)
+    for i in 0..n {
+        rank_by_ix.push((view.ranks[i] ?? 0).to_i64())
+        in_tree.push(false)
+    }
+
+    in_tree[0] = true
+    feasible_tree_seed_insert(mut seed, 0, .None, view.array_indices[0], 0)
+    seed.discovery_order.push(0)
+
+    let roots: Vec<u64> = []
+    let frames: Vec<TightTreeFrame> = []
+    loop {
+        budget.charge(feasible_tree_iter_work(view)?)?
+        let count = tight_tree_grow(
+            mut seed,
+            view,
+            rank_by_ix.view_of(),
+            mut in_tree,
+            mut roots,
+            mut frames
+        )
+        if count >= n { break }
+
+        let min_edge = find_min_slack_edge_view(view, rank_by_ix.view_of(), in_tree.view_of())
+        let .Some((slack_val, in_v)) = min_edge else {
+            let next_root: Option<u64> = .None
+            for i in 0..n {
+                if !in_tree[i] { next_root = .Some(i); break }
+            }
+            let .Some(ix) = next_root else { break }
+            in_tree[ix] = true
+            let pos = seed.discovery_order.len()
+            feasible_tree_seed_insert(mut seed, ix, .None, view.array_indices[ix], pos)
+            seed.discovery_order.push(ix)
+            continue
+        }
+        let delta = if in_v { slack_val } else { -slack_val }
+        shift_ranks_view(mut view, mut rank_by_ix, seed.discovery_order.view_of(), delta)?
+    }
+    seed
+}
+
+priv fn feasible_tree_on_graph_controlled(mut g: Graph, mut budget: WorkBudget) fails { WorkError } {
+    let view = rank_view_from_graph(g)
+    view.adj_ready = g.is_adjacency_cache_current()
+    let _ = feasible_tree_seed_controlled(mut view, mut budget)?
+    if !g.is_adjacency_cache_current() {
+        g.prepare_adjacency_cache()
+    }
+    for i in 0..view.source_slots.len() {
+        if view.ranks[i] is .Some(r) {
+            let src = view.source_slots[i]
+            g.update_node_by_ix(src) { mut node =>
+                node.rank = .Some(r)
+            }
+        }
+    }
+}
+
+priv fn tight_tree_grow(
+    mut seed: FeasibleTreeSeed,
+    view: RankView,
+    rank_by_ix: [i64],
+    mut in_tree: Vec<bool>,
+    mut roots: Vec<u64>,
+    mut frames: Vec<TightTreeFrame>
+) -> u64 {
+    roots.clear()
+    feasible_tree_seed_extend_roots(seed, mut roots)
+    for root_ix in roots {
+        frames.clear()
+        frames.push(tight_tree_frame(view, root_ix))
+        while !frames.is_empty() {
+            let top_i = frames.len() - 1
+            let frame = frames[top_i]
+            let tree_v = frame.v_ix
+            let arc_opt = next_tight_tree_arc(view, mut frame)
+            frames[top_i] = frame
+            let .Some(arc) = arc_opt else {
+                frames.truncate(top_i)
+                continue
+            }
+            let w_ix = if tree_v == arc.tail {
+                arc.head
+            } else if tree_v == arc.head {
+                arc.tail
+            } else {
+                continue
+            }
+            if in_tree[w_ix] { continue }
+            let slack_val = rank_by_ix[arc.head] - rank_by_ix[arc.tail] - arc.minlen.to_i64()
+            if slack_val != 0 { continue }
+
+            in_tree[w_ix] = true
+            let pos = seed.discovery_order.len()
+            feasible_tree_seed_insert(mut seed, w_ix, .Some(tree_v), view.array_indices[w_ix], pos)
+            seed.discovery_order.push(w_ix)
+            frames.push(tight_tree_frame(view, w_ix))
+        }
+    }
+    seed.discovery_order.len()
+}
+
+priv fn find_min_slack_edge_view(
+    view: RankView,
+    rank_by_ix: [i64],
+    in_tree: [bool]
+) -> Option<(i64, bool)> {
+    let best: Option<(i64, bool)> = .None
+    for arc in view.arcs {
+        let in_v = in_tree[arc.tail]
+        let in_w = in_tree[arc.head]
+        if in_v == in_w { continue }
+        let s = rank_by_ix[arc.head] - rank_by_ix[arc.tail] - arc.minlen.to_i64()
+        let take = match best {
+            .Some((bs, _)) => s < bs,
+            .None => true,
+        }
+        if take { best = .Some((s, in_v)) }
+    }
+    best
+}
+
+priv fn shift_ranks_view(
+    mut view: RankView,
+    mut rank_by_ix: Vec<i64>,
+    tree_ixs: [u64],
+    delta: i64
+) fails { WorkError } {
+    let updates: Vec<(u64, i64, i32)> = Vec.with_capacity(tree_ixs.len())
+    for ix in tree_ixs {
+        let nr = rank_by_ix[ix] + delta
+        let nr32 = checked_i32_from_i64(nr)?
+        updates.push((ix, nr, nr32))
+    }
+    for u in updates {
+        rank_by_ix[u.0] = u.1
+        view.ranks[u.0] = .Some(u.2)
+    }
+}

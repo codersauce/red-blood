@@ -1,0 +1,366 @@
+// State diagram (`stateDiagram` / `stateDiagram-v2`) parser.
+// Ported from merman-core-graph-0.13.1/src/state/{mod,lexer,parser,db}.rs.
+namespace merman_parse
+
+priv struct StateScopeFrame {
+    priv owner_id: Option<str>
+    priv active_parent: Option<str>
+    priv has_divider: bool = false
+}
+
+/// Parses a `stateDiagram` or `stateDiagram-v2` Mermaid source string into `StateDiagramModel`.
+pub fn parse_state(input: str) -> merman_model.StateDiagramModel fails { merman_model.ParseError } {
+    let cleaned = normalize_crlf(strip_bom(input).to_owned())
+    let (fm_title, after_fm) = strip_frontmatter(cleaned)
+    let after_dir = remove_directives(after_fm)
+    let source = strip_comments(after_dir)
+
+    let model = merman_model.StateDiagramModel { title: fm_title }
+    let node_index: Map<str, u64> = Map.new()
+    let scope_stack: Vec<StateScopeFrame> = [StateScopeFrame { owner_id: .None, active_parent: .None }]
+    let pseudo_counter: u64 = 0
+    let edge_counter: u64 = 0
+    let div_counter: u64 = 0
+    let header_seen = false
+    let in_multiline_note = false
+    let note_target = ""
+    let note_is_left = false
+    let note_lines: Vec<str> = []
+    let note_counter: u64 = 0
+
+    let lines = split_state_lines(source)
+    for raw_line in lines {
+        let trimmed = merman_model.trim_unicode(raw_line)
+        if in_multiline_note {
+            if trimmed == "end note" {
+                let text = join_state_note_lines(note_lines)
+                let cur_parent = scope_stack[scope_stack.len() - 1].active_parent.clone()
+                add_state_note(
+                    mut model,
+                    mut node_index,
+                    note_target,
+                    note_is_left,
+                    move text,
+                    cur_parent,
+                    mut note_counter,
+                    mut edge_counter,
+                )
+                in_multiline_note = false
+                note_target = ""
+                note_lines = []
+            } else {
+                note_lines.push(raw_line.clone())
+            }
+            continue
+        }
+        if trimmed.is_empty() || trimmed.starts_with("%%") { continue }
+
+        if !header_seen {
+            if trimmed == "stateDiagram" || trimmed == "stateDiagram-v2"
+                || trimmed.starts_with("stateDiagram ") || trimmed.starts_with("stateDiagram-v2 ")
+            {
+                header_seen = true
+                continue
+            }
+            fail merman_model.ParseError.DiagramParse {
+                diagram_type: "stateDiagram-v2",
+                message: "Expected stateDiagram header",
+            }
+        }
+
+        if trimmed == "}" {
+            if scope_stack.len() > 1 {
+                let _ = scope_stack.pop() catch {
+                    std.NotFound => StateScopeFrame { owner_id: .None, active_parent: .None },
+                }
+            }
+            continue
+        }
+
+        let top_idx = scope_stack.len() - 1
+        let parent = scope_stack[top_idx].active_parent.clone()
+        if trimmed == "--" {
+            if scope_stack[top_idx].owner_id is .Some(oid) {
+                let next_div = split_state_concurrency_region(
+                    mut model,
+                    mut node_index,
+                    oid,
+                    scope_stack[top_idx].has_divider,
+                    mut div_counter,
+                )
+                scope_stack[top_idx].has_divider = true
+                scope_stack[top_idx].active_parent = .Some(move next_div)
+            }
+            continue
+        }
+        if trimmed.starts_with("direction ") || trimmed.starts_with("direction\t") {
+            let dir_val = merman_model.trim_unicode(trimmed[10..]).to_owned()
+            if scope_stack[top_idx].owner_id is .Some(pid) {
+                if node_index.get_view(pid) is .Some(pidx) {
+                    model.nodes[pidx].dir = .Some(move dir_val)
+                    model.nodes[pidx].explicit_dir = true
+                }
+            } else {
+                model.direction = move dir_val
+            }
+            continue
+        }
+        if trimmed.starts_with("title ") || trimmed.starts_with("title\t") {
+            model.title = .Some(merman_model.trim_unicode(trimmed[5..]).to_owned())
+            continue
+        }
+        if trimmed.starts_with("accTitle:") {
+            model.acc_title = .Some(merman_model.trim_unicode(trimmed[9..]).to_owned())
+            continue
+        }
+        if trimmed.starts_with("accDescr:") {
+            model.acc_descr = .Some(merman_model.trim_unicode(trimmed[9..]).to_owned())
+            continue
+        }
+        if trimmed == "-" {
+            fail merman_model.ParseError.DiagramParse {
+                diagram_type: "stateDiagram",
+                message: "Unexpected character '-'",
+            }
+        }
+        if trimmed.starts_with("classDef ") || trimmed.starts_with("classDef\t") {
+            let cd_rest = merman_model.trim_unicode(trimmed[9..]).to_owned()
+            let cname = take_first_state_word(cd_rest)
+            if cname.contains("-") {
+                fail merman_model.ParseError.DiagramParse {
+                    diagram_type: "stateDiagram",
+                    message: "Invalid classDef name",
+                }
+            }
+            continue
+        }
+        if trimmed == "class" {
+            fail merman_model.ParseError.DiagramParse {
+                diagram_type: "stateDiagram",
+                message: "unexpected statement separator; expected class entity ids",
+            }
+        }
+        if trimmed.starts_with("class ") || trimmed.starts_with("style ") {
+            continue
+        }
+        if trimmed.starts_with("note ") {
+            if parse_state_note_header(trimmed.to_owned()) is .Some((target, is_left, inline_opt)) {
+                match inline_opt {
+                    .Some(inline_txt) => {
+                        add_state_note(
+                            mut model,
+                            mut node_index,
+                            target,
+                            is_left,
+                            move inline_txt,
+                            parent,
+                            mut note_counter,
+                            mut edge_counter,
+                        )
+                    },
+                    .None => {
+                        in_multiline_note = true
+                        note_target = move target
+                        note_is_left = is_left
+                        note_lines = if trimmed.ends_with(":") { [":"] } else { [] }
+                    },
+                }
+            }
+            continue
+        }
+
+        if trimmed.starts_with("state ") || trimmed.starts_with("state\t") {
+            handle_state_keyword_line(
+                merman_model.trim_unicode(trimmed[6..]).to_owned(),
+                parent,
+                mut model,
+                mut node_index,
+                mut scope_stack,
+            )
+            continue
+        }
+
+        if try_parse_state_transition(
+            trimmed.to_owned(),
+            parent,
+            mut model,
+            mut node_index,
+            mut pseudo_counter,
+            mut edge_counter,
+        ) {
+            continue
+        }
+
+        if find_state_colon(trimmed.to_owned()) is .Some(colon) {
+            let sid = strip_state_class_suffix(merman_model.trim_unicode(trimmed[0..colon]).to_owned())
+            let desc = merman_model.trim_unicode(trimmed[colon + 1..]).to_owned()
+            if desc.contains("::") {
+                fail merman_model.ParseError.DiagramParse {
+                    diagram_type: "stateDiagram",
+                    message: "unexpected text; expected newline, node identifier, styled id, edge state, note, state descr, composit state, fork, join, choice, concurrent, hide empty description, scale width, class def, class, style, diagram directio...",
+                }
+            }
+            if !sid.is_empty() {
+                let idx = ensure_state_node(mut model, mut node_index, sid, parent)
+                if !desc.is_empty() {
+                    if model.nodes[idx].description.is_empty() && model.nodes[idx].label == .Some(model.nodes[idx].id.clone()) {
+                        model.nodes[idx].label = .Some(desc.clone())
+                    } else if model.nodes[idx].shape == "rect" {
+                        model.nodes[idx].shape = "rectWithTitle"
+                    }
+                    model.nodes[idx].description.push(move desc)
+                }
+            }
+            continue
+        }
+
+        let bare = strip_state_class_suffix(trimmed.to_owned())
+        if !bare.is_empty() {
+            let _ = ensure_state_node(mut model, mut node_index, bare, parent)
+        }
+    }
+
+    if !header_seen {
+        fail merman_model.ParseError.DiagramParse {
+            diagram_type: "stateDiagram-v2",
+            message: "Missing stateDiagram header",
+        }
+    }
+    move model
+}
+
+priv fn handle_state_keyword_line(
+    rest: str,
+    parent: Option<str>,
+    mut model: merman_model.StateDiagramModel,
+    mut node_index: Map<str, u64>,
+    mut scope_stack: Vec<StateScopeFrame>
+) {
+    let opens = rest.ends_with("{")
+    let head = if opens {
+        merman_model.trim_unicode(rest[0..rest.len() - 1]).to_owned()
+    } else {
+        rest.clone()
+    }
+
+    // Check `state "Label" as Id`
+    let label_opt: Option<str> = .None
+    let id_part = head.clone()
+    if head.starts_with("\"") {
+        if find_state_byte(head, 1, '"') is .Some(qend) {
+            label_opt = .Some(head[1..qend].clone())
+            let after_q = merman_model.trim_unicode(head[qend + 1..]).to_owned()
+            if after_q.starts_with("as ") || after_q.starts_with("as\t") {
+                id_part = merman_model.trim_unicode(after_q[3..]).to_owned()
+            }
+        }
+    }
+
+    // Check stereotype `<<fork>>`, `<<join>>`, `<<choice>>`
+    let shape = "rect"
+    if find_state_substr(id_part, "<<") is .Some(st_start) {
+        if find_state_substr(id_part[st_start + 2..], ">>") is .Some(rel_end) {
+            let stereo = merman_model.trim_unicode(id_part[st_start + 2..st_start + 2 + rel_end]).to_owned()
+            id_part = merman_model.trim_unicode(id_part[0..st_start]).to_owned()
+            if stereo is "fork" | "join" | "choice" {
+                shape = move stereo
+            }
+        }
+    }
+
+    let id = strip_state_class_suffix(id_part)
+    if id.is_empty() { return }
+    let idx = ensure_state_node(mut model, mut node_index, id.clone(), parent)
+    if label_opt is .Some(lbl) {
+        model.nodes[idx].label = .Some(move lbl)
+    }
+    if shape != "rect" {
+        model.nodes[idx].shape = move shape
+    }
+    if opens {
+        model.nodes[idx].is_group = true
+        scope_stack.push(StateScopeFrame {
+            owner_id: .Some(id.clone()),
+            active_parent: .Some(move id),
+        })
+    }
+}
+
+priv fn try_parse_state_transition(
+    line: str,
+    parent: Option<str>,
+    mut model: merman_model.StateDiagramModel,
+    mut node_index: Map<str, u64>,
+    mut pseudo_counter: u64,
+    mut edge_counter: u64
+) -> bool {
+    let .Some(arrow_pos) = find_state_substr(line, "-->") else { return false }
+    let lhs_raw = merman_model.trim_unicode(line[0..arrow_pos]).to_owned()
+    let after_arrow = merman_model.trim_unicode(line[arrow_pos + 3..]).to_owned()
+    if lhs_raw.is_empty() || after_arrow.is_empty() { return false }
+
+    let rhs_raw = after_arrow.clone()
+    let label = ""
+    if find_state_colon(after_arrow) is .Some(colon) {
+        rhs_raw = merman_model.trim_unicode(after_arrow[0..colon]).to_owned()
+        label = merman_model.trim_unicode(after_arrow[colon + 1..]).to_owned()
+    }
+    if rhs_raw.is_empty() { return false }
+
+    let start_id = resolve_state_endpoint(
+        strip_state_class_suffix(lhs_raw),
+        true,
+        parent,
+        mut model,
+        mut node_index,
+        mut pseudo_counter,
+    )
+    let end_id = resolve_state_endpoint(
+        strip_state_class_suffix(rhs_raw),
+        false,
+        parent,
+        mut model,
+        mut node_index,
+        mut pseudo_counter,
+    )
+    edge_counter += 1
+    model.edges.push(merman_model.StateEdge {
+        id: "edge$edge_counter",
+        start: move start_id,
+        end: move end_id,
+        classes: "transition",
+        label: move label,
+    })
+    true
+}
+
+priv fn resolve_state_endpoint(
+    token: str,
+    is_start: bool,
+    parent: Option<str>,
+    mut model: merman_model.StateDiagramModel,
+    mut node_index: Map<str, u64>,
+    mut pseudo_counter: u64
+) -> str {
+    if token == "[*]" {
+        let prefix = parent ?? "root"
+        let base_id = if is_start { "${prefix}_start" } else { "${prefix}_end" }
+        let shape = if is_start { "stateStart" } else { "stateEnd" }
+        let final_id = if node_index.get_view(base_id).is_some() {
+            pseudo_counter += 1
+            "${base_id}_$pseudo_counter"
+        } else {
+            base_id
+        }
+        let idx = model.nodes.len()
+        let _ = node_index.insert(final_id.clone(), idx)
+        model.nodes.push(merman_model.StateNode {
+            id: final_id.clone(),
+            parent_id: parent.clone(),
+            shape: move shape,
+        })
+        return move final_id
+    }
+    let _ = ensure_state_node(mut model, mut node_index, token, parent)
+    token.clone()
+}

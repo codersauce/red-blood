@@ -1,0 +1,381 @@
+// Helix document selections, ranges, and indentation detection, from crates/felix-core/src/lib.rs.
+namespace felix_core
+
+/// A directed half-open range in Unicode scalar offsets.
+@derive(Copy, Eq, Show)
+pub struct Range {
+    pub anchor: u64
+    pub head: u64
+}
+
+/// Ordered, nonoverlapping selections and their primary index.
+@derive(Eq, Show)
+pub struct Selections {
+    priv ranges: Vec<Range>
+    priv primary: u64
+}
+
+/// A half-open scalar range returned by completion projection.
+@derive(Copy, Eq, Show)
+pub struct CharRange {
+    pub start: u64
+    pub end: u64
+}
+
+pub fn Range.start(range: Range) -> u64 {
+    std.num.min(range.anchor, range.head)
+}
+
+pub fn Range.end(range: Range) -> u64 {
+    std.num.max(range.anchor, range.head)
+}
+
+pub fn Range.cursor(range: Range, text: rope.Slice) -> u64 {
+    if range.anchor < range.head {
+        boundary(text, range.head, false)
+    } else {
+        range.head
+    }
+}
+
+pub fn Range.at(text: rope.Slice, pos: u64) -> Range {
+    Range { anchor: pos, head: boundary(text, pos, true) }
+}
+
+/// Move the cursor to a character offset, optionally extending the range.
+pub fn Range.move_to(range: Range, text: rope.Slice, target: u64, extend: bool) -> Range {
+    if !extend {
+        return Range.at(text, target)
+    }
+    let anchor = if range.anchor <= range.head && target < range.anchor {
+        boundary(text, range.anchor, true)
+    } else if range.anchor > range.head && target >= range.anchor {
+        boundary(text, range.anchor, false)
+    } else {
+        range.anchor
+    }
+    let head = if target < anchor {
+        target
+    } else {
+        boundary(text, target, true)
+    }
+    Range { anchor, head }
+}
+
+pub fn Selections.single(text: rope.Slice, range: Range) -> Selections {
+    let ranges: Vec<Range> = [range_aligned(range, text)]
+    Selections { ranges, primary: 0 }
+}
+
+pub fn Selections.new(text: rope.Slice, move ranges: Vec<Range>, primary: u64) -> Option<Selections> {
+    if primary >= ranges.len() { return .None }
+    let indexed: Vec<(Range, bool)> = []
+    for i in 0..ranges.len() {
+        indexed.push((range_aligned(ranges[i], text), i == primary))
+    }
+    sort_indexed_ranges(mut indexed)
+    let merged: Vec<Range> = []
+    let main: u64 = 0
+    for item in indexed {
+        let range = item.0
+        let is_primary = item.1
+        if !merged.is_empty() {
+            let last_idx = merged.len() - 1
+            let last = merged[last_idx]
+            if last.start() == range.start() || range.start() < last.end() {
+                let lo = last.start()
+                let hi = std.num.max(last.end(), range.end())
+                merged[last_idx] = if last.head < last.anchor && range.head < range.anchor {
+                    Range { anchor: hi, head: lo }
+                } else {
+                    Range { anchor: lo, head: hi }
+                }
+                if is_primary { main = last_idx }
+                continue
+            }
+        }
+        merged.push(range)
+        if is_primary { main = merged.len() - 1 }
+    }
+    .Some(Selections { ranges: move merged, primary: main })
+}
+
+pub fn Selections.ranges(sels: Selections) -> [Range] from { sels } {
+    sels.ranges.view_of()
+}
+
+pub fn Selections.primary_index(sels: Selections) -> u64 {
+    sels.primary
+}
+
+pub fn Selections.primary(sels: Selections) -> Range {
+    sels.ranges[sels.primary]
+}
+
+/// Flags controlling pointer selection updates.
+@derive(Copy, Eq, Show)
+pub struct PointerFlags {
+    pub extend: bool = false
+    pub add: bool = false
+    pub drag: bool = false
+}
+
+/// Apply a document pointer event using the same directed block cursor as keyboard movement.
+pub fn Selections.pointer(
+    sels: Selections,
+    text: rope.Slice,
+    pos: u64,
+    flags: PointerFlags
+) -> Selections {
+    let range = sels.primary().move_to(text, pos, flags.extend || flags.drag)
+    if !flags.add && !flags.drag {
+        return Selections.single(text, range)
+    }
+    let ranges = sels.ranges.clone()
+    let primary = if flags.add {
+        ranges.push(Range.at(text, pos))
+        ranges.len() - 1
+    } else {
+        ranges[sels.primary] = range
+        sels.primary
+    }
+    let assert .Some(next) = Selections.new(text, move ranges, primary)
+    next
+}
+
+pub fn Selections.transform(
+    sels: Selections,
+    text: rope.Slice,
+    f: Range -> Range
+) -> Selections {
+    let mapped: Vec<Range> = []
+    for r in sels.ranges { mapped.push(f(r)) }
+    let assert .Some(next) = Selections.new(text, move mapped, sels.primary)
+    next
+}
+
+/// Project the primary completion replacement onto each cursor.
+pub fn Selections.completion_ranges(
+    sels: Selections,
+    text: rope.Slice,
+    replaced: CharRange
+) -> (Vec<CharRange>, Selections) {
+    let primary_cursor = sels.primary().cursor(text)
+    let removed = text.slice(replaced.start, replaced.end)
+    let edits: Vec<CharRange> = []
+    let ranges: Vec<Range> = []
+    let primary: u64 = 0
+    let last_end: u64 = 0
+    for index in 0..sels.ranges.len() {
+        let range = sels.ranges[index]
+        let cursor = range.cursor(text)
+        let projected = project_completion_span(text, cursor, primary_cursor, replaced, removed)
+        let span = projected ?? fallback_word_prefix(text, cursor)
+        if span.start < last_end { continue }
+        last_end = span.end
+        if index <= sels.primary { primary = ranges.len() }
+        ranges.push(range)
+        edits.push(span)
+    }
+    (move edits, Selections { ranges: move ranges, primary })
+}
+
+/// Carry endpoints across host replacements expressed in original offsets.
+pub fn Selections.rebase(
+    sels: Selections,
+    text: rope.Slice,
+    edits: [(u64, u64, u64)]
+) -> Selections {
+    let ranges = sels.ranges.clone()
+    for edit in edits {
+        for i in 0..ranges.len() {
+            ranges[i] = range_map_edit(ranges[i], edit.0, edit.1, edit.2)
+        }
+    }
+    let assert .Some(next) = Selections.new(text, move ranges, sels.primary)
+    next
+}
+
+/// Infer the document indentation unit from increases between nonblank lines.
+pub fn detect_indent(text: rope.Slice) -> Option<str> {
+    let counts: [u64; 17] = [0; 17]
+    let prev_char: std.text.Char = ' '
+    let prev_len: u64 = 0
+    let lines = text.lines()
+    let seen: u64 = 0
+    while seen < 1000 && lines.next() is .Some(line) {
+        seen += 1
+        let .Some(first) = line.get_char(0) else { continue }
+        if first == '\n' || first == '\r' { continue }
+        if first != ' ' && first != '\t' {
+            prev_char = std.text.Char(' ')
+            prev_len = 0
+            continue
+        }
+        let leading = count_leading_char(line, first, 257)
+        if leading > 256 || line_is_blank_after(line, leading) { continue }
+        if (prev_char == first || prev_len == 0) && leading > prev_len {
+            if first == '\t' {
+                counts[0] += 2
+            } else {
+                let delta = leading - prev_len
+                if delta < 17 { counts[delta] += 1 }
+            }
+        }
+        prev_char = first
+        prev_len = leading
+    }
+    pick_best_indent(counts)
+}
+
+priv fn range_map_edit(range: Range, start: u64, end: u64, inserted: u64) -> Range {
+    Range {
+        anchor: map_edit_offset(range.anchor, range.anchor <= range.head, start, end, inserted),
+        head: map_edit_offset(range.head, range.head <= range.anchor, start, end, inserted),
+    }
+}
+
+priv fn map_edit_offset(pos: u64, after: bool, start: u64, end: u64, inserted: u64) -> u64 {
+    if pos < start { return pos }
+    if pos >= end && (pos != start || after) {
+        return pos - (end - start) + inserted
+    }
+    if pos == start || !after { return start }
+    if inserted == end - start { pos } else { start + inserted }
+}
+
+priv fn range_lines(range: Range, text: rope.Slice) -> (u64, u64) {
+    let last_char = if range.start() < range.end() { range.end() - 1 } else { range.end() }
+    (text.char_to_line(range.start()), text.char_to_line(last_char))
+}
+
+priv fn range_with_bounds(range: Range, start: u64, end: u64) -> Range {
+    if range.head < range.anchor {
+        Range { anchor: end, head: start }
+    } else {
+        Range { anchor: start, head: end }
+    }
+}
+
+priv fn range_aligned(range: Range, text: rope.Slice) -> Range {
+    let len = text.len_chars()
+    let start = std.num.min(range.start(), len)
+    let end = std.num.min(range.end(), len)
+    let lower = if start == len {
+        start
+    } else {
+        boundary(text, boundary(text, start, true), false)
+    }
+    let upper = if start == end {
+        boundary(text, lower, true)
+    } else {
+        boundary(text, boundary(text, end, false), true)
+    }
+    if range.head < range.anchor {
+        Range { anchor: upper, head: lower }
+    } else {
+        Range { anchor: lower, head: upper }
+    }
+}
+
+// Insertion sort preserves order for equal starts (stable, matching Rust slice::sort_by_key).
+priv fn sort_indexed_ranges(mut items: Vec<(Range, bool)>) {
+    for i in 1..items.len() {
+        let key = items[i]
+        let key_start = key.0.start()
+        let j = i
+        while j > 0 && items[j - 1].0.start() > key_start {
+            items[j] = items[j - 1]
+            j -= 1
+        }
+        items[j] = key
+    }
+}
+
+priv fn project_completion_span(
+    text: rope.Slice,
+    cursor: u64,
+    primary_cursor: u64,
+    replaced: CharRange,
+    removed: rope.Slice
+) -> Option<CharRange> {
+    let start = shift_offset(cursor, replaced.start, primary_cursor)?
+    let end = shift_offset(cursor, replaced.end, primary_cursor)?
+    if end <= text.len_chars() && text.slice(start, end) == removed {
+        return .Some(CharRange { start, end })
+    }
+    .None
+}
+
+priv fn shift_offset(cursor: u64, offset: u64, origin: u64) -> Option<u64> {
+    if offset >= origin {
+        let delta = offset - origin
+        let result = cursor.checked_add(delta) catch { std.Overflow { .. } => return .None }
+        .Some(result)
+    } else {
+        let delta = origin - offset
+        if cursor < delta { return .None }
+        .Some(cursor - delta)
+    }
+}
+
+priv fn fallback_word_prefix(text: rope.Slice, cursor: u64) -> CharRange {
+    let chars = text.chars_at(cursor)
+    chars.reverse()
+    let prefix: u64 = 0
+    while chars.next() is .Some(c) {
+        if !unicode.is_alphanumeric(c) && c != '_' { break }
+        prefix += 1
+    }
+    CharRange { start: cursor - prefix, end: cursor }
+}
+
+priv fn helix_whitespace(c: std.text.Char) -> bool {
+    c is '\t' | ' ' | 0xa0 | 0x180e | 0x202f | 0x205f | 0x3000 | 0xfeff
+        || (c >= 0x2000 && c <= 0x200b)
+}
+
+priv fn count_leading_char(line: rope.Slice, target: std.text.Char, limit: u64) -> u64 {
+    let chars = line.chars()
+    let count: u64 = 0
+    while count < limit && chars.next() is .Some(c) {
+        if c != target { break }
+        count += 1
+    }
+    count
+}
+
+priv fn line_is_blank_after(line: rope.Slice, skip: u64) -> bool {
+    let chars = line.chars_at(skip)
+    while chars.next() is .Some(c) {
+        if !helix_whitespace(c) {
+            return c == '\n' || c == '\r'
+        }
+    }
+    false
+}
+
+priv fn pick_best_indent(counts: [u64; 17]) -> Option<str> {
+    let unit: u64 = 0
+    let best: u64 = 0
+    // Rust's max_by_key returns the last element on a tie.
+    for i in 0..17 {
+        if counts[i] >= best {
+            best = counts[i]
+            unit = i
+        }
+    }
+    let runner_up: u64 = 0
+    for i in 0..17 {
+        if i != unit && counts[i] > runner_up { runner_up = counts[i] }
+    }
+    if best == 0 || runner_up * 100 >= best * 66 { return .None }
+    if unit == 0 { return .Some("\t") }
+    .Some(repeat_str(" ", unit))
+}
+
+priv fn repeat_str(unit: str, count: u64) -> str {
+    let out = std.text.with_capacity(unit.len() * count)
+    for _ in 0..count { out.push(unit) }
+    move out
+}

@@ -1,0 +1,378 @@
+// XYChart ASCII/Unicode renderer and ReadingDoc fallback.
+// Ported from merman-ascii-structured-0.13.1/src/xychart/{mod,render,render/disclosure}.rs.
+namespace merman_ascii
+
+/// Renders a parsed `XyChartDiagramModel` under `options`, `viewport`, and `control`.
+pub fn render_xychart_ascii(
+    model: merman_model.XyChartDiagramModel,
+    options: merman_model.AsciiRenderOptions,
+    viewport: merman_model.AsciiViewportPolicy,
+    control: merman_model.OperationControl
+) -> merman_model.AsciiOutput fails { merman_model.AsciiError } {
+    validate_structured_request(options, viewport)?
+    let ledger = merman_model.ResourceLedger.from_control(control)
+    let res = try render_xychart_primary(model, options, viewport, mut ledger)
+    let primary: StructuredPrimary = match res {
+        .Ok((text, proj)) => .Rendered { text: text.clone(), projection: proj },
+        .Err(merman_model.AsciiError.PrimaryViewportOverflow { actual_width, height, .. }) => {
+            .Overflow(merman_model.AsciiExtent { width: actual_width, height })
+        },
+        .Err(other) => fail other.clone(),
+    }
+    let decision = decide_structured_output("xychart", move primary, options, viewport)?
+    match move decision {
+        .Done(out) => move out,
+        .NeedFallback { max_width, primary_extent } => {
+            let fb_text = render_xychart_fallback(model, options, max_width, mut ledger)?
+            build_fallback_output(
+                "xychart",
+                fb_text,
+                .Some(primary_extent),
+                .WidthOverflow,
+                options,
+                viewport,
+                false,
+            )
+        },
+    }
+}
+
+priv fn render_xychart_primary(
+    model: merman_model.XyChartDiagramModel,
+    options: merman_model.AsciiRenderOptions,
+    viewport: merman_model.AsciiViewportPolicy,
+    mut ledger: merman_model.ResourceLedger
+) -> (str, merman_model.AsciiProjection) fails { merman_model.AsciiError } {
+    let horizontal = validate_xychart_orientation(model)?
+    let has_samples = for p in model.plots {
+        if xy_effective_sample_count(p) > 0 { break true }
+    } else {
+        false
+    }
+    if !has_samples {
+        let w = viewport.max_width ?? 80
+        let text = render_xychart_empty_reading(model, options, w, mut ledger)?
+        return (move text, .StructuredText)
+    }
+
+    let plan = build_xy_chart_plan(model, horizontal)
+    let chars = xy_chart_chars(options)
+    let profile = options.terminal_width_profile
+
+    let plot_w = if horizontal { plan.horizontal_width } else { xy_vertical_plot_width(plan) }
+    let plot_h = if horizontal {
+        plan.slot_count * xy_horizontal_rows_per_slot(plan)
+    } else {
+        plan.vertical_height
+    }
+    let compact_labels = model.show_data_label &&
+        model.plots.len() == 1 &&
+        model.plots[0].plot_type == .Bar
+    let outside_labels = compact_labels && model.show_data_label_outside_bar
+    let outside_vertical = outside_labels && !horizontal
+
+    let plot_canvas = Canvas.new(plot_w, plot_h, profile, mut ledger)?
+    xy_paint_plot(mut plot_canvas, plan, chars, horizontal)
+    if compact_labels && !horizontal && !outside_labels {
+        xy_apply_vertical_bar_data_labels(mut plot_canvas, plan, profile)
+    }
+
+    let y_ticks = if !horizontal { xy_vertical_tick_labels(plan) } else { [] }
+    let min_label: Option<str> = if !horizontal && !xy_range_crosses_zero(plan.y_range) {
+        .Some(xy_format_tick_number(plan.y_range.min, xy_range_step(plan.y_range, plan.vertical_height)))
+    } else {
+        .None
+    }
+
+    let gutter: u64 = 0
+    if horizontal {
+        for cat in plan.categories {
+            let safe = authored_ascii_escaped_unicode(cat, options)
+            let w = line_display_width(safe, profile)
+            if w > gutter { gutter = w }
+        }
+    } else {
+        for t in y_ticks {
+            if t.len() > gutter { gutter = t.len() }
+        }
+        if min_label is .Some(ml) && ml.len() > gutter { gutter = ml.len() }
+    }
+    let prefix_w = gutter + 2
+
+    let lines: Vec<str> = []
+    if model.title is .Some(t) {
+        lines.push(authored_ascii_escaped_unicode(t, options))
+    }
+    let y_title = xy_axis_title_str(model.y_axis)
+    if !y_title.is_empty() {
+        lines.push(authored_ascii_escaped_unicode(y_title, options))
+    }
+
+    if outside_vertical && !plan.series.is_empty() {
+        let lbls: Vec<str> = []
+        for _ in 0..plan.slot_count { lbls.push("") }
+        for d in plan.series[0].data {
+            if d.value is .Some(v) && d.slot < lbls.len() {
+                lbls[d.slot] = format_js_f64(v)
+            }
+        }
+        let vline = repeat_spaces(prefix_w)
+        for i in 0..lbls.len() {
+            if i > 0 { vline.push(" ") }
+            vline.push(xy_fit_centered(lbls[i], plan.band_width, profile))
+        }
+        lines.push(trim_trailing_ascii_spaces(vline))
+    }
+
+    let h_bar_vals: Vec<Option<f64>> = []
+    if horizontal && compact_labels && !plan.series.is_empty() {
+        for _ in 0..plan.slot_count { h_bar_vals.push(.None) }
+        for d in plan.series[0].data {
+            if d.value is .Some(v) && v.is_finite() && d.slot < h_bar_vals.len() {
+                h_bar_vals[d.slot] = .Some(v)
+            }
+        }
+    }
+
+    let plot_rows = canvas_rows_raw(plot_canvas)
+    let rows_per_slot = xy_horizontal_rows_per_slot(plan)
+    for r in 0..plot_h {
+        let lbl = if !horizontal {
+            y_ticks[r].clone()
+        } else if r % rows_per_slot == 0 && (r / rows_per_slot) < plan.categories.len() {
+            authored_ascii_escaped_unicode(plan.categories[r / rows_per_slot], options)
+        } else {
+            ""
+        }
+        let line = xy_axis_prefix(lbl, gutter, chars.v_tick, profile)
+        let row_str = plot_rows[r].clone()
+        let slot_idx = r / rows_per_slot
+        if horizontal && compact_labels && r % rows_per_slot == 0 && slot_idx < h_bar_vals.len() {
+            if h_bar_vals[slot_idx] is .Some(val) {
+                let vlbl = format_js_f64(val)
+                let (b0, b1) = xy_horizontal_bar_col_span(plan, val)
+                let bar_w = b1.saturating_sub(b0)
+                let lw = line_display_width(vlbl, profile)
+                if !outside_labels && bar_w > 0 && lw > 0 && lw <= bar_w {
+                    let row_buf = row_str_to_padded_scalars(row_str, plot_w)
+                    write_str_into_buf(mut row_buf, b1 - lw, vlbl)
+                    row_str = scalars_to_str(row_buf)
+                } else {
+                    row_str = pad_right_to_width(row_str, plot_w, profile)
+                    row_str.push(" ")
+                    row_str.push(vlbl)
+                }
+            }
+        }
+        line.push(row_str)
+        lines.push(trim_trailing_ascii_spaces(line))
+    }
+
+    // Baseline row with ticks.
+    let base_lbl = min_label ?? ""
+    let base = xy_axis_prefix(base_lbl, gutter, chars.origin, profile)
+    let base_chars: Vec<u32> = []
+    for _ in 0..plot_w { base_chars.push(chars.h_axis) }
+    if horizontal {
+        if plot_w > 0 {
+            base_chars[0] = chars.h_tick
+            base_chars[plot_w - 1] = chars.h_tick
+        }
+    } else {
+        for i in 0..plan.categories.len() {
+            let pos = xy_band_center(plan, i)
+            if pos < plot_w { base_chars[pos] = chars.h_tick }
+        }
+    }
+    for ch in base_chars { base.push(std.text.from_scalar(ch)) }
+    lines.push(trim_trailing_ascii_spaces(base))
+
+    // Bottom axis labels.
+    if horizontal {
+        let hline = repeat_spaces(prefix_w)
+        let step = xy_range_step(plan.y_range, 1)
+        let min_s = xy_format_tick_number(plan.y_range.min, step)
+        let max_s = xy_format_tick_number(plan.y_range.max, step)
+        let buf: Vec<u32> = []
+        for _ in 0..plot_w { buf.push(' ') }
+        write_str_into_buf(mut buf, 0, min_s)
+        let max_start = plot_w.saturating_sub(max_s.len())
+        write_str_into_buf(mut buf, max_start, max_s)
+        for ch in buf { hline.push(std.text.from_scalar(ch)) }
+        lines.push(trim_trailing_ascii_spaces(hline))
+    } else {
+        let band_line = repeat_spaces(prefix_w)
+        for i in 0..plan.categories.len() {
+            if i > 0 { band_line.push(" ") }
+            let safe = authored_ascii_escaped_unicode(plan.categories[i], options)
+            band_line.push(xy_fit_centered(safe, plan.band_width, profile))
+        }
+        lines.push(trim_trailing_ascii_spaces(band_line))
+    }
+
+    let x_title = xy_axis_title_str(model.x_axis)
+    if !x_title.is_empty() {
+        lines.push(authored_ascii_escaped_unicode(x_title, options))
+    }
+
+    if !plan.series.is_empty() {
+        lines.push(xy_legend_line(plan, chars, options))
+    }
+
+    // Disclosure lines (truncated categories or point labels).
+    if !horizontal && xy_any_category_wider(plan.categories, plan.band_width, options) {
+        let dline = ""
+        for i in 0..plan.categories.len() {
+            if i > 0 { dline.push("  ") }
+            dline.push(authored_ascii_escaped_unicode(plan.categories[i], options))
+        }
+        lines.push(trim_trailing_ascii_spaces(dline))
+    }
+    let any_pt_labels = for p in model.plots {
+        if !p.point_labels.is_empty() { break true }
+    } else {
+        false
+    }
+    let show_value_disclosure = (model.show_data_label && !compact_labels) || any_pt_labels
+    if show_value_disclosure {
+        for s in plan.series {
+            let dline = std.text.from_scalar(xy_series_symbol(chars, s.plot_type, s.kind_index))
+            let plabels = model.plots[s.series_index].point_labels
+            for i in 0..s.data.len() {
+                dline.push("  ")
+                let name = if i < plabels.len() && !plabels[i].is_empty() {
+                    plabels[i].clone()
+                } else {
+                    s.data[i].x_label.clone()
+                }
+                dline.push(authored_ascii_escaped_unicode(name, options))
+                dline.push(" ")
+                let vstr = match s.data[i].value {
+                    .Some(v) => format_js_f64(v),
+                    .None => "-",
+                }
+                dline.push(vstr)
+            }
+            lines.push(trim_trailing_ascii_spaces(dline))
+        }
+    }
+
+    let max_line_w: u64 = 0
+    for l in lines {
+        let w = line_display_width(l, profile)
+        if w > max_line_w { max_line_w = w }
+    }
+    admit_primary_extent(max_line_w, lines.len(), viewport, profile)?
+
+    let out = ""
+    for l in lines {
+        out.push(l)
+        out.push("\n")
+    }
+    ledger.charge_output_bytes(out.len())?
+    (move out, .Diagrammatic)
+}
+
+priv fn validate_xychart_orientation(
+    model: merman_model.XyChartDiagramModel
+) -> bool fails { merman_model.AsciiError } {
+    if model.y_axis is .Band { .. } {
+        fail merman_model.AsciiError.UnsupportedFeature {
+            diagram_type: "xychart",
+            feature: "band y-axis",
+        }
+    }
+    if model.orientation.is_empty() || model.orientation == "vertical" {
+        return false
+    }
+    if model.orientation == "horizontal" {
+        return true
+    }
+    fail merman_model.AsciiError.UnsupportedFeature {
+        diagram_type: "xychart",
+        feature: "chart orientation",
+    }
+}
+
+priv fn xy_vertical_tick_labels(plan: XyChartPlan) -> Vec<str> {
+    let out: Vec<str> = []
+    let step = xy_range_step(plan.y_range, plan.vertical_height)
+    let lvl = plan.vertical_height
+    while lvl >= 1 {
+        let val = if xy_range_crosses_zero(plan.y_range) {
+            let zero = xy_zero_cell(plan.y_range, plan.vertical_height)
+            let cell = lvl - 1
+            if cell == zero {
+                0.0
+            } else if cell < zero {
+                plan.y_range.min * ((zero - cell).to_f64() / zero.to_f64())
+            } else {
+                plan.y_range.max * ((cell - zero).to_f64() / (plan.vertical_height - 1 - zero).to_f64())
+            }
+        } else {
+            xy_range_interpolate(plan.y_range, lvl, plan.vertical_height)
+        }
+        out.push(xy_format_tick_number(val, step))
+        lvl -= 1
+    }
+    move out
+}
+
+priv fn xy_legend_line(
+    plan: XyChartPlan,
+    chars: XyChartChars,
+    options: merman_model.AsciiRenderOptions
+) -> str {
+    let out = ""
+    for s in plan.series {
+        if s.series_index > 0 { out.push("  ") }
+        out.push(std.text.from_scalar(xy_series_symbol(chars, s.plot_type, s.kind_index)))
+        out.push(" ")
+        match s.title {
+            .Some(t) => {
+                let safe = authored_ascii_escaped_unicode(t, options)
+                if !safe.is_empty() {
+                    out.push(safe)
+                } else {
+                    let kind = if s.plot_type == .Bar { "bar" } else { "line" }
+                    out.push("$kind ${s.kind_index + 1}")
+                }
+            },
+            .None => {
+                let kind = if s.plot_type == .Bar { "bar" } else { "line" }
+                out.push("$kind ${s.kind_index + 1}")
+            },
+        }
+    }
+    if plan.line_series_count > 1 {
+        out.push("  X shared samples")
+    }
+    move out
+}
+
+priv fn row_str_to_padded_scalars(s: str, target_w: u64) -> Vec<u32> {
+    let buf: Vec<u32> = []
+    for c in s.chars() {
+        let ch: u32 = c
+        buf.push(ch)
+    }
+    if buf.len() < target_w {
+        buf.reserve(target_w - buf.len())
+        while buf.len() < target_w { buf.push(' ') }
+    }
+    move buf
+}
+
+priv fn scalars_to_str(buf: Vec<u32>) -> str {
+    let out = ""
+    for c in buf { out.push(std.text.from_scalar(c)) }
+    move out
+}
+
+priv fn pad_right_to_width(s: str, target_w: u64, profile: merman_model.TerminalWidthProfile) -> str {
+    let w = line_display_width(s, profile)
+    if w >= target_w { return s.clone() }
+    let out = s.clone()
+    out.push(repeat_spaces(target_w - w))
+    move out
+}

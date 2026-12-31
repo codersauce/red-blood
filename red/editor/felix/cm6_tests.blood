@@ -1,0 +1,406 @@
+// Replay CM6 key-sequence oracle cases against Red's Helix mode and compare with Helix 25.07.1, from src/editor/felix/cm6.rs.
+namespace red.editor
+
+priv bundle Cm6Host = {
+    std.sys.SystemFs, std.sys.SystemStdio, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Poll.Live,
+    std.sys.SystemProcess, std.os.Libc, std.sys.ProcSys, std.os.KqueueSys, std.tasks.PoolTasks, RenameHost,
+    red.system.children.Native, tty.WakeSys, red.syntax.highlighter.Installation,
+    red.assets.Data, red.filetype.Callback.Disabled, Clipboard.Memory
+}
+
+@derive(std.Json)
+priv struct Cm6StartJson {
+    priv text: str = ""
+    priv ranges: Vec<Vec<u64>> = []
+    priv primary: u64 = 0
+}
+
+@derive(std.Json)
+priv struct Cm6ExpectedJson {
+    priv start: Option<Cm6StartJson> = .None
+    priv text: str = ""
+    priv ranges: Vec<Vec<u64>> = []
+    priv primary: u64 = 0
+    priv mode: str = ""
+    priv register: Option<Vec<str>> = .None
+    priv error: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct Cm6CaseJson {
+    priv id: str = ""
+    priv keys: str = ""
+    priv file: Option<str> = .None
+    priv expected: Cm6ExpectedJson = Cm6ExpectedJson {}
+}
+
+priv struct Cm6State {
+    priv text: str
+    priv ranges: Vec<(u64, u64)>
+    priv primary: u64
+    priv mode: str
+    priv register: Option<Vec<str>>
+    priv error: Option<str> = .None
+}
+
+priv struct Cm6Failure {
+    priv id: str
+    priv keys: str
+    priv fields: Vec<str>
+    priv expected: Cm6State
+    priv actual: Cm6State
+}
+
+priv fn cm6_key_events(keys: str) -> Vec<tty.Event> fails { Error } {
+    let parsed = felix_core.parse_keys(keys) catch {
+        felix_core.MacroError { message } => fail Error { message: "keys: $message" }
+    }
+    let events: Vec<tty.Event> = []
+    for key in parsed {
+        let ev = felix_terminal_key(key)
+        // Terminals report Shift with uppercase letters.
+        if ev.code is .Char(ch) && cm6_is_uppercase(ch) {
+            ev.modifiers = ev.modifiers.union(tty.KeyModifiers.SHIFT)
+        }
+        events.push(.Key(ev))
+    }
+    move events
+}
+
+priv fn cm6_is_uppercase(c: std.text.Char) -> bool {
+    if c < 128 { return std.text.is_ascii_upper(c.to_u8()) }
+    std.text.lower_char(c) != c
+}
+
+priv fn cm6_pair_ranges(raw: [Vec<u64>]) -> Option<Vec<(u64, u64)>> {
+    let out: Vec<(u64, u64)> = []
+    for pair in raw {
+        if pair.len() != 2 { return .None }
+        out.push((pair[0], pair[1]))
+    }
+    .Some(move out)
+}
+
+priv fn cm6_run_case(
+    start_text: str,
+    start_ranges: [(u64, u64)],
+    start_primary: u64,
+    keys: str,
+    file: str,
+    host: ChildHost,
+    services: Services,
+    shell_root: str
+) -> Cm6State needs { ActionServices, std.tasks.Tasks } {
+    let events = match (try cm6_key_events(keys)) {
+        .Ok(evs) => move evs,
+        .Err(Error { message }) => return cm6_error_state(message),
+    }
+    let config = red.config.Config.default()
+    config.editing_model = .Helix
+    config.lsp.enabled = false
+    let buf = red.text.buffer.Buffer.new(services.buffer_ids, .Some(file.clone()), start_text.clone())
+    let buf_id = buf.id()
+    let editor = Editor.test_with_size(
+        services, 80, 24, move config, move red.theme.Theme.default(), [move buf]
+    ) catch {
+        Error { message } => return cm6_error_state("editor: $message")
+    }
+    defer red.syntax.Trees.forget(buf_id)
+    editor.git.working_directory = std.path.OsPath.from_str(shell_root)
+
+    let rope = current_buffer(editor.documents).contents_snapshot().to_owned()
+    let ranges = [felix_core.Range { anchor: pair.0, head: pair.1 } for pair in start_ranges]
+    let .Some(selections) = felix_core.Selections.new(
+        rope.slice(0, rope.len_chars()), move ranges, start_primary
+    ) else {
+        return cm6_error_state("selection")
+    }
+    set_felix_active_selection(mut editor, move selections)
+
+    for event in events {
+        if (try editor.process_editor_event(event, services)) is .Err(Error { message }) {
+            return cm6_error_state("event: $message")
+        }
+        let deadline = std.sys.Clock.now() + 10_000_000_000
+        while editor.felix.shell_job.is_some() {
+            let _ = service_felix_shell(mut editor, host, services)
+            if editor.felix.shell_job.is_some() {
+                if std.sys.Clock.now() >= deadline {
+                    cancel_felix_shell(mut editor.felix, services)
+                    return cm6_error_state("shell timeout")
+                }
+                let _ = try std.tasks.sleep(std.time.millis(1))
+            }
+        }
+    }
+    let .Some(final_sel) = felix_active_selection(editor) else {
+        return cm6_error_state("no felix document")
+    }
+    let out_ranges = [(r.anchor, r.head) for r in final_sel.ranges()]
+    let mode = match editor.felix.session.mode {
+        .Normal => "normal",
+        .Insert => "insert",
+        .Select => "select",
+    }
+    let register: Option<Vec<str>> = match editor.felix.registers.stored(std.text.Char('"')) {
+        .Some(items) => .Some([s.clone() for s in items]),
+        .None => .None,
+    }
+    Cm6State {
+        text: current_buffer(editor.documents).contents(),
+        ranges: move out_ranges,
+        primary: final_sel.primary_index(),
+        mode,
+        register: move register,
+    }
+}
+
+priv fn cm6_error_state(message: str) -> Cm6State {
+    Cm6State { text: "", ranges: [], primary: 0, mode: "", register: .None, error: .Some(message.clone()) }
+}
+
+priv fn cm6_parse_baseline(path: str) -> Set<str> needs { std.sys.Fs } {
+    let ids: Set<str> = []
+    let text: Option<str> = try std.sys.Fs.read_text(path)
+    let .Some(body) = move text else { return move ids }
+    for line in body.lines_views() {
+        if line.starts_with("#") { continue }
+        let parts = felix_split_whitespace(line.to_owned())
+        if !parts.is_empty() { let _ = ids.insert(parts[0].clone()) }
+    }
+    move ids
+}
+
+priv fn cm6_diff_fields(expected: Cm6State, actual: Cm6State) -> Vec<str> {
+    if actual.error.is_some() { return ["error"] }
+    let fields: Vec<str> = []
+    if actual.text != expected.text { fields.push("text") }
+    if actual.ranges != expected.ranges { fields.push("ranges") }
+    if actual.primary != expected.primary { fields.push("primary") }
+    if actual.mode != expected.mode { fields.push("mode") }
+    if actual.register != expected.register { fields.push("register") }
+    move fields
+}
+
+priv fn cm6_encode_state(state: Cm6State) -> str {
+    let out = "{\"text\": ${std.json.encode(state.text)}, \"ranges\": ["
+    for i in 0..state.ranges.len() {
+        if i > 0 { out.push(",") }
+        out.push("[${state.ranges[i].0},${state.ranges[i].1}]")
+    }
+    out.push("], \"primary\": ${state.primary}, \"mode\": ${std.json.encode(state.mode)}, \"register\": ")
+    match state.register {
+        .Some(items) => out.push(cm6_encode_strings(items.view_of())),
+        .None => out.push("null"),
+    }
+    if state.error is .Some(err) { out.push(", \"error\": ${std.json.encode(err)}") }
+    out.push("}")
+    move out
+}
+
+priv fn cm6_encode_strings(items: [str]) -> str {
+    let out = "["
+    for i in 0..items.len() {
+        if i > 0 { out.push(",") }
+        out.push(std.json.encode(items[i]))
+    }
+    out.push("]")
+    move out
+}
+
+priv fn cm6_write_report(
+    path: str,
+    total: u64,
+    passed: u64,
+    skipped: u64,
+    new_ids: [str],
+    fixed_ids: [str],
+    failures: [Cm6Failure]
+) needs { std.sys.Fs } fails { Error } {
+    let out = "{\n"
+    out.push("  \"total\": $total, \"passed\": $passed, \"failed\": ${failures.len()}, \"skipped\": $skipped,\n")
+    out.push("  \"new\": ${cm6_encode_strings(new_ids)},\n")
+    out.push("  \"fixed\": ${cm6_encode_strings(fixed_ids)},\n")
+    out.push("  \"failures\": [\n")
+    for i in 0..failures.len() {
+        let f: view Cm6Failure = failures[i]
+        if i > 0 { out.push(",\n") }
+        out.push("    {\"id\": ${std.json.encode(f.id)}, \"keys\": ${std.json.encode(f.keys)}, ")
+        out.push("\"fields\": ${cm6_encode_strings(f.fields.view_of())}, ")
+        out.push("\"expected\": ${cm6_encode_state(f.expected)}, ")
+        out.push("\"actual\": ${cm6_encode_state(f.actual)}}")
+    }
+    out.push("\n  ]\n}\n")
+    std.sys.write_text(path, out) catch {
+        std.sys.IoError { kind, .. } => fail Error { message: "report write failed: ${kind.message()}" }
+    }
+}
+
+priv fn cm6_open_trees() -> red.syntax.OpenTrees needs { Cm6Host } fails { Error } {
+    let config = red.config.Config.default()
+    config.editing_model = .Helix
+    config.lsp.enabled = false
+    let store = red.language.language_store(config, red.config.Config.config_dir()) catch {
+        error => fail Error { message: error.details }
+    }
+    red.syntax.OpenTrees.new(move store, false)
+}
+
+priv fn cm6_run_suite(
+    cases_path: str,
+    baseline_path: Option<str>,
+    report_path: Option<str>
+) needs { Cm6Host, std.r#test.Asserts } fails { Error, red.system.children.Error } {
+    let raw = std.sys.Fs.read_text(cases_path) catch {
+        std.sys.IoError { kind, .. } => fail Error { message: "cases read failed: ${kind.message()}" },
+        std.Malformed { .. } => fail Error { message: "cases file is not UTF-8" },
+    }
+    let cases = std.json.decode<Vec<Cm6CaseJson>>(raw) catch {
+        bad => fail Error { message: "cases json parse failed: $bad" }
+    }
+    let baseline = match baseline_path {
+        .Some(p) => cm6_parse_baseline(p),
+        .None => Set.new<str>(),
+    }
+    let host = ChildHost.open()?
+    defer ChildHost.close(move host)?
+    let shell_dir = std.r#test.TempDir.new() catch {
+        std.sys.IoError { kind, .. } => fail Error { message: "tempdir failed: ${kind.message()}" }
+    }
+    defer std.r#test.TempDir.close_quiet(move shell_dir)
+    let shell_root = shell_dir.path()
+    let trees = cm6_open_trees()?
+    let passed: u64 = 0
+    let skipped: u64 = 0
+    let failures: Vec<Cm6Failure> = []
+    let failed_ids: Set<str> = []
+    let all_ids: Set<str> = []
+
+    provide { red.syntax.Trees.Live(move trees) } {
+        scope {
+            let driver = fork { try host.service.serve({ => () }) }
+            let shell_worker = fork { run_felix_shell_workers_headless(host) }
+            let git_worker = fork { run_felix_git_head_worker(host) }
+            defer {
+                host.shutdown()
+                let _ = std.tasks.Task.join_ok(move git_worker)
+                let _ = std.tasks.Task.join_ok(move shell_worker)
+                let _ = std.tasks.Task.join_ok(move driver)
+            }
+            let services = Services {
+                buffer_ids: red.text.buffer.BufferIds.new(),
+                window_ids: red.editing.window.WindowIds.new(),
+                now: red.config.NotificationTime { monotonic: 0, wall: std.time.Timestamp { ns: 0 } },
+                children: .Some(host),
+            }
+            for item in cases {
+                let _ = all_ids.insert(item.id.clone())
+                if item.expected.error.is_some() { skipped += 1; continue }
+                let .Some(start) = item.expected.start else { skipped += 1; continue }
+                let .Some(start_ranges) = cm6_pair_ranges(start.ranges.view_of()) else { skipped += 1; continue }
+                let expected = Cm6State {
+                    text: item.expected.text.clone(),
+                    ranges: cm6_pair_ranges(item.expected.ranges.view_of()) ?? [],
+                    primary: item.expected.primary,
+                    mode: item.expected.mode.clone(),
+                    register: item.expected.register.clone(),
+                }
+                let file = item.file ?? "example.txt"
+                let actual = cm6_run_case(
+                    start.text, start_ranges.view_of(), start.primary, item.keys, file, host, services, shell_root
+                )
+                let fields = cm6_diff_fields(expected, actual)
+                if fields.is_empty() {
+                    passed += 1
+                } else {
+                    let _ = failed_ids.insert(item.id.clone())
+                    failures.push(Cm6Failure {
+                        id: item.id.clone(),
+                        keys: item.keys.clone(),
+                        fields: move fields,
+                        expected: move expected,
+                        actual: move actual,
+                    })
+                }
+            }
+        }
+    }
+
+    let new_ids: Vec<str> = []
+    failed_ids.for_each { id => if !baseline.contains(id) { new_ids.push(id.clone()) } }
+    new_ids.sort()
+    let fixed_ids: Vec<str> = []
+    baseline.for_each { id => if all_ids.contains(id) && !failed_ids.contains(id) { fixed_ids.push(id.clone()) } }
+    fixed_ids.sort()
+    if report_path is .Some(p) {
+        cm6_write_report(p, cases.len(), passed, skipped, new_ids.view_of(), fixed_ids.view_of(), failures.view_of())?
+    }
+    std.sys.Stdio.eprintln(
+        "cm6: $passed passed, ${failures.len()} failed, $skipped skipped, ${new_ids.len()} new, ${fixed_ids.len()} fixed"
+    )
+    if baseline_path.is_some() {
+        assert new_ids.is_empty()
+        assert fixed_ids.is_empty()
+    } else {
+        assert passed > 0
+    }
+}
+
+priv fn cm6_run_curated() needs { Cm6Host, std.r#test.Asserts } fails { Error, red.system.children.Error } {
+    let host = ChildHost.open()?
+    defer ChildHost.close(move host)?
+    let shell_dir = std.r#test.TempDir.new() catch {
+        std.sys.IoError { kind, .. } => fail Error { message: "tempdir failed: ${kind.message()}" }
+    }
+    defer std.r#test.TempDir.close_quiet(move shell_dir)
+    let shell_root = shell_dir.path()
+    let results: Vec<(str, str, Vec<(u64, u64)>, str)> = []
+    let trees = cm6_open_trees()?
+    provide { red.syntax.Trees.Live(move trees) } {
+        scope {
+            let driver = fork { try host.service.serve({ => () }) }
+            let shell_worker = fork { run_felix_shell_workers_headless(host) }
+            let git_worker = fork { run_felix_git_head_worker(host) }
+            defer {
+                host.shutdown()
+                let _ = std.tasks.Task.join_ok(move git_worker)
+                let _ = std.tasks.Task.join_ok(move shell_worker)
+                let _ = std.tasks.Task.join_ok(move driver)
+            }
+            let services = Services {
+                buffer_ids: red.text.buffer.BufferIds.new(),
+                window_ids: red.editing.window.WindowIds.new(),
+                now: red.config.NotificationTime { monotonic: 0, wall: std.time.Timestamp { ns: 0 } },
+                children: .Some(host),
+            }
+            let s1 = cm6_run_case("foo (bar) baz\n", [(5, 6)], 0, "mr([", "example.txt", host, services, shell_root)
+            results.push(("surround", s1.text, s1.ranges, s1.mode))
+            let s2 = cm6_run_case("fn f() {\n    let x = 1;\n}\n", [(13, 14)], 0, "<A-o><A-o>", "example.rs", host, services, shell_root)
+            results.push(("syntax_expand", s2.text, s2.ranges, s2.mode))
+            let s3 = cm6_run_case("one\ntwo\nthree\n", [(0, 1)], 0, "%<A-s>cX<esc>", "example.txt", host, services, shell_root)
+            results.push(("multi_change", s3.text, s3.ranges, s3.mode))
+            let s4 = cm6_run_case("hello\nworld\n", [(0, 1)], 0, "%|tr a-z A-Z<ret>", "example.txt", host, services, shell_root)
+            results.push(("shell_pipe", s4.text, s4.ranges, s4.mode))
+            let s5 = cm6_run_case("привет мир 👋🏽 café naïve 漢字テスト é\n🇬🇪 flag and ﬁ ligature\n", [(0, 1)], 0, "%:reflow 8<ret>", "example.txt", host, services, shell_root)
+            results.push(("reflow_unicode", s5.text, s5.ranges, s5.mode))
+            let s6 = cm6_run_case("\n", [(0, 1)], 0, "x:reflow 10<ret>", "example.txt", host, services, shell_root)
+            results.push(("reflow_empty", s6.text, s6.ranges, s6.mode))
+        }
+    }
+    assert results[0].1 == "foo [bar] baz\n"
+    assert results[1].2[0].1 > results[1].2[0].0
+    assert results[2].1 == "X\nX\nX\n"
+    assert results[3].1 == "HELLO\nWORLD\n"
+    assert results[4].1 == "привет\nмир 👋🏽\ncafé\nnaïve\n漢字テス\nト é\n🇬🇪 flag\nand ﬁ\nligature\n"
+    assert results[5].1 == ""
+}
+
+test "cm6 cases match helix 25.07.1 oracle" {
+    provide { Cm6Host } {
+        if std.sys.Env.var("FELIX_CM6_CASES") is .Some(cases_path) {
+            cm6_run_suite(cases_path, std.sys.Env.var("FELIX_CM6_BASELINE"), std.sys.Env.var("FELIX_CM6_REPORT"))?
+        } else {
+            cm6_run_curated()?
+        }
+    }
+}

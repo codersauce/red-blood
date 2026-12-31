@@ -1,0 +1,434 @@
+// Indexed rank graph view, CSR adjacency, and leaf projection from
+// dugong-0.13.1/src/rank/{input.rs, network_simplex/projection.rs}.
+namespace dugong
+
+@derive(Copy)
+priv struct RankArc {
+    priv tail: u64
+    priv head: u64
+    priv weight: f64
+    priv minlen: u64
+}
+
+priv struct RankCsr {
+    priv offsets: Vec<u64>
+    priv entries: Vec<u64>
+}
+
+priv fn rank_csr_empty() -> RankCsr {
+    RankCsr { offsets: [], entries: [] }
+}
+
+priv fn rank_csr_build_both(nodes: u64, arcs: [RankArc]) -> (RankCsr, RankCsr) fails { WorkError } {
+    let offset_count = checked_add(nodes, 1)?
+    let in_off: Vec<u64> = Vec.with_capacity(offset_count)
+    let out_off: Vec<u64> = Vec.with_capacity(offset_count)
+    for _ in 0..offset_count {
+        in_off.push(0)
+        out_off.push(0)
+    }
+    for arc in arcs {
+        in_off[arc.head + 1] += 1
+        out_off[arc.tail + 1] += 1
+    }
+    for i in 1..offset_count {
+        in_off[i] += in_off[i - 1]
+        out_off[i] += out_off[i - 1]
+    }
+    let m = arcs.len()
+    let in_ent: Vec<u64> = Vec.with_capacity(m)
+    let out_ent: Vec<u64> = Vec.with_capacity(m)
+    for _ in 0..m {
+        in_ent.push(0)
+        out_ent.push(0)
+    }
+    let in_cur: Vec<u64> = Vec.with_capacity(offset_count)
+    let out_cur: Vec<u64> = Vec.with_capacity(offset_count)
+    for i in 0..offset_count {
+        in_cur.push(in_off[i])
+        out_cur.push(out_off[i])
+    }
+    for i in 0..m {
+        let arc = arcs[i]
+        let ic = in_cur[arc.head]
+        in_ent[ic] = i
+        in_cur[arc.head] = ic + 1
+        let oc = out_cur[arc.tail]
+        out_ent[oc] = i
+        out_cur[arc.tail] = oc + 1
+    }
+    (RankCsr { offsets: move in_off, entries: move in_ent }, RankCsr { offsets: move out_off, entries: move out_ent })
+}
+
+priv fn rank_csr_build_undirected(nodes: u64, arcs: [RankArc]) -> RankCsr fails { WorkError } {
+    let offset_count = checked_add(nodes, 1)?
+    let off: Vec<u64> = Vec.with_capacity(offset_count)
+    for _ in 0..offset_count { off.push(0) }
+    let total: u64 = 0
+    for arc in arcs {
+        off[arc.tail + 1] += 1
+        total += 1
+        if arc.head != arc.tail {
+            off[arc.head + 1] += 1
+            total += 1
+        }
+    }
+    for i in 1..offset_count { off[i] += off[i - 1] }
+    let ent: Vec<u64> = Vec.with_capacity(total)
+    for _ in 0..total { ent.push(0) }
+    let cur: Vec<u64> = Vec.with_capacity(offset_count)
+    for i in 0..offset_count { cur.push(off[i]) }
+    for i in 0..arcs.len() {
+        let arc = arcs[i]
+        let ct = cur[arc.tail]
+        ent[ct] = i
+        cur[arc.tail] = ct + 1
+        if arc.head != arc.tail {
+            let ch = cur[arc.head]
+            ent[ch] = i
+            cur[arc.head] = ch + 1
+        }
+    }
+    RankCsr { offsets: move off, entries: move ent }
+}
+
+priv fn rank_csr_count(csr: RankCsr, node: u64) -> u64 {
+    if node + 1 >= csr.offsets.len() { return 0 }
+    csr.offsets[node + 1] - csr.offsets[node]
+}
+
+priv fn rank_csr_slot(csr: RankCsr, node: u64, cursor: u64) -> Option<u64> {
+    if node + 1 >= csr.offsets.len() { return .None }
+    let start = csr.offsets[node]
+    let end = csr.offsets[node + 1]
+    if start + cursor < end { return .Some(csr.entries[start + cursor]) }
+    .None
+}
+
+/// Dense indexed graph view shared by longest-path, feasible-tree, and network-simplex.
+priv struct RankView {
+    priv directed: bool
+    priv source_slots: Vec<u64>
+    priv node_ids: Vec<str>
+    priv array_indices: Vec<Option<u32>>
+    priv numeric_nodes: u64
+    priv numeric_entries: u64
+    priv ranks: Vec<Option<i32>>
+    priv arcs: Vec<RankArc>
+    priv pairs: Map<PairKey, u64>
+    priv incoming: RankCsr
+    priv outgoing: RankCsr
+    priv undirected: RankCsr
+    priv adj_ready: bool
+    priv orig_node_slot_count: u64
+    priv orig_node_order_slot_count: u64
+    priv orig_edge_slot_count: u64
+}
+
+priv fn rank_view_prepare_adj(mut view: RankView) fails { WorkError } {
+    if view.adj_ready { return }
+    let n = view.source_slots.len()
+    if view.directed {
+        let (inc, out) = rank_csr_build_both(n, view.arcs.view_of())?
+        view.incoming = move inc
+        view.outgoing = move out
+    } else {
+        view.undirected = rank_csr_build_undirected(n, view.arcs.view_of())?
+    }
+    view.adj_ready = true
+}
+
+priv fn rank_view_validate_arcs(view: RankView) fails { WorkError } {
+    let max_minlen = std.i32.MAX.to_u64()
+    for arc in view.arcs {
+        if arc.minlen > max_minlen { fail WorkError.ArithmeticOverflow }
+    }
+}
+
+priv fn rank_view_arc_between(view: RankView, tail: u64, head: u64) -> Option<RankArc> {
+    let key = PairKey { a: tail, b: head }
+    let .Ok(ix) = try view.pairs.get(key) else { return .None }
+    .Some(view.arcs[ix])
+}
+
+priv fn rank_view_sources(view: RankView) -> Vec<u64> {
+    let n = view.source_slots.len()
+    let out: Vec<u64> = []
+    for i in 0..n {
+        if view.directed {
+            if rank_csr_count(view.incoming, i) == 0 { out.push(i) }
+        } else {
+            if rank_csr_count(view.undirected, i) == 0 { out.push(i) }
+        }
+    }
+    out
+}
+
+/// Build a RankView directly from a Graph (preserving exact node order and edge order).
+priv fn rank_view_from_graph(g: Graph) -> RankView {
+    let ordered = g.node_indices_in_object_key_order()
+    let n = ordered.len()
+    let n_slots = g.node_slot_count()
+    let map_to_dense: Vec<u64> = Vec.with_capacity(n_slots)
+    for _ in 0..n_slots { map_to_dense.push(std.u64.MAX) }
+
+    let node_ids: Vec<str> = Vec.with_capacity(n)
+    let array_indices: Vec<Option<u32>> = Vec.with_capacity(n)
+    let ranks: Vec<Option<i32>> = Vec.with_capacity(n)
+    let numeric_nodes: u64 = 0
+    for i in 0..n {
+        let src = ordered[i]
+        map_to_dense[src] = i
+        let id = (g.node_id_by_ix(src) ?? "").to_owned()
+        let arr = g.javascript_array_index_by_node_ix(src)
+        if arr.is_some() { numeric_nodes += 1 }
+        let r: Option<i32> = match g.node_label_by_ix(src) {
+            .Some(lbl) => lbl.rank,
+            .None => .None,
+        }
+        node_ids.push(move id)
+        array_indices.push(arr)
+        ranks.push(r)
+    }
+
+    let arcs: Vec<RankArc> = Vec.with_capacity(g.edge_count())
+    let pairs: Map<PairKey, u64> = []
+    for e_ix in 0..g.edge_slot_count() {
+        let .Some((tail_s, head_s)) = g.edge_endpoints_by_ix(e_ix) else { continue }
+        let .Some(lbl) = g.edge_label_by_ix(e_ix) else { continue }
+        let t = map_to_dense[tail_s]
+        let h = map_to_dense[head_s]
+        if t == std.u64.MAX || h == std.u64.MAX { continue }
+        let pos = arcs.len()
+        arcs.push(RankArc { tail: t, head: h, weight: lbl.weight, minlen: lbl.minlen })
+        let pk = PairKey { a: t, b: h }
+        if !((try pairs.get(pk)) is .Ok(_)) {
+            pairs.insert(pk, pos)
+        }
+    }
+
+    RankView {
+        directed: g.is_directed(),
+        source_slots: move ordered,
+        node_ids: move node_ids,
+        array_indices: move array_indices,
+        numeric_nodes,
+        numeric_entries: g.pinned_array_index_adjacency_entry_count(),
+        ranks: move ranks,
+        arcs: move arcs,
+        pairs: move pairs,
+        incoming: rank_csr_empty(),
+        outgoing: rank_csr_empty(),
+        undirected: rank_csr_empty(),
+        adj_ready: false,
+        orig_node_slot_count: g.node_slot_count(),
+        orig_node_order_slot_count: g.node_order_slot_count(),
+        orig_edge_slot_count: g.edge_slot_count(),
+    }
+}
+
+/// Build a simplified RankView from a Graph (merging parallel edges and flooring minlen to 1).
+priv fn rank_view_simplified_from_graph(g: Graph) -> RankView fails { WorkError } {
+    let ordered = g.node_indices_in_object_key_order()
+    let n = ordered.len()
+    let n_slots = g.node_slot_count()
+    let map_to_dense: Vec<u64> = Vec.with_capacity(n_slots)
+    for _ in 0..n_slots { map_to_dense.push(std.u64.MAX) }
+
+    let node_ids: Vec<str> = Vec.with_capacity(n)
+    let array_indices: Vec<Option<u32>> = Vec.with_capacity(n)
+    let ranks: Vec<Option<i32>> = Vec.with_capacity(n)
+    let numeric_nodes: u64 = 0
+    for i in 0..n {
+        let src = ordered[i]
+        map_to_dense[src] = i
+        let id = (g.node_id_by_ix(src) ?? "").to_owned()
+        let arr = g.javascript_array_index_by_node_ix(src)
+        if arr.is_some() { numeric_nodes += 1 }
+        let r: Option<i32> = match g.node_label_by_ix(src) {
+            .Some(lbl) => lbl.rank,
+            .None => .None,
+        }
+        node_ids.push(move id)
+        array_indices.push(arr)
+        ranks.push(r)
+    }
+
+    let simp = simplified_edges_new()
+    for e_ix in 0..g.edge_slot_count() {
+        let .Some((tail_s, head_s)) = g.edge_endpoints_by_ix(e_ix) else { continue }
+        let .Some(lbl) = g.edge_label_by_ix(e_ix) else { continue }
+        let t = map_to_dense[tail_s]
+        let h = map_to_dense[head_s]
+        if t == std.u64.MAX || h == std.u64.MAX { continue }
+        simplified_edges_push(mut simp, t, h, lbl.weight, lbl.minlen)
+    }
+
+    let arcs: Vec<RankArc> = Vec.with_capacity(simp.in_order.len())
+    let numeric_entries: u64 = 0
+    for e in simp.in_order {
+        arcs.push(RankArc { tail: e.tail, head: e.head, weight: e.weight, minlen: e.minlen })
+        let num_t: u64 = if e.tail < numeric_nodes { 1 } else { 0 }
+        let num_h: u64 = if e.head < numeric_nodes { 1 } else { 0 }
+        numeric_entries = checked_add(numeric_entries, num_t + num_h)?
+    }
+
+    RankView {
+        directed: g.is_directed(),
+        source_slots: move ordered,
+        node_ids: move node_ids,
+        array_indices: move array_indices,
+        numeric_nodes,
+        numeric_entries,
+        ranks: move ranks,
+        arcs: move arcs,
+        pairs: move simp.by_pair,
+        incoming: rank_csr_empty(),
+        outgoing: rank_csr_empty(),
+        undirected: rank_csr_empty(),
+        adj_ready: false,
+        orig_node_slot_count: n,
+        orig_node_order_slot_count: n,
+        orig_edge_slot_count: arcs.len(),
+    }
+}
+
+@derive(Copy, Eq)
+priv enum ProjectionRole {
+    Outside
+    Leaf
+    Implicit
+}
+
+/// Leaf and implicit-endpoint projection for compound directed graphs.
+priv struct LeafRankProjection {
+    priv slots: Vec<u64>
+    priv roles: Vec<ProjectionRole>
+    priv numeric_nodes: u64
+    priv staged_ranks: Vec<Option<i32>>
+}
+
+priv fn leaf_projection_collect(g: Graph) -> LeafRankProjection {
+    let n_slots = g.node_slot_count()
+    let role_by_src: Vec<ProjectionRole> = Vec.with_capacity(n_slots)
+    for _ in 0..n_slots { role_by_src.push(.Outside) }
+
+    let ord_slots: Vec<u64> = []
+    let ord_roles: Vec<ProjectionRole> = []
+    let ordered = g.node_indices_in_object_key_order()
+    for src in ordered {
+        if g.child_count_by_ix(src) == 0 {
+            role_by_src[src] = .Leaf
+            if g.javascript_array_index_by_node_ix(src).is_none() {
+                ord_slots.push(src)
+                ord_roles.push(.Leaf)
+            }
+        }
+    }
+    for e_ix in 0..g.edge_slot_count() {
+        let .Some((tail, head)) = g.edge_endpoints_by_ix(e_ix) else { continue }
+        for src in [tail, head] {
+            if role_by_src[src] == .Outside {
+                role_by_src[src] = .Implicit
+                if g.javascript_array_index_by_node_ix(src).is_none() {
+                    ord_slots.push(src)
+                    ord_roles.push(.Implicit)
+                }
+            }
+        }
+    }
+
+    let num_count = g.array_index_node_count()
+    let slots: Vec<u64> = Vec.with_capacity(ord_slots.len() + num_count)
+    let roles: Vec<ProjectionRole> = Vec.with_capacity(ord_slots.len() + num_count)
+    let numeric_nodes: u64 = 0
+    for i in 0..std.num.min(num_count, ordered.len()) {
+        let src = ordered[i]
+        if role_by_src[src] != .Outside {
+            slots.push(src)
+            roles.push(role_by_src[src])
+            numeric_nodes += 1
+        }
+    }
+    for i in 0..ord_slots.len() {
+        slots.push(ord_slots[i])
+        roles.push(ord_roles[i])
+    }
+    LeafRankProjection { slots: move slots, roles: move roles, numeric_nodes, staged_ranks: [] }
+}
+
+priv fn leaf_projection_simplify(proj: LeafRankProjection, g: Graph) -> RankView fails { WorkError } {
+    let n_slots = g.node_slot_count()
+    let dense_of: Vec<u64> = Vec.with_capacity(n_slots)
+    for _ in 0..n_slots { dense_of.push(std.u64.MAX) }
+
+    let n = proj.slots.len()
+    let node_ids: Vec<str> = Vec.with_capacity(n)
+    let array_indices: Vec<Option<u32>> = Vec.with_capacity(n)
+    let ranks: Vec<Option<i32>> = Vec.with_capacity(n)
+    let source_slots: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n {
+        let src = proj.slots[i]
+        dense_of[src] = i
+        source_slots.push(src)
+        node_ids.push((g.node_id_by_ix(src) ?? "").to_owned())
+        array_indices.push(g.javascript_array_index_by_node_ix(src))
+        let r: Option<i32> = if proj.roles[i] == .Leaf {
+            match g.node_label_by_ix(src) {
+                .Some(lbl) => lbl.rank,
+                .None => .None,
+            }
+        } else {
+            .None
+        }
+        ranks.push(r)
+    }
+
+    let simp = simplified_edges_new()
+    for e_ix in 0..g.edge_slot_count() {
+        let .Some((tail_s, head_s)) = g.edge_endpoints_by_ix(e_ix) else { continue }
+        let .Some(lbl) = g.edge_label_by_ix(e_ix) else { continue }
+        simplified_edges_push(mut simp, dense_of[tail_s], dense_of[head_s], lbl.weight, lbl.minlen)
+    }
+
+    let arcs: Vec<RankArc> = Vec.with_capacity(simp.in_order.len())
+    let numeric_entries: u64 = 0
+    for e in simp.in_order {
+        arcs.push(RankArc { tail: e.tail, head: e.head, weight: e.weight, minlen: e.minlen })
+        let nt: u64 = if e.tail < proj.numeric_nodes { 1 } else { 0 }
+        let nh: u64 = if e.head < proj.numeric_nodes { 1 } else { 0 }
+        numeric_entries = checked_add(numeric_entries, nt + nh)?
+    }
+
+    RankView {
+        directed: true,
+        source_slots: move source_slots,
+        node_ids: move node_ids,
+        array_indices: move array_indices,
+        numeric_nodes: proj.numeric_nodes,
+        numeric_entries,
+        ranks: move ranks,
+        arcs: move arcs,
+        pairs: move simp.by_pair,
+        incoming: rank_csr_empty(),
+        outgoing: rank_csr_empty(),
+        undirected: rank_csr_empty(),
+        adj_ready: false,
+        orig_node_slot_count: n,
+        orig_node_order_slot_count: n,
+        orig_edge_slot_count: arcs.len(),
+    }
+}
+
+priv fn leaf_projection_publish(proj: LeafRankProjection, mut g: Graph) {
+    for i in 0..proj.slots.len() {
+        if proj.roles[i] == .Leaf && i < proj.staged_ranks.len() {
+            if proj.staged_ranks[i] is .Some(r) {
+                let src = proj.slots[i]
+                g.update_node_by_ix(src) { mut node =>
+                    node.rank = .Some(r)
+                }
+            }
+        }
+    }
+}

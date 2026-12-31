@@ -1,0 +1,317 @@
+// Block diagram ASCII/Unicode renderer (primary grid layout via PositionedGraph + structured-text fallback).
+// Ported from merman-ascii-graph-0.13.1/src/block/{mod,pack,validate}.rs and merman-ascii-0.13.1/src/output/block.rs.
+namespace merman_ascii
+
+priv const BLOCK_COLUMN_GAP: u64 = 5
+priv const BLOCK_ROW_GAP: u64 = 2
+
+@derive(Copy)
+priv struct BlockRow {
+    priv y: u64 = 0
+    priv height: u64 = 0
+}
+
+/// Renders a parsed `BlockDiagramModel` under `options`, `viewport`, and `control`.
+pub fn render_block_ascii(
+    model: merman_model.BlockDiagramModel,
+    options: merman_model.AsciiRenderOptions,
+    viewport: merman_model.AsciiViewportPolicy,
+    control: merman_model.OperationControl
+) -> merman_model.AsciiOutput fails { merman_model.AsciiError } {
+    options.validate()?
+    validate_viewport_for_profile(options.layout_profile, viewport)?
+    if !merman_model.DiagramFamily.Block.supports_layout_profile(options.layout_profile) {
+        fail merman_model.AsciiError.InvalidOption {
+            field: "layout_profile",
+            message: "is not admitted for this diagram family",
+        }
+    }
+    if !merman_model.DiagramFamily.Block.supports_graph_presentation(options.graph_presentation) {
+        fail merman_model.AsciiError.InvalidOption {
+            field: "graph_presentation",
+            message: "is not admitted for this diagram family",
+        }
+    }
+    let family = "block"
+    let ledger = merman_model.ResourceLedger.from_control(control)
+    let profile = options.terminal_width_profile
+
+    let text = render_block_primary(model, options, mut ledger)?
+    let ext = measure_text_extent(text, profile)
+    let overflowed = match viewport.max_width {
+        .Some(limit) => ext.width > limit,
+        .None => false,
+    }
+    if !overflowed || viewport.overflow == .Allow {
+        return build_primary_output(family, text, ext, options.layout_profile, options, viewport, false)
+    }
+    if viewport.overflow == .Error {
+        fail merman_model.AsciiError.WidthOverflow {
+            max_width: viewport.max_width ?? 0,
+            actual_width: ext.width,
+            profile,
+        }
+    }
+    let max_w = viewport.max_width ?? 80
+    let fb = render_block_fallback(model, options, max_w, mut ledger)?
+    build_fallback_output(family, fb, .Some(ext), .WidthOverflow, options, viewport, false)
+}
+
+priv fn render_block_primary(
+    model: merman_model.BlockDiagramModel,
+    options: merman_model.AsciiRenderOptions,
+    mut ledger: merman_model.ResourceLedger
+) -> str fails { merman_model.AsciiError } {
+    let .Some(root_idx) = model.root else { return "" }
+    let count = model.blocks_flat.len()
+    let seen_ids: Map<str, bool> = Map.new()
+    for n in model.blocks_flat {
+        if seen_ids.get_view(n.id).is_some() {
+            fail merman_model.AsciiError.UnsupportedFeature {
+                diagram_type: "block",
+                feature: "ambiguous duplicate Block database bindings",
+            }
+        }
+        let _ = seen_ids.insert(n.id.clone(), true)
+    }
+    let children_lists: Vec<Vec<u64>> = []
+    for n in model.blocks_flat {
+        let ch: Vec<u64> = []
+        for c in n.children { ch.push(c) }
+        children_lists.push(move ch)
+    }
+    let .Some((preorder, _)) = collect_rooted_preorder(count, root_idx, children_lists, mut ledger)? else {
+        fail merman_model.AsciiError.UnsupportedFeature {
+            diagram_type: "block",
+            feature: "cyclic Block hierarchy",
+        }
+    }
+
+    let profile = options.terminal_width_profile
+    let policy = merman_model.GraphLayoutPolicy {
+        routing_space: .Expand,
+        node_padding_x: options.node_padding_x ?? options.box_border_padding,
+        node_padding_y: options.node_padding_y ?? 0,
+        rank_gap_x: BLOCK_COLUMN_GAP,
+        rank_gap_y: BLOCK_ROW_GAP,
+        group_padding_x: 2,
+        group_padding_y: 2,
+        group_title_clearance: 3,
+        edge_label_lane_radius: 4,
+        structural_charset: options.structural_charset(),
+        terminal_width_profile: profile,
+    }
+    let pg = PositionedGraph.new("block", policy)
+    let items: Vec<HierarchyPackItem> = []
+    for _ in 0..count { items.push(HierarchyPackItem {}) }
+
+    for idx in preorder {
+        let node = model.blocks_flat[idx]
+        items[idx].span = std.num.max(node.width_in_columns ?? 1, 1)
+        if idx == root_idx || node.block_type == "space" { continue }
+        let label_text = format_block_node_label(node)
+        let lines = merman_parse.split_mermaid_label_lines(label_text)
+        let norm = wrap_node_label_lines(lines, .None, profile)
+        let gl = GraphLabel.from_lines(move norm, profile)
+        if node.block_type == "composite" {
+            let members: Vec<str> = []
+            for ch in node.children {
+                if model.blocks_flat[ch].block_type != "space" {
+                    members.push(model.blocks_flat[ch].id.clone())
+                }
+            }
+            let (elem, min_sz) = pg.add_frame(node.id, move gl, move members)
+            items[idx].element = .Some(elem)
+            items[idx].minimum = min_sz
+            items[idx].inset = PositionedSize { width: 2, height: min_sz.height - 2 }
+        } else {
+            let sh = resolve_block_shape(node.block_type)?
+            let (elem, min_sz) = pg.add_node(node.id, move gl, sh)
+            items[idx].element = .Some(elem)
+            items[idx].minimum = min_sz
+        }
+    }
+
+    for edge in model.edges {
+        let stroke = resolve_block_stroke(edge.thickness, edge.pattern)?
+        let sm = resolve_block_marker(edge.arrow_type_start)?
+        let em = resolve_block_marker(edge.arrow_type_end)?
+        pg.add_edge(edge.start, edge.end, edge.label, stroke, sm, em, .None, .None)
+    }
+
+    pack_block_hierarchy(model, preorder, mut items)
+    place_hierarchy(preorder, children_lists, mut items, mut pg)?
+    pg.render(false, mut ledger)?
+}
+
+priv fn pack_block_hierarchy(
+    model: merman_model.BlockDiagramModel,
+    preorder: Vec<u64>,
+    mut items: Vec<HierarchyPackItem>
+) {
+    let all_simple = for e in model.edges {
+        let has_start = match e.arrow_type_start {
+            .Some(m) => !(m == "arrow_open" || m == "none" || m.is_empty()),
+            .None => false,
+        }
+        if !e.label.is_empty() || has_start { break false }
+    } else {
+        true
+    }
+    let row_gap: u64 = if all_simple { 1 } else { BLOCK_ROW_GAP }
+
+    let pi = preorder.len()
+    while pi > 0 {
+        pi -= 1
+        let idx = preorder[pi]
+        let node = model.blocks_flat[idx]
+        if node.block_type != "composite" {
+            items[idx].size = items[idx].minimum
+            continue
+        }
+        let fixed_cols: Option<u64> = match node.columns {
+            .Some(v) if v >= 1 => .Some(v.to_u64()),
+            _ => .None,
+        }
+        let unit_width: u64 = 1
+        let measure_pos: u64 = 0
+        for ch in node.children {
+            let eff_span = match fixed_cols {
+                .Some(cols) => std.num.min(items[ch].span, cols - (measure_pos % cols)),
+                .None => items[ch].span,
+            }
+            let gaps = eff_span.saturating_sub(1) * BLOCK_COLUMN_GAP
+            let content = items[ch].size.width.saturating_sub(gaps)
+            let needed = (content + eff_span - 1) / eff_span
+            if needed > unit_width { unit_width = needed }
+            measure_pos += eff_span
+        }
+        let pitch = unit_width + BLOCK_COLUMN_GAP
+        let rows: Vec<BlockRow> = []
+        let pos: u64 = 0
+        let content_w: u64 = 0
+        for ch in node.children {
+            let (col, row, consumed): (u64, u64, u64) = match fixed_cols {
+                .Some(cols) => {
+                    let c = pos % cols
+                    (c, pos / cols, std.num.min(items[ch].span, cols - c))
+                },
+                .None => (pos, 0, items[ch].span),
+            }
+            if rows.len() <= row {
+                rows.reserve(row + 1 - rows.len())
+                while rows.len() <= row { rows.push(BlockRow {}) }
+            }
+            items[ch].row = row
+            items[ch].local.x = col * pitch
+            items[ch].local.width = (consumed * pitch).saturating_sub(BLOCK_COLUMN_GAP)
+            let right_x = items[ch].local.x + items[ch].local.width
+            if right_x > content_w { content_w = right_x }
+            let rh = std.num.max(items[ch].size.height, 3)
+            if rh > rows[row].height { rows[row].height = rh }
+            pos += consumed
+        }
+        let content_h: u64 = 0
+        for ri in 0..rows.len() {
+            if ri > 0 { content_h += row_gap }
+            rows[ri].y = content_h
+            content_h += rows[ri].height
+        }
+        for ch in node.children {
+            let r = rows[items[ch].row]
+            items[ch].local.y = r.y
+            items[ch].local.height = r.height
+        }
+        finish_container_size(mut items[idx], content_w, content_h)
+    }
+}
+
+priv fn format_block_node_label(node: merman_model.BlockNode) -> str {
+    let role: Option<str> = match node.block_type {
+        "rect_left_inv_arrow" => .Some("rect_left_inv_arrow"),
+        "block_arrow" => .Some("block-arrow"),
+        _ => .None,
+    }
+    let .Some(r) = role else { return node.label.clone() }
+    let out = "[$r"
+    for i in 0..node.directions.len() {
+        out.push(if i == 0 { ":" } else { "+" })
+        out.push(node.directions[i])
+    }
+    out.push("] ")
+    out.push(node.label)
+    move out
+}
+
+priv fn resolve_block_shape(block_type: str) -> GraphNodeShape fails { merman_model.AsciiError } {
+    match block_type {
+        "na" | "square" | "rect_left_inv_arrow" | "block_arrow" => .Rect,
+        "round" => .Rounded,
+        "circle" => .Circle,
+        "doublecircle" => .DoubleCircle,
+        "stadium" => .Stadium,
+        "subroutine" => .Subroutine,
+        "cylinder" => .Cylinder,
+        "diamond" => .Diamond,
+        "hexagon" => .Hexagon,
+        "lean_right" => .LeanRight,
+        "lean_left" => .LeanLeft,
+        "trapezoid" => .Trapezoid,
+        "inv_trapezoid" => .TrapezoidAlt,
+        _ => fail merman_model.AsciiError.UnsupportedFeature {
+            diagram_type: "block",
+            feature: "unknown Block shape",
+        },
+    }
+}
+
+priv fn resolve_block_stroke(
+    thick: merman_model.BlockEdgeThickness,
+    pat: merman_model.BlockEdgePattern
+) -> GraphEdgeStroke fails { merman_model.AsciiError } {
+    match (thick, pat) {
+        (.Normal, .Solid) => .Normal,
+        (.Thick, .Solid) => .Thick,
+        (.Normal, .Dotted) => .Dotted,
+        (.Thick, .Dotted) => fail merman_model.AsciiError.UnsupportedFeature {
+            diagram_type: "block",
+            feature: "simultaneously thick and dotted Block edges",
+        },
+    }
+}
+
+priv fn resolve_block_marker(m: Option<str>) -> GraphEdgeMarker fails { merman_model.AsciiError } {
+    match m {
+        .None => .Open,
+        .Some("") | .Some("arrow_open") => .Open,
+        .Some("arrow_point") => .Point,
+        .Some("arrow_circle") => .Circle,
+        .Some("arrow_cross") => .Cross,
+        .Some(_) => fail merman_model.AsciiError.UnsupportedFeature {
+            diagram_type: "block",
+            feature: "unknown Block edge marker",
+        },
+    }
+}
+
+/// Renders a Block diagram as structured text fallback matching `merman-ascii/src/output/block.rs`.
+pub fn render_block_fallback(
+    model: merman_model.BlockDiagramModel,
+    options: merman_model.AsciiRenderOptions,
+    max_width: u64,
+    mut ledger: merman_model.ResourceLedger
+) -> str fails { merman_model.AsciiError } {
+    let doc = ReadingDoc.new(max_width, options.terminal_width_profile)?
+    let family = "block"
+    let arrow = glyphs_solid_arrow(options)
+    for i in 0..model.blocks_flat.len() {
+        let node = model.blocks_flat[i]
+        if model.root != .Some(i) && node.block_type != "space" {
+            doc.line("${node.id} ${node.label}", family, mut ledger)?
+        }
+    }
+    for e in model.edges {
+        doc.line("${e.start} $arrow ${e.end} ${e.label}", family, mut ledger)?
+    }
+    doc.finish()
+}

@@ -4,9 +4,9 @@ namespace red.editor
 /// Offsets count characters from the start of the text and follow every edit.
 priv struct SnippetSession {
     priv buffer_id: red.text.buffer.BufferId
-    /// In the order of Tab. A repeated number only counts at its first place.
-    priv stops: Vec<SnippetStop>
-    priv final_cursor: u64
+    /// One instance per active cursor (multi-cursor Helix completions insert several).
+    priv instances: Vec<SnippetInstance>
+    priv primary: u64
     priv active: u64
     /// Typing replaces the active place.
     priv selected: bool = true
@@ -14,10 +14,18 @@ priv struct SnippetSession {
     priv region_end: u64
 }
 
+priv struct SnippetInstance {
+    priv stops: Vec<SnippetStop>
+    priv final_cursor: u64
+}
+
 @derive(Copy)
 priv struct SnippetStop {
+    priv index: u64
     priv start: u64
+    priv start_affinity: red.text.undo.AnchorAffinity = .Left
     priv end: u64
+    priv end_affinity: red.text.undo.AnchorAffinity = .Right
 }
 
 priv fn start_snippet(
@@ -26,31 +34,64 @@ priv fn start_snippet(
     start: red.text.undo.TextPosition,
     parsed: ParsedSnippet
 ) {
-    marks.snippet = .None
-    if parsed.placeholders.is_empty() { return }
     let base = buffer.position_to_char_idx(start)
-    let stops: Vec<SnippetStop> = []
-    let places: view Vec<ParsedPlaceholder> = parsed.placeholders
-    for at in 0..places.len() {
-        if at > 0 && places[at].index == places[at - 1].index { continue }
-        stops.push(SnippetStop { start: base + places[at].start, end: base + places[at].end })
-    }
+    activate_snippet_instances(mut marks, buffer.id(), [base], 0, parsed, false)
+}
+
+priv fn activate_snippet_instances(
+    mut marks: Marks,
+    buffer_id: red.text.buffer.BufferId,
+    bases: [u64],
+    primary: u64,
+    parsed: ParsedSnippet,
+    keep_mirrors: bool
+) {
+    marks.snippet = .None
+    if parsed.placeholders.is_empty() || bases.is_empty() { return }
     let length = parsed.text.char_count()
+    let instances: Vec<SnippetInstance> = []
+    for base in bases {
+        let stops: Vec<SnippetStop> = []
+        let places: view Vec<ParsedPlaceholder> = parsed.placeholders
+        for at in 0..places.len() {
+            if !keep_mirrors && at > 0 && places[at].index == places[at - 1].index { continue }
+            stops.push(SnippetStop {
+                index: places[at].index,
+                start: base + places[at].start,
+                end: base + places[at].end,
+            })
+        }
+        instances.push(SnippetInstance {
+            stops: move stops,
+            final_cursor: base + (parsed.final_cursor ?? length),
+        })
+    }
     marks.snippet = .Some(SnippetSession {
-        buffer_id: buffer.id(), stops: move stops, final_cursor: base + (parsed.final_cursor ?? length),
-        active: 0, region_start: base, region_end: base + length
+        buffer_id,
+        instances: move instances,
+        primary,
+        active: 0,
+        region_start: bases[primary],
+        region_end: bases[primary] + length,
     })
+}
+
+priv fn snippet_final_cursor(marks: Marks) -> Option<u64> {
+    let snippet = marks.snippet?
+    .Some(snippet.instances[snippet.primary].final_cursor)
 }
 
 /// Text that is typed at a place belongs to it.
 priv fn follow_snippet(mut marks: Marks, id: red.text.buffer.BufferId, edit: red.text.undo.AppliedTextEdit) {
     let .Some(snippet) = marks.snippet.take() else { return }
     if snippet.buffer_id == id {
-        for stop in mut snippet.stops {
-            stop.start = edit.transform(stop.start, .Left)
-            stop.end = edit.transform(stop.end, .Right)
+        for instance in mut snippet.instances {
+            for stop in mut instance.stops {
+                stop.start = edit.transform(stop.start, stop.start_affinity)
+                stop.end = edit.transform(stop.end, stop.end_affinity)
+            }
+            instance.final_cursor = edit.transform(instance.final_cursor, .Right)
         }
-        snippet.final_cursor = edit.transform(snippet.final_cursor, .Right)
         snippet.region_start = edit.transform(snippet.region_start, .Left)
         snippet.region_end = edit.transform(snippet.region_end, .Right)
     }
@@ -62,11 +103,13 @@ priv fn follow_snippet(mut marks: Marks, id: red.text.buffer.BufferId, edit: red
 priv fn end_overwritten_snippet(mut marks: Marks, id: red.text.buffer.BufferId, start: u64, end: u64) {
     let .Some(snippet) = marks.snippet else { return }
     if snippet.buffer_id != id { return }
-    for stop in snippet.stops {
-        let inside = start >= stop.start && end <= stop.end
-        if start < stop.end && end > stop.start && !inside {
-            marks.snippet = .None
-            return
+    for instance in snippet.instances {
+        for stop in instance.stops {
+            let inside = start >= stop.start && end <= stop.end
+            if start < stop.end && end > stop.start && !inside {
+                marks.snippet = .None
+                return
+            }
         }
     }
 }
@@ -80,7 +123,7 @@ priv fn selected_snippet_range(
     let .Some(snippet) = marks.snippet else { return .None }
     let buffer = current_buffer(documents)
     if !is_insert(mode) || !snippet.selected || snippet.buffer_id != buffer.id() { return .None }
-    let stop = snippet.stops[snippet.active]
+    let stop = snippet.instances[snippet.primary].stops.get_view(snippet.active)?
     .Some(red.text.undo.TextRange.new(buffer.char_idx_to_position(stop.start), buffer.char_idx_to_position(stop.end)))
 }
 
@@ -97,6 +140,7 @@ priv fn handle_snippet_event(editor: Editor, event: tty.Event) -> Option<red.con
     let .Some(snippet) = editor.marks.snippet else { return .None }
     if !is_insert(editor.input.mode) || editor.input.insert_register_pending || has_focused_panel(editor)
         || snippet.buffer_id != current_buffer(editor.documents).id() { return .None }
+    if felix_active_selection(editor).is_some() { return .None }
     let action: red.config.Completion = match key.code {
         .Tab if key.modifiers.is_empty() => .NextSnippetPlaceholder,
         .BackTab => .PreviousSnippetPlaceholder,
@@ -115,16 +159,131 @@ priv fn handle_snippet_event(editor: Editor, event: tty.Event) -> Option<red.con
 /// Behind the last place, Tab goes to the end of the snippet, and that's it.
 priv fn navigate_snippet_placeholder(mut editor: Editor, backwards: bool) needs { red.filetype.Callback } {
     let .Some(snippet) = editor.marks.snippet.take() else { return }
-    let next = if backwards { snippet.active.saturating_sub(1) } else { snippet.active + 1 }
-    let done = next == snippet.stops.len()
-    let target = if done { snippet.final_cursor } else { snippet.stops[next].start }
-    let position = current_buffer(editor.documents).char_idx_to_position(target)
-    if !done {
-        snippet.active = next
-        snippet.selected = true
-        editor.marks.snippet = .Some(move snippet)
+    let stops: view Vec<SnippetStop> = snippet.instances[snippet.primary].stops
+    let index = stops[snippet.active].index
+    let next: u64 = if backwards {
+        let prev = stops.view_of().partition_point({ stop => stop.index < index }).saturating_sub(1)
+        let target_index = stops[prev].index
+        stops.view_of().partition_point { stop => stop.index < target_index }
+    } else {
+        stops.view_of().partition_point { stop => stop.index <= index }
     }
+    if next == stops.len() {
+        let target = snippet.instances[snippet.primary].final_cursor
+        if felix_active_selection(editor).is_some() {
+            editor.marks.snippet = .Some(move snippet)
+            select_felix_snippet_stop(mut editor, true)
+            editor.marks.snippet = .None
+            return
+        }
+        let position = current_buffer(editor.documents).char_idx_to_position(target)
+        move_insert_cursor(mut editor, position)
+        return
+    }
+    snippet.active = next
+    snippet.selected = true
+    let char_index = snippet.instances[snippet.primary].stops[next].start
+    editor.marks.snippet = .Some(move snippet)
+    if felix_active_selection(editor).is_some() {
+        select_felix_snippet_stop(mut editor, false)
+        return
+    }
+    let position = current_buffer(editor.documents).char_idx_to_position(char_index)
     move_insert_cursor(mut editor, position)
+}
+
+/// Select the active snippet stop across all Helix instances and adjust adjacent affinities.
+priv fn select_felix_snippet_stop(mut editor: Editor, final_stop: bool) needs { red.filetype.Callback } {
+    let .Some(snippet) = editor.marks.snippet.take() else { return }
+    let active = snippet.instances[snippet.primary].stops[snippet.active].index
+    let ranges: Vec<felix_core.Range> = []
+    let primary: u64 = 0
+    for i in 0..snippet.instances.len() {
+        if i == snippet.primary { primary = ranges.len() }
+        if final_stop {
+            let pos = snippet.instances[i].final_cursor
+            ranges.push(felix_core.Range { anchor: pos, head: pos })
+            continue
+        }
+        let targets: Vec<(u64, u64)> = []
+        for stop in snippet.instances[i].stops {
+            if stop.index == active { targets.push((stop.start, stop.end)) }
+        }
+        for stop in mut snippet.instances[i].stops {
+            let adjacent_start = stop.index != active && targets.any({ r => r.1 == stop.start })
+            let adjacent_end = stop.index != active && targets.any({ r => r.0 == stop.end })
+            stop.start_affinity = if adjacent_start { .Right } else { .Left }
+            stop.end_affinity = if adjacent_end { .Left } else { .Right }
+        }
+        for r in targets { ranges.push(felix_core.Range { anchor: r.0, head: r.1 }) }
+    }
+    editor.marks.snippet = .Some(move snippet)
+    let text = current_buffer(editor.documents).contents_snapshot()
+    if felix_core.Selections.new(text.slice(0, text.len_chars()), move ranges, primary) is .Some(state) {
+        set_felix_active_selection(mut editor, move state)
+    }
+}
+
+/// Clear selected snippet placeholder defaults before a typed character in Helix insert mode.
+priv fn prepare_felix_snippet_input(mut editor: Editor, key: str) -> bool needs { ActionServices } {
+    if !is_insert(editor.input.mode) || current_buffer(editor.documents).directory.is_some() { return false }
+    let buffer_id = current_buffer(editor.documents).id()
+    let .Some(snippet) = editor.marks.snippet.take() else { return false }
+    if snippet.buffer_id != buffer_id { return false }
+    if !snippet.selected || key == "<tab>" {
+        editor.marks.snippet = .Some(move snippet)
+        return false
+    }
+    snippet.selected = false
+    if key.char_count() != 1 {
+        editor.marks.snippet = .Some(move snippet)
+        return false
+    }
+    let active = snippet.instances[snippet.primary].stops[snippet.active].index
+    let ranges: Vec<(u64, u64)> = []
+    for instance in mut snippet.instances {
+        let targets: Vec<(u64, u64)> = []
+        for stop in instance.stops {
+            if stop.index == active && stop.start < stop.end { targets.push((stop.start, stop.end)) }
+        }
+        // Replacing the enclosing default removes its nested placeholders.
+        instance.stops.retain { stop =>
+            stop.index == active || !targets.any { r =>
+                r.0 <= stop.start && stop.end <= r.1
+                    && (stop.start != stop.end || (r.0 < stop.start && stop.end < r.1))
+            }
+        }
+        for r in targets { ranges.push(r) }
+    }
+    snippet.active = snippet.instances[snippet.primary].stops.view_of().partition_point { stop =>
+        stop.index < active
+    }
+    ranges.sort_by_key { r => r.0 }
+    let i: u64 = 1
+    while i < ranges.len() {
+        if ranges[i - 1].1 > ranges[i].0 { return false }
+        i += 1
+    }
+    editor.marks.snippet = .Some(move snippet)
+    if !ranges.is_empty() {
+        with_document_edit(mut editor, buffer_id, .Siblings) { mut target =>
+            let idx = active_index(target.documents)
+            let j = ranges.len()
+            while j > 0 {
+                j -= 1
+                let r = ranges[j]
+                let range = red.text.undo.TextRange.new(
+                    target.documents.buffers[idx].char_idx_to_position(r.0),
+                    target.documents.buffers[idx].char_idx_to_position(r.1)
+                )
+                let _ = replace_range(
+                    mut target.documents.buffers[idx], mut target.marks, mut target.screen, range, ""
+                )
+            }
+        }
+    }
+    select_felix_snippet_stop(mut editor, false)
+    !ranges.is_empty()
 }
 
 priv fn delete_snippet_placeholder(

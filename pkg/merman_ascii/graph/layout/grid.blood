@@ -1,0 +1,412 @@
+// Grid axis sizing, edge/branch spacing, demand sizing, and node coordinate projection.
+// Ported from merman-ascii-graph-0.13.1/src/graph/{layout/grid.rs,demand.rs}.
+namespace merman_ascii
+
+priv const MINIMUM_BRANCH_RANK_GAP: u64 = 3
+priv const ROUTING_CORRIDOR_BAND_SIZE: u64 = 2
+
+/// Prefix-sum projection from logical grid indices to terminal canvas coordinates.
+pub struct AxisProjection {
+    priv prefix_sizes: Vec<u64>
+}
+
+pub fn AxisProjection.build(axis_sizes: Map<u64, u64>) -> AxisProjection {
+    let max_idx: Option<u64> = .None
+    for k in axis_sizes.keys() {
+        max_idx = match max_idx {
+            .Some(m) => .Some(std.num.max(m, k)),
+            .None => .Some(k),
+        }
+    }
+    let cell_count = match max_idx {
+        .Some(m) => m + 1,
+        .None => 0,
+    }
+    let prefix: Vec<u64> = [0]
+    let total: u64 = 0
+    let in_corridor = false
+    for idx in 0..cell_count {
+        let size = match axis_sizes.get_view(idx) {
+            .Some(s) => {
+                in_corridor = false
+                std.num.max(s, 1)
+            },
+            .None => {
+                let sz: u64 = if !in_corridor { ROUTING_CORRIDOR_BAND_SIZE } else { 0 }
+                in_corridor = true
+                sz
+            },
+        }
+        total += size
+        prefix.push(total)
+    }
+    AxisProjection { prefix_sizes: move prefix }
+}
+
+pub fn AxisProjection.position(proj: AxisProjection, index: u64) -> u64 {
+    let count = proj.prefix_sizes.len().saturating_sub(1)
+    if index >= count {
+        return if proj.prefix_sizes.is_empty() { 0 } else { proj.prefix_sizes[count] }
+    }
+    let s = proj.prefix_sizes[index]
+    let e = proj.prefix_sizes[index + 1]
+    s + (e - s) / 2
+}
+
+pub fn AxisProjection.span(proj: AxisProjection, start: u64, len: u64) -> u64 {
+    let count = proj.prefix_sizes.len().saturating_sub(1)
+    let s = std.num.min(start, count)
+    let e = std.num.min(s + len, count)
+    proj.prefix_sizes[e] - proj.prefix_sizes[s]
+}
+
+@derive(Copy)
+priv struct IncidentDemand {
+    priv first: Option<u64> = .None
+    priv count: u64 = 0
+    priv independent: bool = false
+    priv side_shoulders: bool = false
+}
+
+priv struct EndpointDemand {
+    priv incoming: IncidentDemand = IncidentDemand {}
+    priv outgoing: IncidentDemand = IncidentDemand {}
+    priv loops: u64 = 0
+}
+
+/// Runs full node + compound group layout for `graph`.
+pub fn layout_graph(
+    graph: AsciiGraph,
+    policy: merman_model.GraphLayoutPolicy,
+    mut ledger: merman_model.ResourceLedger
+) -> GraphLayout fails { merman_model.AsciiError } {
+    let n = graph.nodes.len()
+    if n == 0 && graph.groups.is_empty() {
+        return GraphLayout { nodes: [], groups: [] }
+    }
+    ledger.charge_layout_work(n + graph.edges.len() + graph.groups.len())?
+
+    let direction = graph.direction.canonical()
+    let horizontal = direction == .LeftRight
+    let ranks = compute_rank_levels(graph, direction, mut ledger)?
+    let placements = place_ranked_nodes(ranks, direction, mut ledger)?
+    let demand = compute_endpoint_demands(graph)
+
+    let col_widths: Map<u64, u64> = Map.new()
+    let row_heights: Map<u64, u64> = Map.new()
+    let sizes: Vec<GraphNodeShapeSize> = []
+    let compound = !graph.groups.is_empty()
+
+    for i in 0..n {
+        let node = graph.nodes[i]
+        let coord = placements[i]
+        let base = base_node_shape_size(node.shape, node.label.width, node.label.content_height(), policy)
+        let sz = if policy.expands_routing_space() {
+            let d = demand[i]
+            let in_c = if compound || d.incoming.independent { d.incoming.count } else if d.incoming.count > 0 { 1 } else { 0 }
+            let out_c = if compound || d.outgoing.independent { d.outgoing.count } else if d.outgoing.count > 0 { 1 } else { 0 }
+            let contacts = std.num.max(std.num.max(in_c, out_c), d.loops * 2)
+            demand_adjusted_node_size(
+                node.shape,
+                base,
+                NodeSizeDemand {
+                    contacts,
+                    has_loops: d.loops > 0,
+                    side_shoulders: d.incoming.side_shoulders || d.outgoing.side_shoulders,
+                    horizontal,
+                    compound,
+                },
+            )
+        } else {
+            base
+        }
+        sizes.push(sz)
+        set_axis_max(mut col_widths, coord.x, 1)
+        set_axis_max(mut col_widths, coord.x + 1, sz.width.saturating_sub(2))
+        set_axis_max(mut col_widths, coord.x + 2, 1)
+        if coord.x > 0 { set_axis_max(mut col_widths, coord.x - 1, policy.rank_gap_x) }
+
+        set_axis_max(mut row_heights, coord.y, 1)
+        set_axis_max(mut row_heights, coord.y + 1, sz.height.saturating_sub(2))
+        set_axis_max(mut row_heights, coord.y + 2, 1)
+        if coord.y > 0 { set_axis_max(mut row_heights, coord.y - 1, policy.rank_gap_y) }
+    }
+
+    let index_by_id: Map<str, u64> = Map.new()
+    for i in 0..n { let _ = index_by_id.insert(graph.nodes[i].id.clone(), i) }
+
+    let occ_cols: Map<u64, bool> = Map.new()
+    let occ_rows: Map<u64, bool> = Map.new()
+    for p in placements {
+        for off in 0..3 {
+            let _ = occ_cols.insert(p.x + off, true)
+            let _ = occ_rows.insert(p.y + off, true)
+        }
+    }
+
+    let out_deg: Vec<u64> = []
+    let in_deg: Vec<u64> = []
+    for _ in 0..n { out_deg.push(0); in_deg.push(0) }
+    for e in graph.edges {
+        if !e.stroke.is_visible() || e.from == e.to { continue }
+        if index_by_id.get_view(e.from) is .Some(fi) && index_by_id.get_view(e.to) is .Some(ti) {
+            out_deg[fi] += 1
+            in_deg[ti] += 1
+        }
+    }
+
+    for e in graph.edges {
+        let .Some(fi) = index_by_id.get_view(e.from) else { continue }
+        let .Some(ti) = index_by_id.get_view(e.to) else { continue }
+        let from = placements[fi]
+        let to = placements[ti]
+        if horizontal {
+            apply_horizontal_edge_spacing(e, from, to, policy, occ_cols, mut col_widths)
+        } else {
+            apply_vertical_edge_spacing(e, from, to, policy, occ_rows, mut col_widths, mut row_heights)
+        }
+        if policy.expands_routing_space() && e.stroke.is_visible() && (out_deg[fi] > 1 || in_deg[ti] > 1) {
+            if horizontal {
+                if abs_diff(from.x, to.x) > 2 {
+                    if last_free_separator(from.x, to.x, occ_cols) is .Some(sep) {
+                        set_axis_max(mut col_widths, sep, MINIMUM_BRANCH_RANK_GAP)
+                    }
+                }
+            } else if abs_diff(from.y, to.y) > 2 {
+                if last_free_separator(from.y, to.y, occ_rows) is .Some(sep) {
+                    set_axis_max(mut row_heights, sep, MINIMUM_BRANCH_RANK_GAP)
+                }
+            }
+        }
+    }
+
+    let col_proj = AxisProjection.build(col_widths)
+    let row_proj = AxisProjection.build(row_heights)
+    let mirror = !graph.direction.output_transform().is_identity()
+
+    let nodes: Vec<NodeLayout> = []
+    for i in 0..n {
+        let node = graph.nodes[i]
+        let coord = placements[i]
+        let sz = sizes[i]
+        let shape = if mirror { invert_lean_shape(node.shape) } else { node.shape }
+        let spare_x = col_proj.span(coord.x, 3).saturating_sub(sz.width)
+        let spare_y = row_proj.span(coord.y, 3).saturating_sub(sz.height)
+        nodes.push(NodeLayout {
+            id: node.id.clone(),
+            label: node.label.clone_label(),
+            shape,
+            grid: coord,
+            x: col_proj.position(coord.x) + spare_x / 2,
+            y: row_proj.position(coord.y) + spare_y / 2,
+            width: sz.width,
+            height: sz.height,
+        })
+    }
+
+    if !compound {
+        compact_flat_nodes(graph, mut nodes, sizes, policy, mut ledger)?
+        let empty_groups: Vec<GroupLayout> = []
+        if policy.expands_routing_space() {
+            reserve_exterior_routing(graph, mut nodes, mut empty_groups)
+        }
+        return GraphLayout { nodes: move nodes, groups: move empty_groups }
+    }
+
+    // Compound graphs: expand separator bands to clear group overhang, then compute group frames.
+    expand_compound_separators(graph, nodes, policy, mut col_widths, mut row_heights)
+    let col_proj2 = AxisProjection.build(col_widths)
+    let row_proj2 = AxisProjection.build(row_heights)
+    for i in 0..n {
+        let coord = placements[i]
+        let sz = sizes[i]
+        let spare_x = col_proj2.span(coord.x, 3).saturating_sub(sz.width)
+        let spare_y = row_proj2.span(coord.y, 3).saturating_sub(sz.height)
+        nodes[i].x = col_proj2.position(coord.x) + spare_x / 2
+        nodes[i].y = row_proj2.position(coord.y) + spare_y / 2
+    }
+
+    let groups = layout_scene_groups(graph, mut nodes, policy, mut ledger)?
+    if policy.expands_routing_space() {
+        reserve_exterior_routing(graph, mut nodes, mut groups)
+    }
+    GraphLayout { nodes: move nodes, groups: move groups }
+}
+
+priv fn compute_endpoint_demands(graph: AsciiGraph) -> Vec<EndpointDemand> {
+    let n = graph.nodes.len()
+    let index_by_id: Map<str, u64> = Map.new()
+    for i in 0..n { let _ = index_by_id.insert(graph.nodes[i].id.clone(), i) }
+    let demands: Vec<EndpointDemand> = []
+    for _ in 0..n { demands.push(EndpointDemand {}) }
+
+    for ei in 0..graph.edges.len() {
+        let e = graph.edges[ei]
+        if !e.stroke.is_visible() { continue }
+        let .Some(fi) = index_by_id.get_view(e.from) else { continue }
+        let .Some(ti) = index_by_id.get_view(e.to) else { continue }
+        record_incident(mut demands[fi].outgoing, ei, graph.edges, true)
+        record_incident(mut demands[ti].incoming, ei, graph.edges, false)
+        if fi == ti {
+            demands[fi].loops += 1
+            demands[fi].incoming.independent = true
+            demands[fi].outgoing.independent = true
+            demands[fi].incoming.side_shoulders = true
+            demands[fi].outgoing.side_shoulders = true
+        }
+    }
+    // Check parallel/reciprocal pairs -> independent contacts.
+    for i in 0..graph.edges.len() {
+        let ei = graph.edges[i]
+        if !ei.stroke.is_visible() { continue }
+        let .Some(fi) = index_by_id.get_view(ei.from) else { continue }
+        let .Some(ti) = index_by_id.get_view(ei.to) else { continue }
+        let pa = std.num.min(fi, ti)
+        let pb = std.num.max(fi, ti)
+        for j in (i + 1)..graph.edges.len() {
+            let ej = graph.edges[j]
+            if !ej.stroke.is_visible() { continue }
+            let .Some(fj) = index_by_id.get_view(ej.from) else { continue }
+            let .Some(tj) = index_by_id.get_view(ej.to) else { continue }
+            if std.num.min(fj, tj) == pa && std.num.max(fj, tj) == pb {
+                demands[fi].outgoing.independent = true
+                demands[ti].incoming.independent = true
+                demands[fi].outgoing.side_shoulders = true
+                demands[ti].incoming.side_shoulders = true
+                demands[fj].outgoing.independent = true
+                demands[tj].incoming.independent = true
+                demands[fj].outgoing.side_shoulders = true
+                demands[tj].incoming.side_shoulders = true
+            }
+        }
+    }
+    move demands
+}
+
+priv fn record_incident(
+    mut inc: IncidentDemand,
+    ei: u64,
+    edges: Vec<AsciiGraphEdge>,
+    is_source: bool
+) {
+    if inc.first is .Some(prev_i) {
+        let cur = edges[ei]
+        let prev = edges[prev_i]
+        let marker_diff = if is_source {
+            cur.start_marker != prev.start_marker
+        } else {
+            cur.end_marker != prev.end_marker
+        }
+        if cur.stroke != prev.stroke || marker_diff {
+            inc.independent = true
+            inc.side_shoulders = true
+        }
+    } else {
+        inc.first = .Some(ei)
+    }
+    inc.count += 1
+}
+
+priv fn apply_vertical_edge_spacing(
+    edge: AsciiGraphEdge,
+    from: GridCoord,
+    to: GridCoord,
+    policy: merman_model.GraphLayoutPolicy,
+    occ_rows: Map<u64, bool>,
+    mut col_widths: Map<u64, u64>,
+    mut row_heights: Map<u64, u64>
+) {
+    if abs_diff(to.y, from.y) <= 2 { return }
+    let .Some(sep) = last_free_separator(from.y, to.y, occ_rows) else { return }
+    let length_gap = policy.rank_gap_y + edge.length.saturating_sub(1) * 2
+    let markers: u64 = (if edge.start_marker != .Open { 1 } else { 0 })
+        + (if edge.end_marker != .Open { 1 } else { 0 })
+    let stroke_gap: u64 = if edge.stroke.is_visible() { markers + 1 } else { 0 }
+    let label_gap: u64 = 0
+    if policy.expands_routing_space() {
+        if edge.label is .Some(lbl) {
+            label_gap = lbl.content_height() + markers + 2
+            if from.x == to.x {
+                set_axis_max(mut col_widths, from.x + 1, lbl.width + 2)
+            }
+        }
+    }
+    let endpoint_rows: u64 = 0
+    if edge.stroke.is_visible() {
+        if edge.start_label is .Some(sl) { endpoint_rows += sl.content_height() }
+        if edge.end_label is .Some(el) { endpoint_rows += el.content_height() }
+    }
+    set_axis_max(
+        mut row_heights,
+        sep,
+        std.num.max(length_gap, std.num.max(label_gap, stroke_gap) + endpoint_rows),
+    )
+}
+
+priv fn marker_horiz_width(m: GraphEdgeMarker, profile: merman_model.TerminalWidthProfile) -> u64 {
+    match m {
+        .Open => 0,
+        .Terminal { left, right, up: _, down: _ } => {
+            std.num.max(line_display_width(left, profile), line_display_width(right, profile))
+        },
+        _ => 1,
+    }
+}
+
+priv fn apply_horizontal_edge_spacing(
+    edge: AsciiGraphEdge,
+    from: GridCoord,
+    to: GridCoord,
+    policy: merman_model.GraphLayoutPolicy,
+    occ_cols: Map<u64, bool>,
+    mut col_widths: Map<u64, u64>
+) {
+    if abs_diff(to.x, from.x) <= 2 { return }
+    let .Some(sep) = last_free_separator(from.x, to.x, occ_cols) else { return }
+    let length_gap = policy.rank_gap_x + edge.length.saturating_sub(1) * 2
+    let markers: u64 = marker_horiz_width(edge.start_marker, policy.terminal_width_profile)
+        + marker_horiz_width(edge.end_marker, policy.terminal_width_profile)
+    let stroke_gap: u64 = if edge.stroke.is_visible() { markers + 1 } else { 0 }
+    let endpoint_cols: u64 = 0
+    if edge.stroke.is_visible() {
+        if edge.start_label is .Some(sl) { endpoint_cols += sl.width }
+        if edge.end_label is .Some(el) { endpoint_cols += el.width }
+    }
+    let label_gap: u64 = 0
+    if policy.expands_routing_space() {
+        if edge.label is .Some(lbl) {
+            label_gap = lbl.width + markers + 4
+        }
+    }
+    set_axis_max(
+        mut col_widths,
+        sep,
+        std.num.max(length_gap, std.num.max(label_gap, stroke_gap) + endpoint_cols),
+    )
+}
+
+priv fn last_free_separator(from: u64, to: u64, occupied: Map<u64, bool>) -> Option<u64> {
+    let first = std.num.min(from, to) + 3
+    let last = std.num.max(from, to)
+    if first >= last { return .None }
+    let idx = last
+    while idx > first {
+        idx -= 1
+        if occupied.get_view(idx).is_none() { return .Some(idx) }
+    }
+    .Some(last - 1)
+}
+
+pub fn set_axis_max(mut axis: Map<u64, u64>, key: u64, val: u64) {
+    let cur = match axis.get_view(key) {
+        .Some(v) => v,
+        .None => 0,
+    }
+    if val > cur {
+        let _ = axis.insert(key, val)
+    }
+}
+
+priv fn abs_diff(a: u64, b: u64) -> u64 {
+    if a >= b { a - b } else { b - a }
+}
