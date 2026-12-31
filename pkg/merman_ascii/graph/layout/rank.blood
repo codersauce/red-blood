@@ -1,276 +1,319 @@
-// Dagre-backed discrete ranking for ASCII graphs using pkg/dugong.
+// Which rank each box belongs to. dugong finds the ranks, as Dagre does for Mermaid.
 // Ported from merman-ascii-graph-0.13.1/src/graph/layout/grid/rank.rs.
 namespace merman_ascii
 
 pub const GRID_UNITS_PER_RANK: u64 = 4
 
-/// Discrete grid rank levels and incoming parent adjacency for all graph nodes.
 pub struct RankLevels {
     pub nodes: Vec<u64>
+    /// Frames without any box have a rank of their own.
+    pub leaf_groups: Vec<Option<u64>>
     pub parent_indices: Vec<Vec<u64>>
+    pub side_constraints: Vec<Option<ResolvedNodeSideConstraint>>
     pub reversed_edge_indices: Vec<u64>
 }
 
-/// Computes discrete rank levels (`0, 4, 8, ...`) for every node using `dugong.rank_plan_controlled`.
-pub fn compute_rank_levels(
+@derive(Copy)
+pub struct ResolvedNodeSideConstraint {
+    pub anchor_node_index: u64
+    pub side: GraphNodeSide
+}
+
+priv struct DagreRankLevels {
+    priv nodes: Vec<u64>
+    priv leaf_groups: Vec<Option<u64>>
+    priv reversed_edge_indices: Vec<u64>
+}
+
+/// The graph for dugong. Its boxes are called `node:0`, `node:1` and so on, in the order that Mermaid looks at them.
+priv struct DagreRankGraph {
+    priv graph: dugong.Graph
+    priv node_ids: Vec<str>
+    priv group_ids: Vec<str>
+    priv anchors: Vec<GraphEndpointIndex>
+}
+
+pub fn rank_levels(
     graph: AsciiGraph,
-    direction: GraphDirection,
+    topology: GraphGroupTopology,
     mut ledger: merman_model.ResourceLedger
 ) -> RankLevels fails { merman_model.AsciiError } {
-    let n = graph.nodes.len()
-    let ranks: Vec<u64> = []
-    let reversed_indices: Vec<u64> = []
-
-    if n == 0 {
-        return RankLevels { nodes: [], parent_indices: [], reversed_edge_indices: [] }
-    }
-
-    if graph.groups.is_empty() && graph.edges.is_empty() {
-        ledger.charge_layout_work(n)?
-        for _ in 0..n { ranks.push(0) }
+    let anchors = group_rank_anchors(graph, topology, mut ledger)?
+    let side_constraints = resolve_node_side_constraints(graph, topology, anchors, mut ledger)?
+    let levels = if graph.groups.is_empty() && graph.edges.is_empty() {
+        ledger.charge_layout_work(graph.nodes.len())?
+        let nodes: Vec<u64> = []
+        for _ in graph.nodes { nodes.push(0) }
+        DagreRankLevels { nodes: move nodes, leaf_groups: [], reversed_edge_indices: [] }
     } else {
-        let (r, rev) = dagre_rank_levels(graph, direction, mut ledger)?
-        ranks = move r
-        reversed_indices = move rev
+        let built = build_dagre_rank_graph(graph, topology, move anchors, mut ledger)?
+        let plan = plan_dagre_ranks(built.graph, mut ledger)?
+        project_dagre_rank_levels(built, plan, mut ledger)?
     }
-
-    let parents = compute_rank_parent_indices(graph, ranks, mut ledger)?
+    let nodes = levels.nodes
+    if graph.direction.canonical() == .TopDown {
+        // A note stands in the row of its state.
+        for index in 0..nodes.len() {
+            if side_constraints[index] is .Some(side) { nodes[index] = nodes[side.anchor_node_index] }
+        }
+    }
+    let parent_indices = rank_parent_indices(graph, topology, nodes, side_constraints, mut ledger)?
     RankLevels {
-        nodes: move ranks,
-        parent_indices: move parents,
-        reversed_edge_indices: move reversed_indices,
+        nodes: move nodes,
+        leaf_groups: levels.leaf_groups,
+        parent_indices: move parent_indices,
+        side_constraints: move side_constraints,
+        reversed_edge_indices: levels.reversed_edge_indices,
     }
 }
 
-priv fn dagre_rank_levels(
+priv fn resolve_node_side_constraints(
     graph: AsciiGraph,
-    direction: GraphDirection,
+    topology: GraphGroupTopology,
+    anchors: Vec<GraphEndpointIndex>,
     mut ledger: merman_model.ResourceLedger
-) -> (Vec<u64>, Vec<u64>) fails { merman_model.AsciiError } {
-    let n = graph.nodes.len()
-    let has_groups = !graph.groups.is_empty()
-    let dg = dugong.Graph.new(dugong.GraphOptions {
-        directed: true,
-        multigraph: true,
-        compound: has_groups,
-    })
-    let rankdir = match direction.canonical() {
-        .LeftRight => dugong.RankDir.LR,
-        _ => dugong.RankDir.TB,
+) -> Vec<Option<ResolvedNodeSideConstraint>> fails { merman_model.AsciiError } {
+    ledger.charge_layout_work(graph.nodes.len())?
+    let resolved: Vec<Option<ResolvedNodeSideConstraint>> = []
+    for node in graph.nodes {
+        let .Some(constraint) = node.side_constraint else {
+            resolved.push(.None)
+            continue
+        }
+        // Here a box wins over a frame with the same id.
+        let anchor: Option<GraphEndpointIndex> = if topology.node_index(constraint.anchor_id) is .Some(index) {
+            .Some(.Node(index))
+        } else if topology.group_index(constraint.anchor_id) is .Some(group) {
+            .Some(anchors[group])
+        } else {
+            .None
+        }
+        let .Some(.Node(index)) = anchor else {
+            fail rank_error("node side constraints with missing anchors")
+        }
+        resolved.push(.Some(ResolvedNodeSideConstraint { anchor_node_index: index, side: constraint.side }))
     }
-    dg.set_graph(dugong.GraphLabel {
-        rankdir,
-        ranker: .Some("network-simplex"),
-    })
+    move resolved
+}
 
-    let node_key_by_id: Map<str, str> = Map.new()
-    let node_index_by_key: Map<str, u64> = Map.new()
-    for i in 0..n {
-        let key = "n$i"
-        let _ = node_key_by_id.insert(graph.nodes[i].id.clone(), key.clone())
-        let _ = node_index_by_key.insert(key.clone(), i)
-        let _ = dg.set_node(key, dugong.NodeLabel { width: 1.0, height: 1.0 })
-    }
+priv fn rank_error(move feature: str) -> merman_model.AsciiError {
+    .UnsupportedFeature { diagram_type: "graph", feature }
+}
 
-    let group_key_by_id: Map<str, str> = Map.new()
-    for gi in 0..graph.groups.len() {
-        let key = "g$gi"
-        let _ = group_key_by_id.insert(graph.groups[gi].id.clone(), key.clone())
-        let _ = dg.set_node(key, dugong.NodeLabel { width: 1.0, height: 1.0 })
-    }
+/// The box that this line only ties to its place beside another one, and the other one's id.
+priv fn side_constraint_for_edge(
+    graph: AsciiGraph,
+    topology: GraphGroupTopology,
+    edge: AsciiGraphEdge
+) -> Option<(u64, str)> {
+    let own = constrained_node(graph, topology, edge.from, edge.to)
+    if own is .Some(index) { return .Some((index, edge.to.clone())) }
+    let index = constrained_node(graph, topology, edge.to, edge.from)?
+    .Some((index, edge.from.clone()))
+}
 
-    if has_groups {
-        for gi in 0..graph.groups.len() {
-            let parent_key = "g$gi"
-            for member in graph.groups[gi].nodes {
-                if node_key_by_id.get_view(member) is .Some(mk) {
-                    dg.set_parent(mk.to_owned(), parent_key) catch {
-                        _ => fail merman_model.AsciiError.UnsupportedFeature {
-                            diagram_type: "flowchart",
-                            feature: "cyclic or multiply-owned compound graph membership",
-                        }
-                    }
-                } else if group_key_by_id.get_view(member) is .Some(gk) {
-                    dg.set_parent(gk.to_owned(), parent_key) catch {
-                        _ => fail merman_model.AsciiError.UnsupportedFeature {
-                            diagram_type: "flowchart",
-                            feature: "cyclic or multiply-owned compound graph membership",
-                        }
-                    }
-                }
+priv fn constrained_node(graph: AsciiGraph, topology: GraphGroupTopology, own: str, other: str) -> Option<u64> {
+    let index = topology.node_index(own)?
+    let .Some(constraint) = graph.nodes[index].side_constraint else { return .None }
+    if constraint.anchor_id == other { .Some(index) } else { .None }
+}
+
+/// Whether the box has to stand before its anchor in a graph that goes from left to right.
+priv fn stands_before(graph: AsciiGraph, side: GraphNodeSide) -> bool {
+    (side == .Left) != (graph.direction == .RightLeft)
+}
+
+priv fn rank_parent_indices(
+    graph: AsciiGraph,
+    topology: GraphGroupTopology,
+    levels: Vec<u64>,
+    constraints: Vec<Option<ResolvedNodeSideConstraint>>,
+    mut ledger: merman_model.ResourceLedger
+) -> Vec<Vec<u64>> fails { merman_model.AsciiError } {
+    ledger.charge_layout_work(graph.nodes.len() + graph.edges.len())?
+    let parents: Vec<Vec<u64>> = []
+    for _ in graph.nodes { parents.push([]) }
+    for edge in graph.edges {
+        let ends: Option<(u64, u64)> = .None
+        if side_constraint_for_edge(graph, topology, edge) is .Some((node, _)) {
+            if graph.direction.canonical() == .TopDown { continue }
+            if constraints[node] is .Some(side) {
+                let anchor = side.anchor_node_index
+                ends = .Some(if stands_before(graph, side.side) { (node, anchor) } else { (anchor, node) })
             }
+        } else if topology.node_index(edge.from) is .Some(from) && topology.node_index(edge.to) is .Some(to) {
+            ends = .Some((from, to))
+        }
+        if ends is .Some((from, to)) && levels[from] < levels[to] { parents[to].push(from) }
+    }
+    move parents
+}
+
+priv fn build_dagre_rank_graph(
+    graph: AsciiGraph,
+    topology: GraphGroupTopology,
+    move anchors: Vec<GraphEndpointIndex>,
+    mut ledger: merman_model.ResourceLedger
+) -> DagreRankGraph fails { merman_model.AsciiError } {
+    let built = dugong.Graph.new(dugong.GraphOptions { directed: true, multigraph: true, compound: true })
+    built.set_graph(dugong.GraphLabel {
+        rankdir: if graph.direction.canonical() == .LeftRight { .LR } else { .TB },
+    })
+    let nodes: Vec<str> = []
+    for node in graph.nodes { nodes.push(node.id.clone()) }
+    let node_ids = add_ranked(mut built, "node", nodes, mut ledger)?
+    let groups: Vec<str> = []
+    for group in graph.groups { groups.push(group.id.clone()) }
+    let group_ids = add_ranked(mut built, "group", groups, mut ledger)?
+    if !graph.groups.is_empty() {
+        ledger.charge_layout_work((graph.nodes.len() + graph.groups.len()) * 8)?
+        for index in 0..graph.nodes.len() {
+            let parent = topology.direct_node_group_index(graph.nodes[index].id)
+            if parent is .Some(group) { put_inside(mut built, node_ids[index], group_ids[group])? }
+        }
+        for index in 0..graph.groups.len() {
+            let parent = topology.parent_group_index(index)
+            if parent is .Some(group) { put_inside(mut built, group_ids[index], group_ids[group])? }
         }
     }
-
-    // Resolve each group to its first non-group child anchor (matching Rust's group_rank_anchors).
-    let group_anchor_key: Map<str, str> = Map.new()
-    for gi in 0..graph.groups.len() {
-        let anchor = find_group_rank_anchor(graph, gi, node_key_by_id, group_key_by_id)
-        let _ = group_anchor_key.insert(graph.groups[gi].id.clone(), move anchor)
-    }
-
-    let edge_source_by_name: Map<str, u64> = Map.new()
-    for ei in 0..graph.edges.len() {
-        let e = graph.edges[ei]
-        if e.from == e.to { continue }
-        let from_k: Option<str> = match node_key_by_id.get_view(e.from) {
-            .Some(k) => .Some(k.to_owned()),
-            .None => match group_anchor_key.get_view(e.from) {
-                .Some(k) => .Some(k.to_owned()),
-                .None => .None,
-            },
+    let ranked = DagreRankGraph { graph: move built, node_ids: move node_ids, group_ids: move group_ids, anchors }
+    for index in 0..graph.edges.len() {
+        ledger.charge_steps(8)?
+        let edge = graph.edges[index]
+        let ends = if side_constraint_for_edge(graph, topology, edge) is .Some((node, anchor)) {
+            if graph.direction.canonical() == .TopDown { continue }
+            let .Some(constraint) = graph.nodes[node].side_constraint else { continue }
+            let own: Option<str> = .Some(ranked.node_ids[node].clone())
+            let other = ranked.endpoint_id(topology, anchor)
+            if stands_before(graph, constraint.side) { (own, other) } else { (other, own) }
+        } else {
+            (ranked.endpoint_id(topology, edge.from), ranked.endpoint_id(topology, edge.to))
         }
-        let to_k: Option<str> = match node_key_by_id.get_view(e.to) {
-            .Some(k) => .Some(k.to_owned()),
-            .None => match group_anchor_key.get_view(e.to) {
-                .Some(k) => .Some(k.to_owned()),
-                .None => .None,
-            },
-        }
-        let (.Some(vk), .Some(wk)) = (from_k, to_k) else { continue }
-        if vk == wk { continue }
-        let ename = "e$ei"
-        let _ = edge_source_by_name.insert(ename.clone(), ei)
-        let _ = dg.set_edge_named(vk, wk, .Some(ename), dugong.EdgeLabel {
-            minlen: std.num.max(e.length, 1),
+        let (.Some(from), .Some(to)) = ends else { continue }
+        let _ = ranked.graph.set_edge_named(from, to, .Some("edge:$index"), dugong.EdgeLabel {
+            minlen: edge.length,
             weight: 1.0,
         })
     }
+    move ranked
+}
 
-    let remaining: Option<u64> = match ledger.policy.value(.MaxLayoutWorkUnits) {
-        .Some(max) => .Some(max.saturating_sub(ledger.layout_work_used)),
-        .None => .None,
+/// Adds one of dugong's boxes for each id, and gives back their names in the order of `ids`.
+priv fn add_ranked(
+    mut built: dugong.Graph,
+    kind: str,
+    ids: Vec<str>,
+    mut ledger: merman_model.ResourceLedger
+) -> Vec<str> fails { merman_model.AsciiError } {
+    let names: Vec<str> = []
+    for _ in ids { names.push("") }
+    let ordinal: u64 = 0
+    for index in graphlib_order(ids, mut ledger)? {
+        names[index] = "$kind:$ordinal"
+        let _ = built.set_node(names[index], dugong.NodeLabel {})
+        ordinal += 1
     }
-    let work_left = remaining ?? std.u64.MAX
+    move names
+}
+
+priv fn put_inside(mut built: dugong.Graph, child: str, parent: str) fails { merman_model.AsciiError } {
+    built.set_parent(child, parent) catch {
+        _ => fail rank_error("cyclic or multiply-owned compound graph membership"),
+    }
+}
+
+/// A line to a frame counts as a line to the box that stands for it.
+priv fn DagreRankGraph.endpoint_id(ranked: DagreRankGraph, topology: GraphGroupTopology, id: str) -> Option<str> {
+    let endpoint = topology.endpoint_index(id)?
+    if endpoint is .Group(group) { endpoint = ranked.anchors[group] }
+    match endpoint {
+        .Node(index) => .Some(ranked.node_ids[index].clone()),
+        .Group(index) => .Some(ranked.group_ids[index].clone()),
+    }
+}
+
+priv fn plan_dagre_ranks(
+    graph: dugong.Graph,
+    mut ledger: merman_model.ResourceLedger
+) -> dugong.RankPlan fails { merman_model.AsciiError } {
+    let work_left = std.u64.MAX
+    if ledger.policy.value(.MaxLayoutWorkUnits) is .Some(max) {
+        work_left = max.saturating_sub(ledger.layout_work_used)
+    }
     let steps_left = ledger.steps_left() ?? std.u64.MAX
     let budget = dugong.WorkBudget.with_limit(std.num.min(work_left, steps_left))
-    let plan = dugong.rank_plan_controlled(dg, mut budget) catch {
+    let plan = dugong.rank_plan_controlled(graph, mut budget) catch {
         dugong.LayoutError.Work(.Interrupted) => {
             if steps_left < work_left { fail ledger.out_of_steps() }
-            ledger.charge_steps(budget.charged)?
-            let actual = ledger.layout_work_used.saturating_add(budget.charged).saturating_add(budget.refused)
-            let max = ledger.policy.value(.MaxLayoutWorkUnits) ?? 0
-            fail merman_model.AsciiError.ResourceLimitExceeded(merman_model.AsciiResourceLimitExceeded {
-                id: .MaxLayoutWorkUnits,
-                phase: .LayoutWork,
-                actual,
-                maximum: max,
-                cause: .Ceiling,
-            })
+            // Fails with what the plan would have needed.
+            ledger.charge_layout_work(budget.charged.saturating_add(budget.refused))?
+            fail rank_error("Dagre-compatible rank planning for this graph topology")
         },
         dugong.LayoutError.Work(.ArithmeticOverflow) => {
-            fail merman_model.AsciiError.ResourceLimitExceeded(merman_model.AsciiResourceLimitExceeded {
-                id: .MaxLayoutWorkUnits,
-                phase: .LayoutWork,
-                actual: std.u64.MAX,
-                maximum: ledger.policy.value(.MaxLayoutWorkUnits) ?? std.u64.MAX,
-                cause: .ArithmeticOverflow,
-            })
+            ledger.charge_layout_work(std.u64.MAX)?
+            fail rank_error("Dagre-compatible rank planning for this graph topology")
         },
-        _ => fail merman_model.AsciiError.UnsupportedFeature {
-            diagram_type: "flowchart",
-            feature: "dagre rank planning failure",
-        },
+        _ => fail rank_error("Dagre-compatible rank planning for this graph topology"),
     }
     ledger.charge_layout_work(budget.charged)?
-
-    let raw_ranks: Vec<i32> = []
-    for _ in 0..n { raw_ranks.push(0) }
-    let distinct: Vec<i32> = []
-    let seen_rank: Map<i32, bool> = Map.new()
-    for rn in plan.nodes {
-        if node_index_by_key.get_view(rn.id) is .Some(idx) {
-            if rn.rank is .Some(rv) {
-                raw_ranks[idx] = rv
-                if seen_rank.get_view(rv).is_none() {
-                    let _ = seen_rank.insert(rv, true)
-                    distinct.push(rv)
-                }
-            }
-        }
-    }
-    distinct.sort_by { a, b => a.cmp(b) }
-    let dense_map: Map<i32, u64> = Map.new()
-    for di in 0..distinct.len() {
-        let _ = dense_map.insert(distinct[di], di)
-    }
-
-    let out_ranks: Vec<u64> = []
-    for i in 0..n {
-        let dr = match dense_map.get_view(raw_ranks[i]) { .Some(v) => v, .None => 0 }
-        out_ranks.push(dr * GRID_UNITS_PER_RANK)
-    }
-
-    let reversed: Vec<u64> = []
-    for rev in plan.reversed_edges {
-        if rev.name is .Some(nm) {
-            if edge_source_by_name.get_view(nm) is .Some(ei) {
-                reversed.push(ei)
-            }
-        }
-    }
-    (move out_ranks, move reversed)
+    move plan
 }
 
-priv fn find_group_rank_anchor(
-    graph: AsciiGraph,
-    group_index: u64,
-    node_key_by_id: Map<str, str>,
-    group_key_by_id: Map<str, str>
-) -> str {
-    let group_idx_by_id: Map<str, u64> = Map.new()
-    for gi in 0..graph.groups.len() {
-        let _ = group_idx_by_id.insert(graph.groups[gi].id.clone(), gi)
-    }
-    let stack: Vec<str> = []
-    let members = graph.groups[group_index].nodes
-    let mi = members.len()
-    while mi > 0 {
-        mi -= 1
-        stack.push(members[mi].clone())
-    }
-    let seen_groups: Map<u64, bool> = Map.new()
-    let _ = seen_groups.insert(group_index, true)
-    while !stack.is_empty() {
-        let m = stack.pop() catch { std.NotFound => break }
-        if node_key_by_id.get_view(m) is .Some(nk) {
-            return nk.to_owned()
-        }
-        if group_idx_by_id.get_view(m) is .Some(cgi) && seen_groups.get_view(cgi).is_none() {
-            let _ = seen_groups.insert(cgi, true)
-            let cmembers = graph.groups[cgi].nodes
-            let ci = cmembers.len()
-            while ci > 0 {
-                ci -= 1
-                stack.push(cmembers[ci].clone())
-            }
-        }
-    }
-    match group_key_by_id.get_view(graph.groups[group_index].id) {
-        .Some(gk) => gk.to_owned(),
-        .None => "g$group_index",
-    }
-}
-
-priv fn compute_rank_parent_indices(
-    graph: AsciiGraph,
-    ranks: Vec<u64>,
+/// Ranks without any box are left out, all others get the same distance.
+priv fn project_dagre_rank_levels(
+    ranked: DagreRankGraph,
+    plan: dugong.RankPlan,
     mut ledger: merman_model.ResourceLedger
-) -> Vec<Vec<u64>> fails { merman_model.AsciiError } {
-    let n = graph.nodes.len()
-    let index_by_id: Map<str, u64> = Map.new()
-    for i in 0..n {
-        let _ = index_by_id.insert(graph.nodes[i].id.clone(), i)
+) -> DagreRankLevels fails { merman_model.AsciiError } {
+    let endpoints = ranked.node_ids.len() + ranked.group_ids.len()
+    ledger.charge_layout_work(plan.reversed_edges.len() + plan.nodes.len() + endpoints * 4)?
+    let reversed: Vec<u64> = []
+    for edge in plan.reversed_edges {
+        let name = edge.name ?? ""
+        let index = name.replace("edge:", "").parse_u64() catch {
+            _ => fail rank_error("Dagre feedback edges without semantic identity")
+        }
+        reversed.push(index)
     }
-    let parents: Vec<Vec<u64>> = []
-    for _ in 0..n { parents.push([]) }
-    for e in graph.edges {
-        ledger.charge_layout_work(1)?
-        let .Some(fi) = index_by_id.get_view(e.from) else { continue }
-        let .Some(ti) = index_by_id.get_view(e.to) else { continue }
-        if ranks[fi] < ranks[ti] {
-            parents[ti].push(fi)
+    ledger.charge_sort_work(reversed.len())?
+    reversed.sort_by { a, b => a.cmp(b) }
+
+    let rank_by_id: Map<str, i32> = Map.new()
+    for node in plan.nodes {
+        if node.rank is .Some(rank) { rank_by_id.insert(node.id.clone(), rank) }
+    }
+    let used: Vec<i32> = []
+    for id in ranked.node_ids {
+        let .Some(rank) = rank_by_id.get_view(id) else { fail rank_error("rank planning for an unranked graph node") }
+        used.push(rank)
+    }
+    for index in 0..ranked.group_ids.len() {
+        if ranked.anchors[index] != .Group(index) { continue }
+        let .Some(rank) = rank_by_id.get_view(ranked.group_ids[index]) else {
+            fail rank_error("rank planning for an empty compound group")
+        }
+        used.push(rank)
+    }
+    ledger.charge_sort_work(used.len())?
+    used.sort_by { a, b => a.cmp(b) }
+    let level_by_rank: Map<i32, u64> = Map.new()
+    for rank in used {
+        if level_by_rank.get_view(rank).is_none() {
+            level_by_rank.insert(rank, level_by_rank.len() * GRID_UNITS_PER_RANK)
         }
     }
-    move parents
+
+    let nodes: Vec<u64> = []
+    for id in ranked.node_ids {
+        if rank_by_id.get_view(id) is .Some(rank) { nodes.push(level_by_rank.get(rank) ?? 0) }
+    }
+    let leaf_groups: Vec<Option<u64>> = []
+    for index in 0..ranked.group_ids.len() {
+        let level: Option<u64> = .None
+        if ranked.anchors[index] == .Group(index) && rank_by_id.get_view(ranked.group_ids[index]) is .Some(rank) {
+            level = (try level_by_rank.get(rank)).ok()
+        }
+        leaf_groups.push(level)
+    }
+    DagreRankLevels { nodes: move nodes, leaf_groups: move leaf_groups, reversed_edge_indices: move reversed }
 }
