@@ -20,7 +20,8 @@ Port core owns `STATUS.md`, `main` and all merges. Last updated 2026-12-31. What
   - **The complete round ran on c75d0c6d** and is through: the program failed nothing, on both Macs and on Linux. bddcd18b differs only in `BUGS.md`, `STATUS.md` and `tools/check-sessions`. The table is in `.jobs/after-selections/.jobs/table.md` (not in git).
   - **The package:** archive f5820202…, program f0c30b08…, built once. Port syntax keeps it read-only.
   - **`session-checks`** (43b8e08a): `check-sessions --without NAME` for older owners from before a repair, and a mistyped name is an error. The eight pairings that failed in the first run pass with it.
-  - **Asked Port core:** whether `compare-packs` may treat `red-blood` and `red` as the same folder, with one more download of the packs, for the nineteenth.
+  - **Two more checks for Port core** also passed on c75d0c6d: `compare-sessions` (the nine known seeds) and `crash-red --start` (278 checks, 0 failed).
+  - **`compare-packs` stays as it is:** treating `red-blood` and `red` as the same folder would loosen a comparison, which needs the user's OK.
   - **For later rounds:** `compare-keys` stops a recording after five seconds. Seeds 132 and 8112 (`--more`) only differ because of that.
 - **`detach-without-room`** (2644c9bc, in the bundle, from `main` 89119c76, by me): a detached session starts on a full disk too, with the warning in each window. Port core has read 3100c75f, and Ada has reviewed it. Passed at 3100c75f on the second Mac: the release build, all 21 checks in `check-sessions` and two of `check-editor`. The stricter check from Ada's third finding passed twice with the same program, and fails with 82cb54f2. For a later package. Files: `red/startup.blood`, `red/startup_tests.blood`, `tools/check-sessions`, one line in `PLAN.md`.
 - **`no-browser` (bb289960) is in the bundle:** no tool of ours can open the browser any more. Mine did on 2026-12-30, with red's release page.
