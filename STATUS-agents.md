@@ -2,7 +2,7 @@
 
 **Merged: `undo-in-open-step` and the list for ten recordings,** with the fifteenth package (fbf1b8b0, pull request 56). The user said yes to the ten.
 
-**Third round of the review repaired, recordings running, not to merge yet: `edits-while-typing`,** for the sixteenth package, with `main` 89119c76 and Blood 0.0.28 in it. Not to merge yet.
+**Ready for the next fresh reading, not to merge yet: `edits-while-typing` 71bf632e,** for the sixteenth package, with `main` 89119c76 and Blood 0.0.28 in it. Not to merge yet.
 - **The shape:** one function, `edit_while_typing` in `red/editor/edit/outside.blood`, for an agent, a changed file, a forced reload, formatters, language servers and a revert. It does nothing if the text stays the same. It only works for the document that the user types in. Outside of Insert mode, each caller does what it does in `main`, but first ends a step that's still open behind the command line.
 - **First round (Ada, eight findings):** repaired in f76c9c58.
 - **Second round on f76c9c58:** seven findings by a fresh Claude and one by Port core, each with a failing test first. OpenAI stopped Ada's second round, and nobody starts it again.
@@ -22,6 +22,7 @@
 - **Not mistakes, tried in the fifteenth package and 881ac1915:** a filter that ends while somebody types (no key reaches the text while it runs), `.` after `dd`, `i`, Escape (the same without an edit from outside), and an inline result in the user's step (four ways, never happens).
 - **New in `BUGS.md`, both reds:** Enter inside a snippet, then Tab and a letter, replaces the whole line.
 - **The second random test** has no model, only rules: nobody's text gets lost, undo and redo give the same texts, and `--resume` would bring back what's on the screen. It notices findings 1 and 3 if their repairs are taken out.
+- **Tests on 71bf632e,** side lane, 2026-12-30: 193 of 193 of its own and around it, and 263 of 263 recordings in `completions`, `reloads`, `formatters` and `server_edits`.
 - **Third round, on 99652ae4,** by a fresh Claude and Port core, each finding with a failing test first:
   - F1: a line added beside the user's line that starts or ends like it drew the cursor into it. Now only whole lines count as unchanged.
   - F2: if the text right in front of the cursor becomes one with a line break, typing goes on in front of the break.
