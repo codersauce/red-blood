@@ -24,7 +24,7 @@
     X(17, "red/assets/bundled/author/templates/process.test.lua", 441, "dd8e62757733130599cb42a2c27ec269f2d62945280698614667898da09d5942") \
     X(18, "red/assets/bundled/author/templates/two-buffers.json", 160, "24d44e2d9ba8c2e3ca0926cc5b901e1f4468355b15ba852188298bde759ffa9b") \
     X(19, "red/assets/bundled/author/types.lua", 4935, "2cf71c59a10411c2e21a5023e1ed6cf42567f1bd46a6df391e2e2d67045115e6") \
-    X(20, "red/assets/bundled/default_config.toml", 29717, "e2f8f7e394eebad02f36aa51ff90b9a5df361e289be8849cad03e8b8e700f882") \
+    X(20, "red/assets/bundled/default_config.toml", 29836, "c22567f3ac8efd01ed29ac220bdb5e6d4ca85bb18c57a34efde8307a165cb46f") \
     X(21, "red/assets/bundled/felix_bindings.toml", 3443, "dd8c59d36f6d754cf8923f71958877c30ad53a2362ba599b977225b0281e2917") \
     X(22, "red/assets/bundled/initialize.json", 6862, "2391da046029feaf4744422e426ae2286dec2dc2e06b6c51834bf11bfd3b29c3") \
     X(23, "red/assets/bundled/manual/AGENT_WORKFLOW.md", 56084, "2e0879fd38a3ceb1e0eebe9ecc932c0b66f8b58a224b9c24eb661cd797b7a3a3") \
@@ -34,7 +34,7 @@
     X(27, "red/assets/bundled/manual/GETTING_STARTED.md", 41197, "eda44a6d4d8f966b42498d3b4e554af185d1713af92dc9eaaa265b2537e3c4c4") \
     X(28, "red/assets/bundled/manual/KEYBOARD.md", 3637, "77f31fc42d351f08c063aa0fff63ed3358af3ad60c0d559aacff047416a72be3") \
     X(29, "red/assets/bundled/manual/LANGUAGES.md", 33758, "f7b1b9e04190fb6eb7e1cd87505399c9b31ea9255ff87a13f42a03fa012d4637") \
-    X(30, "red/assets/bundled/manual/MARKDOWN.md", 15412, "316e49a70a0d9a7f3706d0079ef041d0457bde58dc2e26b61f1b00c8734ce75f") \
+    X(30, "red/assets/bundled/manual/MARKDOWN.md", 15523, "db8058604e3c2b5785917e64eaaf99c86de6c58c52acf6f0b0c40d899d5ae185") \
     X(31, "red/assets/bundled/manual/MESSAGES.md", 1659, "57e512a82881e0e09d11efed2341c51287f2a659047380960a983efb5a2b1b6c") \
     X(32, "red/assets/bundled/manual/SESSION_RECOVERY.md", 6438, "885af4e7b5c74774d19dfbabd09f1fd5ec7a844e0cd4df322c48e9f4a537f7b1") \
     X(33, "red/assets/bundled/manual/UPDATING.md", 4038, "8cbb538eb3bb1dede921b66b28096d200e0626bb97bb88b307c3e213eabafe45") \

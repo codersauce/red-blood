@@ -1,0 +1,276 @@
+// Nothing gets lost silently: after drawing, every edge and every text has to be in the picture. If one isn't, the
+// diagram is refused, and its source stays visible.
+// merman-ascii has no such step. The port needs it as long as its routing covers less than merman's.
+namespace merman_ascii
+
+/// Whether `text` stands complete at this place.
+pub fn Canvas.shows_text(canvas: Canvas, x: u64, y: u64, text: str) -> bool {
+    if y >= canvas.height { return merman_model.trim_unicode(text).is_empty() }
+    let col = x
+    let pos: u64 = 0
+    while pos < text.len() {
+        let end = merman_model.next_grapheme_end(text, pos)
+        let letter = text[pos..end]
+        pos = end
+        let width = grapheme_display_width(letter, canvas.profile)
+        if width == 0 { continue }
+        if col + width > canvas.width { return letter == " " && merman_model.trim_unicode(text[pos..]).is_empty() }
+        let shown = match canvas.cells[y * canvas.width + col] {
+            .Blank => letter == " ",
+            .Scalar(c) => letter.decode_char(0).c == c && letter.decode_char(0).len == letter.len(),
+            .Grapheme(g) => g == letter,
+            .Continuation => false,
+        }
+        if !shown { return false }
+        col += width
+    }
+    true
+}
+
+/// Notes in the ledger what's missing, because the drawing can still turn out too wide. Then red shows a list, and that
+/// has everything. A second part of the same picture doesn't undo what the first one lacks.
+priv fn note_what_is_lost(
+    canvas: Canvas,
+    graph: AsciiGraph,
+    scene: RouteScene,
+    nodes: Vec<NodeLayout>,
+    groups: Vec<GroupLayout>,
+    charset: GraphCharset,
+    policy: merman_model.GraphLayoutPolicy,
+    transform: OutputTransform,
+    mut ledger: merman_model.ResourceLedger
+) fails { merman_model.AsciiError } {
+    let checked = try check_nothing_lost(canvas, graph, scene, nodes, groups, charset, policy, transform, mut ledger)
+    if checked is .Err(error) {
+        if error is .Incomplete { what } { ledger.lost = .Some(what.clone()) } else { fail error.clone() }
+    }
+}
+
+/// `groups` and `nodes` are the ones that were drawn, already moved by the scene's shift.
+priv fn check_nothing_lost(
+    canvas: Canvas,
+    graph: AsciiGraph,
+    scene: RouteScene,
+    nodes: Vec<NodeLayout>,
+    groups: Vec<GroupLayout>,
+    charset: GraphCharset,
+    policy: merman_model.GraphLayoutPolicy,
+    transform: OutputTransform,
+    mut ledger: merman_model.ResourceLedger
+) fails { merman_model.AsciiError } {
+    ledger.charge_steps(graph.edges.len() + nodes.len() + groups.len())?
+    check_every_edge(graph, scene)?
+    let labels = check_labels_apart(canvas, graph, scene, charset, transform, mut ledger)?
+    check_paths(canvas, graph, scene, nodes, groups, labels, transform, mut ledger)?
+    check_frames(graph, nodes, groups, mut ledger)?
+    for route in scene.routes {
+        let edge = graph.edges[route.edge_index]
+        if !shows_edge_label(canvas, route.label, transform) || !shows_edge_label(canvas, route.start_label, transform)
+            || !shows_edge_label(canvas, route.end_label, transform)
+        {
+            fail lost("a label of the edge from ${edge.from} to ${edge.to}")
+        }
+        if !shows_markers(canvas, route, charset, transform) {
+            fail lost("the end of the edge from ${edge.from} to ${edge.to}")
+        }
+    }
+    for node in nodes {
+        for line in node_label_places(node, policy, transform, canvas.width, canvas.height) {
+            ledger.charge_steps(line.text.len())?
+            if !canvas.shows_text(line.x, line.y, line.text) { fail lost("the text of ${node.id}") }
+        }
+    }
+    for group in groups {
+        for i in 0..group.title.lines.len() {
+            let text = group.title.lines[i]
+            let shown = if group.title_line_position(i) is .Some(pos) {
+                let x = transform.text_x(pos.x, group.title.line_widths[i], canvas.width)
+                canvas.shows_text(x, transform.text_y(pos.y, canvas.height), text)
+            } else {
+                text.is_empty()
+            }
+            if !shown { fail lost("the title of ${group.id}") }
+        }
+    }
+}
+
+/// Each visible edge has a route, and no other route has the same two ends.
+priv fn check_every_edge(graph: AsciiGraph, scene: RouteScene) fails { merman_model.AsciiError } {
+    let routed: Vec<bool> = []
+    for _ in 0..graph.edges.len() { routed.push(false) }
+    let ends: Map<(u64, u64), bool> = Map.new()
+    for route in scene.routes {
+        let edge = graph.edges[route.edge_index]
+        let count = route.points.len()
+        if count == 0 { continue }
+        let first = route_end_key(route.points[0], route.start_contact)
+        let last = route_end_key(route.points[count - 1], route.end_contact)
+        let key = (std.num.min(first, last), std.num.max(first, last))
+        if ends.get_view(key).is_some() { fail lost("one of the edges between ${edge.from} and ${edge.to}") }
+        ends.insert(key, true)
+        routed[route.edge_index] = true
+    }
+    for i in 0..graph.edges.len() {
+        let edge = graph.edges[i]
+        if edge.stroke.is_visible() && !routed[i] { fail lost("the edge from ${edge.from} to ${edge.to}") }
+    }
+}
+
+/// Two labels on top of each other lose letters. Without a gap they would read as one word, and so would a label next to
+/// an end sign such as `o∈`. The answer has the cells of all labels.
+priv fn check_labels_apart(
+    canvas: Canvas,
+    graph: AsciiGraph,
+    scene: RouteScene,
+    charset: GraphCharset,
+    transform: OutputTransform,
+    mut ledger: merman_model.ResourceLedger
+) -> Map<(u64, u64), bool> fails { merman_model.AsciiError } {
+    let taken: Map<(u64, u64), bool> = Map.new()
+    for route in scene.routes {
+        let is_free = take_label(canvas, route.label, transform, mut taken, mut ledger)?
+            && take_label(canvas, route.start_label, transform, mut taken, mut ledger)?
+            && take_label(canvas, route.end_label, transform, mut taken, mut ledger)?
+        if !is_free { fail unreadable_label(graph.edges[route.edge_index]) }
+    }
+    for route in scene.routes {
+        let count = route.points.len()
+        if count == 0 { continue }
+        let start = marker_place(canvas, route.points[0], route.start_marker, start_marker_dir(route), charset, transform)
+        let last = route.points[count - 1]
+        let end = marker_place(canvas, last, route.end_marker, end_marker_dir(route), charset, transform)
+        if (route.start_marker is .Terminal { .. } && touches_label(canvas, start, taken))
+            || (route.end_marker is .Terminal { .. } && touches_label(canvas, end, taken))
+        {
+            fail unreadable_label(graph.edges[route.edge_index])
+        }
+    }
+    move taken
+}
+
+priv fn unreadable_label(edge: AsciiGraphEdge) -> merman_model.AsciiError {
+    lost("a readable label of the edge from ${edge.from} to ${edge.to}")
+}
+
+/// Takes the cells of a label and the gap behind it. False if another one has any of them.
+priv fn take_label(
+    canvas: Canvas,
+    label: Option<PlacedEdgeLabel>,
+    transform: OutputTransform,
+    mut taken: Map<(u64, u64), bool>,
+    mut ledger: merman_model.ResourceLedger
+) -> bool fails { merman_model.AsciiError } {
+    let .Some(placed) = label else { return true }
+    for i in 0..placed.label.lines.len() {
+        let width = placed.label.line_widths[i]
+        if width == 0 { continue }
+        ledger.charge_steps(width)?
+        let (left, y) = label_line_place(canvas, placed, i, transform)
+        for x in left..left + width + 1 {
+            if taken.get_view((x, y)).is_some() { return false }
+            taken.insert((x, y), true)
+        }
+    }
+    true
+}
+
+/// The sign itself, or the cell behind it, has a label. The gap behind a label counts as part of it.
+priv fn touches_label(canvas: Canvas, sign: Option<(u64, u64, str)>, taken: Map<(u64, u64), bool>) -> bool {
+    let .Some((left, y, text)) = sign else { return false }
+    for x in left..left + line_display_width(text, canvas.profile) + 1 {
+        if taken.get_view((x, y)).is_some() { return true }
+    }
+    false
+}
+
+priv fn label_line_place(
+    canvas: Canvas,
+    placed: PlacedEdgeLabel,
+    line: u64,
+    transform: OutputTransform
+) -> (u64, u64) {
+    let x: u64 = if placed.x < 0 { 0 } else { placed.x.to_u64() }
+    (transform.text_x(x, placed.label.line_widths[line], canvas.width), transform.text_y(placed.y + line, canvas.height))
+}
+
+/// Every box has to stand inside all of its frames, and in no other one.
+priv fn check_frames(
+    graph: AsciiGraph,
+    nodes: Vec<NodeLayout>,
+    groups: Vec<GroupLayout>,
+    mut ledger: merman_model.ResourceLedger
+) fails { merman_model.AsciiError } {
+    if groups.is_empty() { return }
+    let parents: Map<str, Vec<str>> = Map.new()
+    for group in graph.groups {
+        ledger.charge_steps(group.nodes.len())?
+        for member in group.nodes {
+            let known = parents.get(member) ?? []
+            known.push(group.id.clone())
+            parents.insert(member.clone(), move known)
+        }
+    }
+    for node in nodes {
+        ledger.charge_steps(groups.len())?
+        let own = frames_of(node.id, parents, mut ledger)?
+        for group in groups {
+            let is_inside = node.x > group.x && node.right() < group.right() && node.y > group.y
+                && node.bottom() < group.bottom()
+            let belongs = own.get_view(group.id).is_some()
+            if is_inside && !belongs { fail lost("the place of ${node.id} outside of ${group.id}") }
+            if belongs && !is_inside { fail lost("the place of ${node.id} inside of ${group.id}") }
+        }
+    }
+}
+
+/// Every frame that holds `id`, directly or through another frame.
+priv fn frames_of(
+    id: str,
+    parents: Map<str, Vec<str>>,
+    mut ledger: merman_model.ResourceLedger
+) -> Map<str, bool> fails { merman_model.AsciiError } {
+    let found: Map<str, bool> = Map.new()
+    let open: Vec<str> = [id.clone()]
+    while !open.is_empty() {
+        let next = open.pop() catch { std.NotFound => break }
+        for parent in parents.get(next) ?? [] {
+            ledger.charge_steps(1)?
+            if found.get_view(parent).is_some() { continue }
+            found.insert(parent.clone(), true)
+            open.push(parent.clone())
+        }
+    }
+    move found
+}
+
+/// Where a route touches its box, or its own end if the shape has no contact.
+priv fn route_end_key(end: CanvasCoord, contact: Option<(CanvasCoord, u32)>) -> u64 {
+    if contact is .Some((cell, _)) { pack_coord(cell.x, cell.y) } else { pack_coord(end.x, end.y) }
+}
+
+priv fn shows_edge_label(canvas: Canvas, label: Option<PlacedEdgeLabel>, transform: OutputTransform) -> bool {
+    let .Some(placed) = label else { return true }
+    for i in 0..placed.label.lines.len() {
+        let (x, y) = label_line_place(canvas, placed, i, transform)
+        if !canvas.shows_text(x, y, placed.label.lines[i]) { return false }
+    }
+    true
+}
+
+priv fn shows_markers(
+    canvas: Canvas,
+    route: RoutedEdge,
+    charset: GraphCharset,
+    transform: OutputTransform
+) -> bool {
+    let count = route.points.len()
+    if count == 0 { return true }
+    let start = marker_place(canvas, route.points[0], route.start_marker, start_marker_dir(route), charset, transform)
+    let end = marker_place(canvas, route.points[count - 1], route.end_marker, end_marker_dir(route), charset, transform)
+    (start is .None || start is .Some((x, y, text)) && canvas.shows_text(x, y, text))
+        && (end is .None || end is .Some((x, y, text)) && canvas.shows_text(x, y, text))
+}
+
+priv fn lost(what: str) -> merman_model.AsciiError {
+    merman_model.AsciiError.Incomplete { what: what.clone() }
+}
