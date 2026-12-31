@@ -1,0 +1,215 @@
+// Turns a state diagram into boxes, frames and lines.
+// Ported from merman-ascii-graph-0.13.1/src/state/adapter.rs.
+namespace merman_ascii
+
+priv fn unsupported_state(feature: str) -> merman_model.AsciiError {
+    .UnsupportedFeature { diagram_type: "state", feature: feature.clone() }
+}
+
+/// The frames around each state, and the direction that they give it.
+priv struct StateScopes {
+    priv index_by_id: Map<str, u64>
+    priv parents: Vec<Option<u64>>
+    priv depths: Vec<u64>
+    /// The direction of the innermost frame around a state that has one of its own.
+    priv inherited: Vec<Option<GraphDirection>>
+}
+
+priv fn StateScopes.try_new(
+    model: merman_model.StateDiagramModel,
+    mut ledger: merman_model.ResourceLedger
+) -> StateScopes fails { merman_model.AsciiError } {
+    let scopes = StateScopes { index_by_id: Map.new(), parents: [], depths: [], inherited: [] }
+    for index in 0..model.nodes.len() { scopes.index_by_id.insert(model.nodes[index].id.clone(), index) }
+    if scopes.index_by_id.len() != model.nodes.len() { fail unsupported_state("duplicate node ids") }
+    for node in model.nodes {
+        let parent: Option<u64> = .None
+        if node.parent_id is .Some(id) {
+            let .Some(index) = scopes.index_by_id.get_view(id) else { fail unsupported_state("unknown state parent ids") }
+            if !model.nodes[index].is_group { fail unsupported_state("state parents that are not groups") }
+            parent = .Some(index)
+        }
+        scopes.parents.push(parent)
+    }
+    for index in 0..model.nodes.len() {
+        let depth: u64 = 0
+        let direction: Option<GraphDirection> = .None
+        let current = scopes.parents[index]
+        while current is .Some(parent) {
+            ledger.charge_layout_work(1)?
+            depth += 1
+            if depth > model.nodes.len() { fail unsupported_state("cyclic state parent ids") }
+            ledger.check_nesting_depth(depth + 1)?
+            if direction.is_none() { direction = explicit_state_direction(model.nodes[parent])? }
+            current = scopes.parents[parent]
+        }
+        scopes.depths.push(depth)
+        scopes.inherited.push(direction)
+    }
+    move scopes
+}
+
+priv fn explicit_state_direction(
+    node: merman_model.StateNode
+) -> Option<GraphDirection> fails { merman_model.AsciiError } {
+    if !node.explicit_dir { return .None }
+    let .Some(direction) = node.dir else { fail unsupported_state("state explicit direction without value") }
+    .Some(parse_state_direction(direction)?)
+}
+
+priv fn from_state_model(
+    model: merman_model.StateDiagramModel,
+    policy: merman_model.GraphLayoutPolicy,
+    mut ledger: merman_model.ResourceLedger
+) -> AsciiGraph fails { merman_model.AsciiError } {
+    let direction = parse_state_direction(model.direction)?
+    let profile = policy.terminal_width_profile
+    let scopes = StateScopes.try_new(model, mut ledger)?
+    let constraints = note_side_constraints(model, scopes)?
+    let members: Vec<Vec<str>> = []
+    for _ in model.nodes { members.push([]) }
+    for index in 0..model.nodes.len() {
+        if scopes.parents[index] is .Some(parent) { members[parent].push(model.nodes[index].id.clone()) }
+    }
+
+    let nodes: Vec<AsciiGraphNode> = []
+    let frames: Vec<u64> = []
+    for index in 0..model.nodes.len() {
+        ledger.checkpoint()?
+        let node = model.nodes[index]
+        if is_state_container(node, members[index]) {
+            frames.push(index)
+            continue
+        }
+        // The text of a note is in its group, which is the box.
+        if node.shape == "note" { continue }
+        nodes.push(AsciiGraphNode {
+            id: node.id.clone(),
+            label: build_state_node_label(node, profile),
+            shape: resolve_state_node_shape(node.shape, scopes.inherited[index] ?? direction)?,
+            side_constraint: (try constraints.get(node.id)).ok(),
+        })
+    }
+    // Inner frames come first.
+    ledger.charge_sort_work(frames.len())?
+    frames.sort_by { a, b =>
+        let by_depth = scopes.depths[b].cmp(scopes.depths[a])
+        if by_depth != .Equal { return by_depth }
+        a.cmp(b)
+    }
+    let groups: Vec<AsciiGraphGroup> = []
+    for index in frames {
+        let node = model.nodes[index]
+        let own = explicit_state_direction(node)?
+        groups.push(AsciiGraphGroup {
+            id: node.id.clone(),
+            title: state_group_title(node, profile),
+            direction: if own.is_some() { own } else { scopes.inherited[index] },
+            nodes: members[index].clone(),
+            kind: if node.shape == "divider" { .Divider } else { .Container },
+        })
+    }
+    AsciiGraph {
+        direction,
+        nodes: move nodes,
+        edges: state_edges(model, scopes, constraints, direction, profile, mut ledger)?,
+        groups: move groups,
+        root_policy: .IncomingEdges,
+    }
+}
+
+/// A part of a state stays a frame, also without anything in it.
+priv fn is_state_container(node: merman_model.StateNode, members: Vec<str>) -> bool {
+    node.shape != "noteGroup" && node.is_group && (node.shape == "divider" || !members.is_empty())
+}
+
+/// Lines go to the box of a note, not to the note inside it.
+priv fn note_endpoint(model: merman_model.StateDiagramModel, scopes: StateScopes, id: str) -> str {
+    if scopes.index_by_id.get_view(id) is .Some(index) && model.nodes[index].shape == "note" {
+        if model.nodes[index].parent_id is .Some(group) { return group.clone() }
+    }
+    id.clone()
+}
+
+priv fn is_note_edge(edge: merman_model.StateEdge) -> bool { edge.classes.split_views(" ").contains("note-edge") }
+
+priv fn is_note_group(model: merman_model.StateDiagramModel, scopes: StateScopes, id: str) -> bool {
+    scopes.index_by_id.get_view(id) is .Some(index) && model.nodes[index].shape == "noteGroup"
+}
+
+/// Which state each note stands beside, and on which side.
+priv fn note_side_constraints(
+    model: merman_model.StateDiagramModel,
+    scopes: StateScopes
+) -> Map<str, GraphNodeSideConstraint> fails { merman_model.AsciiError } {
+    let constraints: Map<str, GraphNodeSideConstraint> = Map.new()
+    for edge in model.edges {
+        if !is_note_edge(edge) { continue }
+        let from = note_endpoint(model, scopes, edge.start)
+        let to = note_endpoint(model, scopes, edge.end)
+        let from_note = is_note_group(model, scopes, from)
+        if from_note == is_note_group(model, scopes, to) { fail unsupported_state("state note edge ownership") }
+        let note = if from_note { from.clone() } else { to.clone() }
+        let .Some(index) = scopes.index_by_id.get_view(note) else { continue }
+        let side: GraphNodeSide = match model.nodes[index].position {
+            .Some("left of") => .Left,
+            .Some("right of") => .Right,
+            _ => fail unsupported_state("state note positions"),
+        }
+        if constraints.get_view(note).is_some() { fail unsupported_state("state note groups with multiple owners") }
+        constraints.insert(note, GraphNodeSideConstraint { anchor_id: if from_note { to } else { from }, side })
+    }
+    move constraints
+}
+
+priv fn state_edges(
+    model: merman_model.StateDiagramModel,
+    scopes: StateScopes,
+    constraints: Map<str, GraphNodeSideConstraint>,
+    direction: GraphDirection,
+    profile: merman_model.TerminalWidthProfile,
+    mut ledger: merman_model.ResourceLedger
+) -> Vec<AsciiGraphEdge> fails { merman_model.AsciiError } {
+    let edges: Vec<AsciiGraphEdge> = []
+    for edge in model.edges {
+        ledger.checkpoint()?
+        let from = note_endpoint(model, scopes, edge.start)
+        let to = note_endpoint(model, scopes, edge.end)
+        let is_note = is_note_edge(edge)
+        if is_note {
+            // The line goes from left to right, whichever end was written first.
+            let from_note = constraints.get_view(from).is_some()
+            let .Some(note) = constraints.get_view(if from_note { from } else { to }) else { continue }
+            let on_left = (note.side == .Left) != (direction == .RightLeft)
+            if on_left != from_note { std.mem.swap(mut from, mut to) }
+        }
+        edges.push(AsciiGraphEdge {
+            from,
+            to,
+            label: state_edge_label(edge.label, profile),
+            stroke: .Normal,
+            start_marker: .Open,
+            end_marker: if is_note { .Open } else { .Point },
+            length: 1,
+        })
+    }
+    move edges
+}
+
+priv fn state_edge_label(raw: str, profile: merman_model.TerminalWidthProfile) -> Option<GraphLabel> {
+    if raw.is_empty() { return .None }
+    let label = state_text(raw, profile)
+    if label.width == 0 { .None } else { .Some(move label) }
+}
+
+priv fn state_text(raw: str, profile: merman_model.TerminalWidthProfile) -> GraphLabel {
+    let lines = wrap_node_label_lines(merman_parse.split_mermaid_label_lines(raw), .None, profile)
+    GraphLabel.from_lines(move lines, profile)
+}
+
+priv fn state_group_title(node: merman_model.StateNode, profile: merman_model.TerminalWidthProfile) -> GraphLabel {
+    if node.shape is "divider" | "stateStart" | "stateEnd" | "fork" | "join" | "choice" {
+        return state_text("", profile)
+    }
+    state_text(node.label ?? node.id, profile)
+}
