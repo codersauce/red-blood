@@ -1,0 +1,97 @@
+// What a Helix shell command leaves running in the background, as in `ChildGroup` of src/editor/felix/shell.rs.
+namespace red.editor
+
+/// What happens to the job while `command` runs, and what's left of it then.
+@derive(Copy, Eq, Show)
+priv enum LeftDuring {
+    Nothing
+    Cancel
+    RedEnds
+}
+
+priv struct LeftRunning {
+    /// The output, or the reason why there's none.
+    priv result: str
+    /// Whether the program in the background got to its end.
+    priv went_on: bool
+}
+
+/// `command` leaves a program running that creates the file `ready`, waits, and then creates the file `done`.
+priv fn leaves_running(
+    command: str, input: Option<str>, during: LeftDuring
+) -> LeftRunning needs { ShellTestHost } fails { std.sys.IoError, red.system.children.Error } {
+    let temp = watch_test_dir()?
+    defer std.r#test.TempDir.close_quiet(move temp)
+    let cwd = std.path.OsPath.from_str(temp.path())
+    let host = ChildHost.open()?
+    defer { let _ = try ChildHost.close(move host) }
+    let result = ""
+    scope {
+        let driver = fork { try host.service.serve({ => () }) }
+        let worker = fork {
+            match (try invoke_felix_shell(host, 7, command, cwd, input)) {
+                .Err(Error { message }) => move message,
+                .Ok((_, output)) => move output,
+            }
+        }
+        if during != .Nothing {
+            let active = wait_active_felix_shell_child(host, 7)
+            assert appears("${temp.path()}/ready")
+            if during == .Cancel && active is .Some(child) {
+                host.felix.cancelled_shell_job.with { slot => slot = .Some(7) }
+                host.service.stop(child, .Some(.Kill))
+            }
+            if during == .RedEnds { host.shutdown() }
+        }
+        result = std.tasks.Task.join_ok(move worker)
+        // Red's end comes right after the result, too. It must not take along what's still running.
+        host.shutdown()
+        let _ = std.tasks.Task.join_ok(move driver)
+    }
+    let went_on = if during == .Nothing { appears("${temp.path()}/done") } else {
+        let _ = try std.tasks.sleep(std.time.millis(900))
+        (try std.sys.Fs.exists("${temp.path()}/done")) is .Ok(true)
+    }
+    LeftRunning { result: move result, went_on }
+}
+
+priv fn appears(path: str) -> bool needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let deadline = std.sys.Clock.now() + CHILD_TEST_WAIT
+    while !((try std.sys.Fs.exists(path)) is .Ok(true)) {
+        if std.sys.Clock.now() > deadline { return false }
+        let _ = try std.tasks.sleep(std.time.millis(5))
+    }
+    true
+}
+
+test "a program in the background goes on after its Helix shell command and after red" {
+    provide { ShellTestHost } {
+        for input in [Option<str>.None, .Some("text")] {
+            let left = leaves_running("(touch ready; sleep 0.6; touch done) >/dev/null 2>&1 & echo ok", input, .Nothing)?
+            assert left.result == "ok\n" && left.went_on
+            // An exit with an error makes no difference.
+            let failed = leaves_running("(sleep 0.6; touch done) >/dev/null 2>&1 & exit 3", input, .Nothing)?
+            assert failed.result == "Shell command failed: status 3" && failed.went_on
+        }
+    }
+}
+
+test "a Helix shell command waits for a program in the background that still holds its output" {
+    provide { ShellTestHost } {
+        let left = leaves_running("(sleep 0.6; echo late; touch done) & echo now", .None, .Nothing)?
+        assert left.result == "now\nlate\n" && left.went_on
+    }
+}
+
+test "Ctrl-c and the end of red also stop what a Helix shell command has in the background" {
+    provide { ShellTestHost } {
+        for during in [LeftDuring.Cancel, .RedEnds] {
+            // The shell itself still runs, or only the program behind it holds the output.
+            for ending in ["; sleep 30", ""] {
+                let left = leaves_running("(touch ready; sleep 0.6; touch done) & echo ok$ending", .None, during)?
+                assert left.result == "Shell command cancelled" || during == .RedEnds
+                assert !left.went_on
+            }
+        }
+    }
+}
