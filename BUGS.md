@@ -48,7 +48,7 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **What's lost:** nothing for good, `u` brings it back.
 - **Status:** tried on 2026-12-30 with the finished fifteenth package and 881ac1915, both the same.
 - **In the port,** `edits-while-typing` starts the insertion anew in the other file. Test: `red/editor/edit/outside_edits_tests.blood`.
-- **A terminal isn't such a file:** the insertion waits while one is in front, as in Rust red (recording `random_8` in `terminal_windows.jsonl`), and so do its undo step and several cursors. If an agent, a server, a reload or a formatter changes the file meanwhile, the insertion ends and starts anew when you come back. Then Ctrl-U and Ctrl-W delete only what you type from there. Several cursors go on as one, and `I` in Visual mode no longer writes into the other rows. If Insert mode ends in the terminal, the undo step in the file ends, too. Tests: `red/editor/edit/waiting_insertion_tests.blood`.
+- **A terminal isn't such a file:** the insertion waits while one is in front, as in Rust red (recording `random_8` in `terminal_windows.jsonl`), and so do its undo step and several cursors. If an agent, a server, a reload, a formatter or a revert changes the file meanwhile, the insertion ends and starts anew when you come back. Then Ctrl-U and Ctrl-W delete only what you type from there. Several cursors go on as one, and `I` in Visual mode no longer writes into the other rows. If Insert mode ends in the terminal, the undo step in the file ends, too. Tests: `red/editor/edit/waiting_insertion_tests.blood`.
 
 ### red 881ac1915: after a language server's rename while you type, the cursor is behind the word instead of in front of it
 
