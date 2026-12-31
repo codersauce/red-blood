@@ -134,6 +134,16 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **Marks and the jump list, too:** `'a`, `` `a ``, `'A` and Ctrl-O go to the last line after a changed file, a forced reload or a formatter program, and `` `. `` to the first one. `d'a` then deletes everything between. After a server has replaced the marked line, they are one line too low. Tried in the same way (`places_after.py`).
 - **Repaired in the port** on `selection-after-reload`: `red/editor/edit/kept_places.blood` compares the old and the new text of such a replacement, and the selection, marks and jumps stay with their lines, also after undo, redo and a revert. Tests: `places_after_outside_edits_tests.blood` in the same folder. The expected lines come from Neovim 0.12.2.
 
+### The port: if somebody else splits or joins the line you're in, the cursor or a running selection can end up in the other half
+
+- **Where:** `red/editor/edit/outside.blood` for typing and `red/editor/edit/front_places.blood` for the other modes. Both know where whole lines went, but not that one line has become two.
+- **What happens while you type:** a file has the line `abcd`. Press `i` in front of the `c`, and let a formatter or an agent turn the line into `ab` and `cd` before you type a letter. The next letter goes behind `ab`, not in front of `cd`. It only happens right at the new line break.
+- **In Normal and Visual mode:** if a formatter splits or joins the line, the cursor and the start of a running selection stay in the first half's line, so `x` or `d` hits another text. After an agent's or a server's edit, a running selection stays as in Rust red 881ac1915, and so does the cursor after an agent's.
+- **What's right:** marks, the last selection (`gv`), and text that you've started to type, also with Ctrl-U.
+- **What's lost:** nothing for good, `u` brings it back.
+- **Status:** tried on 2026-12-31 on `with-helix` with 560 cases: eight ways to split or join, an agent, a changed file, a forced reload, a formatter by hand and on save, and a language server in two ways. Of 112 each, the cursor is wrong in 15 if nothing is typed yet and in 50 in Normal mode, and a running selection in 70. Rust red wasn't tried.
+- **No repair yet:** it waits for red's pull request 677, which gets one of its own. `red/editor/edit/split_lines_tests.blood` has all cases and the numbers of the wrong ones, which a repair has to bring down to 0.
+
 ### The port: after an edit from outside that changes nearly every line of a long file, a second window can be off by a line
 
 - **Where:** `paired_lines` in `red/editing/paired_lines.blood`. If comparing the texts takes longer than 250 ms, the changed lines pair by their place. If lines were also added or removed, a place is off by as many.
@@ -1326,6 +1336,7 @@ None of them loses work, and the port does the same unless noted.
 | `src/editor.rs:9345` | If a plugin's or language server's notification fails while red reverts a change in another file, that file stays on the screen. |
 | `src/editor.rs:27922` | A crash session with fields that red doesn't know, for example from an older plugin, may lose them the next time it's saved. |
 | `src/editor.rs:23296` | Insert before a block (`VjI`), paste two lines and press Escape: red repeats the paste on the rows that the block had before, although the paste moved them. `a` and `b` turn into `X`, `X`, `YYa`, `b`. Seen in the port, which has the same loop. |
+| `src/editor.rs:18749`, `leave_insert` in the port | If you leave a file in Insert mode without Escape and come back, a Backspace over the start of a line and then Escape leave the cursor one column too far right. With `one` and `two`, `ji`, Backspace and Escape put it on the `e` (`x` gives `ontwo`), as in Neovim 0.12.2. With `NextWindow` and back in between, it's on the `t` (`x` gives `onewo`). In a file that you only entered that way, it's the same: with `above` and `other`, Neovim is on the `e` (column 4 from 0), and red one further. Tried with a key of your own for the other window. After such a change, vimlet's insertion doesn't go on. red's own way out of Insert mode only steps left if the cursor is behind the place where the insertion started, and here it's in the line above. Tried on 2026-12-31 in real windows with 881ac1915 and the port, both the same. The port stays like that. |
 | `src/editor.rs:19287` | The action `ReplaceLineAt` counts what's seen as one character but cuts by code points, so an accented line keeps some of its end. red binds no key to it. |
 | `src/editor.rs:28013` | While an agent's spinner turns, red saves the whole session again every five seconds, even without a change. The port only saves what changed (improvement 28). |
 | `src/editor.rs`, file watching | If another program changes a file between the moment red reads it and the moment it notes the file's state, red doesn't notice. The moment is very short. |
