@@ -1,5 +1,13 @@
 # The fourth port session: phase 10, "Agents"
 
+**In work: `later-edits`,** for the twenty-first package, on `with-helix` c2614db1. It brings over red's pull request 673 (51d669179) before the pin moves, as agreed with Port core on 2026-12-31. Nothing here is ready to merge yet.
+- **Files I'm changing:** `red/text/undo/revert*.blood`, `red/text/buffer/{history,revert_tests}.blood`, `red/editor/edit_history.blood`, `red/editor/inline/{apply_result,undo_while_typing_tests}.blood`, `red/editor/repeat/record.blood`, `red/editor/actions/edits.blood` (Enter), `red/editor/edit/compound_edits_tests.blood`, `BUGS.md`.
+- **Written:** the revert (ede955d4), the inline change as a step of its own (073ed56d), and `.` after `:s///c` (ef32d027). Enter (4b42e488) is only on this Mac.
+- **Tested so far:** the pure tests of the revert, `blood check` and lint of the changed files. The editor tests wait for the side lane, after Port speed. So `.`, the inline change, Enter and Ctrl-U in another file are only type-checked.
+- **One test fails on purpose:** `red/text/fixtures/histories.jsonl` has the old answers of the revert, in 605 of 1,200 steps. First red at 51d669179 records it again into a new file, then Port core asks the user, once for all rows.
+- **Enter will change what language servers hear** in recorded rows, because it sends only the line break now, not the whole line. Not measured yet.
+- **The recorder:** the scenes are on the trial branch `agents-record-673` (fc67bb5f, only here, never to be merged). It runs on the second Mac after the twentieth's complete round, only with 140 GB free, in `.rust/at-673`, and gets deleted once the recordings are here and compared.
+
 **Merged: `undo-in-open-step` and the list for ten recordings,** with the fifteenth package (fbf1b8b0, pull request 56). The user said yes to the ten.
 
 **Ready to merge: 8a985bc6** (`selection-after-reload`), for the nineteenth package, on top of a6d65e5b. Sent to Port core on 2026-12-31. Port core has it in `nineteenth-bundle`, with a repair of its own on top (79dac629), which I read and tried without finding a mistake. All its test files have run; `edit_history_tests` passes in three parts. As a whole with `--dev`, it went over 24 GB: from 8 tests in one folder right below the package, Blood builds the whole folder, also on 9152f89e. The round's run with `--release` shows whether anything is new. Port core changes question 12's test itself, after the user's yes. **Nothing of mine is open for it.** `main` has b878aac4 (Helix and Mermaid) now: no merge and no branch from it until Port core writes. The complete round on a6d65e5b (bundled as 366bc52c) had found six failures from this branch.
