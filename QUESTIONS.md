@@ -1,6 +1,6 @@
 # Questions for the next stop
 
-As of 2026-12-31. Six are open, and none is urgent. Everything else is below as "I'd do it like this unless you object".
+As of 2026-12-31. Eight are open. Question 15 is needed as soon as the nineteenth package is tested, and question 16 for the package with the Bash rules. The others aren't urgent. Everything else is below as "I'd do it like this unless you object".
 
 ## Please decide
 
@@ -18,8 +18,15 @@ As of 2026-12-31. Six are open, and none is urgent. Everything else is below as 
 12. *Answered: yes, see "Decided" below.*
 13. *Answered: yes, see "Decided" below.*
 14. *Answered: yes, see "Decided" below.*
+15. **May you get the nineteenth package exactly as it was tested, although it isn't in `main` in that form?** `main` has had Helix mode and Mermaid diagrams since 2026-12-31, 13:16 (b878aac4), and the nineteenth was tested without them. Joined, the two need a full review and a complete round of their own, which is planned for the twentieth package. My advice is yes: you'd get the repairs sooner, in the state that was tested. If you say no, the nineteenth and the twentieth become one package.
+16. **May 320 recorded conversations with Claude Code change before the move to red 0.18.1?** With your Bash rules, the port asks Claude Code for its settings before each message, as 0.18.1 does. In all 320 rows of `claude_sessions.jsonl`, this request gets added once before each message, 1,473 times in all, and the numbers of the later requests move on. Nothing else changes: a script compared all rows, and the old red still writes the old rows byte for byte with the changed recorder. They'd be a commit of their own with the reason. At the move, the version number changes in 53 of them. My advice is yes.
 
 ## I'd do it like this unless you object
+
+**The twentieth package**
+- **Mermaid diagrams: count the work instead of the time.** Rust red stops drawing after 200 ms. The port would count its steps and stop after a fixed number of them, chosen so that it takes less than 200 ms on this Mac. Then the same file looks the same on every computer. A diagram that needs more stays visible as source text, as in Rust red.
+- **Helix mode: `:earlier 3` goes back three steps.** Rust red only goes back one, whatever the number is.
+- **Helix mode: a click into another window while typing.** Rust red ends there. In the port, you go on typing in the other file, and each file gets its own undo step.
 
 **The beta**
 - It comes as a package, not as a build on your Mac as `PLAN.md` says.

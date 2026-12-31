@@ -6,6 +6,47 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 
 ## Can lose work, hang or crash the installed red
 
+### The port with Helix mode (`main` since b878aac4): after going to another undo branch, a crash loses what was typed since the last snapshot
+
+- **Where:** `Buffer.choose_redo_node` in `red/text/buffer/history.blood`, called by `navigate_felix_history` in `red/editor/felix/navigation.blood`. It chooses the branch for the next redo, but the journal doesn't learn of the choice.
+- **How it happens:** in Helix mode, with `base ba`, type `i`, `A`, Escape, `u`, `i`, `B`, Escape and Alt-u. Alt-U, `:earlier` and `:later` do the same if they lead into another branch.
+- **What's lost:** after a crash, everything typed since the last snapshot, in all open files. The recovery redoes the wrong branch, notices it (`wrong history target`) and sets the journal aside. A copy stays in `failed-journals`, but red doesn't bring anything back from it.
+- **Status:** tried on 2026-12-31 with `kill -9` and `red --resume` (a6a37622). Rust red has no journal, so only the last snapshot counts there. Vim mode doesn't use this function, and no installed package has Helix mode yet.
+- **Repaired** on `undo-branch-steps`, for the twentieth package. Test: the random actions in `red/editor/session/replay_journal_tests.blood`, which fail without the repair. A real crash with the repair hasn't been tried yet.
+
+### The port with Helix mode (`main` since b878aac4): after a completion, the next letters land inside the word
+
+- **Where:** `apply_felix_completion` in `red/editor/felix/completion.blood`. It puts the old selection back after the edits, so the selection doesn't move along with them. Rust red sets it before the edits (`src/editor/felix.rs:2251`).
+- **How it happens:** in Helix mode, with `foobar` in the first line, type `fo` in the second, accept `foobar` and type `(`. That gives `fo(obar` instead of `foobar(`. Words from open files are affected too, and they're on by default. Snippets aren't.
+- **It can end red:** if the completion makes the last line shorter, the selection is behind the end of the text, and the next step stops at an assert in `pkg/rope/convert.blood`.
+- **Status:** tried on 2026-12-31 in the finished program against Rust red (a6a37622). The end of red was only tried in a small test (6409fdd7). Vim mode doesn't use this function, and no installed package has Helix mode yet.
+- **To be repaired** before the twentieth package.
+
+### red 881ac1915 and the port, in Helix mode: a click into another window while typing ends red
+
+- **How it happens:** in Helix mode, open two files side by side, type `i` and a letter, click into the other file and type another letter.
+- **Where:** the click changes the window, but not the mode, and no undo step is open in the other file. Rust red panics in `src/buffer/history.rs:42`, and the port stops at the assert in `red/editor/edit/replace_range.blood:65`. The cause is only read.
+- **Status:** tried on 2026-12-31 in both finished programs (port a6a37622). What `--resume` brings back after it is still open. Way out: Escape before the click.
+- **To be repaired** in the port before the twentieth package. No installed package has Helix mode yet.
+
+### The port with Helix mode (`main` since b878aac4): `s`, `K` and `*` find wrong places, and `:earlier` with a huge number hangs
+
+- **`$`, `\b`, `\B` and `\z`** match at the end of each selection, as if the text ended there (`query_apply` in `pkg/felix_core/search.blood`). With `foo` and `foobar` in two lines, `%`, `s`, `foo`, Enter, `K`, `^foo$`, Enter and `d` also delete the `foo` of `foobar`. In Rust red, only the first line gets deleted.
+- **`:earlier 99999999999`** goes through each of these steps, although nothing is left to undo (`red/editor/felix/dispatch.blood:171`). Rust red stops at once.
+- **Status:** tried on 2026-12-31 in the finished program (a6a37622) against Rust red. **To be repaired** before the twentieth package.
+
+### The port with Mermaid diagrams (`main` since b878aac4): a short diagram in a Markdown file can end red or fill the memory
+
+- **Where:** `pkg/merman_parse` and `pkg/merman_ascii`, called by `Source.text` in `red/ui/mermaid`. Red draws diagrams while it lays out the window, and `markdown_mermaid` is on by default. Answers from an agent take the same way.
+- **These end the program at once** (`integer_overflow`): in `block-beta`, `columns 99999999999999999999999` or `a:4000000000000000000 b`. In `gantt`, a duration such as `99999999999999999d`, the start date `9223372036854775807-01-01`, or the same number with `dateFormat X`.
+- **An ordinary class diagram ends it, too,** if a name has a letter outside ASCII, such as `class Größe` (`utf8_boundary` in `merman_parse/class_relations.blood`, `match_class_rel_at`). Umlauts in flowcharts, gantt charts and ER diagrams are fine.
+- **This fills the memory:** `space:99999999999` in `block-beta`. It passed 4 GB within 4 seconds. The original stops at 200,000 entries.
+- **This keeps red from answering keys for 2 seconds:** a `gantt` chart of 6.7 KB with 300 excluded days and 120 tasks.
+- **Why:** numbers from the diagram are used without a check. Rust red gives each drawing a deadline that can stop it in the middle (`OperationControl::with_deadline` in `src/mermaid.rs`), but the port has no such limit. `Source.text_timed` would at least measure the time afterwards, but only tests call it. The editor and the conversations call `Source.text`, which doesn't.
+- **Status:** tried on 2026-12-31 with a small program that draws one diagram, as red does (6409fdd7). Not tried in the whole editor yet, so it's open what happens to unsaved text, and whether red ends again when it restores the session.
+- **Way out:** `markdown_mermaid = false` in the settings switches the diagrams off, in Markdown files and in conversations.
+- **No installed package draws diagrams yet.** This has to be repaired before the twentieth package.
+
 ### The port up to the fourteenth package, and red 881ac1915: after undo in Insert mode, a crash loses what comes after it
 
 - **Where:** `replay_transaction` in `red/editor/edit/transactions.blood` and in `src/editor.rs:27732`. Insert mode opens an undo step that starts at the present revision. Undo or redo moves on to another revision, but the open step keeps the old number. The check of a saved session refuses that history: "undo-tree root child 1 starts at an inconsistent revision".
@@ -29,6 +70,15 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **Known limits:** a file above the size limit of a snapshot can't be copied, and neither can a link or a folder with that name. red never writes such a thing. `--resume` then leaves the session as it is and names it. It reads the newest snapshot of a session without a journal once more, to see if it's damaged.
 - **Known gap:** if the newest snapshot has both a journal block of a newer red and a damaged undo history, the port treats it as damaged. It makes the copy and then replaces the file, so the text isn't lost. Read in the code.
 - **Another known gap:** if `--resume` has set a journal aside and red crashes again during its first save, the next `--resume` can stop with "missing journal". That takes two different snapshots with the same number, which only a made-up test has. The journal is in `failed-journals`, with a copy of the newest snapshot, so no text is lost. Read in the code. The ordinary way goes on: tried on 2026-12-29 with the finished fourteenth package, with a crash at 14 moments around that save.
+
+### The port with Helix mode (`main` since b878aac4): after a formatter, the next letters go into the first line
+
+- **Where:** `rebase_felix_views_for` in `red/editor/felix/input.blood`, called by `finish_document_edit` in `red/editor/documents/changes.blood`. A formatter replaces the whole text, and Helix's selection goes to the start of what was replaced.
+- **How it happens:** in Helix mode, with `one`, `two` and `six`, press `j`, and let a formatter add a line, by hand or on save. The cursor is still drawn further down, but `iZ` types into the first line.
+- **After a reload,** the letters go to the right place, but the cursor is drawn at its old one until the next key. **While you type,** a reload that changes your own line moves the insertion to the end of that line.
+- **What's lost:** nothing, `u` brings everything back.
+- **Status:** tried on 2026-12-31 in a test with 36 cases, on the nineteenth package joined with `main`. For `main` itself, only read in the code: it replaces the text there in the same way. In Rust red 881ac1915, a formatter replaces the whole text, too (read, not tried).
+- **Repaired** on `with-helix`, for the twentieth package. Test: `red/editor/felix/outside_edits_tests.blood`. No installed package has Helix mode yet.
 
 ### red 881ac1915 and the port: after `VjI`, a click into another file in Insert mode types into that file
 
