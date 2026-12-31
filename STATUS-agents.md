@@ -2,7 +2,7 @@
 
 **Merged: `undo-in-open-step` and the list for ten recordings,** with the fifteenth package (fbf1b8b0, pull request 56). The user said yes to the ten.
 
-**In its last tests: `selection-after-reload` 8a985bc6,** for the nineteenth package, on top of a6d65e5b. The complete round on a6d65e5b (bundled as 366bc52c) had found six failures from this branch.
+**Ready to merge: 8a985bc6** (`selection-after-reload`), for the nineteenth package, on top of a6d65e5b. Sent to Port core on 2026-12-31. **Still running or queued:** `macros_tests`, `fixes_input_tests`, `edit_history_tests` and eight files in `red/editor/terminals`. Question 12's test fails and waits for the user. The complete round on a6d65e5b (bundled as 366bc52c) had found six failures from this branch.
 - **An agent's and a server's edit leave the cursor and a running selection as in Rust red 881ac1915 again** (4004991d), because their recordings say so. The version for both is on `front-follows-text` (2f21114d) and waits for the pin with red's pull request 677. A reload, a formatter and trimming still take cursor, selection and window along.
 - **A look at a terminal while typing** (bc91389a, 8a985bc6): the insertion, its undo step and several cursors wait, as `random_8` wants it. If somebody else edits the file meanwhile, the insertion starts anew on the way back, so no older text gets deleted. A revert counts, too: without that, Ctrl-U took an old letter along. `in_front` in `Documents` knows the file that the user sees while an agent's call selects another one.
 - **Row 239, step 12 of `agent_servers.jsonl`** has another cursor (b7716b2f), decided by Port core. It's the only changed field, and all 278 rows match.
