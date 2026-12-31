@@ -1,0 +1,106 @@
+// Which selection belonged to which state of the undo tree. In Rust red, both ends follow the edits.
+namespace red.editor
+
+/// Undo steps, in all buffers together. Older ones follow the edits.
+priv const MAX_REMEMBERED_ENDS: u64 = 1000
+
+/// Every edit of a document begins here, so also those that leave Visual mode only afterwards. A plugin can switch to
+/// another document for its edit. The selection isn't in that one. One that a dot makes doesn't count.
+priv fn note_selection_on_screen(mut editor: Editor, id: red.text.buffer.BufferId) {
+    let shown = current_buffer(editor.documents).id() == id && editor.selection.document == .Some(id)
+        && !editor.input.replaying_semantic_change
+    let ends: Option<SelectionEnds> = if shown {
+        selection_on_screen(editor.documents, editor.input.mode, editor.selection)
+    } else { .None }
+    editor.marks.selection_on_screen = ends
+}
+
+/// Remember the last selection before an undo step, undo or redo leaves this state of the text. Undo then puts it back
+/// exactly, as in Neovim. In Rust red both ends follow the edits, so after Vd and u the range has a line too many
+/// (BUGS.md). This isn't part of a session, so after --resume they follow the edits here as well.
+priv fn remember_selection_ends(buffer: red.text.buffer.Buffer, mut marks: Marks, starts_step: bool) {
+    let .Some(ends) = selection_ends(buffer, marks) else { return }
+    ends.selection.edited = ends.selection.edited || starts_step
+    marks.remembered_ends.retain { old =>
+        old.buffer_id != ends.buffer_id || old.history_revision != ends.history_revision
+    }
+    if marks.remembered_ends.len() == MAX_REMEMBERED_ENDS { let assert .Ok(_) = try marks.remembered_ends.remove(0) }
+    marks.remembered_ends.push(ends)
+}
+
+/// Of the selection on the screen, or of the last one.
+priv fn selection_ends(buffer: red.text.buffer.Buffer, marks: Marks) -> Option<SelectionEnds> {
+    let id = buffer.id()
+    let on_screen = noted_selection(buffer, marks)
+    if on_screen.is_some() { return on_screen }
+    let selection = marks.last_visual_selections.lookup(id)?
+    let start = named_mark(marks, id, std.text.Char('<'))?
+    let end = named_mark(marks, id, std.text.Char('>'))?
+    .Some(SelectionEnds {
+        buffer_id: id, history_revision: buffer.undo_history().current_revision(), selection,
+        start_char: start.char_index, end_char: end.char_index
+    })
+}
+
+/// The selection on the screen, if it was noted for this state of the text.
+priv fn noted_selection(buffer: red.text.buffer.Buffer, marks: Marks) -> Option<SelectionEnds> {
+    let ends = marks.selection_on_screen?
+    let revision = buffer.undo_history().current_revision()
+    if ends.buffer_id == buffer.id() && ends.history_revision == revision { .Some(ends) } else { .None }
+}
+
+/// The first change of a step. From now on, undo brings back the selection that belongs to the text it reaches.
+priv fn note_edited_selection(buffer: red.text.buffer.Buffer, mut marks: Marks) {
+    let _ = marks.last_visual_selections.modify(buffer.id()) { last => last.edited = true }
+    // Agents and plugins can edit while the user is still selecting.
+    let by_user = buffer.undo_history().active_transaction() is .Some(step) && step.origin is .User
+    if by_user && noted_selection(buffer, marks).is_some() { marks.screen_selection_edited = true }
+}
+
+/// After undo or redo. A newer selection stays if its text is still there and wasn't edited after it. Neovim always
+/// gives it up.
+priv fn recall_selection_ends(buffer: red.text.buffer.Buffer, mut marks: Marks, text_is_gone: bool) {
+    let id = buffer.id()
+    let revision = buffer.undo_history().current_revision()
+    let known = marks.remembered_ends.find { old => old.buffer_id == id && old.history_revision == revision }
+    let .Some(ends) = known else { return }
+    let .Some(last) = marks.last_visual_selections.lookup(id) else { return }
+    if last.number != ends.selection.number && !last.edited && !text_is_gone { return }
+    marks.last_visual_selections.insert(id, ends.selection)
+    marks.visual_selections_changed = true
+    set_special_mark_at_char(buffer, mut marks, std.text.Char('<'), ends.start_char, .Left)
+    set_special_mark_at_char(buffer, mut marks, std.text.Char('>'), ends.end_char, .Right)
+}
+
+/// When a document is closed, its history is over.
+priv fn forget_selection_ends(mut marks: Marks, id: red.text.buffer.BufferId) {
+    marks.remembered_ends.retain { old => old.buffer_id != id }
+}
+
+/// Where the text of the last selection starts and ends. After V these are whole lines.
+priv fn last_selected_text(buffer: red.text.buffer.Buffer, marks: Marks) -> Option<(u64, u64)> {
+    let ends = selection_ends(buffer, marks)?
+    if ends.selection.mode != .VisualLine {
+        return .Some((ends.start_char, std.num.min(ends.end_char + 1, buffer.char_len())))
+    }
+    let first = buffer.char_idx_to_position(ends.start_char).line
+    let last = buffer.char_idx_to_position(ends.end_char).line
+    let length = buffer.line_char_len_without_ending(last)
+    .Some((
+        buffer.position_to_char_idx(red.text.undo.TextPosition.new(first, 0)),
+        buffer.position_to_char_idx(red.text.undo.TextPosition.new(last, length))
+    ))
+}
+
+/// Whether one of the edits replaced all of it. U, ~ and r keep the length, and the text its place.
+priv fn removes_text(edits: [red.text.undo.AppliedTextEdit], text: (u64, u64)) -> bool {
+    let (start, end) = text
+    for edit in edits {
+        let removed = edit.end_char - edit.start_char
+        if removed == edit.new_char_len { continue }
+        if removed > 0 && edit.start_char <= start && end <= edit.end_char { return true }
+        start = edit.transform(start, .Right)
+        end = edit.transform(end, .Left)
+    }
+    false
+}

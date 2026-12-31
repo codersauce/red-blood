@@ -91,6 +91,7 @@ These compile, but behave differently from the Rust they resemble.
 - **`lines()` drops a `\r` at the very end of the text.** Rust keeps it, because no line feed follows. Use `text_lines` from `red.text.unicode_utils`.
 - **The environment of a program:** `.Replace` of `red.system.children` passes on every entry, and a program reads the first of a name. Take the old one out before you add yours. Rust's `.env()` replaces it.
 - **Text positions are bytes.** Slicing `text[a..b]` inside a character ends the program, as in Rust. Rust's `chars()` gives characters, Blood's gives `u32`.
+- **A slice that you pass on directly gets copied:** `text[at..].starts_with(x)` copies everything from `at` on (measured with 0.0.25, 22 µs for 1.5 MB). In a loop over a long text that's quadratic. Use `text.matches_at(at, x)`, or give the slice a name first, as in `let rest: view str = text[at..]`.
 - **Arguments can change each other:** in `f(p, g(mut p))`, `f` may get `p` after `g` changed it (Blood issue #917). Copy `p` first.
 - **`Map` keeps insertion order** until something is removed, and Rust's `HashMap` has none. Sort where the Rust sorts. Use `std.SecureMap` for keys that come from outside.
 - **Unicode versions:** Blood knows Unicode 18, Rust 17. `is_alphanumeric` differs for 12,833 characters, and Blood's `upper_char` gives one character where Rust gives `SS` for `ß`. Use `unicode.is_alphanumeric`, and `transform_case` from vimlet, or compare every character with Rust.
