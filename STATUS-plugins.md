@@ -1,8 +1,19 @@
 # The third port session: phase 7, "Plugins"
 
-In `~/code/red-port.plugins`. The first session owns `STATUS.md`, `main` and all merges. Last updated 2026-12-30.
+In `~/code/red-port.plugins`. The first session owns `STATUS.md`, `main` and all merges. Last updated 2026-12-31.
 
-**Files I'm changing** (`marks-after-undo`): `red/editor/marks.blood`, `selection_memory.blood` (new), `selection.blood`, `edit_history.blood`, `input/enter_mode.blood`, `state/marks.blood`, `state/selection.blood`, `edit/anchors.blood`, `edit/replace_range.blood`, `documents/changes.blood`, and one line each in `documents/buffers.blood`, `onboarding/learning.blood` and `session/restore.blood`.
+**Files I'm changing** (`mermaid-limits`): `pkg/merman`, `pkg/merman_ascii`, `pkg/merman_model`, `pkg/merman_parse`, `pkg/dugong/licenses`, `red/ui/mermaid`, `red/plugin/panel/text_panel` and `tools/recorder/merman`.
+
+**READY TO READ: `mermaid-limits` (24de6fbf, pushed), for the twentieth package.** All recordings and the editor's Markdown tests on this commit are still running. In it:
+- Limits for the steps and the memory of a diagram, and the drawing runs beside the typing.
+- **Nothing gets lost silently:** a drawing in which an edge, a label, an end sign or a frame would be missing or wrong is refused with the reason, and the source stays visible. Of 2,800 ordinary diagrams this refuses 629, all of them drawn by merman. 1,163 are the same as merman's, and 1,003 are complete but look different.
+- The ER parser is ported anew, and names, titles and arrows are read as in merman.
+- Recordings of 700 ordinary diagrams and 131 rare options from merman 0.13.1. No old recording changed.
+- The licence texts of what merman and dugong contain of others.
+
+**Next: merman's layout and routing,** on a branch of its own, about 30,500 lines of Rust in nine steps. The list went to Port core. Notes beside a state, nested frames and a direction inside a frame come with it. Six parsers (flowchart, class, state, block, architecture, C4) still draw many invalid diagrams that merman refuses.
+
+**The seventeenth package is merged,** with `block-start-exception` and `marks-after-undo` from below.
 
 **The fifteenth package is merged** (fbf1b8b0, 2026-12-30), and the user has said yes to its ten recordings. **Its round was through on 730763a0 and 9b1fc966** (`typing-bundle`). The two differ only in test code, a fixture and notes, and give the same program (d2878627). Everything passed. Ten recordings of `completions.jsonl` with an undo while typing count with the port's own values from the undo on. The table is in `.jobs/typing-bundle/table.md`, and Port core has it.
 
@@ -14,7 +25,7 @@ In `~/code/red-port.plugins`. The first session owns `STATUS.md`, `main` and all
 
 **Rule since 2026-12-29 (Port core): a frozen commit needs all recordings,** so `tools/play-recordings --all` and `--plugins` beside the last package's results, not only the tests around the change. Without `--all`, `play-recordings` leaves out whatever phase 3b didn't need yet, such as recordings that change text. The "518 of 518" therefore says nothing about most of them. The same was missed twice that day: `found.jsonl` on `marks-after-undo`, and `completions.jsonl` on `undo-in-open-step`.
 
-**READY TO MERGE: `block-start-exception` (b29ddfb5, pushed), the seventeenth package.** It has main 89119c76 (Blood 0.0.28, the sixteenth package), the selections of `marks-after-undo` with `marks-after-join`, the exception for two recordings, and the tools' branches 9cb205a8 and 1221abb6. The ends of the last selection stay right after joins, undo, redo, changes in place and a dot, as in Neovim. **The complete list ran on exactly this commit on 2026-12-30, and all of it passed.** Port syntax's part passed too. The table is in `.jobs/marks-after-undo/table.md`, and the text for the pull request in `pr.md` beside it. Port core tells the user about the exception, and they can object until the merge.
+**Merged: `block-start-exception` (b29ddfb5, pushed), the seventeenth package.** It has main 89119c76 (Blood 0.0.28, the sixteenth package), the selections of `marks-after-undo` with `marks-after-join`, the exception for two recordings, and the tools' branches 9cb205a8 and 1221abb6. The ends of the last selection stay right after joins, undo, redo, changes in place and a dot, as in Neovim. **The complete list ran on exactly this commit on 2026-12-30, and all of it passed.** Port syntax's part passed too. The table is in `.jobs/marks-after-undo/table.md`, and the text for the pull request in `pr.md` beside it. Port core tells the user about the exception, and they can object until the merge.
 
 **An earlier run of the list, on 89fea366** (2026-12-29, Blood 0.0.25), had the same results. The scripts are in `.jobs/marks-after-undo/s16`, and take the Blood version from the commit.
 
