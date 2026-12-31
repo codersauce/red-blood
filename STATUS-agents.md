@@ -19,7 +19,13 @@
 - **After the merge:** tell Port catch-up about `follow_insertion` in `red/editor/events/process.blood` and about the wait for emptied files.
 
 **`with-helix` (6409fdd7), read and tried on `helix-outside`, 2026-12-31:** Port core joined the nineteenth package with Helix mode and Mermaid. No mistake found in how my code was joined. Eight new tests in `red/editor/felix/outside_selections_tests.blood`: several selections, Select mode, typing at several places, a revert, a second window, a file that isn't in front, a snippet with two cursors, and that an edit of the user's own never counts as one from outside.
-- **In a snippet:** if somebody replaces the snippet's own line, the snippet ends, as in Vim mode. In Helix mode, the next letters then go into the middle of the old default text (`aXY1`), where the cursor is. No text is lost. Nothing changed.
+- **Merged into `with-helix`** by Port core.
+
+**Ready to merge: cc8b0ddc** (`rows-in-own-file`), the small branch after the nineteenth package, three commits on top of with-helix ab4cec24:
+- **9800684a:** after `VjI`, another file no longer gets the text for the other rows on Escape, also not after going back. Tests: `rows_in_own_file_tests`. Port terminals builds on this one for the click in Helix mode.
+- **5bf62ee8:** two entries in `BUGS.md` (the cursor after Backspace and Escape in a file that you left in Insert mode, and split or joined lines), and `split_lines_tests` with 560 cases. It holds the numbers of cases that are still wrong (15, 50 and 70), and fails if they change.
+- **cc8b0ddc:** if somebody replaces a snippet's own line in Helix mode, the next letters go in front of the place (`XYa1`), as in Vim mode, no longer into it (`aXY1`).
+- **Tests:** its own and the ones around it, on this Mac, `blood check` and lint. No recordings were run on it. `VjI` with a change of file isn't in any recording.
 
 **Before that, up to 5da9dbaa:**
 - **Speed, asked for by Port core:** a whole new text is compared once (311c4d1b), the window uses that comparison (c962e552), and all comparisons of an edit share 250 ms (d3bb174f). While typing, 2 MB with every line changed take 256 ms instead of 1,047, and an added line in 60 MB takes 11 instead of 442. Three runs each on this Mac. The final numbers come from the second Mac.
