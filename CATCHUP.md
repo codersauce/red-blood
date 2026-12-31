@@ -685,7 +685,7 @@ The rows are counted without `calm_blood` and the configurations' names. "Flare"
 
 **In the port since the package before the pin** (question 9, "Claude Code's rules for `Bash`" above). So the recorder needs no patch for them any more, and the port takes red's own `AGENT_WORKFLOW.md`. The 320 conversations in `claude_sessions.jsonl` already have red's new request. With the pin, only the version changes in 53 of them.
 
-**New:** 320 other conversations, as an additional file. Without the change in the recorder's `note()`, red 0.18.1 takes another course in 314 of the 320, because the request moves the random steps. They replace nothing.
+**New:** 320 other conversations in `claude_answered_sessions.jsonl`, in which Claude Code may also answer that request. That moves the random steps, so 314 of the 320 take another course. They replace nothing, and the recorder writes both files. The port plays all of them the same.
 
 **Mermaid and Helix between the two pins,** as work of their own, since both are in the port now:
 
