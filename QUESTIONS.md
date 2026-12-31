@@ -1,6 +1,6 @@
 # Questions for the next stop
 
-As of 2026-12-31. Seven are open: 1, 2, 3, 4, 6, 7 and 18. None of them is urgent. Everything else is below as "I'd do it like this unless you object".
+As of 2026-12-31. Eight are open: 1, 2, 3, 4, 6, 7, 18 and 19. Question 19 is the most important one. None of them is urgent. Everything else is below as "I'd do it like this unless you object".
 
 ## Please decide
 
@@ -22,6 +22,11 @@ As of 2026-12-31. Seven are open: 1, 2, 3, 4, 6, 7 and 18. None of them is urgen
 16. *Answered: yes, see "Decided" below.*
 17. *Answered: yes, see "Decided" below.*
 18. **May six of red 0.18.1's own recordings expect something else at their last step?** They're the ones named `a_key_that_only_joins_lines_ends_visual_mode_too`, and they end with `gv` after lines were joined. Rust red then selects the whole joined line, the port only the text that was selected before, as Neovim does (`PLAN.md`). It's the difference that the port already has today. My advice is yes: all steps before the `gv` get compared as usual, and the last one with Neovim's selection. If you say no, the port selects the whole line, as Rust red does. It's only needed for the move to 0.18.1.
+19. **May `red --resume` try again after it ended early, and then show your text plainly?** Today, if red is killed while it restores a crashed session, the next `--resume` opens an older snapshot. What you typed after that snapshot, normally up to five seconds, is only in an archive on the disk. And if the text itself ends red at the first picture, each `--resume` can end again. I'd change two things:
+    - **One more try:** the next `--resume` repeats your newest edits again. Only if that ends twice in a row do they go to the archive.
+    - **A careful start:** if restoring worked but the first picture ended red twice, red shows your newest text without colors, diagrams, pictures and plugins, and says so.
+
+    For that, red writes a small new file beside the session, which older packages should ignore. That gets tested with them. A text that ends red then does so once more than today, before it's shown plainly. My advice is yes, for the twenty-first package. Rust red has no such record of each key, so it's a decision of the port alone.
 
 ## I'd do it like this unless you object
 
