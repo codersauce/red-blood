@@ -1,6 +1,6 @@
 # The fifth port session: catching up with red
 
-Port core owns `STATUS.md`, `main` and all merges. Last updated 2026-12-30. What each change of red means for the port is in `CATCHUP.md`. Older notes are in this file's history.
+Port core owns `STATUS.md`, `main` and all merges. Last updated 2026-12-31. What each change of red means for the port is in `CATCHUP.md`. Older notes are in this file's history.
 
 **The pin is in `main`** (62c2b3f3, PR 34): red 881ac1915 and vimlet 0.2.2, with all recordings. 
 
@@ -16,16 +16,14 @@ Port core owns `STATUS.md`, `main` and all merges. Last updated 2026-12-30. What
 - **Waits for the user's yes (questions in `QUESTIONS.md`):** the recordings, and with them the color rule of #649 and Ctrl-w Tab. The text of "What's new" too.
 - **The round on Blood 0.0.28 is through** (`pin-red-0181` at 08b3ac91): all 13 owner tests, the 11 in `before_stop`, `definition` and `stderr_watch`, the release build, and 20 of 21 checks in `check-sessions`. Against the old code, the new tests fail, as they should.
 - **The one failure there was the check itself:** it left the disk full for the next session. `pin-red-0181` at 0f04f71b makes room first, as Port core decided. It passes with Rust red and the port, so the first three pieces for the pin are tested. The pin now only waits for questions 10 and 11.
-- **`after-selections`** (c75d0c6d) is the bundle for the eighteenth package: b29ddfb5 with `no-browser`, `detach-without-room` and `macro-limits` (Port plugins). `blood check`, lint and the 19 startup tests pass. The round on the second Mac waits for Port core's word and for the end of Port plugins' list. If `main` gets something else, it's merged in first.
-  - **Tests in the round:** all of the editor's with `test-parts`, the owner tests in `red/detach`, and all recordings with `--all` and `--plugins` on exactly the commit that gets merged.
-  - **compare-keys:** `--edit` and `--more` from 0, 7000, 7300 and 7600 beside Port plugins' lines for b29ddfb5 (`.jobs/final/s16-keys-*` in the big lane), where only seed 7327 may differ, by going away. Also from 9000, which nobody has used. A difference there runs again with b29ddfb5.
-  - **Scripts:** `.jobs/after-selections/.jobs/round/` (not in git): `start.sh COMMIT big|side m3|source PART`, in the background. `m3.sh` has the parts with the finished program (first `build`, then tell Port syntax the path and both sums), `source.sh` those that compile. Not run yet.
-  - **Finished program:** check-editor, check-sessions, check-older, check-flare, check-preferences, check-recovery, check-escape, check-unsaved, crash-red, crash-files.
-  - **Tools with `no_browser`:** `tools/package` builds the program for the whole round, with its SHA-256 at the start and end of each part. Then compare-packs once, compare-purge, `record-author --check` (no network, no login) and time-plugins. The recorders run with the pin.
-  - **Linux:** Port syntax, both halves on the same commit.
-  - **Start:** only when Port core writes after the seventeenth's merge.
-- **`detach-without-room`** (2644c9bc, ready for the bundle with `no-browser`, from `main` 89119c76, by me): a detached session starts on a full disk too, with the warning in each window. Port core has read 3100c75f, and Ada has reviewed it. Passed at 3100c75f on the second Mac: the release build, all 21 checks in `check-sessions` and two of `check-editor`. The stricter check from Ada's third finding passed twice with the same program, and fails with 82cb54f2. For a later package. Files: `red/startup.blood`, `red/startup_tests.blood`, `tools/check-sessions`, one line in `PLAN.md`.
-- **`no-browser` (bb289960) is ready for the pull request after the selections:** no tool of ours can open the browser any more. Mine did on 2026-12-30, with red's release page.
+- **`after-selections` is ready to merge: bddcd18b**, the bundle for the eighteenth package (`no-browser`, `detach-without-room`, `macro-limits`, `session-checks`, on `main` dfc221c4). Port core decides about the merge.
+  - **The complete round ran on c75d0c6d** and is through: the program failed nothing, on both Macs and on Linux. bddcd18b differs only in `BUGS.md`, `STATUS.md` and `tools/check-sessions`. The table is in `.jobs/after-selections/.jobs/table.md` (not in git).
+  - **The package:** archive f5820202…, program f0c30b08…, built once. Port syntax keeps it read-only.
+  - **`session-checks`** (43b8e08a): `check-sessions --without NAME` for older owners from before a repair, and a mistyped name is an error. The eight pairings that failed in the first run pass with it.
+  - **Asked Port core:** whether `compare-packs` may treat `red-blood` and `red` as the same folder, with one more download of the packs, for the nineteenth.
+  - **For later rounds:** `compare-keys` stops a recording after five seconds. Seeds 132 and 8112 (`--more`) only differ because of that.
+- **`detach-without-room`** (2644c9bc, in the bundle, from `main` 89119c76, by me): a detached session starts on a full disk too, with the warning in each window. Port core has read 3100c75f, and Ada has reviewed it. Passed at 3100c75f on the second Mac: the release build, all 21 checks in `check-sessions` and two of `check-editor`. The stricter check from Ada's third finding passed twice with the same program, and fails with 82cb54f2. For a later package. Files: `red/startup.blood`, `red/startup_tests.blood`, `tools/check-sessions`, one line in `PLAN.md`.
+- **`no-browser` (bb289960) is in the bundle:** no tool of ours can open the browser any more. Mine did on 2026-12-30, with red's release page.
 - **Until Port core writes,** no recording into the project (questions 10 and 11 are open). The big lane only after asking Port plugins.
 - **Not to build:** D and E, until the user's yes (question 9).
 - **Files I'm changing on `pin-red-0181`:** `tools/recorder/{setup,save-patch,copy-terminals,record-terminals,shared_terminals.rs,red-rules.patch,red-removed.patch}` and two files in `red_parts/`.
