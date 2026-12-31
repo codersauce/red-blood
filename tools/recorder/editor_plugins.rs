@@ -95,7 +95,10 @@ fn use_config_folder(folder: &Path) -> bool {
             let _ = std::fs::set_permissions(file.path(), std::os::unix::fs::PermissionsExt::from_mode(0o755));
         }
     }
-    std::env::set_var("PATH", format!("{}:/usr/bin:/bin", folder.join("bin").display()));
+    // tools/no_browser.py puts a folder in front, where `open` does nothing. It has to stay ahead of the real one.
+    let path = std::env::var("PATH").unwrap_or_default();
+    let stand_ins = path.split(':').find(|part| part.ends_with("/tools/stand_ins")).expect("the folder of tools/no_browser.py in PATH");
+    std::env::set_var("PATH", format!("{}:{stand_ins}:/usr/bin:/bin", folder.join("bin").display()));
     for name in ["RUSTUP_HOME", "CARGO_HOME"] {
         std::env::set_var(name, folder.join("rust"));
     }
