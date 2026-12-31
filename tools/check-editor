@@ -1278,14 +1278,37 @@ def waiting_mention():
         editor.quits()
 
 
+# The stand-in, which also reports the user's rules, as they are at each question.
+CLAUDE_WITH_RULES = f"""#!{sys.executable}
+import json, os, pathlib, sys
+sys.dont_write_bytecode = True
+sys.path.insert(0, {str(ROOT / "red/providers/fixtures")!r})
+import stand_in_claude
+
+class Answers(dict):
+    def get(self, kind, other):
+        answer = super().get(kind, other)
+        if kind != "get_settings":
+            return answer
+        rules = pathlib.Path(os.environ["HOME"], "rules.json")
+        return {{**answer, "effective": json.loads(rules.read_text()) if rules.exists() else {{}}}}
+
+stand_in_claude.ANSWERS = Answers(stand_in_claude.ANSWERS)
+stand_in_claude.main()
+"""
+
+
 class Talk:
     """A conversation with the stand-in for Codex, or the one for Claude Code, in a folder of its own."""
     def __init__(self, folder, claude=False):
         home = Path(folder).resolve() / "home"
-        program = ROOT / "red/providers/fixtures/stand_in_claude.py"
+        program = home / "claude"
         words = ["-c", "agent.backend=claude", "-c", f"agent.claude_command={json.dumps(str(program))}", str(home / "text")]
         self.editor = Editor(str(BINARY[0]), home, settings=TERMINAL, words=words if claude else None)
-        if claude:  # It asks about the folder by itself, before red starts it. See claude_setup.
+        if claude:
+            program.write_text(CLAUDE_WITH_RULES)
+            program.chmod(0o755)
+            # It asks about the folder by itself, before red starts it. See claude_setup.
             trusted = {"projects": {str(self.editor.folder): {"hasTrustDialogAccepted": True}}}
             (home / ".claude.json").write_text(json.dumps(trusted))
         self.trusted = claude
@@ -1398,50 +1421,41 @@ def asked_for_a_terminal():
         talk.editor.quits()
 
 
-def handed_to_claude():
-    """Claude Code's own rules don't apply in a terminal that the user hands over. The question says so, and in a small
-    window nobody hands it over before they have scrolled there."""
-    def says_so():
-        rows = {}
-        for (row, _), character in sorted(drawn(before, talk.editor.seen).items()):
-            rows[row] = rows.get(row, "") + character
-        return {"rules", "Bash"} <= set(" ".join(rows.values()).split())
+def rules_of_claude():
+    """The user's rules for Claude Code hold in a terminal that they hand over: a denied command never gets there, and one
+    that a rule is about asks each time. New rules count from the next message on."""
+    def runs(command, question=b"", keys=""):
+        arguments = {"terminal": "%shell", "command": command}
+        return json.loads(talk.asks(f"call: run_in_terminal {json.dumps(arguments)}", question, keys))
 
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as folder:  # As in agent_terminals.
         talk = Talk(folder, claude=True)
+        rules = talk.editor.home / "rules.json"
+        rules.write_text(json.dumps({"permissions": {"deny": ["Bash(touch denied*)"], "ask": ["Bash(echo asked*)"]}}))
         talk.editor.command("terminal")
         talk.editor.read(1)
         talk.editor.type("echo mine-$((6 * 7))\r")
         talk.editor.until(lambda: b"mine-42" in talk.editor.seen, "the user's shell answers")
         talk.editor.type("\x17k\x17a")
         talk.editor.read(0.5)
-        wish = f"call: request_terminal {json.dumps({'terminal': '%shell', 'access': 'run'})}"
-        before = drawn({}, talk.editor.seen)
-        talk.sends(wish, b"Decline")
-        assert says_so(), "the question doesn't say that Claude Code's rules don't apply"
-        talk.editor.type(DECLINE)
-        assert talk.said(talk.hears(wish))["declined"], "the agent has a terminal that the user declined"
+        told = talk.calls("request_terminal", {"terminal": "%shell", "access": "run"}, b"Decline", THIRD)
+        assert told["access"] == "run", f"the agent hasn't got the terminal: {told}"
 
-        # Smaller before red asks: what was in sight once counts as read, also after the window has changed.
-        before, talk.editor.before, talk.editor.seen = {}, {}, b""
-        fcntl.ioctl(talk.editor.terminal, termios.TIOCSWINSZ, struct.pack("HHHH", 12, 40, 0, 0))
-        talk.editor.read(1)
-        before = drawn({}, talk.editor.seen)
-        talk.sends(wish, b"Decline")
-        assert not says_so(), "the window is too large for this check"
-        talk.editor.type(THIRD)
-        talk.editor.read(1)
-        assert len(talk.heard()) < talk.turns, "the terminal is handed over before the end of the question was in sight"
-        read = False
-        for _ in range(20):
-            talk.editor.type("\x1b[B")
-            talk.editor.read(0.1)
-            read = read or says_so()
-        assert read, "scrolling through the question doesn't show that Claude Code's rules don't apply"
-        talk.editor.type("\r")
-        assert talk.said(talk.hears(wish))["access"] == "run", "the agent hasn't got the terminal"
-        told = talk.calls("run_in_terminal", {"terminal": "%shell", "command": "echo typed-$((6 * 7))"})
-        assert "typed-42" in told["output"], f"after the terminal is handed over, a command in it gives {told}"
+        for command in ("touch denied", "true && touch denied"):
+            told = runs(command)
+            assert told["isError"] and "touch denied*" in json.dumps(told), f"after {command!r} the agent hears {told}"
+        for _ in range(2):
+            told = talk.said(json.dumps(runs("echo asked-$((6 * 7))", b"asks before this", SECOND)))
+            assert "asked-42" in told["output"], f"after a yes the agent hears {told}"
+        told = talk.said(json.dumps(runs("echo asked-again", b"asks before this", DECLINE)))
+        assert told["declined"], f"after a no the agent hears {told}"
+        told = talk.said(json.dumps(runs("echo free-$((6 * 7))")))
+        assert "free-42" in told["output"], f"a command without a rule gives {told}"
+
+        rules.write_text(json.dumps({"permissions": {"deny": "in a form that red doesn't know"}}))
+        told = talk.said(json.dumps(runs("echo free-again", b"could not check this", DECLINE)))
+        assert told["declined"], f"after a no to an unchecked command the agent hears {told}"
+        assert not (talk.editor.folder / "denied").exists(), "a denied command ran"
         talk.editor.quits()
 
 
@@ -1635,6 +1649,69 @@ def closed_terminal():
     with ThreadPoolExecutor(len(cases) + 3) as pool:
         for done in [pool.submit(one, case) for case in cases] + [pool.submit(line_mode), pool.submit(beside), pool.submit(detached)]:
             done.result()
+
+
+def helix_in_a_session():
+    """A detached session has workers of its own. In Helix mode, `]g`, `[g`, `Space g` and shell commands wait for theirs."""
+    escape = crash_red.SENT["Escape"]
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as folder:  # A socket's path has to be short.
+        home = Path(folder).resolve() / "h"
+        config = crash_red.empty_home(home)[0] / "config.toml"
+        config.write_text('editing_model = "helix"\n' + config.read_text())
+        project = home / "folder"
+        file = project / "file"
+        file.write_text("one\ntwo\nthree\nfour\nfive\n")
+        git = ["git", "-c", "user.name=a", "-c", "user.email=a@example.com", "-C", str(project)]
+        for words in (["init", "-q"], ["add", "."], ["commit", "-q", "-m", "a"]):
+            subprocess.run([*git, *words], check=True, env={**os.environ, "HOME": str(home), "XDG_CONFIG_HOME": str(home / ".config")})
+        file.write_text("one\nTWO\nthree\nFOUR\nfive\n")
+        child = home / "child"
+        try:
+            owner = Window(str(BINARY[0]), home, "--detach=w", str(file))
+            assert owner.wait_for(rb"NOR"), f"the detached red shows no text: {owner.seen[-300:]!r}"
+            owner.end()
+            window = Window(str(BINARY[0]), home, "--attach", "w")
+            assert window.wait_for(rb"NOR"), f"the session shows no text: {window.seen[-300:]!r}"
+            window.read(0.5)
+
+            def then(name, keys, text):
+                for key in keys:
+                    window.type(key)
+                    window.read(0.2)
+                window.read(1)  # A shell command's output arrives later.
+                window.type(f"{escape}:w\r")
+                end = time.time() + 10
+                while file.read_text() != text:
+                    assert time.time() < end and window.read(0.1), f"{name}: the session saves {file.read_text()!r}"
+
+            then("next_change", ["]", "g", "i", "1", escape], "one\n1TWO\nthree\nFOUR\nfive\n")
+            then("change_before", ["g", "e", "[", "g", "i", "2", escape], "one\n1TWO\nthree\n2FOUR\nfive\n")
+            then("pipe", ["g", "g", "x", "|", "tr a-z A-Z", "\r"], "ONE\n1TWO\nthree\n2FOUR\nfive\n")
+            then("output", ["g", "g", "!", "printf new", "\r"], "newONE\n1TWO\nthree\n2FOUR\nfive\n")
+            for key in (" ", "g"):
+                window.type(key)
+                window.read(0.2)
+            end = time.time() + 10
+            while not (window.shows("Changed files") and window.shows("file modified")):
+                assert time.time() < end and window.read(0.2), f"Space g doesn't list the changed file: {window.rows()}"
+            window.type(escape)
+            window.read(0.3)
+            for key in ("x", "|", f"echo $$ > {child}; exec sleep 67", "\r"):
+                window.type(key)
+                window.read(0.2)
+            end = time.time() + 10
+            while not (child.exists() and child.read_text().strip()):
+                assert time.time() < end and window.read(0.1), "the last shell command never starts"
+        finally:
+            started = time.time()
+            status = Window(str(BINARY[0]), home, "--stop", "w").end(None)
+        assert status == 0, "the session doesn't stop while a shell command runs"
+        assert time.time() - started < 10, "the session needs too long to stop"
+        pid = int(child.read_text())
+        end = time.time() + 5
+        while running(pid) and time.time() < end:
+            time.sleep(0.05)
+        assert not running(pid), "the shell command goes on without its session"
 
 
 def texts_beside_terminals():
@@ -2539,8 +2616,8 @@ CHECKS = [
     text_from_the_shell, other_stdin, closed_terminal,
     git_message, claude_setup, blood_mode, blood_moments,
     terminal, ends_terminals, failed_terminals, agent_terminals, waiting_mention, taken_from_a_waiting_message,
-    asked_for_a_terminal, handed_to_claude, asks_before_harm, agent_questions,
-    texts_beside_terminals, inline_discussions
+    asked_for_a_terminal, rules_of_claude, asks_before_harm, agent_questions,
+    helix_in_a_session, texts_beside_terminals, inline_discussions
 ]
 
 
@@ -2566,7 +2643,7 @@ def main():
                          second_window, agent_check,
                          text_from_the_shell,
                          other_stdin, closed_terminal, git_message, claude_setup, ends_terminals, failed_terminals, agent_terminals,
-                         waiting_mention, taken_from_a_waiting_message, texts_beside_terminals, asked_for_a_terminal, handed_to_claude, asks_before_harm, agent_questions,
+                         waiting_mention, taken_from_a_waiting_message, helix_in_a_session, texts_beside_terminals, asked_for_a_terminal, rules_of_claude, asks_before_harm, agent_questions,
                          inline_discussions):
                 check()
             else:

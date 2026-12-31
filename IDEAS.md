@@ -195,29 +195,20 @@ This was called "Save the preferences and the last snapshot at the same time whi
 - **Effort:** small to medium, but it touches crash safety: a review by Ada and Port core, and `crash-red`.
 - **My advice:** only together with "Take keys while the first snapshot is written", because both change the same order of steps. By itself, 4.5 ms aren't worth it.
 
-## Text outside ASCII: what's left after counting in groups
+## Text outside ASCII: walk through the text's pieces once while counting
 
-Counting characters like `é` and emoji in groups is built (`count-in-groups`, see "What was tried" in `SPEED.md`). Both leftovers were measured again on 2026-12-29 (the fourteenth package, M3 Max, alone, three rounds). They're separate ideas, and neither comes near saving or crash recovery.
+Three repairs for such text are built: counting in groups (`count-in-groups`), counting a line only up to the cursor, and the common letters without a table (both `count-to-cursor`, the user's yes of 2026-12-30). What they brought is in `SPEED.md`, "What was tried".
 
-**1. Count a line only up to the cursor**
+**A mistake in this entry until 2026-12-31:** it said that the table for letters takes 40% of the work while typing with one `é` in each line. That profile came from a text with 漢字 and 👋 after every third word. With one `é` in each line, nothing was gained.
 
-- **Where:** `clamp_cursor_to_line` in `red/editor/selection.blood`. Rust red does the same work in its function of the same name.
-- **Today:** after each key, red counts all characters of the cursor's line, only to see whether the cursor is behind its end. In a line of about 29,000 characters, with `é`, 漢 and 👋 in it, that's 498 of 648 ms of work while moving by words, or 77%. In Rust red it's 134 of 283 ms.
-- **Better:** stop counting one character behind the cursor. `graphemes_in` can already do that. The special case for lines above 512 KB, which reads the line's beginning for the same reason, may no longer be needed then.
-- **Saves:** nearly all of the 498 ms while the cursor is near the beginning of the line, as in this scenario. That would leave about 150 ms, half of what Rust red needs. This is an estimate, nothing is built. The further right the cursor is, the less it saves, and at the end of the line nothing. Lines in plain ASCII don't need to be counted, so nothing changes for them.
-- **Could break:** the cursor's place at the end of a line, in insert mode, and with characters made of several parts. The result has to be the same for each position, which a test can compare with the full count.
-- **Effort:** small, a few lines and the test.
-- **My advice:** yes. It's the most gain for the least work here.
-
-**2. Suggestions: check the common letters first**
-
-- **Where:** `word_character` in `red/editor/completion/words.blood`, and `is_keyword_char` in `red/text/unicode_utils.blood`
-- **Today:** while typing, the search for suggestions looks up in a table whether each character outside ASCII belongs to a word. With one `é` in each line, that's 270 of 682 ms of work, or 40%. The whole search takes 466 ms, and 193 in Rust red.
-- **Better:** answer for the common letters, such as `é`, with one comparison, and ask the table only for the rest.
-- **Saves:** up to 1.7 ms of work for each key in such a file, estimated. By the clock, a key takes about as long as in Rust red already (2.9 against 2.8 ms).
-- **Could break:** nothing, if a test compares the short way with the table for every character there is.
-- **Effort:** small.
-- **My advice:** yes, but after the first one.
+- **Where:** `seek_text`, `rope_printable_prefix` and `row_grapheme` in `red/editor/display_layout/text.blood`. Rust red goes through the pieces of the text only once.
+- **Today:** a long text is kept in many small pieces. While counting a line, the port looks for the right piece again for each short run of ASCII and for each other character (`Slice.chunk_at_byte`). When it still counted the whole line after each key, that was 391 of 648 ms of work (profile of 2026-12-29).
+- **What one notices:** at the end of a line of about 29,000 characters with `é`, 漢 and 👋, moving and typing is half as fast as in Rust red (0.49 in time, 0.17 in instructions, `spare-line-end`, M3 Max, 2026-12-31).
+- **Better:** remember the piece and go on in it until it ends.
+- **Saves:** more than half of the counting, estimated from that profile. Not tried.
+- **Could break:** a character made of several parts can lie across two pieces, and then both have to be read together, as today. The tests in `red/editor/cursor_column_tests.blood` compare the counting in random texts, cut into pieces at random places.
+- **Effort:** small to medium. It doesn't come near saving or crash recovery.
+- **My advice:** yes, but it only matters in very long lines with many such characters.
 
 ## Look only for the end of a paste
 

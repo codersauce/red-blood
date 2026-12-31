@@ -1,0 +1,278 @@
+// Terminal-safe text normalization and grapheme cluster scanning.
+// Ported from merman-model-0.13.1/src/text/terminal.rs.
+namespace merman_model
+
+priv const MAX_COMBINING_MARKS_PER_GRAPHEME: u64 = 16
+priv const MAX_DIAGNOSTIC_GRAPHEMES: u64 = 256
+priv const MAX_DIAGNOSTIC_BYTES: u64 = 4096
+priv const DIAGNOSTIC_ELLIPSIS: str = "..."
+
+priv const FLAG_ENGLAND: str = "\u{1f3f4}\u{e0067}\u{e0062}\u{e0065}\u{e006e}\u{e0067}\u{e007f}"
+priv const FLAG_SCOTLAND: str = "\u{1f3f4}\u{e0067}\u{e0062}\u{e0073}\u{e0063}\u{e0074}\u{e007f}"
+priv const FLAG_WALES: str = "\u{1f3f4}\u{e0067}\u{e0062}\u{e0077}\u{e006c}\u{e0073}\u{e007f}"
+
+/// Returns whether a Unicode scalar must be rendered as a visible `\u{...}` escape.
+pub fn scalar_requires_visible_escape(c: u32) -> bool {
+    c == '\r'
+        || (c <= 0x1f && c != '\n')
+        || (c >= 0x7f && c <= 0x9f)
+        || is_bidi_control(c)
+        || is_invisible_or_tag_control(c)
+}
+
+priv fn is_bidi_control(c: u32) -> bool {
+    c is 0x061c | 0x200e | 0x200f
+        || (c >= 0x202a && c <= 0x202e)
+        || (c >= 0x2066 && c <= 0x2069)
+}
+
+priv fn is_invisible_or_tag_control(c: u32) -> bool {
+    c is 0x00ad | 0x200b | 0x2028 | 0x2029 | 0xfeff
+        || (c >= 0x2060 && c <= 0x2064)
+        || (c >= 0xe0000 && c <= 0xe007f)
+        || (c >= 0xe0100 && c <= 0xe01ef)
+}
+
+/// Formats one scalar as `\u{HEX}` using uppercase hexadecimal without leading zeros.
+pub fn visible_escape(c: u32) -> str {
+    let hex_digits = "0123456789ABCDEF"
+    let digits: Vec<u8> = []
+    let v = c
+    if v == 0 {
+        digits.push('0')
+    } else {
+        while v > 0 {
+            let nibble = (v & 0x0f).to_u64()
+            digits.push(hex_digits.byte(nibble))
+            v >>= 4
+        }
+    }
+    let out = "\\u{"
+    let i = digits.len()
+    while i > 0 {
+        i -= 1
+        out.push(std.text.from_scalar(digits[i].to_u32()))
+    }
+    out.push("}")
+    move out
+}
+
+pub fn visible_escape_len(c: u32) -> u64 {
+    let digits: u64 = 1
+    let v = c
+    while v >= 16 {
+        digits += 1
+        v /= 16
+    }
+    4 + digits
+}
+
+pub fn is_allowed_flag_emoji_tag_sequence(grapheme: str) -> bool {
+    grapheme == FLAG_ENGLAND || grapheme == FLAG_SCOTLAND || grapheme == FLAG_WALES
+}
+
+/// Returns the byte end offset of the extended grapheme cluster starting at `start`.
+/// Handles CRLF, combining marks, variation selectors, skin-tone modifiers, ZWJ emoji
+/// sequences, regional indicator pairs, keycap sequences, and flag tag sequences.
+pub fn next_grapheme_end(text: str, start: u64) -> u64 {
+    let len = text.len()
+    if start >= len { return len }
+    let first = text.decode_char(start)
+    let pos = start + first.len
+    if first.c == '\r' && pos < len && text.byte(pos) == '\n' {
+        return pos + 1
+    }
+    if first.c == '\n' || first.c == '\r' { return pos }
+    if is_regional_indicator(first.c) && pos < len {
+        let next = text.decode_char(pos)
+        if is_regional_indicator(next.c) {
+            pos += next.len
+        }
+    }
+    while pos < len {
+        let next = text.decode_char(pos)
+        if next.c == 0x200d {
+            pos += next.len
+            if pos < len {
+                let after = text.decode_char(pos)
+                if !scalar_requires_visible_escape(after.c) && after.c != '\n' {
+                    pos += after.len
+                    continue
+                }
+            }
+            break
+        }
+        if is_grapheme_extend(next.c) {
+            pos += next.len
+            continue
+        }
+        if first.c == 0x1f3f4 && next.c >= 0xe0020 && next.c <= 0xe007f {
+            pos += next.len
+            continue
+        }
+        break
+    }
+    pos
+}
+
+priv fn is_regional_indicator(c: u32) -> bool {
+    c >= 0x1f1e6 && c <= 0x1f1ff
+}
+
+priv fn is_grapheme_extend(c: u32) -> bool {
+    if c >= 0xfe00 && c <= 0xfe0f { return true }
+    if c >= 0x1f3fb && c <= 0x1f3ff { return true }
+    if c == 0x20e3 { return true }
+    if c >= 0x0300 && c <= 0x036f { return true }
+    if c >= 0x1ab0 && c <= 0x1aff { return true }
+    if c >= 0x1dc0 && c <= 0x1dff { return true }
+    if c >= 0x20d0 && c <= 0x20ff { return true }
+    if c >= 0xfe20 && c <= 0xfe2f { return true }
+    if c >= 0xe0100 && c <= 0xe01ef { return true }
+    if c >= 0xa0 && !scalar_requires_visible_escape(c) {
+        return unicode.char_width(c) == .Some(0)
+    }
+    false
+}
+
+priv fn grapheme_exceeds_combining_mark_cap(grapheme: str) -> bool {
+    let count: u64 = 0
+    for c in grapheme.chars() {
+        if (unicode.char_width(c) ?? 0) == 0 {
+            count += 1
+            if count > MAX_COMBINING_MARKS_PER_GRAPHEME { return true }
+        }
+    }
+    false
+}
+
+/// Normalizes untrusted text for terminal display, escaping control/bidi scalars as `\u{...}`.
+pub fn normalize_terminal_text(value: str) -> str {
+    normalize_terminal_text_opts(value, false)
+}
+
+/// Normalizes text for a single rendered terminal row, also escaping `\n` as `\u{A}`.
+pub fn normalize_terminal_line_text(value: str) -> str {
+    normalize_terminal_text_opts(value, true)
+}
+
+priv fn normalize_terminal_text_opts(value: str, escape_line_feed: bool) -> str {
+    let out = ""
+    let pos: u64 = 0
+    let len = value.len()
+    while pos < len {
+        let end = next_grapheme_end(value, pos)
+        let g = value[pos..end]
+        pos = end
+        if g == "\r\n" || g == "\n" {
+            if escape_line_feed {
+                out.push("\\u{A}")
+            } else {
+                out.push("\n")
+            }
+            continue
+        }
+        if is_allowed_flag_emoji_tag_sequence(g) {
+            out.push(g)
+            continue
+        }
+        let has_escape = for c in g.chars() {
+            if scalar_requires_visible_escape(c) {
+                break true
+            }
+        } else {
+            false
+        }
+        if has_escape || grapheme_exceeds_combining_mark_cap(g) {
+            let gpos: u64 = 0
+            while gpos < g.len() {
+                let d = g.decode_char(gpos)
+                let c = d.c
+                if c == '\n' {
+                    if escape_line_feed { out.push("\\u{A}") } else { out.push("\n") }
+                } else if scalar_requires_visible_escape(c) || (unicode.char_width(c) ?? 0) == 0 {
+                    out.push(visible_escape(c))
+                } else {
+                    out.push(g[gpos..gpos + d.len])
+                }
+                gpos += d.len
+            }
+            continue
+        }
+        if unicode.text_width(g) == 0 {
+            for c in g.chars() {
+                out.push(visible_escape(c))
+            }
+        } else {
+            out.push(g)
+        }
+    }
+    move out
+}
+
+/// Produces a bounded, terminal-safe human-readable diagnostic string.
+pub fn normalize_terminal_diagnostic(value: str) -> str {
+    let normalized = normalize_terminal_text(value)
+    let limit = MAX_DIAGNOSTIC_BYTES - DIAGNOSTIC_ELLIPSIS.len()
+    let out = ""
+    let graphemes: u64 = 0
+    let pos: u64 = 0
+    let truncated = false
+    while pos < normalized.len() {
+        let end = next_grapheme_end(normalized, pos)
+        let g = normalized[pos..end]
+        if graphemes == MAX_DIAGNOSTIC_GRAPHEMES || out.len() + g.len() > limit {
+            truncated = true
+            break
+        }
+        out.push(g)
+        graphemes += 1
+        pos = end
+    }
+    if truncated {
+        out.push(DIAGNOSTIC_ELLIPSIS)
+    }
+    move out
+}
+
+/// Returns whether `c` is ECMAScript whitespace (used by Mermaid's preprocessor/detectors).
+pub fn is_ecmascript_whitespace(c: u32) -> bool {
+    c is 0x09 | 0x0a | 0x0b | 0x0c | 0x0d | 0x20 | 0xa0 | 0x1680 | 0x2028 | 0x2029 | 0x202f | 0x205f | 0x3000 | 0xfeff
+        || (c >= 0x2000 && c <= 0x200a)
+}
+
+/// Returns whether `c` is Unicode whitespace (matching Rust `char::is_whitespace`).
+pub fn is_unicode_whitespace(c: u32) -> bool {
+    c == 0x85 || is_ecmascript_whitespace(c)
+}
+
+/// Trims leading and trailing Unicode whitespace (not just ASCII).
+pub fn trim_unicode(s: str) -> view str from { s } {
+    let start: u64 = 0
+    let len = s.len()
+    while start < len {
+        let d = s.decode_char(start)
+        if !is_unicode_whitespace(d.c) { break }
+        start += d.len
+    }
+    let end = len
+    while end > start {
+        let prev = s.char_start_before(end)
+        let d = s.decode_char(prev)
+        if !is_unicode_whitespace(d.c) { break }
+        end = prev
+    }
+    s[start..end]
+}
+
+/// Trims leading Unicode whitespace.
+pub fn trim_start_unicode(s: str) -> view str from { s } {
+    let start: u64 = 0
+    let len = s.len()
+    while start < len {
+        let d = s.decode_char(start)
+        if !is_unicode_whitespace(d.c) { break }
+        start += d.len
+    }
+    s[start..len]
+}

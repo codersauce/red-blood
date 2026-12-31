@@ -1,0 +1,288 @@
+// XYChart bar/line canvas painting, orthogonal line topology, and tick number formatting.
+// Ported from merman-ascii-structured-0.13.1/src/xychart/plot.rs.
+namespace merman_ascii
+
+priv const XY_LINE_NORTH: u8 = 1
+priv const XY_LINE_EAST: u8 = 2
+priv const XY_LINE_SOUTH: u8 = 4
+priv const XY_LINE_WEST: u8 = 8
+priv const XY_LINE_POINT: u8 = 16
+
+/// Paints bars and orthogonal line series onto the plot-area canvas.
+pub fn xy_paint_plot(
+    mut canvas: Canvas,
+    plan: XyChartPlan,
+    chars: XyChartChars,
+    horizontal: bool
+) {
+    if xy_range_crosses_zero(plan.y_range) {
+        if horizontal {
+            let col = xy_zero_cell(plan.y_range, canvas.width)
+            for r in 0..canvas.height { canvas.set_scalar(col, r, chars.v_axis) }
+        } else {
+            let row = canvas.height - 1 - xy_zero_cell(plan.y_range, canvas.height)
+            for c in 0..canvas.width { canvas.set_scalar(c, row, chars.h_axis) }
+        }
+    }
+
+    for s in plan.series {
+        if s.plot_type != .Bar { continue }
+        let sym = xy_series_symbol(chars, s.plot_type, s.kind_index)
+        for d in s.data {
+            let .Some(val) = d.value else { continue }
+            if !val.is_finite() { continue }
+            if horizontal {
+                let r = d.slot * xy_horizontal_rows_per_slot(plan) + (s.bar_lane ?? 0)
+                let (c0, c1): (u64, u64) = if xy_range_crosses_zero(plan.y_range) {
+                    xy_signed_span(val, plan.y_range, plan.horizontal_width)
+                } else {
+                    (0, xy_bar_height(val, plan.y_range, plan.horizontal_width))
+                }
+                for col in c0..c1 { canvas.set_scalar(col, r, sym) }
+            } else if xy_vertical_bar_levels(val, plan.y_range, plan.vertical_height) is .Some((lo, hi)) {
+                let (bstart, bwidth) = xy_vertical_bar_span(plan, s, d, canvas.width)
+                for lvl in lo..hi + 1 {
+                    let r = plan.vertical_height - lvl
+                    for col in bstart..bstart + bwidth { canvas.set_scalar(col, r, sym) }
+                }
+            }
+        }
+    }
+
+    if plan.line_series_count > 0 {
+        xy_paint_lines(mut canvas, plan, chars, horizontal)
+    }
+}
+
+/// Overwrites vertical bar top cells with centered data labels when `showDataLabel` is enabled.
+pub fn xy_apply_vertical_bar_data_labels(
+    mut canvas: Canvas,
+    plan: XyChartPlan,
+    profile: merman_model.TerminalWidthProfile
+) {
+    if plan.series.is_empty() { return }
+    let s = plan.series[0]
+    for d in s.data {
+        let .Some(val) = d.value else { continue }
+        if !val.is_finite() { continue }
+        let .Some((lo, hi)) = xy_vertical_bar_levels(val, plan.y_range, plan.vertical_height) else {
+            continue
+        }
+        let label_level = if xy_range_crosses_zero(plan.y_range) {
+            let zero = xy_zero_cell(plan.y_range, plan.vertical_height)
+            if lo - 1 < zero { lo } else { hi }
+        } else {
+            hi
+        }
+        let row = plan.vertical_height - label_level
+        let (bstart, bwidth) = xy_vertical_bar_span(plan, s, d, canvas.width)
+        let fitted = xy_fit_centered(format_js_f64(val), bwidth, profile)
+        canvas.write_text(bstart, row, fitted)
+    }
+}
+
+/// Returns horizontal bar column span `(start, end)` for a single value.
+pub fn xy_horizontal_bar_col_span(plan: XyChartPlan, val: f64) -> (u64, u64) {
+    if xy_range_crosses_zero(plan.y_range) {
+        xy_signed_span(val, plan.y_range, plan.horizontal_width)
+    } else {
+        (0, xy_bar_height(val, plan.y_range, plan.horizontal_width))
+    }
+}
+
+priv fn xy_vertical_bar_span(
+    plan: XyChartPlan,
+    series: XySeriesPlan,
+    datum: XyDatumPlan,
+    plot_w: u64
+) -> (u64, u64) {
+    if plot_w == 0 { return (0, 0) }
+    let lanes = std.num.max(plan.bar_series_count, 1)
+    let lane = std.num.min(series.bar_lane ?? 0, lanes - 1)
+    if plan.is_band_x {
+        let bs = xy_band_start(plan, datum.slot)
+        if lanes == 1 { return (bs, plan.band_width) }
+        if lanes <= plan.band_width {
+            let lw = plan.band_width / lanes
+            let rem = plan.band_width % lanes
+            let off = lane * lw + std.num.min(lane, rem)
+            let w = lw + (if lane < rem { 1 } else { 0 })
+            return (bs + off, w)
+        }
+        return (bs + (lane % plan.band_width), 1)
+    }
+    let center = xy_sample_vertical_col(plan, datum, plot_w)
+    if lanes == 1 {
+        let w = std.num.max(std.num.min(plan.band_width, plot_w), 1)
+        let s = std.num.min(center.saturating_sub(w / 2), plot_w - w)
+        return (s, w)
+    }
+    let vis = std.num.min(lanes, plot_w)
+    let s = std.num.min(center.saturating_sub(vis / 2), plot_w - vis)
+    (s + std.num.min(lane, vis - 1), 1)
+}
+
+priv fn xy_paint_lines(
+    mut canvas: Canvas,
+    plan: XyChartPlan,
+    chars: XyChartChars,
+    horizontal: bool
+) {
+    let w = canvas.width
+    let h = canvas.height
+    let total = w * h
+    let masks: Vec<u8> = []
+    let pt_owner: Vec<i64> = [] // -1=empty, >=0=series index, -2=shared
+    for _ in 0..total {
+        masks.push(0)
+        pt_owner.push(-1)
+    }
+    for s in plan.series {
+        if s.plot_type != .Line { continue }
+        let prev: Option<(u64, u64)> = .None
+        for d in s.data {
+            let .Some(val) = d.value else { prev = .None; continue }
+            if !val.is_finite() { prev = .None; continue }
+            let pt = if horizontal {
+                let row_base = d.slot * xy_horizontal_rows_per_slot(plan)
+                let r = if plan.bar_series_count > 1 { row_base + plan.bar_series_count } else { row_base }
+                let c = xy_line_level(val, plan.y_range, plan.horizontal_width).saturating_sub(1)
+                (r, c)
+            } else {
+                let r = plan.vertical_height - xy_line_level(val, plan.y_range, plan.vertical_height)
+                let c = xy_sample_vertical_col(plan, d, w)
+                (r, c)
+            }
+            if prev is .Some(p) {
+                xy_connect_ortho(mut masks, w, p, pt)
+            }
+            let idx = pt.0 * w + pt.1
+            masks[idx] |= XY_LINE_POINT
+            let cur_o = pt_owner[idx]
+            let si = s.series_index.to_i64()
+            pt_owner[idx] = if cur_o == -1 || cur_o == si { si } else { -2 }
+            prev = .Some(pt)
+        }
+    }
+    for idx in 0..total {
+        let m = masks[idx]
+        if m == 0 { continue }
+        let r = idx / w
+        let c = idx % w
+        let glyph: u32 = if pt_owner[idx] == -2 {
+            'X'
+        } else if pt_owner[idx] >= 0 {
+            let s = plan.series[pt_owner[idx].to_u64()]
+            xy_series_symbol(chars, s.plot_type, s.kind_index)
+        } else {
+            xy_line_glyph(chars, m & (XY_LINE_NORTH | XY_LINE_EAST | XY_LINE_SOUTH | XY_LINE_WEST))
+        }
+        canvas.set_scalar(c, r, glyph)
+    }
+}
+
+priv fn xy_connect_ortho(mut masks: Vec<u8>, w: u64, from: (u64, u64), to: (u64, u64)) {
+    let (fr, fc) = from
+    let (tr, tc) = to
+    if fc == tc {
+        xy_conn_v(mut masks, w, fc, fr, tr)
+    } else if fr == tr {
+        xy_conn_h(mut masks, w, fr, fc, tc)
+    } else {
+        let mc = (fc + tc) / 2
+        xy_conn_h(mut masks, w, fr, fc, mc)
+        xy_conn_v(mut masks, w, mc, fr, tr)
+        xy_conn_h(mut masks, w, tr, mc, tc)
+    }
+}
+
+priv fn xy_conn_h(mut masks: Vec<u8>, w: u64, row: u64, c0: u64, c1: u64) {
+    let s = std.num.min(c0, c1)
+    let e = std.num.max(c0, c1)
+    for col in s..e {
+        masks[row * w + col] |= XY_LINE_EAST
+        masks[row * w + col + 1] |= XY_LINE_WEST
+    }
+}
+
+priv fn xy_conn_v(mut masks: Vec<u8>, w: u64, col: u64, r0: u64, r1: u64) {
+    let s = std.num.min(r0, r1)
+    let e = std.num.max(r0, r1)
+    for row in s..e {
+        masks[row * w + col] |= XY_LINE_SOUTH
+        masks[(row + 1) * w + col] |= XY_LINE_NORTH
+    }
+}
+
+priv fn xy_line_glyph(chars: XyChartChars, m: u8) -> u32 {
+    if m == (XY_LINE_EAST | XY_LINE_WEST) { return chars.line_h }
+    if m == (XY_LINE_NORTH | XY_LINE_SOUTH) { return chars.line_v }
+    if m == (XY_LINE_EAST | XY_LINE_SOUTH) { return chars.tl }
+    if m == (XY_LINE_WEST | XY_LINE_SOUTH) { return chars.tr }
+    if m == (XY_LINE_EAST | XY_LINE_NORTH) { return chars.bl }
+    if m == (XY_LINE_WEST | XY_LINE_NORTH) { return chars.br }
+    if m == (XY_LINE_EAST | XY_LINE_WEST | XY_LINE_SOUTH) { return chars.tee_down }
+    if m == (XY_LINE_EAST | XY_LINE_WEST | XY_LINE_NORTH) { return chars.tee_up }
+    if m == (XY_LINE_NORTH | XY_LINE_SOUTH | XY_LINE_EAST) { return chars.tee_right }
+    if m == (XY_LINE_NORTH | XY_LINE_SOUTH | XY_LINE_WEST) { return chars.tee_left }
+    if m == (XY_LINE_NORTH | XY_LINE_EAST | XY_LINE_SOUTH | XY_LINE_WEST) { return chars.cross }
+    if (m & (XY_LINE_EAST | XY_LINE_WEST)) != 0 { chars.line_h } else { chars.line_v }
+}
+
+/// Formats an axis tick number matching `merman-ascii-structured/src/xychart/plot.rs`.
+pub fn xy_format_tick_number(value: f64, step: f64) -> str {
+    if !value.is_finite() || value == 0.0 { return format_js_f64(value) }
+    let abs_v = if value < 0.0 { -value } else { value }
+    let mag = if step.is_finite() {
+        if step < 0.0 { -step } else { step }
+    } else {
+        abs_v
+    }
+    if mag != 0.0 && mag < 0.000000000001 {
+        return format_js_f64(value)
+    }
+    let prec: u64 = if mag == 0.0 {
+        0
+    } else if mag >= 1.0 {
+        let diff = mag - mag.round()
+        let abs_diff = if diff < 0.0 { -diff } else { diff }
+        if abs_diff > 0.000000001 { 2 } else { 0 }
+    } else {
+        let p: u64 = 1
+        let m = mag
+        while m < 1.0 && p < 15 {
+            m *= 10.0
+            p += 1
+        }
+        p
+    }
+    format_fixed_trimmed(value, prec)
+}
+
+priv fn format_fixed_trimmed(value: f64, prec: u64) -> str {
+    if prec == 0 {
+        let r = value.round()
+        if r == 0.0 { return "0" }
+        return "${r.to_i64()}"
+    }
+    let scale: f64 = 1.0
+    for _ in 0..prec { scale *= 10.0 }
+    let neg = value < 0.0
+    let abs_v = if neg { -value } else { value }
+    let scaled = (abs_v * scale + 0.5).floor().to_u64()
+    if scaled == 0 { return "0" }
+    let divisor = scale.to_u64()
+    let whole = scaled / divisor
+    let frac = scaled % divisor
+    if frac == 0 {
+        return if neg { "-$whole" } else { "$whole" }
+    }
+    let frac_str = "$frac"
+    while frac_str.len() < prec {
+        frac_str = "0$frac_str"
+    }
+    while frac_str.ends_with("0") {
+        frac_str = frac_str[0..frac_str.len() - 1].clone()
+    }
+    if neg { "-$whole.$frac_str" } else { "$whole.$frac_str" }
+}

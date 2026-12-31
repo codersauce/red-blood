@@ -23,8 +23,29 @@ priv struct EditPublication {
     priv wants_diagnostics: Vec<red.text.buffer.BufferId>
     /// The last paste, for the same reason.
     priv paste_format: Option<PasteFormat> = .None
+    /// For the other windows, once the open edit ends.
+    priv comparison: Option<EditComparison> = .None
     // Like full_render_count, count deliveries for the edit batch tests, including repeated IDs.
     priv published_changes: u64 = 0
+}
+
+/// What somebody has already compared for an edit, and the time that's left for comparing. So an edit compares nothing
+/// twice, and never takes longer than one limit.
+priv struct EditComparison {
+    priv id: red.text.buffer.BufferId
+    /// How each replacement moves the text around it, if it's known.
+    priv moves: Vec<Option<Vec<red.text.undo.AppliedTextEdit>>> = []
+    priv limit: red.editing.DiffLimit
+}
+
+priv fn take_comparison(mut publication: EditPublication, id: red.text.buffer.BufferId) -> EditComparison {
+    let known = publication.comparison.take()
+    if known is .Some(comparison) && comparison.id == id { return (move known) ?? new_comparison(id) }
+    new_comparison(id)
+}
+
+priv fn new_comparison(id: red.text.buffer.BufferId) -> EditComparison {
+    EditComparison { id, limit: red.editing.DiffLimit.new() }
 }
 
 /// The buffer in the active window can be another one by the time the servers get asked.
@@ -109,7 +130,9 @@ priv fn hold_document_edit(
 
 /// Improvement 7. Before settling the final viewport, consume the tracker
 /// once, even after rejection, an early return or a partially applied edit.
-priv fn finish_document_edit(mut editor: Editor, move edit: Option<DocumentEdit>) needs { std.sys.Clock, std.sys.Fs } {
+priv fn finish_document_edit(
+    mut editor: Editor, move edit: Option<DocumentEdit>
+) needs { red.filetype.Callback, std.sys.Clock, std.sys.Fs } {
     let .Some(owned) = move edit else { return }
     let DocumentEdit { id, hold, views } = move owned
     editor.screen.blood.letters = .None
@@ -118,15 +141,47 @@ priv fn finish_document_edit(mut editor: Editor, move edit: Option<DocumentEdit>
     // Rust only follows the text around an edit. Beginning an undo step leaves the views alone.
     let edited = editor.documents.buffers[index].held_changes(hold).any { change => change is .Replace(_) }
     release_document_annotations(mut editor, id, edited)
+    let felix_edits: Vec<(u64, u64, u64)> = []
+    // Only an edit from outside has been compared already.
+    let from_outside = edited && is_helix_model(editor.settings)
+        && editor.changes.publication.comparison is .Some(known) && known.id == id
     if edited {
-        adjust_views(mut editor.documents.buffers[index], mut editor.screen, move views)
+        let comparison = take_comparison(mut editor.changes.publication, id)
+        if from_outside {
+            // Helix's selections go where the letters went, not to the edge of the replaced lines.
+            let changes = editor.documents.buffers[index].held_changes(hold)
+            for one in red.editing.window.text_moves(changes, mut comparison.moves, mut comparison.limit, true) {
+                felix_edits.push((one.start_char, one.end_char, one.new_char_len))
+            }
+        }
+        adjust_views(mut editor.documents.buffers[index], mut editor.screen, move views, mut comparison)
     } else if move views is .Some(unused) {
         (move unused).release(mut editor.documents.buffers[index])
+    }
+    let felix_committed = false
+    let felix_replayed = false
+    if is_helix_model(editor.settings) {
+        for change in editor.documents.buffers[index].held_changes(hold) {
+            match change {
+                .Replace(item) if !from_outside => {
+                    let added = item.new_end.char_index.saturating_sub(item.start.char_index)
+                    felix_edits.push((item.start.char_index, item.old_end.char_index, added))
+                },
+                .Commit { .. } => felix_committed = true,
+                .Replay { .. } => felix_replayed = true,
+                _ => {},
+            }
+        }
     }
     let buffer: view red.text.buffer.Buffer = editor.documents.buffers[index]
     let prior = editor.changes.pending
     finish_held_changes(buffer, index, mut editor.documents.journal, mut editor.syntax, mut editor.layout,
         mut editor.search, mut editor.changes, mut editor.servers, buffer.held_changes(hold))
+    // History replay already rebased sibling views before restoring the recorded Helix selection.
+    if !felix_edits.is_empty() && !felix_replayed { rebase_felix_views_for(mut editor, id, felix_edits.view_of()) }
+    // The next letter goes where the selection is, so the cursor has to be there, too.
+    if from_outside && is_in_front(editor, id) { sync_felix_cursor(mut editor) }
+    if felix_committed { felix_mark_modified(mut editor.felix, editor.documents) }
     // Hidden text has no rows on screen. Keep earlier damage and refresh the status.
     if editor.changes.pending != prior && !document_has_window(editor.screen, id) {
         editor.changes.pending = merge_damage(prior, .Cursor)

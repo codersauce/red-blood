@@ -1,0 +1,144 @@
+// Rank-only planning seam and shared ranking phases from dugong-0.13.1/src/pipeline/layout.rs.
+namespace dugong
+
+/// Runs the canonical Dagre ranking phases without coordinate assignment.
+pub fn rank_plan(input: Graph) -> RankPlan fails { LayoutError } {
+    let budget = WorkBudget.unlimited()
+    rank_plan_controlled(input, mut budget)?
+}
+
+/// Runs [`rank_plan`] under caller-owned work control.
+pub fn rank_plan_controlled(input: Graph, mut budget: WorkBudget) -> RankPlan fails { LayoutError } {
+    let lg = layout_graph_build(input, mut budget)?
+    let ranked = move lg.graph
+
+    let snap_w = edge_snapshot_work_units(ranked) catch { w => fail LayoutError.Work(w) }
+    budget.charge(snap_w) catch { w => fail LayoutError.Work(w) }
+    let _ = remove_self_edges_with_count(mut ranked)
+
+    let outcome = run_rank_phases(mut ranked, mut budget)?
+    if !outcome.tiny_simple_chain {
+        let rem_w = remove_empty_ranks_work_units(ranked) catch { w => fail LayoutError.Work(w) }
+        budget.charge(rem_w) catch { w => fail LayoutError.Work(w) }
+        remove_empty_ranks(mut ranked)
+        if ranked.is_compound() {
+            charge_graph_scan(ranked, mut budget) catch { w => fail LayoutError.Work(w) }
+            nesting_cleanup(mut ranked)
+        }
+        let norm_w = checked_mul(ranked.node_order_slot_count(), 2) catch { w => fail LayoutError.Work(w) }
+        budget.charge(norm_w) catch { w => fail LayoutError.Work(w) }
+        normalize_ranks(mut ranked)
+        assign_rank_min_max(mut ranked, mut budget, false) catch { w => fail LayoutError.Work(w) }
+    }
+
+    let rev_snap = edge_snapshot_work_units(ranked) catch { w => fail LayoutError.Work(w) }
+    budget.charge(rev_snap) catch { w => fail LayoutError.Work(w) }
+    let reversed_edges: Vec<EdgeKey> = []
+    for e_ix in 0..ranked.edge_slot_count() {
+        let .Some((tail, head)) = ranked.edge_endpoints_by_ix(e_ix) else { continue }
+        let .Some(edge) = ranked.edge_label_by_ix(e_ix) else { continue }
+        if !edge.reversed || edge.nesting_edge { continue }
+        let v_id = (ranked.node_id_by_ix(head) ?? "").to_owned()
+        let w_id = (ranked.node_id_by_ix(tail) ?? "").to_owned()
+        reversed_edges.push(EdgeKey { v: move v_id, w: move w_id, name: clone_opt_str(edge.forward_name) })
+    }
+    let sort_w = checked_n_log_n(reversed_edges.len()) catch { w => fail LayoutError.Work(w) }
+    budget.charge(sort_w) catch { w => fail LayoutError.Work(w) }
+    reversed_edges.sort_by { a, b =>
+        let c1 = a.v.cmp(b.v)
+        if c1 != .Equal { return c1 }
+        let c2 = a.w.cmp(b.w)
+        if c2 != .Equal { return c2 }
+        match (a.name, b.name) {
+            (.None, .None) => .Equal,
+            (.None, .Some(_)) => .Less,
+            (.Some(_), .None) => .Greater,
+            (.Some(na), .Some(nb)) => na.cmp(nb),
+        }
+    }
+
+    let n_snap = node_snapshot_work_units(input) catch { w => fail LayoutError.Work(w) }
+    budget.charge(n_snap) catch { w => fail LayoutError.Work(w) }
+    let nodes: Vec<RankPlanNode> = Vec.with_capacity(input.node_count())
+    for v_ix in input.node_indices_in_object_key_order() {
+        let .Some(id_v) = input.node_id_by_ix(v_ix) else { continue }
+        let id = id_v.to_owned()
+        let rank: Option<i32> = .None
+        let min_rank: Option<i32> = .None
+        let max_rank: Option<i32> = .None
+        if ranked.node(id) is .Some(n) {
+            rank = n.rank
+            min_rank = node_min_rank(n)
+            max_rank = node_max_rank(n)
+        }
+        nodes.push(RankPlanNode { id: move id, rank, min_rank, max_rank })
+    }
+    RankPlan { nodes: move nodes, reversed_edges: move reversed_edges }
+}
+
+@derive(Copy)
+priv struct RankPhaseOutcome {
+    priv tiny_simple_chain: bool
+    priv ran_acyclic: bool
+}
+
+priv fn run_rank_phases(mut g: Graph, mut budget: WorkBudget) -> RankPhaseOutcome fails { LayoutError } {
+    budget.charge(g.node_order_slot_count()) catch { w => fail LayoutError.Work(w) }
+    let has_compound = false
+    for ix in g.node_indices_in_object_key_order() {
+        if g.parent_by_ix(ix).is_some() || g.child_count_by_ix(ix) != 0 {
+            has_compound = true
+        }
+    }
+    let uses_simplex = match g.graph_label.ranker {
+        .Some(r) => r != "longest-path" && r != "tight-tree",
+        .None => true,
+    }
+    let tiny = g.node_count() == 2 && g.edge_count() == 1 && !has_compound && uses_simplex
+
+    let ran_acyclic = false
+    if !tiny && g.edge_count() > 1 {
+        acyclic_run_controlled(mut g, mut budget) catch { w => fail LayoutError.Work(w) }
+        ran_acyclic = true
+    }
+    if g.is_compound() && !tiny {
+        nesting_run_controlled(mut g, mut budget) catch { w => fail LayoutError.Work(w) }
+    }
+
+    if tiny {
+        for v_ix in g.node_indices_in_object_key_order() {
+            g.update_node_by_ix(v_ix) { mut n => n.rank = .Some(0) }
+        }
+        for e_ix in 0..g.edge_slot_count() {
+            let .Some((tail, head)) = g.edge_endpoints_by_ix(e_ix) else { continue }
+            let .Some(edge) = g.edge_label_by_ix(e_ix) else { continue }
+            let ml = std.num.max(edge.minlen, 1)
+            if ml > std.i32.MAX.to_u64() { fail LayoutError.Work(.ArithmeticOverflow) }
+            let ml32 = ml.to_i32()
+            g.update_node_by_ix(tail) { mut n => n.rank = .Some(0) }
+            g.update_node_by_ix(head) { mut n => n.rank = .Some(ml32) }
+            break
+        }
+    } else if uses_simplex && g.is_directed() {
+        charge_non_compound_rank_graph(g, mut budget) catch { w => fail LayoutError.Work(w) }
+        let proj = rank_leaf_projection_controlled(g, mut budget) catch { err => fail rank_error_to_layout(err) }
+        let snap = node_snapshot_work_units(g) catch { w => fail LayoutError.Work(w) }
+        budget.charge(snap) catch { w => fail LayoutError.Work(w) }
+        leaf_projection_publish(proj, mut g)
+    } else {
+        charge_non_compound_rank_graph(g, mut budget) catch { w => fail LayoutError.Work(w) }
+        let rank_g = as_non_compound_graph(g)
+        rank_controlled(mut rank_g, mut budget) catch { err => fail rank_error_to_layout(err) }
+        let snap = node_snapshot_work_units(g) catch { w => fail LayoutError.Work(w) }
+        budget.charge(snap) catch { w => fail LayoutError.Work(w) }
+        for v_ix in g.node_indices_in_object_key_order() {
+            if g.child_count_by_ix(v_ix) != 0 { continue }
+            let .Some(id) = g.node_id_by_ix(v_ix) else { continue }
+            let .Some(rn) = rank_g.node(id.to_owned()) else { continue }
+            if rn.rank is .Some(rk) {
+                g.update_node_by_ix(v_ix) { mut n => n.rank = .Some(rk) }
+            }
+        }
+    }
+    RankPhaseOutcome { tiny_simple_chain: tiny, ran_acyclic }
+}

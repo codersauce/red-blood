@@ -1,0 +1,485 @@
+// Orthogonal graph edge routing: shared fanout channels, direct paths, and bounded A* obstacle routing.
+// Ported from merman-ascii-graph-0.13.1/src/graph/routing/{mod,allocation,terminal}.rs.
+namespace merman_ascii
+
+/// One routed edge ready to paint onto the canvas.
+pub struct RoutedEdge {
+    pub edge_index: u64
+    pub stroke: GraphEdgeStroke
+    pub start_marker: GraphEdgeMarker
+    pub end_marker: GraphEdgeMarker
+    pub start_contact: Option<(CanvasCoord, u32)>
+    pub end_contact: Option<(CanvasCoord, u32)>
+    pub points: Vec<CanvasCoord>
+    pub label: Option<PlacedEdgeLabel>
+    pub start_label: Option<PlacedEdgeLabel> = .None
+    pub end_label: Option<PlacedEdgeLabel> = .None
+}
+
+/// Positioned single-line or multiline edge label.
+pub struct PlacedEdgeLabel {
+    pub x: i64
+    pub y: u64
+    pub label: GraphLabel
+}
+
+/// Complete routed edge scene and required canvas extent.
+pub struct RouteScene {
+    pub routes: Vec<RoutedEdge>
+    pub width: u64
+    pub height: u64
+    pub shift_x: u64 = 0
+}
+
+/// Routes all visible edges of `graph` over `layout` with deterministic work metering.
+pub fn route_graph_scene(
+    graph: AsciiGraph,
+    layout: GraphLayout,
+    charset: GraphCharset,
+    allow_shift_x: bool,
+    mut ledger: merman_model.ResourceLedger
+) -> RouteScene fails { merman_model.AsciiError } {
+    let node_by_id: Map<str, u64> = Map.new()
+    let max_w: u64 = 0
+    let max_h: u64 = 0
+    for i in 0..layout.nodes.len() {
+        let n = layout.nodes[i]
+        let _ = node_by_id.insert(n.id.clone(), i)
+        if n.x + n.width > max_w { max_w = n.x + n.width }
+        if n.y + n.height > max_h { max_h = n.y + n.height }
+    }
+    let group_by_id: Map<str, u64> = Map.new()
+    for gi in 0..layout.groups.len() {
+        let g = layout.groups[gi]
+        let _ = group_by_id.insert(g.id.clone(), gi)
+        if g.x + g.width > max_w { max_w = g.x + g.width }
+        if g.y + g.height > max_h { max_h = g.y + g.height }
+    }
+
+    let horizontal = graph.direction.canonical() == .LeftRight
+    let routes: Vec<RoutedEdge> = []
+    let routed_flag: Vec<bool> = []
+    for _ in 0..graph.edges.len() { routed_flag.push(false) }
+
+    route_shared_fanout_groups(
+        graph,
+        layout,
+        node_by_id,
+        charset,
+        horizontal,
+        mut routed_flag,
+        mut routes,
+        mut max_w,
+        mut max_h,
+        mut ledger,
+    )?
+
+    route_reciprocal_vertical_pairs(
+        graph,
+        layout,
+        node_by_id,
+        charset,
+        horizontal,
+        mut routed_flag,
+        mut routes,
+        mut max_w,
+        mut max_h,
+        mut ledger,
+    )?
+
+    let occupied_cells: Map<u64, OccupiedCellInfo> = Map.new()
+    for r in routes {
+        record_route_occupancy(mut occupied_cells, graph.edges[r.edge_index], r)
+    }
+
+    for ei in 0..graph.edges.len() {
+        if routed_flag[ei] { continue }
+        let edge = graph.edges[ei]
+        if !edge.stroke.is_visible() { continue }
+        let .Some(from_n) = resolve_endpoint_box(edge.from, layout, node_by_id, group_by_id) else { continue }
+        let .Some(to_n) = resolve_endpoint_box(edge.to, layout, node_by_id, group_by_id) else { continue }
+        let route = route_single_edge(
+            ei,
+            edge,
+            from_n,
+            to_n,
+            graph,
+            layout,
+            occupied_cells,
+            charset,
+            horizontal,
+            max_w,
+            max_h,
+            graph.edges.len(),
+            mut ledger,
+        )?
+        record_route_occupancy(mut occupied_cells, edge, route)
+        for pt in route.points {
+            if pt.x + 1 > max_w { max_w = pt.x + 1 }
+            if pt.y + 1 > max_h { max_h = pt.y + 1 }
+        }
+        if route.label is .Some(lbl) {
+            let right_x = lbl.x + lbl.label.width.to_i64()
+            if right_x > 0 && right_x.to_u64() > max_w { max_w = right_x.to_u64() }
+            if lbl.y + lbl.label.content_height() > max_h { max_h = lbl.y + lbl.label.content_height() }
+        }
+        routes.push(move route)
+    }
+
+    let min_x: i64 = 0
+    if allow_shift_x {
+        for r in routes {
+            if r.label is .Some(lbl) && lbl.x < min_x { min_x = lbl.x }
+            if r.start_label is .Some(lbl) && lbl.x < min_x { min_x = lbl.x }
+            if r.end_label is .Some(lbl) && lbl.x < min_x { min_x = lbl.x }
+        }
+    }
+    let shift_x: u64 = if min_x < 0 { (-min_x).to_u64() } else { 0 }
+    if shift_x > 0 {
+        let sx_i = shift_x.to_i64()
+        for i in 0..routes.len() {
+            for j in 0..routes[i].points.len() {
+                routes[i].points[j].x += shift_x
+            }
+            if routes[i].start_contact is .Some((sc, g)) {
+                routes[i].start_contact = .Some((CanvasCoord { x: sc.x + shift_x, y: sc.y }, g))
+            }
+            if routes[i].end_contact is .Some((ec, g)) {
+                routes[i].end_contact = .Some((CanvasCoord { x: ec.x + shift_x, y: ec.y }, g))
+            }
+            if routes[i].label is .Some(lbl) {
+                routes[i].label = .Some(PlacedEdgeLabel { x: lbl.x + sx_i, y: lbl.y, label: lbl.label.clone_label() })
+            }
+            if routes[i].start_label is .Some(lbl) {
+                routes[i].start_label = .Some(PlacedEdgeLabel { x: lbl.x + sx_i, y: lbl.y, label: lbl.label.clone_label() })
+            }
+            if routes[i].end_label is .Some(lbl) {
+                routes[i].end_label = .Some(PlacedEdgeLabel { x: lbl.x + sx_i, y: lbl.y, label: lbl.label.clone_label() })
+            }
+        }
+        max_w += shift_x
+    }
+
+    RouteScene { routes: move routes, width: max_w, height: max_h, shift_x }
+}
+
+priv fn resolve_endpoint_box(
+    id: str,
+    layout: GraphLayout,
+    node_by_id: Map<str, u64>,
+    group_by_id: Map<str, u64>
+) -> Option<NodeLayout> {
+    if node_by_id.get_view(id) is .Some(ni) {
+        let n = layout.nodes[ni]
+        return .Some(NodeLayout {
+            id: n.id.clone(),
+            label: n.label.clone_label(),
+            shape: n.shape,
+            grid: n.grid,
+            x: n.x,
+            y: n.y,
+            width: n.width,
+            height: n.height,
+        })
+    }
+    if group_by_id.get_view(id) is .Some(gi) {
+        let g = layout.groups[gi]
+        return .Some(NodeLayout {
+            id: g.id.clone(),
+            label: g.title.clone_label(),
+            shape: .Rect,
+            grid: GridCoord { x: g.x, y: g.y },
+            x: g.x,
+            y: g.y,
+            width: g.width,
+            height: g.height,
+        })
+    }
+    .None
+}
+
+/// Identifies endpoints participating in reciprocal or parallel edge pairs (blocked from branch sharing).
+priv fn blocked_branch_endpoints(
+    graph: AsciiGraph,
+    node_by_id: Map<str, u64>,
+    node_count: u64
+) -> Vec<bool> {
+    let blocked: Vec<bool> = []
+    for _ in 0..node_count { blocked.push(false) }
+    let pair_seen: Map<u64, bool> = Map.new()
+    for e in graph.edges {
+        if !e.stroke.is_visible() { continue }
+        let .Some(fi) = node_by_id.get_view(e.from) else { continue }
+        let .Some(ti) = node_by_id.get_view(e.to) else { continue }
+        if fi == ti {
+            blocked[fi] = true
+            continue
+        }
+        let lo = std.num.min(fi, ti)
+        let hi = std.num.max(fi, ti)
+        let key = pack_coord(lo, hi)
+        if pair_seen.get_view(key).is_some() {
+            blocked[fi] = true
+            blocked[ti] = true
+        } else {
+            let _ = pair_seen.insert(key, true)
+        }
+    }
+    move blocked
+}
+
+priv fn route_shared_fanout_groups(
+    graph: AsciiGraph,
+    layout: GraphLayout,
+    node_by_id: Map<str, u64>,
+    charset: GraphCharset,
+    horizontal: bool,
+    mut routed_flag: Vec<bool>,
+    mut routes: Vec<RoutedEdge>,
+    mut max_w: u64,
+    mut max_h: u64,
+    mut ledger: merman_model.ResourceLedger
+) fails { merman_model.AsciiError } {
+    if horizontal { return }
+    let blocked = blocked_branch_endpoints(graph, node_by_id, layout.nodes.len())
+    for si in 0..layout.nodes.len() {
+        if blocked[si] { continue }
+        let src = layout.nodes[si]
+        let group_edges: Vec<u64> = []
+        for ei in 0..graph.edges.len() {
+            if routed_flag[ei] { continue }
+            let e = graph.edges[ei]
+            if !e.stroke.is_visible() || e.from != src.id { continue }
+            let .Some(ti) = node_by_id.get_view(e.to) else { continue }
+            if ti == si { continue }
+            let dst = layout.nodes[ti]
+            if dst.y > src.bottom() + 2 {
+                group_edges.push(ei)
+            }
+        }
+        if group_edges.len() < 2 { continue }
+        let first_e = graph.edges[group_edges[0]]
+        if !first_e.start_marker.is_open() { continue }
+        let all_compat = for ei in group_edges {
+            let e = graph.edges[ei]
+            if e.stroke != first_e.stroke || e.start_marker != first_e.start_marker {
+                break false
+            }
+        } else {
+            true
+        }
+        if !all_compat { continue }
+
+        let min_dst_y = std.u64.MAX
+        for ei in group_edges {
+            let .Some(ti) = node_by_id.get_view(graph.edges[ei].to) else { continue }
+            if layout.nodes[ti].y < min_dst_y { min_dst_y = layout.nodes[ti].y }
+        }
+        let branch_y = min_dst_y.saturating_sub(2)
+        for g in layout.groups {
+            if src.x >= g.x && src.right() <= g.right() && src.y >= g.y && src.bottom() <= g.bottom() {
+                if g.bottom() + 1 > branch_y && g.bottom() + 1 < min_dst_y {
+                    branch_y = g.bottom() + 1
+                }
+            }
+        }
+        if branch_y <= src.bottom() || branch_y >= min_dst_y { continue }
+
+        let src_x = src.center_x()
+        if !is_vertical_segment_clear(layout.nodes, src.bottom() + 1, branch_y, src_x) { continue }
+        let clear_edges: Vec<u64> = []
+        for ei in group_edges {
+            let .Some(ti) = node_by_id.get_view(graph.edges[ei].to) else { continue }
+            let dst = layout.nodes[ti]
+            let dst_x = dst.center_x()
+            let lo_x = std.num.min(src_x, dst_x)
+            let hi_x = std.num.max(src_x, dst_x)
+            if is_horizontal_segment_clear(layout.nodes, lo_x, hi_x, branch_y)
+                && is_vertical_segment_clear(layout.nodes, branch_y + 1, dst.y - 1, dst_x)
+            {
+                clear_edges.push(ei)
+            }
+        }
+        if clear_edges.len() < 2 { continue }
+        for ei in clear_edges {
+            ledger.charge_layout_work(20)?
+            let e = graph.edges[ei]
+            let .Some(ti) = node_by_id.get_view(e.to) else { continue }
+            let dst = layout.nodes[ti]
+            let dst_x = dst.center_x()
+            let pts: Vec<CanvasCoord> = []
+            for y in (src.bottom() + 1)..(branch_y + 1) {
+                pts.push(CanvasCoord { x: src_x, y })
+            }
+            if dst_x < src_x {
+                let x = src_x
+                while x > dst_x {
+                    x -= 1
+                    pts.push(CanvasCoord { x, y: branch_y })
+                }
+            } else if dst_x > src_x {
+                for x in (src_x + 1)..(dst_x + 1) {
+                    pts.push(CanvasCoord { x, y: branch_y })
+                }
+            }
+            for y in (branch_y + 1)..dst.y {
+                pts.push(CanvasCoord { x: dst_x, y })
+            }
+
+            let start_contact = make_contact(src, .Bottom, src_x, e.stroke, charset)
+            let end_contact = make_contact(dst, .Top, dst_x, e.stroke, charset)
+            let placed_lbl: Option<PlacedEdgeLabel> = match e.label {
+                .Some(lbl) => {
+                    let lo = std.num.min(src_x, dst_x)
+                    let hi = std.num.max(src_x, dst_x)
+                    let span = hi.saturating_sub(lo).saturating_sub(1)
+                    let lx = if lbl.width <= span { lo + 1 + (span - lbl.width) / 2 } else { lo + 1 }
+                    .Some(PlacedEdgeLabel { x: lx.to_i64(), y: branch_y, label: lbl.clone_label() })
+                },
+                .None => .None,
+            }
+            for pt in pts {
+                if pt.x + 1 > max_w { max_w = pt.x + 1 }
+                if pt.y + 1 > max_h { max_h = pt.y + 1 }
+            }
+            routes.push(RoutedEdge {
+                edge_index: ei,
+                stroke: e.stroke,
+                start_marker: e.start_marker.clone(),
+                end_marker: e.end_marker.clone(),
+                start_contact,
+                end_contact,
+                points: move pts,
+                label: move placed_lbl,
+            })
+            routed_flag[ei] = true
+        }
+    }
+}
+
+priv fn route_single_edge(
+    ei: u64,
+    edge: AsciiGraphEdge,
+    from_n: NodeLayout,
+    to_n: NodeLayout,
+    graph: AsciiGraph,
+    layout: GraphLayout,
+    occupied_cells: Map<u64, OccupiedCellInfo>,
+    charset: GraphCharset,
+    horizontal: bool,
+    scene_w: u64,
+    scene_h: u64,
+    total_edges: u64,
+    mut ledger: merman_model.ResourceLedger
+) -> RoutedEdge fails { merman_model.AsciiError } {
+    // Explicit cardinal port routing (used by Architecture diagrams).
+    if edge.source_port is .Some(sp) && edge.target_port is .Some(tp) {
+        if route_explicit_port_edge(ei, edge, from_n, to_n, sp, tp, layout, charset, mut ledger)? is .Some(r) {
+            return move r
+        }
+    }
+
+    // Dedicated self-loop routing (`from == to`) exiting right and returning to bottom.
+    if !horizontal && edge.from == edge.to {
+        if route_vertical_self_loop(ei, edge, from_n, layout, charset, mut ledger)? is .Some(r) {
+            return move r
+        }
+    }
+
+    let marker_cells: u64 = (if !edge.start_marker.is_open() { 1 } else { 0 })
+        + (if !edge.end_marker.is_open() { 1 } else { 0 })
+    let min_direct_cells: u64 = 1 + marker_cells
+
+    if horizontal && to_n.x > from_n.right() + 1 && to_n.x - from_n.right() - 1 >= min_direct_cells {
+        let ov_top = std.num.max(from_n.y + 1, to_n.y + 1)
+        let ov_bot = std.num.min(from_n.bottom().saturating_sub(1), to_n.bottom().saturating_sub(1))
+        if ov_top <= ov_bot {
+            let cy = choose_aligned_coord(from_n.center_y(), to_n.center_y(), ov_top, ov_bot)
+            if is_horizontal_segment_clear(layout.nodes, from_n.right() + 1, to_n.x - 1, cy) {
+                let pts: Vec<CanvasCoord> = []
+                for x in (from_n.right() + 1)..to_n.x { pts.push(CanvasCoord { x, y: cy }) }
+                ledger.charge_layout_work(pts.len() + 4)?
+                return build_routed_edge(
+                    ei,
+                    edge,
+                    make_contact(from_n, .Right, cy, edge.stroke, charset),
+                    make_contact(to_n, .Left, cy, edge.stroke, charset),
+                    move pts,
+                )
+            }
+        }
+    }
+
+    if !horizontal && to_n.y > from_n.bottom() + 1 {
+        let gap = to_n.y - from_n.bottom() - 1
+        let ov_l = std.num.max(from_n.x + 1, to_n.x + 1)
+        let ov_r = std.num.min(from_n.right().saturating_sub(1), to_n.right().saturating_sub(1))
+        let allow_tight = gap >= std.num.max(1, marker_cells)
+            && from_n.center_x() >= ov_l
+            && from_n.center_x() <= ov_r
+        if ov_l <= ov_r && (gap >= min_direct_cells || allow_tight) {
+            let cx = choose_vertical_aligned_coord(from_n, to_n, ov_l, ov_r, from_n.bottom() + 1, to_n.y - 1, layout.groups)
+            if is_vertical_segment_clear(layout.nodes, from_n.bottom() + 1, to_n.y - 1, cx) {
+                let pts: Vec<CanvasCoord> = []
+                for y in (from_n.bottom() + 1)..to_n.y { pts.push(CanvasCoord { x: cx, y }) }
+                ledger.charge_layout_work(pts.len() + 4)?
+                return build_routed_edge(
+                    ei,
+                    edge,
+                    make_contact(from_n, .Bottom, cx, edge.stroke, charset),
+                    make_contact(to_n, .Top, cx, edge.stroke, charset),
+                    move pts,
+                )
+            }
+        }
+    }
+
+    // Direct vertical upward edge (e.g., C4 Rel_Back from lower container to upper person) when no reverse edge exists.
+    if !horizontal && from_n.y > to_n.bottom() + 1
+        && from_n.y - to_n.bottom() - 1 >= min_direct_cells
+        && !has_reverse_edge(graph, edge.from, edge.to)
+    {
+        let ov_l = std.num.max(from_n.x + 1, to_n.x + 1)
+        let ov_r = std.num.min(from_n.right().saturating_sub(1), to_n.right().saturating_sub(1))
+        if ov_l <= ov_r {
+            let cx = choose_vertical_aligned_coord(from_n, to_n, ov_l, ov_r, to_n.bottom() + 1, from_n.y - 1, layout.groups)
+            if is_vertical_segment_clear(layout.nodes, to_n.bottom() + 1, from_n.y - 1, cx) {
+                let pts: Vec<CanvasCoord> = []
+                let y = from_n.y
+                while y > to_n.bottom() + 1 {
+                    y -= 1
+                    pts.push(CanvasCoord { x: cx, y })
+                }
+                ledger.charge_layout_work(pts.len() + 4)?
+                return build_routed_edge(
+                    ei,
+                    edge,
+                    make_contact(from_n, .Top, cx, edge.stroke, charset),
+                    make_contact(to_n, .Bottom, cx, edge.stroke, charset),
+                    move pts,
+                )
+            }
+        }
+    }
+
+    let sparse_back_edge = layout.nodes.len() == 0 || total_edges <= layout.nodes.len() * 3
+    if !horizontal && to_n.bottom() < from_n.y && sparse_back_edge {
+        if route_sparse_back_edge(ei, edge, from_n, to_n, layout, charset, mut ledger)? is .Some(r) {
+            return move r
+        }
+    }
+
+    route_with_astar(
+        ei,
+        edge,
+        from_n,
+        to_n,
+        layout,
+        occupied_cells,
+        charset,
+        horizontal,
+        scene_w,
+        scene_h,
+        mut ledger,
+    )?
+}

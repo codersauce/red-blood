@@ -1,6 +1,6 @@
 # Questions for the next stop
 
-As of 2026-12-30. Ten are open, and none is urgent. Everything else is below as "I'd do it like this unless you object".
+As of 2026-12-31. Eight are open. Question 15 is needed as soon as the nineteenth package is tested, and question 16 for the package with the Bash rules. The others aren't urgent. Everything else is below as "I'd do it like this unless you object".
 
 ## Please decide
 
@@ -8,15 +8,25 @@ As of 2026-12-30. Ten are open, and none is urgent. Everything else is below as 
 2. **May two ideas make the first picture come sooner?** (`IDEAS.md`) Today it's there after 73 ms in the port and 58 in Rust red. Getting the plugins ready on several threads saves about 5 ms and touches nothing that saves your work. Syncing the session's folder beside other work saves up to 4.5 ms, touches crash safety, and only makes sense together with taking keys earlier (question 1). I recommend yes to the first one, after the terminals and Flare, and to drop the second one if you drop question 1.
 3. **Should red wait with loading a changed file as long as you can still redo something?** If you have unsaved lines, another program changes the file, and you undo the last of your lines, red loads the version from disk at once. Ctrl-r then does nothing, because your lines are on another branch of the undo history: `u`, `g-` and Ctrl-r bring them back. Rust red does the same, so nothing is lost and nothing is different. Port agents found it with random runs. I'd leave it, unless it bothers you. If it does, please change it in Rust red too.
 4. **May red take over a paste in one piece?** (`IDEAS.md`, "Look only for the end of a paste") Today it checks after every byte whether the paste is complete. That's up to 18 of the 28 ms for 1 MB, and nothing that one notices for a few lines. The risk is small: the same text has to arrive in the same way, and new tests and a review by another model would check that. My advice is yes, but it can wait.
-5. **May two small steps make text with characters such as `é` faster?** (`IDEAS.md`) Neither touches saving or crash recovery. **First:** after each key, red counts the whole line only to see whether the cursor is behind its end. Counting up to the cursor is enough, which could save up to three quarters of the work near the start of a very long line. **Second:** the search for suggestions looks up each such character in a big table. Checking the common letters first could save up to 1.7 ms of work for each key. Both are estimates. My advice is yes to both.
+5. *Answered: yes, see "Decided" below.*
 6. **May `red --resume` open the newest texts even if only their undo history is broken?** Today both editors then go back to the older recovery copy, and what was typed since is missing. The port would open the newest texts, say that undo is gone for that file, and keep the damaged copy. For that, two tests that come from Rust red have to expect the newest text instead of the older one, in twelve cases. The known cause gets repaired anyway (undo in Insert mode), so this is a safety net against mistakes that nobody knows yet, and for sessions that already have it. My advice is yes. Since then, Rust red has a repair that does the same. It's finished but not published, and its complete checks are still running. If the user publishes it, the port follows with the next pin, and this question is settled.
 7. **May a plugin's edit while the user types behave differently from Rust red?** Today, in both editors, the cursor stays in its column when a plugin inserts text before it, so the next letters land in the wrong place, in the worst case in another line. One `u` takes back the plugin's edit and the letters typed before it. The port would let the cursor follow its text, and give the plugin's edit an undo step of its own, as it will for an agent's edit. For that, two recordings from Rust red (`edits_while_typing` and `undo_after_typing`) have to expect something else. My advice is yes. Until then, it stays as in Rust red.
 8. *Answered: yes, see "Decided" below.*
-9. **May the port follow your Claude Code rules for `Bash` in red's terminals, as red 0.18.1 does?** There, a command that you denied is refused, and one that you want to be asked about is asked about each time. The check itself is in the port and gives the same answers as Rust red's, but nothing calls it yet. Until it's connected, the port asks before every new command and says that your rules don't apply there. Please know before you answer: it decides what an agent may run, and no model outside of Claude has read it, because OpenAI's filter refused that job. My advice is yes, with red's own tests first and in a package of its own.
-10. **For the move to red 0.18.1: may the recordings change that red itself changed since the last pin?** The table is in `CATCHUP.md` on the branch `next-pin-018`, "The recordings that change". Each group gets a commit of its own with its reason, such as the new version number, the new stories and the manuals. **One thing in it isn't plain Rust red:** at each turn, 0.18.1 asks Claude Code for its settings, and the port only does that once question 9 has a yes. Until then, a small patch would leave out that one request when 321 sessions with Claude Code are recorded. In a trial, 268 of them stayed the same, and in 53 only the version changed. My advice is yes to both.
-11. **May "What's new" have a headline and a summary of the port's own?** Red's name the Claude Code rules and Revide, and the port has neither. The proposal: "Your unsaved text comes back", and "After a crash, Red tells you about unsaved text. Agents see a terminal only when you share it, and detached sessions end in order."
+9. *Answered: yes, see "Decided" below.*
+10. *Answered: yes, see "Decided" below.*
+11. *Answered: yes, see "Decided" below.*
+12. *Answered: yes, see "Decided" below.*
+13. *Answered: yes, see "Decided" below.*
+14. *Answered: yes, see "Decided" below.*
+15. **May you get the nineteenth package exactly as it was tested, although it isn't in `main` in that form?** `main` has had Helix mode and Mermaid diagrams since 2026-12-31, 13:16 (b878aac4), and the nineteenth was tested without them. Joined, the two need a full review and a complete round of their own, which is planned for the twentieth package. My advice is yes: you'd get the repairs sooner, in the state that was tested. If you say no, the nineteenth and the twentieth become one package.
+16. **May 320 recorded conversations with Claude Code change before the move to red 0.18.1?** With your Bash rules, the port asks Claude Code for its settings before each message, as 0.18.1 does. In all 320 rows of `claude_sessions.jsonl`, this request gets added once before each message, 1,473 times in all, and the numbers of the later requests move on. Nothing else changes: a script compared all rows, and the old red still writes the old rows byte for byte with the changed recorder. They'd be a commit of their own with the reason. At the move, the version number changes in 53 of them. My advice is yes.
 
 ## I'd do it like this unless you object
+
+**The twentieth package**
+- **Mermaid diagrams: count the work instead of the time.** Rust red stops drawing after 200 ms. The port would count its steps and stop after a fixed number of them, chosen so that it takes less than 200 ms on this Mac. Then the same file looks the same on every computer. A diagram that needs more stays visible as source text, as in Rust red.
+- **Helix mode: `:earlier 3` goes back three steps.** Rust red only goes back one, whatever the number is.
+- **Helix mode: a click into another window while typing.** Rust red ends there. In the port, you go on typing in the other file, and each file gets its own undo step.
 
 **The beta**
 - It comes as a package, not as a build on your Mac as `PLAN.md` says.
@@ -25,6 +35,7 @@ As of 2026-12-30. Ten are open, and none is urgent. Everything else is below as 
 - The first start says "Install plugins and packs again". Rust red has nothing like it. The longer text was cut off in a window of 80 columns.
 
 **New differences from Rust red that would stay**
+- **After `VjI` and a click into another file in Insert mode,** Escape types nothing for the other lines any more. Today both reds put text into the other file that nobody typed there (`BUGS.md`). The other lines of the first file stay without the text. They do now as well, except if you go back to the first file before Escape: today they get it then, and after the repair they don't. It comes after the nineteenth package.
 - **Suggestions that arrive while the window changes its size** appear right below the cursor. Rust red leaves the list three rows away.
 - **`]f` after an edit in code with syntax errors** can go to a slightly different place. The port updates one syntax tree per file (improvement 15), and Rust red parses the whole file again for each jump. In a file that was just opened, both agree. You accepted the same for colors and indents.
 - **Linux: a file on another drive where you may not create a trash folder** stays, with "Permission denied". Rust red now copies it to the trash in your home folder, and a change made meanwhile can get lost.
@@ -47,6 +58,20 @@ As of 2026-12-30. Ten are open, and none is urgent. Everything else is below as 
 - Quitting keeps saving the settings and then the session. Doing both at once would save up to 10 of 65 ms (estimate) and touches crash safety.
 
 ## Decided
+
+On 2026-12-31, through your other Claude session:
+
+- **The port follows your Claude Code rules for `Bash` in red's terminals: yes** (question 9), as red 0.18.1 does. It comes before the move to 0.18.1, as a package of its own.
+- **Recordings may change where red itself changed between 881ac1915 and 0.18.1: yes** (question 10). Each reason gets a commit of its own. Never because the port fails a recording. The move comes after the nineteenth package is merged and after question 9's package. The complete round on Linux arm64 with Flare follows after that.
+- **"What's new" gets a headline of the port's own: yes** (question 11). "Your unsaved text comes back", and below it "After a crash, Red tells you about unsaved text. Agents see a terminal only when you share it, and detached sessions end cleanly."
+- **Typing at the end of very long lines gets faster: yes,** in the twentieth package. Port speed builds it.
+- **The test "a step of an agent, seen from two windows" expects only your own line: yes** (question 12). You select line 3, and an agent puts two new lines right above it and removes the first line. `:'<,'>` then reaches only line 4, as in Neovim, instead of lines 2 to 4. It holds for the two places in this test.
+- **One recording gets another cursor position: yes** (question 13). It's row 239, step 12 in `red/editor/fixtures/agent_servers.jsonl`, column 0 instead of 6, and only this number. After an agent's rename while you type in front of the word, the cursor is still in front of it, as in Neovim. With the pin that contains red's pull request 677, the row gets recorded again.
+- **The exception for two recordings of blocks stays: yes** (question 14). It's the last step of `comment_and_change_case_of_a_block` and `comment_and_replace_a_block` (`red/fixtures/next/block_start.jsonl`). After `U` or `r` on a block, `gv` selects the same block again, as in Neovim.
+- **Two small steps make text with characters such as `é` faster: yes** (question 5). Port speed builds them on a branch of its own, with numbers before and after.
+- **Two of those ten recordings, `random_completions_15` and `random_completions_46`, get another cursor position: yes,** one column further left after Escape, as in Rust red after Escape and `u`. The text stays the same. It's on `edits-while-typing` and holds for exactly these two.
+- **The mistakes that Rust red has too get repaired there: yes.** Your other session has sent the list, so nothing is left to do here.
+- **Mermaid diagrams and Helix mode come from the user,** on `mermaid`, `helix`, `integrate`, `harden-mermaid` and `harden-helix`, with worktrees in `.jobs/harden*`. Nobody here touches them or plans either one. `integrate` gets merged only when the user says so, after a full review and all complete checks.
 
 On 2026-12-30, in the session of the trial ("do it"):
 

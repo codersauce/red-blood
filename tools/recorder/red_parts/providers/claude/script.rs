@@ -89,8 +89,11 @@ impl Script {
     async fn note(&mut self, step: Value, refused: Option<String>) -> anyhow::Result<()> {
         let mut noted = self.session.note(step).await?;
         if let Some(message) = refused { noted["refused"] = json!(message) }
-        for frame in noted["frames"].as_array().into_iter().flatten() {
-            if frame["type"] == "control_request" { self.open.push(frame.clone()) }
+        let frames = noted["frames"].as_array().cloned().unwrap_or_default();
+        for (index, frame) in frames.iter().enumerate() {
+            // Right before a message, red asks for the user's rules (#650). Answering that would change what comes next.
+            let asks_for_rules = frame["request"]["subtype"] == "get_settings" && frames.get(index + 1).is_some_and(|next| next["type"] == "user");
+            if frame["type"] == "control_request" && !asks_for_rules { self.open.push(frame.clone()) }
         }
         if self.session.turn.is_none() { self.turn.clear() }
         self.steps.push(noted);

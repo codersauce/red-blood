@@ -1,0 +1,294 @@
+// Plan construction, edit rebasing, pasting, and motion helpers, from crates/felix-core/src/command.rs and insert.rs.
+namespace felix_core
+
+pub fn Plan.selections(plan: Plan, committed_text: rope.Slice) -> Selections {
+    let assert .Some(sels) = Selections.new(committed_text, plan.ranges.clone(), plan.primary)
+    sels
+}
+
+pub fn Plan.apply_macro_recording(mut plan: Plan, mut recorder: MacroRecorder) {
+    let .Some(register) = std.mem.take(mut plan.record_macro) else { return }
+    let reg_str = std.text.from_scalar(register)
+    if recorder.toggle(register) is .Some((dest, notation)) {
+        let dest_str = std.text.from_scalar(dest)
+        if dest is '#' | '.' | '%' {
+            plan.message = .Some("Register $dest_str does not support writing")
+        } else {
+            plan.register_name = dest
+            plan.register = .Some([move notation])
+            plan.message = .Some("Recorded to register [$dest_str]")
+        }
+    } else {
+        plan.message = .Some("Recording to register [$reg_str]")
+    }
+}
+
+priv fn plan_structure(mut plan: Plan, action: Structure) {
+    plan.next.last_motion = .Some(.Structure(action))
+    plan.host = .Some(.Structure { action, repetitions: 1 })
+}
+
+priv fn plan_push_query(mut plan: Plan, move query: str) {
+    if plan.search_name is '#' | '.' | '%' {
+        let name = std.text.from_scalar(plan.search_name)
+        plan.message = .Some("Register $name does not support pushing")
+    } else {
+        plan.search = .Some(move query)
+    }
+}
+
+priv fn plan_paste(
+    mut plan: Plan,
+    text: rope.Slice,
+    selections: Selections,
+    values: [str],
+    placement: Paste,
+    count: u64
+) {
+    if values.is_empty() {
+        if plan.next.mode == .Select { plan.next.mode = .Normal }
+        return
+    }
+    let linewise = false
+    for v in values {
+        if v.ends_with("\n") { linewise = true }
+    }
+    let newline = document_newline(text)
+    let added: u64 = 0
+    let ranges: Vec<Range> = []
+    for i in 0..selections.ranges.len() {
+        let r = selections.ranges[i]
+        let value = values[std.num.min(i, values.len() - 1)]
+        let pos = paste_site(text, r, placement, linewise)
+        let .Some(insert) = register_text(value, newline, count) else {
+            plan.edits.clear()
+            plan.message = .Some("Register text is too large")
+            return
+        }
+        let separator: u64 = 0
+        if linewise && placement == .After && pos == text.len_chars() {
+            let chars = text.chars_at(pos)
+            if chars.prev() is .Some(prev) && prev != '\n' && prev != '\r' {
+                let prefixed = newline.clone()
+                prefixed.push(insert)
+                insert = move prefixed
+                separator = newline.char_count()
+            }
+        }
+        let width = insert.char_count()
+        let from = pos + added
+        let mapped = if plan.next.mode == .Normal {
+            range_with_bounds(r, from + separator, from + width)
+        } else {
+            map_insertion(r, pos, width, added)
+        }
+        ranges.push(mapped)
+        plan.edits.push(Edit { start: pos, end: pos, insert: move insert })
+        added += width
+    }
+    plan.ranges = move ranges
+    if plan.next.mode == .Insert {
+        plan.history = .InsertPaste
+    } else {
+        plan.history = .Atomic
+        plan.next.mode = .Normal
+    }
+}
+
+priv fn paste_site(text: rope.Slice, r: Range, placement: Paste, linewise: bool) -> u64 {
+    match placement {
+        .Before if linewise => text.line_to_char(text.char_to_line(r.start())),
+        .After if linewise => {
+            let last = if r.start() < r.end() { r.end() - 1 } else { r.end() }
+            text.line_to_char(std.num.min(text.char_to_line(last) + 1, text.len_lines()))
+        },
+        .Before => r.start(),
+        .After => r.end(),
+        .Cursor => r.cursor(text),
+    }
+}
+
+priv fn plan_replace_from_register(
+    mut plan: Plan,
+    text: rope.Slice,
+    selections: Selections,
+    values: [str],
+    count: u64
+) {
+    plan.next.mode = .Normal
+    if values.is_empty() { return }
+    let newline = document_newline(text)
+    let index: u64 = 0
+    let replacements: Vec<str> = []
+    for range in selections.ranges {
+        if range.start() == range.end() {
+            replacements.push("")
+            continue
+        }
+        let fragment = values[index]
+        index = std.num.min(index + 1, values.len() - 1)
+        let .Some(expanded) = register_text(fragment, newline, count) else {
+            plan.message = .Some("Register text is too large")
+            return
+        }
+        replacements.push(move expanded)
+    }
+    plan_replace_selections(mut plan, selections, move replacements)
+}
+
+priv fn plan_replace_selections(
+    mut plan: Plan,
+    selection: Selections,
+    move replacements: Vec<str>
+) {
+    let removed: u64 = 0
+    let added: u64 = 0
+    for i in 0..selection.ranges.len() {
+        let r = selection.ranges[i]
+        let insert = replacements[i].clone()
+        let start = r.start() - removed + added
+        let width = insert.char_count()
+        plan.ranges[i] = range_with_bounds(r, start, start + width)
+        plan.edits.push(Edit { start: r.start(), end: r.end(), insert: move insert })
+        removed += r.end() - r.start()
+        added += width
+    }
+    plan.history = .Atomic
+    plan.next.mode = .Normal
+}
+
+priv fn plan_vertical<V: VisualLines, S>(
+    mut plan: Plan,
+    text: rope.Slice,
+    selections: Selections,
+    delta: i64,
+    ctx: Context<V, S>,
+    logical: bool
+) {
+    let extend = plan.next.mode == .Select
+    let goals: Vec<(u64, u64)> = []
+    for i in 0..selections.ranges.len() {
+        let range = selections.ranges[i]
+        let old: Option<(u64, u64)> = if i < plan.next.goals.len() {
+            .Some(plan.next.goals[i])
+        } else {
+            .None
+        }
+        let (moved, goal) = match ctx.visual_lines {
+            .Some(layout) => {
+                let (dest, next_goal) = visual_target(text, layout, range.cursor(text), delta, old, logical)
+                if extend && dest == text.len_chars() && logical_start(text, dest) == dest {
+                    (range, old ?? next_goal)
+                } else {
+                    (range.move_to(text, dest, extend), next_goal)
+                }
+            },
+            .None => {
+                let old_col: Option<u64> = if old is .Some(pair) { .Some(pair.1) } else { .None }
+                let (r2, col) = motion_vertical(text, range, delta >= 0, abs_i64(delta), ctx.tab_width, old_col, extend)
+                let g: (u64, u64) = (0, col)
+                (r2, g)
+            },
+        }
+        plan.ranges[i] = moved
+        goals.push(goal)
+    }
+    plan.next.goals = move goals
+}
+
+priv fn plan_page<V: VisualLines, S>(
+    mut plan: Plan,
+    text: rope.Slice,
+    selections: Selections,
+    key: str,
+    ctx: Context<V, S>
+) {
+    let height = std.num.max(ctx.page_height, 1)
+    let half = key == "<c-d>" || key == "<c-u>"
+    let down = key == "<c-f>" || key == "<pagedown>" || key == "<c-d>"
+    let distance = (if half { height / 2 } else { height }).to_i64()
+    let delta = if down { distance } else { -distance }
+    let top = context_row_start(ctx, text, ctx.viewport_start, delta)
+    if half {
+        plan_vertical(mut plan, text, selections, delta, ctx, false)
+    } else {
+        let margin = std.num.min(ctx.scrolloff, (height - 1) / 2)
+        let edge = if down { margin } else { height - 1 - margin }
+        let head = context_row_start(ctx, text, top, edge.to_i64())
+        let primary = selections.primary()
+        let cursor = primary.cursor(text)
+        if (down && head > cursor) || (!down && head < cursor) {
+            plan.ranges[plan.primary] = Range {
+                anchor: if plan.next.mode == .Select { primary.anchor } else { head },
+                head,
+            }
+        }
+    }
+    let cursor = plan.selections(text).primary().cursor(text)
+    plan.viewport_start = .Some(context_reveal(ctx, text, top, cursor))
+}
+
+priv fn plan_set(mut plan: Plan, move selections: Selections) {
+    plan.ranges = move selections.ranges
+    plan.primary = selections.primary
+}
+
+priv fn plan_replace(mut plan: Plan, ranges: [Range], insert: str) {
+    let removed: u64 = 0
+    let added: u64 = 0
+    let width = insert.char_count()
+    plan.ranges.clear()
+    for range in ranges {
+        let start = range.start()
+        let end = range.end()
+        plan.edits.push(Edit { start, end, insert: insert.clone() })
+        let position = start - removed + added + width
+        plan.ranges.push(Range { anchor: position, head: position })
+        removed += end - start
+        added += width
+    }
+}
+
+/// Rebase all endpoints against the planned set of ordered edits once.
+priv fn plan_map_edits(mut plan: Plan) {
+    let previous: u64 = 0
+    let mapped: u64 = 0
+    let offsets: Vec<(u64, u64)> = []
+    for edit in plan.edits {
+        let start = mapped + (edit.start - previous)
+        let end = start + edit.insert.char_count()
+        previous = edit.end
+        mapped = end
+        offsets.push((start, end))
+    }
+    let edits_view = plan.edits.view_of()
+    let offsets_view = offsets.view_of()
+    for i in 0..plan.ranges.len() {
+        let r = plan.ranges[i]
+        plan.ranges[i] = Range {
+            anchor: map_ordered_edit(edits_view, offsets_view, r.anchor, r.anchor <= r.head),
+            head: map_ordered_edit(edits_view, offsets_view, r.head, r.head <= r.anchor),
+        }
+    }
+}
+
+priv fn map_ordered_edit(
+    edits: [Edit],
+    offsets: [(u64, u64)],
+    pos: u64,
+    after: bool
+) -> u64 {
+    let i = edits.partition_point { e => e.end < pos || (e.end == pos && e.start != e.end) }
+    if i < edits.len() {
+        let e = edits[i]
+        let (lo, hi) = offsets[i]
+        if pos >= e.start {
+            if e.start != e.end && e.end - e.start == hi - lo {
+                return lo + pos - e.start
+            }
+            return if after { hi } else { lo }
+        }
+    }
+    if i == 0 { return pos }
+    offsets[i - 1].1 + pos - edits[i - 1].end
+}

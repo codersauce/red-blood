@@ -1,0 +1,230 @@
+// End-to-end Helix editor tests (motions, edits, multi-cursor, undo/history, typed commands, comments, macros, clipboard, jumps).
+namespace red.editor
+
+priv fn felix_test_editor(
+    services: Services,
+    file: Option<str>,
+    text: str
+) -> Editor needs { ActionServices } fails { Error } {
+    let config = red.config.Config.default()
+    config.editing_model = .Helix
+    config.lsp.enabled = false
+    let buf = red.text.buffer.Buffer.new(services.buffer_ids, file.clone(), text.clone())
+    let other = red.text.buffer.Buffer.new(services.buffer_ids, .Some("other.txt"), "other buffer\n")
+    Editor.test_with_size(services, 80, 24, move config, move red.theme.Theme.default(), [move buf, move other])?
+}
+
+priv fn send_felix_keys(
+    mut editor: Editor,
+    keys: [str],
+    services: Services
+) needs { ActionServices } fails { Error } {
+    for key in keys {
+        let .Some(owner) = felix_owner(editor) else {
+            fail Error { message: "missing felix owner for key $key" }
+        }
+        execute_felix(mut editor, .Key(key.clone()), owner, services)?
+    }
+}
+
+priv fn send_felix_event(
+    mut editor: Editor,
+    event: tty.Event,
+    services: Services
+) needs { ActionServices } fails { Error } {
+    let _ = editor.process_editor_event(event, services)?
+}
+
+test "helix motions, insert edits, dot repeat, and statusline formatting work end to end" {
+    provide { InputTestHost } {
+        let services = input_services()
+        let editor = felix_test_editor(services, .Some("example.txt"), "alpha beta gamma\n")?
+        // `w` selects "alpha ", `w` selects "beta ", `i X <esc>` inserts before "beta"; `w w` selects "gamma", `.` repeats.
+        send_felix_keys(mut editor, ["w", "w", "i", "X", "<esc>", "w", "w", "."], services)?
+        assert current_buffer(editor.documents).contents() == "alpha Xbeta Xgamma\n"
+        assert felix_status(editor) == .Some("NOR 1/1")
+    }
+}
+
+test "helix multi-cursor regex select edits all matches and collapses back with comma" {
+    provide { InputTestHost } {
+        let services = input_services()
+        let editor = felix_test_editor(services, .Some("example.txt"), "foo bar foo baz foo\n")?
+        send_felix_keys(mut editor, ["%", "s", "f", "o", "o", "<enter>"], services)?
+        assert felix_status(editor) == .Some("NOR 1/3")
+        send_felix_keys(mut editor, ["c", "q", "u", "x", "<esc>", ","], services)?
+        assert current_buffer(editor.documents).contents() == "qux bar qux baz qux\n"
+        assert felix_status(editor) == .Some("NOR 1/1")
+    }
+}
+
+test "helix undo, redo, and chronological earlier/later traverse branched history" {
+    provide { InputTestHost } {
+        let services = input_services()
+        let editor = felix_test_editor(services, .Some("example.txt"), "base\n")?
+        send_felix_keys(mut editor, ["i", "A", "<esc>"], services)?
+        assert current_buffer(editor.documents).contents() == "Abase\n"
+        send_felix_keys(mut editor, ["u"], services)?
+        assert current_buffer(editor.documents).contents() == "base\n"
+        // Create a second branch from base.
+        send_felix_keys(mut editor, ["i", "B", "<esc>"], services)?
+        assert current_buffer(editor.documents).contents() == "Bbase\n"
+        // :earlier steps chronologically into the abandoned branch ("Abase\n")!
+        let _ = editor.execute(.Helix(.FelixTypedCommand("earlier", "1")), services)?
+        assert current_buffer(editor.documents).contents() == "Abase\n"
+        let _ = editor.execute(.Helix(.FelixTypedCommand("later", "1")), services)?
+        assert current_buffer(editor.documents).contents() == "Bbase\n"
+    }
+}
+
+// Rust red goes back only one step and then stops with an error, whatever the number is. With a huge one it never ended here.
+test "helix earlier and later take as many steps as there are, and no more" {
+    provide { InputTestHost } {
+        let services = input_services()
+        let editor = felix_test_editor(services, .Some("example.txt"), "x\n")?
+        for key in ["A", "B", "C", "D"] { press_felix_keys(mut editor, ["i", key.clone(), "<Esc>"], services)? }
+        let cases = [
+            ("earlier", "3", "Ax\n", false), ("earlier", "99999999999", "x\n", true), ("later", "2", "ABx\n", false),
+            ("later", "18446744073709551615", "ABCDx\n", true), ("earlier", "1", "ABCx\n", false), ("later", "1", "ABCDx\n", false),
+            ("later", "1", "ABCDx\n", true),
+        ]
+        for (command, steps, text, at_end) in cases {
+            editor.notifications.last_error = .None
+            let _ = editor.execute(.Helix(.FelixTypedCommand(command.clone(), steps.clone())), services)?
+            assert current_buffer(editor.documents).contents() == text
+            let message = if command == "later" { "Already at newest change" } else { "Already at oldest change" }
+            assert (editor.notifications.last_error == .Some(message)) == at_end
+        }
+    }
+}
+
+test "helix typed commands sort, reflow, and goto edit and jump with jumplist" {
+    provide { InputTestHost } {
+        let services = input_services()
+        let editor = felix_test_editor(services, .Some("example.txt"), "cherry\napple\nbanana\n")?
+        // Select all, split by line, sort ascending, then reverse.
+        send_felix_keys(mut editor, ["%", "<a-s>"], services)?
+        let _ = editor.execute(.Helix(.FelixTypedCommand("sort", "")), services)?
+        assert current_buffer(editor.documents).contents() == "apple\nbanana\ncherry\n"
+        let _ = editor.execute(.Helix(.FelixTypedCommand("sort", "-r")), services)?
+        assert current_buffer(editor.documents).contents() == "cherry\nbanana\napple\n"
+
+        // :goto 3 moves to line 3 and pushes jump origin so Ctrl-o returns to line 1.
+        let _ = editor.execute(.Helix(.FelixTypedCommand("goto", "3")), services)?
+        assert buffer_line(editor.screen) == 2
+        send_felix_keys(mut editor, ["<c-o>"], services)?
+        assert buffer_line(editor.screen) == 0
+
+        // :reflow wraps a long line at the requested width.
+        let reflow_editor = felix_test_editor(
+            services, .Some("notes.txt"), "one two three four five six\n"
+        )?
+        send_felix_keys(mut reflow_editor, ["%"], services)?
+        let _ = reflow_editor.execute(.Helix(.FelixTypedCommand("reflow", "14")), services)?
+        assert current_buffer(reflow_editor.documents).contents() == "one two three\nfour five six\n"
+    }
+}
+
+test "helix comment toggling and clipboard yank/paste work through Action.Helix" {
+    provide { InputTestHost } {
+        let services = input_services()
+        let editor = felix_test_editor(services, .Some("lib.rs"), "let x = 1;\n")?
+        let _ = editor.execute(.Helix(.FelixToggleComments), services)?
+        assert current_buffer(editor.documents).contents() == "// let x = 1;\n"
+        let _ = editor.execute(.Helix(.FelixToggleComments), services)?
+        assert current_buffer(editor.documents).contents() == "let x = 1;\n"
+        // Select the whole line first; block comments wrap each selected range.
+        send_felix_keys(mut editor, ["x"], services)?
+        let _ = editor.execute(.Helix(.FelixBlockComments), services)?
+        assert current_buffer(editor.documents).contents() == "/* let x = 1; */\n"
+
+        let clip_editor = felix_test_editor(services, .Some("clip.txt"), "hello world\n")?
+        send_felix_keys(mut clip_editor, ["w"], services)?
+        let _ = clip_editor.execute(.Helix(.FelixClipboardYank), services)?
+        let _ = clip_editor.execute(.Helix(.FelixClipboardAfter), services)?
+        assert current_buffer(clip_editor.documents).contents() == "hello hello world\n"
+    }
+}
+
+test "helix macro recording and replay execute recorded keystrokes" {
+    provide { InputTestHost } {
+        let services = input_services()
+        let editor = felix_test_editor(services, .Some("macro.txt"), "aa\nbb\ncc\n")?
+        // Record Q -> I! <esc> j -> Q (I inserts at line start), then replay with q.
+        for key in [
+            tty.KeyEvent.new(.Char(std.text.Char('Q')), tty.KeyModifiers.SHIFT),
+            tty.KeyEvent.new(.Char(std.text.Char('I')), tty.KeyModifiers.SHIFT),
+            tty.KeyEvent.new(.Char(std.text.Char('!')), tty.KeyModifiers.SHIFT),
+            tty.KeyEvent.new(.Esc, tty.KeyModifiers.NONE),
+            tty.KeyEvent.new(.Char(std.text.Char('j')), tty.KeyModifiers.NONE),
+            tty.KeyEvent.new(.Char(std.text.Char('Q')), tty.KeyModifiers.SHIFT),
+        ] {
+            send_felix_event(mut editor, .Key(key), services)?
+        }
+        assert current_buffer(editor.documents).contents() == "!aa\nbb\ncc\n"
+        send_felix_event(mut editor, .Key(tty.KeyEvent.new(.Char(std.text.Char('q')), tty.KeyModifiers.NONE)), services)?
+        assert current_buffer(editor.documents).contents() == "!aa\n!bb\ncc\n"
+    }
+}
+
+test "helix command palette copies registers without a default binding" {
+    provide { InputTestHost } {
+        let services = input_services()
+        let editor = felix_test_editor(services, .Some("example.txt"), "abc\n")?
+        // `"a y` yanks selection into register a.
+        send_felix_keys(mut editor, ["\"", "a", "y"], services)?
+        // `Space ?` opens the command palette with Helix native keys (`copy_between_registers` included).
+        send_felix_event(mut editor, .Key(tty.KeyEvent.new(.Char(std.text.Char(' ')), tty.KeyModifiers.NONE)), services)?
+        send_felix_event(mut editor, .Key(tty.KeyEvent.new(.Char(std.text.Char('?')), tty.KeyModifiers.NONE)), services)?
+        assert editor.dialogs.current_dialog is .Some(.Picker(_))
+        send_felix_event(mut editor, .Paste("copy_between_registers"), services)?
+        send_felix_event(mut editor, .Key(tty.KeyEvent.new(.Enter, tty.KeyModifiers.NONE)), services)?
+        assert editor.dialogs.current_dialog.is_none()
+        // Prompt asks for source register `a` and destination register `b`.
+        send_felix_event(mut editor, .Key(tty.KeyEvent.new(.Char(std.text.Char('a')), tty.KeyModifiers.NONE)), services)?
+        send_felix_event(mut editor, .Key(tty.KeyEvent.new(.Char(std.text.Char('b')), tty.KeyModifiers.NONE)), services)?
+        assert editor.notifications.last_error == .Some("yanked 1 value from register a to b")
+        let rope = current_buffer(editor.documents).contents_snapshot()
+        let text = rope.slice(0, rope.len_chars())
+        let sel = felix_selection_at_cursor(editor)
+        assert editor.felix.registers.read(std.text.Char('b'), text, sel, "") == ["a"]
+    }
+}
+
+test "helix closing the originating split cancels the shell job and frees it" {
+    provide { ShellTestHost } {
+        let host = ChildHost.open()?
+        defer ChildHost.close(move host)?
+        let cleared = false
+        let live_programs: u64 = 1
+        provide { std.sys.Env.Test } {
+            let services = input_services()
+            std.sys.Env.Test.set("SHELL", "/bin/sh")
+            services.children = .Some(host)
+            defer { services.children = .None }
+            let editor = felix_test_editor(services, .Some("example.txt"), "abc\n")?
+            scope {
+                let driver = fork { try host.service.serve({ => () }) }
+                let shell_worker = fork {
+                    run_felix_shell_workers_headless(host)
+                }
+                defer {
+                    host.shutdown()
+                    let _ = std.tasks.Task.join_ok(move shell_worker)
+                    let _ = std.tasks.Task.join_ok(move driver)
+                }
+                let _ = editor.execute(.Windows(.SplitVertical), services)?
+                assert editor.screen.window_manager.window_count() == 2
+                send_felix_event(mut editor, .Key(tty.KeyEvent.new(.Char(std.text.Char('|')), tty.KeyModifiers.NONE)), services)?
+                send_felix_event(mut editor, .Paste("exec sleep 30"), services)?
+                send_felix_event(mut editor, .Key(tty.KeyEvent.new(.Enter, tty.KeyModifiers.NONE)), services)?
+                assert editor.felix.shell_job.is_some()
+                let _ = editor.execute(.Windows(.CloseWindow), services)?
+                cleared = editor.felix.shell_job.is_none()
+            }
+            live_programs = host.service.counts().programs
+        }
+        assert cleared
+        assert live_programs == 0
+    }
+}

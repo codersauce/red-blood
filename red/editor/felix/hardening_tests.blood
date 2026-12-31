@@ -1,0 +1,244 @@
+// Permanent regression tests for bugs caught during Helix CM6 oracle verification,
+// 1,000+ differential fuzz runs against Rust red, and Helix crash recovery.
+namespace red.editor
+
+priv fn felix_sized_editor(
+    services: Services,
+    width: u64,
+    height: u64,
+    file: Option<str>,
+    text: str,
+    wrap: bool,
+    scrolloff: Option<u64>
+) -> Editor needs { ActionServices } fails { Error } {
+    let config = red.config.Config.default()
+    config.editing_model = .Helix
+    config.lsp.enabled = false
+    config.wrap = .Some(wrap)
+    config.scrolloff = scrolloff
+    let buf = red.text.buffer.Buffer.new(services.buffer_ids, file.clone(), text.clone())
+    Editor.test_with_size(services, width, height, move config, move red.theme.Theme.default(), [move buf])?
+}
+
+test "helix wrapped continuation rows expand tabs relative to screen column" {
+    provide { InputTestHost } {
+        let services = input_services()
+        // Width 30 with 4-col gutter => 26-col content width.
+        // Line 0 wraps onto row 1 starting with "ab\tZ": tab at screen col 2 advances 2 spaces (width 4).
+        let text = "01234567890123456789012345ab\tZ\nsecond line\n"
+        let editor = felix_sized_editor(services, 30, 10, .Some("tabs.rs"), text, true, .None)?
+        let pane = window(editor.screen)
+        let rows = layout_for_window(
+            editor.documents, editor.settings, editor.input.mode, mut editor.syntax, mut editor.layout, pane, .None
+        )
+        assert rows.rows.len() >= 2
+        let cont = rows.rows[1]
+        assert cont.line == 0 && !cont.first_segment
+        // Visual cursor walk down from row 0 col 4 lands on row 1 at the tab/Z column.
+        send_felix_keys(mut editor, ["4", "l", "j"], services)?
+        assert buffer_line(editor.screen) == 0
+        assert window(editor.screen).cx > 26
+    }
+}
+
+test "helix last_navigable_line allows navigating to trailing line in wrap, nowrap, and :goto" {
+    provide { InputTestHost } {
+        let services = input_services()
+        for wrapped in [false, true] {
+            let text = "line 0\nline 1\nline 2\n"
+            let editor = felix_sized_editor(services, 40, 10, .Some("end.txt"), text, wrapped, .None)?
+            send_felix_keys(mut editor, ["g", "e", "j"], services)?
+            assert buffer_line(editor.screen) == 3
+            send_felix_keys(mut editor, ["g", "g"], services)?
+            assert buffer_line(editor.screen) == 0
+            let _ = editor.execute(.Helix(.FelixTypedCommand("goto", "99")), services)?
+            assert buffer_line(editor.screen) == 2 && window(editor.screen).vtop == 0
+        }
+    }
+}
+
+test "helix counted undo and Alt-u settle viewport horizontal offset" {
+    provide { InputTestHost } {
+        let services = input_services()
+        let line = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ\n"
+        let editor = felix_sized_editor(services, 25, 10, .Some("wide.txt"), line, false, .None)?
+        // Jump to far right so vleft scrolls right, make two edits, then undo both with 2u and A-u.
+        send_felix_keys(mut editor, ["g", "l"], services)?
+        let _ = settle_editor_view(mut editor)
+        assert window(editor.screen).vleft > 0
+        send_felix_keys(mut editor, ["i", "1", "<esc>", "g", "h", "i", "2", "<esc>"], services)?
+        let _ = settle_editor_view(mut editor)
+        assert window(editor.screen).vleft == 0
+        // 2u replays both undo steps and settles viewport back across the wide line.
+        send_felix_keys(mut editor, ["2", "u"], services)?
+        assert current_buffer(editor.documents).contents() == line
+        // Redo and step back chronologically with A-u; viewport stays settled around cursor.
+        send_felix_keys(mut editor, ["2", "U", "<a-u>"], services)?
+        let pane = window(editor.screen)
+        assert pane.cx >= pane.vleft
+    }
+}
+
+test "helix mouse drag stays active across drag events and clamps at navigable EOF" {
+    provide { InputTestHost } {
+        let services = input_services()
+        let text = "alpha beta\ngamma delta\n"
+        let editor = felix_sized_editor(services, 40, 10, .Some("mouse.txt"), text, false, .None)?
+        let down = tty.Event.Mouse(tty.MouseEvent {
+            kind: .Down(.Left), column: 5, row: 0, modifiers: tty.KeyModifiers.NONE
+        })
+        let drag1 = tty.Event.Mouse(tty.MouseEvent {
+            kind: .Drag(.Left), column: 8, row: 0, modifiers: tty.KeyModifiers.NONE
+        })
+        let drag2 = tty.Event.Mouse(tty.MouseEvent {
+            kind: .Drag(.Left), column: 10, row: 6, modifiers: tty.KeyModifiers.NONE
+        })
+        send_felix_event(mut editor, down, services)?
+        send_felix_event(mut editor, drag1, services)?
+        assert editor.selection.mouse_selection.gesture.is_some()
+        send_felix_event(mut editor, drag2, services)?
+        assert editor.selection.mouse_selection.gesture.is_some()
+        // Clamped to last navigable source line (line 1, not trailing line 2).
+        assert buffer_line(editor.screen) == 1
+        let sel = felix_active_selection(editor).get()?.primary()
+        assert sel.end() > sel.start() + 4
+    }
+}
+
+test "helix insert mode in wrapped viewport does not add phantom lines during backfill" {
+    provide { InputTestHost } {
+        let services = input_services()
+        let text = "        if (cond) {\n            throw \"err\"\n    } finally {\n        } else {\n            Remove-Item Env:NO_COLOR -ErrorAction SilentlyContinue\n        }\n    }\n"
+        let editor = felix_sized_editor(services, 30, 9, .Some("install.ps1"), text, true, .Some(99))?
+        send_felix_keys(mut editor, ["A"], services)?
+        let viewport = make_viewport(
+            editor.documents, editor.settings, editor.input.mode, window(editor.screen),
+            BreakIndentOptions { model: .Helix, ..BreakIndentOptions.default() }
+        ).get()?
+        // Helix always sets line_count = buffer.len() + 1 and never uses Vim's insert_cy override.
+        assert viewport.insert_cy.is_none()
+        assert viewport.line_count == current_buffer(editor.documents).len() + 1
+    }
+}
+
+test "helix mdm falls back to plain brackets when language has no tree-sitter grammar" {
+    provide { Cm6Host } {
+        let trees = cm6_open_trees()?
+        provide { red.syntax.Trees.Live(move trees) } {
+            let services = Services {
+                buffer_ids: red.text.buffer.BufferIds.new(),
+                window_ids: red.editing.window.WindowIds.new(),
+                now: red.config.NotificationTime { monotonic: 0, wall: std.time.Timestamp { ns: 0 } },
+            }
+            let editor = felix_sized_editor(
+                services, 40, 10, .Some("app.conf"), "key = (value)\n", false, .None
+            )?
+            send_felix_keys(mut editor, ["f", "v", ";", "m", "d", "m"], services)?
+            assert current_buffer(editor.documents).contents() == "key = value\n"
+        }
+    }
+}
+
+test "helix multi-cursor selection change requests layout repaint and shared split refreshes colors" {
+    provide { Cm6Host } {
+        let trees = cm6_open_trees()?
+        provide { red.syntax.Trees.Live(move trees) } {
+            let services = Services {
+                buffer_ids: red.text.buffer.BufferIds.new(),
+                window_ids: red.editing.window.WindowIds.new(),
+                now: red.config.NotificationTime { monotonic: 0, wall: std.time.Timestamp { ns: 0 } },
+            }
+            let text = "foo bar foo\nbaz foo\n"
+            let editor = felix_sized_editor(services, 60, 12, .Some("demo.rs"), text, false, .None)?
+            send_felix_keys(mut editor, ["%", "s", "f", "o", "o", "<enter>"], services)?
+            assert editor.changes.pending != .Cursor
+            assert felix_status(editor) == .Some("NOR 1/3")
+            // Split vertically on the same buffer and scroll active split; prepare_frame refreshes both windows.
+            let _ = editor.execute(.Windows(.SplitVertical), services)?
+            assert editor.screen.window_manager.window_count() == 2
+            let frame = Frame.new(services.now)
+            editor.prepare_frame(mut frame, services.now)
+            let left_id = editor.screen.window_manager.windows()[0].id
+            let right_id = editor.screen.window_manager.windows()[1].id
+            assert frame.colors.contains(left_id) && frame.colors.contains(right_id)
+        }
+    }
+}
+
+test "helix crash recovery replays journaled edits and undoes cleanly back to original" {
+    provide { RestartHost } {
+        std.sys.Env.Test.set("HOME", "/home/user")
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let config_dir = std.path.OsPath.from_str(dir.path())
+        let root = config_dir.join_str("sessions")
+        let original = "alpha foo\nbeta foo\ngamma\n"
+        let host = SessionHost.new()
+        let before = try felix_edit_before_crash(host, config_dir, root, original)
+        SessionHost.close(move host)?
+        let expected_after = (move before)?
+
+        // Simulate restart via --resume: replay journal over last snapshot into a fresh Helix editor.
+        let snapshot = resume_after_crash(config_dir, root)?
+        assert snapshot.buffers[0].contents == expected_after
+        let services = input_services()
+        let config = red.config.Config.default()
+        config.editing_model = .Helix
+        config.lsp.enabled = false
+        let restored_buffers = buffers_from_session_snapshot(services.buffer_ids, snapshot)
+        let resumed = Editor.test_with_size(
+            services, 80, 24, move config, move red.theme.Theme.default(), move restored_buffers
+        )?
+        let _ = resumed.restore_session_snapshot(services, snapshot)?
+        assert current_buffer(resumed.documents).contents() == expected_after
+
+        // Undo every recovered Helix edit back to the original text.
+        for _ in 0..8 {
+            if current_buffer(resumed.documents).contents() == original { break }
+            send_felix_keys(mut resumed, ["u"], services)?
+        }
+        assert current_buffer(resumed.documents).contents() == original
+    }
+}
+
+priv fn felix_edit_before_crash(
+    host: SessionHost,
+    config_dir: std.path.OsPath,
+    root: std.path.OsPath,
+    original: str
+) -> str needs { RestartHost, std.sys.Env.TestControl, std.r#test.Asserts } fails { Error } {
+    let services = input_services()
+    services.session = .Some(host)
+    let config = red.config.Config.default()
+    config.editing_model = .Helix
+    config.lsp.enabled = false
+    let buf = red.text.buffer.Buffer.new(services.buffer_ids, .Some("notes.txt"), original.clone())
+    let editor = Editor.test_with_size(
+        services, 80, 24, move config, move red.theme.Theme.default(), [move buf]
+    )?
+    let claim = red.session.SessionStore.for_owner(root, "helix-crash")?.for_editor() catch {
+        error => fail session_error(error)
+    }
+    editor.set_session_store(services, move claim, config_dir, root, .None, .Initial)?
+    let requests: view std.sync.Channel<WriterRequest> = host.requests
+    let replies = host.replies.sink()
+    defer std.sync.Sink.release(move replies)
+    assert requests.try_send(.Start(host.writer()?)).is_ok()
+    scope {
+        let task = fork { write_whole_snapshots(requests, replies) }
+        defer std.tasks.Task.join_ok(move task)
+        defer requests.close()
+        // Take initial periodic snapshot, then perform journaled Helix edits without another snapshot.
+        persist_session_snapshot(mut editor, services, .Periodic)?
+        // 1) Multi-cursor regex change: replace every "foo" with "bar".
+        send_felix_keys(mut editor, ["%", "s", "f", "o", "o", "<enter>", "c", "b", "a", "r", "<esc>", ","], services)?
+        finish_journal_action(mut editor, services)
+        // 2) Surround word on line 1 with parentheses, then append a line.
+        send_felix_keys(mut editor, ["g", "g", "w", "m", "s", "(", "g", "e", "i", "tail", "<esc>"], services)?
+        finish_journal_action(mut editor, services)
+        let contents = current_buffer(editor.documents).contents()
+        assert contents != original
+        assert editor.documents.journal is .Some(j) && j.failure.is_none()
+        move contents
+    }
+}

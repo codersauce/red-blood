@@ -17,7 +17,7 @@ priv fn apply_completion(
 ) needs { ActionServices } fails { Error } {
     let now = services.now.monotonic
     let continuation = coordinated_completion_continuation(editor, item, commit_character)
-    close_completion_popup(mut editor.dialogs)
+    close_completion_popup(mut editor.dialogs, mut editor.felix)
     // Taken before the checks below, or a late answer would open the list again.
     let snapshot = editor.completion.snapshot.take()
     if !editor.settings.config.completion.enabled { return }
@@ -32,28 +32,45 @@ priv fn apply_completion(
         let message = "completion edit could not be rebased after typing"
         return set_legacy_message(mut editor.notifications, .Some(message), now)
     }
-    let edits: Vec<red.lsp.TextEdit> = [move main]
+    let additional: Vec<red.lsp.TextEdit> = []
     if item.additional_text_edits is .Some(others) {
         for other in others {
             let .Some(edit) = rebase_completion_edit(other, snapshot, false) else {
                 let message = "additional completion edit could not be rebased after typing"
                 return set_legacy_message(mut editor.notifications, .Some(message), now)
             }
-            edits.push(move edit)
+            additional.push(move edit)
         }
     }
-    let prepared = prepare_completion_edits(current_buffer(editor.documents), edits, item.insert_text_format) catch {
-        error => {
-            let message = "invalid LSP completion edit: ${error.message()}"
-            return set_legacy_message(mut editor.notifications, .Some(message), now)
+    if is_helix_model(editor.settings) && is_insert(editor.input.mode) && felix_active_selection(editor).is_some() {
+        let savepoint: Option<view FelixFilterSavepoint> = match snapshot {
+            .Some(s) => match s.felix_filter {
+                .Some(filter) => .Some(filter),
+                .None => .None,
+            },
+            .None => .None,
         }
-    }
-    let id = current_buffer(editor.documents).id()
-    let before = current_buffer(editor.documents).revision()
-    if prepared.len() != 1 || !type_completion_in_block(mut editor, prepared[0], commit_character, services, mut step)? {
-        apply_completion_edits(mut editor, prepared, commit_character)
-        // Rust red also reports a word that was complete already, and asks Copilot what comes next.
-        if current_buffer(editor.documents).revision() == before { notify_unchanged_buffer(mut editor, id, services)? }
+        if !apply_felix_completion(
+            mut editor, savepoint, main, additional.view_of(), item.insert_text_format, commit_character, services
+        ) {
+            return
+        }
+    } else {
+        let edits: Vec<red.lsp.TextEdit> = [move main]
+        for extra in move additional { edits.push(move extra) }
+        let prepared = prepare_completion_edits(current_buffer(editor.documents), edits, item.insert_text_format) catch {
+            error => {
+                let message = "invalid LSP completion edit: ${error.message()}"
+                return set_legacy_message(mut editor.notifications, .Some(message), now)
+            }
+        }
+        let id = current_buffer(editor.documents).id()
+        let before = current_buffer(editor.documents).revision()
+        if prepared.len() != 1 || !type_completion_in_block(mut editor, prepared[0], commit_character, services, mut step)? {
+            apply_completion_edits(mut editor, prepared, commit_character)
+            // Rust red also reports a word that was complete already, and asks Copilot what comes next.
+            if current_buffer(editor.documents).revision() == before { notify_unchanged_buffer(mut editor, id, services)? }
+        }
     }
 
     if item.command is .Some(command) {
@@ -175,7 +192,11 @@ priv fn replace_completion(
     edits: [CompletionEdit]
 ) -> red.text.undo.TextPosition {
     let cursor: Option<red.text.undo.TextPosition> = .None
+    // The word is typed there now. Rust red still sees the line of the untouched indent, and after an import above, it
+    // empties another line there (BUGS.md).
+    editor.input.generated_indent = .None
     for edit in edits {
+        let entry = typed_text_start(editor.documents, editor.input)
         let _ = replace_range(
             mut editor.documents.buffers[index], mut editor.marks, mut editor.screen, edit.range, edit.text
         )
@@ -187,8 +208,24 @@ priv fn replace_completion(
                 else if snippet.final_cursor is .Some(end) { offset = end }
             }
             cursor = .Some(offset_text_position(edit.range.start, edit.text, offset))
-        } else if cursor is .Some(position) {
+            continue
+        }
+        if cursor is .Some(position) {
             cursor = .Some(transform_text_position_after_edit(position, edit.range, edit.text))
+        }
+        // The completed word belongs to the insertion. Another edit, such as a new import above, only moves its start.
+        if entry is .Some(place) {
+            let moved = transform_text_position_after_edit(place, edit.range, edit.text)
+            let column = char_to_grapheme_on_line(editor.documents, moved.character, moved.line)
+            editor.input.insert_entry_cursor = .Some(
+                red.text.undo.CursorSnapshot.new(column, moved.line, window(editor.screen).vtop)
+            )
+        }
+        if editor.input.insertion_stop is .Some(insertion) {
+            let moved = insertion
+            moved.start = transform_text_position_after_edit(insertion.start, edit.range, edit.text)
+            moved.stop = transform_text_position_after_edit(insertion.stop, edit.range, edit.text)
+            editor.input.insertion_stop = .Some(moved)
         }
     }
     let assert .Some(position) = cursor
@@ -202,8 +239,8 @@ priv fn insert_commit_character(
     character: std.text.Char
 ) needs { red.filetype.Callback } {
     let selected = selected_snippet_range(editor.documents, editor.input.mode, editor.marks).is_some()
-    if selected && editor.marks.snippet is .Some(snippet) {
-        let end = editor.documents.buffers[index].char_idx_to_position(snippet.final_cursor)
+    if selected && snippet_final_cursor(editor.marks) is .Some(final_offset) {
+        let end = editor.documents.buffers[index].char_idx_to_position(final_offset)
         move_insert_cursor(mut editor, end)
     }
     let place = cursor_text_position(editor.documents, editor.screen)

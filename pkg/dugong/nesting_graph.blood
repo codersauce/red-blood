@@ -1,0 +1,302 @@
+// Nesting graph construction and cleanup for compound graphs,
+// from dugong-0.13.1/src/nesting_graph.rs.
+namespace dugong
+
+priv struct NestingDfsCtx {
+    priv root: u64
+    priv node_sep: u64
+    priv weight: f64
+    priv height: u64
+    priv depths: Map<u64, u64>
+}
+
+@derive(Copy)
+priv enum NestingFrame {
+    Enter(u64)
+    LinkChild { parent: u64, top: u64, bottom: u64, child: u64 }
+    LinkRoot { node: u64, top: u64 }
+}
+
+pub fn nesting_run(mut g: Graph) {
+    let budget = WorkBudget.unlimited()
+    assert (try nesting_run_controlled(mut g, mut budget)) is .Ok(_)
+}
+
+priv fn nesting_run_controlled(mut g: Graph, mut budget: WorkBudget) fails { WorkError } {
+    budget.charge(g.node_order_slot_count())?
+    let (exec_work, border_assign_count) = nesting_work_plan(g)?
+    budget.charge(exec_work)?
+
+    let depths = nesting_tree_depths(g)?
+    let max_depth: u64 = 1
+    depths.for_each { _, d =>
+        max_depth = std.num.max(max_depth, d)
+    }
+    let height = max_depth.saturating_sub(1)
+    let node_sep = checked_add(checked_mul(2, height)?, 1)?
+
+    let scaled: Vec<(u64, u64)> = Vec.with_capacity(g.edge_count())
+    let weight: f64 = 1.0
+    let scale_factor = std.num.max(node_sep, 1)
+    for e_ix in 0..g.edge_slot_count() {
+        let .Some(edge) = g.edge_label_by_ix(e_ix) else { continue }
+        scaled.push((e_ix, checked_mul(edge.minlen, scale_factor)?))
+        weight += edge.weight
+    }
+
+    let ids = prefix_id_gen_new()
+    let root_id = prefix_id_gen_unique(mut ids, g, "_root")?
+    let root = g.set_node(root_id.clone(), NodeLabel { dummy: .Some(.NestingRoot) })
+    g.graph_label.nesting_root = .Some(move root_id)
+
+    for pair in scaled {
+        let e_ix = pair.0
+        let new_minlen = pair.1
+        g.update_edge_by_ix(e_ix) { mut e =>
+            e.minlen = new_minlen
+        }
+    }
+
+    let ctx = NestingDfsCtx { root, node_sep, weight, height, depths: move depths }
+    let parent_assignments: Vec<(u64, u64)> = Vec.with_capacity(border_assign_count)
+    nesting_dfs(mut g, ctx, mut ids, mut parent_assignments)?
+    if !parent_assignments.is_empty() {
+        assert (try g.set_parent_batch_ix(parent_assignments.view_of())) is .Ok(_)
+    }
+
+    g.graph_label.node_rank_factor = .Some(node_sep)
+
+    let reps = nesting_components_outside_root(g, root)
+    for rep in reps {
+        let _ = g.set_edge_by_ix(
+            root,
+            rep,
+            .None,
+            EdgeLabel {
+                weight: 0.0,
+                minlen: std.num.max(node_sep, 1),
+                nesting_edge: true,
+            }
+        )
+    }
+}
+
+pub fn nesting_cleanup(mut g: Graph) {
+    let root = std.mem.replace(mut g.graph_label.nesting_root, .None)
+    if root is .Some(root_id) {
+        let _ = g.remove_node(root_id)
+    }
+    let to_remove: Vec<u64> = []
+    for e_ix in 0..g.edge_slot_count() {
+        if g.edge_label_by_ix(e_ix) is .Some(edge) && edge.nesting_edge {
+            to_remove.push(e_ix)
+        }
+    }
+    for e_ix in to_remove {
+        let _ = g.take_edge_by_ix(e_ix)
+    }
+}
+
+priv fn nesting_work_plan(g: Graph) -> (u64, u64) fails { WorkError } {
+    let clusters: u64 = 0
+    let child_links: u64 = 0
+    let hierarchy_slots = g.root_child_order_slot_count()
+    for v_ix in g.node_indices_in_object_key_order() {
+        let .Some(id) = g.node_id_by_ix(v_ix) else { continue }
+        let children = g.child_count_by_ix(v_ix)
+        if children != 0 {
+            clusters = checked_add(clusters, 1)?
+            child_links = checked_add(child_links, children)?
+        }
+        hierarchy_slots = checked_add(hierarchy_slots, g.child_order_slot_count(id.to_owned()))?
+    }
+    let border_assign_count = checked_mul(clusters, 2)?
+    let derived_nodes = checked_add(1, border_assign_count)?
+    let derived_edges = checked_add(checked_mul(child_links, 2)?, checked_mul(g.node_count(), 2)?)?
+    let future_node_slots = checked_add(g.node_slot_count(), derived_nodes)?
+    let parent_work = checked_unparented_leaf_parent_batch_work(future_node_slots, border_assign_count, 0)?
+    let existing_node_work = checked_mul(g.node_order_slot_count(), 5)?
+    let derived_node_work = checked_mul(derived_nodes, 8)?
+    let hierarchy_work = checked_mul(hierarchy_slots, 2)?
+    let node_work = checked_add(checked_add(existing_node_work, derived_node_work)?, hierarchy_work)?
+    let edge_work = checked_mul(checked_add(g.edge_slot_count(), derived_edges)?, 4)?
+    (checked_add(checked_add(node_work, edge_work)?, parent_work)?, border_assign_count)
+}
+
+priv fn nesting_tree_depths(g: Graph) -> Map<u64, u64> fails { WorkError } {
+    let depths: Map<u64, u64> = []
+    let stack: Vec<(u64, u64)> = []
+    let roots = g.child_slots(.None)
+    let i = roots.len()
+    while i > 0 {
+        i -= 1
+        stack.push((roots[i], 1))
+    }
+    while (try stack.pop()) is .Ok((node, depth)) {
+        depths.insert(node, depth)
+        let next_depth = checked_add(depth, 1)?
+        let kids = g.child_slots(.Some(node))
+        let k = kids.len()
+        while k > 0 {
+            k -= 1
+            stack.push((kids[k], next_depth))
+        }
+    }
+    depths
+}
+
+priv fn nesting_dfs(
+    mut g: Graph,
+    ctx: NestingDfsCtx,
+    mut ids: PrefixIdGen,
+    mut parent_assignments: Vec<(u64, u64)>
+) fails { WorkError } {
+    let stack: Vec<NestingFrame> = []
+    let roots = g.child_slots(.None)
+    let i = roots.len()
+    while i > 0 {
+        i -= 1
+        stack.push(.Enter(roots[i]))
+    }
+    while (try stack.pop()) is .Ok(frame) {
+        match frame {
+            .Enter(node) => {
+                if g.child_count_by_ix(node) == 0 {
+                    if node != ctx.root {
+                        let _ = g.set_edge_by_ix(
+                            ctx.root,
+                            node,
+                            .None,
+                            EdgeLabel { weight: 0.0, minlen: ctx.node_sep }
+                        )
+                    }
+                    continue
+                }
+                let top_id = prefix_id_gen_unique(mut ids, g, "_bt")?
+                let top = g.set_node(top_id, NodeLabel { dummy: .Some(.Border) })
+                let bottom_id = prefix_id_gen_unique(mut ids, g, "_bb")?
+                let bottom = g.set_node(bottom_id, NodeLabel { dummy: .Some(.Border) })
+                parent_assignments.push((top, node))
+                parent_assignments.push((bottom, node))
+
+                g.update_node_by_ix(node) { mut lbl =>
+                    lbl.ensure_compound()
+                    let comp = std.mem.replace(mut lbl.compound, .None)
+                    if comp is .Some(c) {
+                        let c2 = move c
+                        c2.border_top = .Some(top_id.clone())
+                        c2.border_bottom = .Some(bottom_id.clone())
+                        lbl.compound = .Some(move c2)
+                    }
+                }
+
+                stack.push(.LinkRoot { node, top })
+                let kids = g.child_slots(.Some(node))
+                let k = kids.len()
+                while k > 0 {
+                    k -= 1
+                    let child = kids[k]
+                    stack.push(.LinkChild { parent: node, top, bottom, child })
+                    stack.push(.Enter(child))
+                }
+            },
+            .LinkChild { parent, top, bottom, child } => {
+                nesting_add_child_edges(mut g, ctx, parent, top, bottom, child)?
+            },
+            .LinkRoot { node, top } => {
+                if g.parent_by_ix(node) is .None {
+                    let dv: u64 = match try ctx.depths.get(node) {
+                        .Ok(d) => d,
+                        .Err(_) => 1,
+                    }
+                    let _ = g.set_edge_by_ix(
+                        ctx.root,
+                        top,
+                        .None,
+                        EdgeLabel {
+                            weight: 0.0,
+                            minlen: checked_add(ctx.height, dv)?,
+                            nesting_edge: true,
+                        }
+                    )
+                }
+            },
+        }
+    }
+}
+
+priv fn nesting_add_child_edges(
+    mut g: Graph,
+    ctx: NestingDfsCtx,
+    parent: u64,
+    top: u64,
+    bottom: u64,
+    child: u64
+) fails { WorkError } {
+    let child_id = (g.node_id_by_ix(child) ?? "").to_owned()
+    let has_child_top = false
+    let child_top = child_id.clone()
+    let child_bottom = child_id.clone()
+    if g.node_label_by_ix(child) is .Some(lbl) {
+        if lbl.compound is .Some(comp) {
+            if comp.border_top is .Some(bt) {
+                has_child_top = true
+                child_top = bt.clone()
+            }
+            if comp.border_bottom is .Some(bb) {
+                child_bottom = bb.clone()
+            }
+        }
+    }
+    let this_weight = if has_child_top { ctx.weight } else { 2.0 * ctx.weight }
+    let minlen: u64 = if child_top != child_bottom {
+        1
+    } else {
+        let dv: u64 = match try ctx.depths.get(parent) {
+            .Ok(d) => d,
+            .Err(_) => 1,
+        }
+        checked_add(ctx.height.saturating_sub(dv), 1)?
+    }
+    let top_id = (g.node_id_by_ix(top) ?? "").to_owned()
+    let bottom_id = (g.node_id_by_ix(bottom) ?? "").to_owned()
+    let _ = g.set_edge_with_label(
+        top_id,
+        child_top,
+        EdgeLabel { weight: this_weight, minlen, nesting_edge: true }
+    )
+    let _ = g.set_edge_with_label(
+        child_bottom,
+        bottom_id,
+        EdgeLabel { weight: this_weight, minlen, nesting_edge: true }
+    )
+}
+
+priv fn nesting_components_outside_root(g: Graph, root: u64) -> Vec<u64> {
+    let seen: Set<u64> = []
+    let reps: Vec<u64> = []
+    let q: std.VecDeque<u64> = std.VecDeque.new()
+    let directed = g.is_directed()
+    for start in g.node_indices_in_object_key_order() {
+        if !seen.insert(start) { continue }
+        let contains_root = false
+        q.push_back(start)
+        while q.pop_front() is .Some(node) {
+            if node == root { contains_root = true }
+            if directed {
+                for n in g.pinned_successors_ix(node) {
+                    if seen.insert(n) { q.push_back(n) }
+                }
+                for n in g.pinned_predecessors_ix(node) {
+                    if seen.insert(n) { q.push_back(n) }
+                }
+            } else {
+                for n in g.neighbors_ix(node) {
+                    if seen.insert(n) { q.push_back(n) }
+                }
+            }
+        }
+        if !contains_root { reps.push(start) }
+    }
+    reps
+}

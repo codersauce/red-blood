@@ -1,0 +1,316 @@
+// Combined syntax injection layers for Helix mode, from src/textobjects/felix/layers.rs.
+namespace red.syntax.textobjects
+
+/// A snapshot for one document revision. Nodes in every tree use the original document's bytes.
+pub linear struct FelixSyntax {
+    priv layers: Vec<FelixLayer>
+}
+
+priv linear struct FelixLayer {
+    priv language: str
+    priv tree: langpack.Tree
+    priv parent: u64
+    priv regions: Option<Vec<FelixRegion>>
+}
+
+priv struct FelixRegion {
+    priv language: str
+    priv range: langpack.Range
+    /// Regions with the same combined pattern share one child tree parsed over all of them.
+    priv combined: Option<u64>
+    /// Furthest end among this and all preceding regions, including overlaps.
+    priv max_end: u64
+    priv child: Option<u64>
+}
+
+priv const STRUCTURAL_PARSE_MICROS: u64 = 1_500_000
+
+pub fn FelixSyntax.new(lang: str, move tree: langpack.Tree) -> FelixSyntax {
+    let layers = Vec.new_linear<FelixLayer>()
+    layers.push_linear(FelixLayer {
+        language: lang.clone(),
+        tree: move tree,
+        parent: 0,
+        regions: .None,
+    })
+    FelixSyntax { layers: move layers }
+}
+
+/// Shallow O(1) duplicate sharing tree-sitter's immutable subtrees.
+pub fn FelixSyntax.duplicate(syntax: FelixSyntax) -> FelixSyntax needs { langpack.Runtime } {
+    let layers = Vec.new_linear<FelixLayer>()
+    for layer in syntax.layers.view_linear() {
+        layers.push_linear(FelixLayer {
+            language: layer.language.clone(),
+            tree: layer.tree.duplicate(),
+            parent: layer.parent,
+            regions: layer.regions.clone(),
+        })
+    }
+    FelixSyntax { layers: move layers }
+}
+
+pub fn FelixSyntax.close(move syntax: FelixSyntax) needs { langpack.Runtime } {
+    let FelixSyntax { layers } = move syntax
+    Vec.drain_with(move layers) { move layer =>
+        let FelixLayer { tree, .. } = move layer
+        langpack.Tree.close(move tree)
+    }
+}
+
+pub fn FelixSyntax.layer_count(syntax: FelixSyntax) -> u64 {
+    syntax.layers.len_linear()
+}
+
+pub fn FelixSyntax.layer_language(syntax: view FelixSyntax, layer: u64) -> view str from { syntax } {
+    syntax.layers[layer].language
+}
+
+pub fn FelixSyntax.root(
+    syntax: view FelixSyntax,
+    layer: u64
+) -> langpack.Node from { syntax } needs { langpack.Runtime } {
+    syntax.layers[layer].tree.root_node()
+}
+
+pub fn FelixSyntax.layer(syntax: FelixSyntax, start: u64, end: u64) -> u64 {
+    let layer: u64 = 0
+    loop {
+        let .Some(regions) = syntax.layers.view_linear()[layer].regions else { break }
+        let .Some(slot) = felix_region_for(regions.view_of(), start, end.saturating_add(1)) else { break }
+        let .Some(child) = regions[slot].child else { break }
+        layer = child
+    }
+    layer
+}
+
+pub fn FelixSyntax.parent(
+    syntax: view FelixSyntax,
+    mut layer: u64,
+    move node: langpack.Node
+) -> Option<langpack.Node> from { syntax, node } needs { langpack.Runtime } {
+    if node.parent() is .Some(parent) { return .Some(parent) }
+    if layer == 0 { return .None }
+    layer = syntax.layers.view_linear()[layer].parent
+    .Some(syntax.root(layer))
+}
+
+pub fn FelixSyntax.first_child(
+    syntax: view FelixSyntax,
+    layer: u64,
+    move node: langpack.Node
+) -> Option<langpack.Node> from { syntax, node } needs { langpack.Runtime } {
+    let extent = node.range()
+    if felix_layer_child(syntax, layer, extent.start_byte.to_u64(), extent.end_byte.to_u64()) is .Some(child) {
+        return .Some(syntax.root(child))
+    }
+    node.child(0)
+}
+
+priv fn felix_layer_child(syntax: FelixSyntax, layer: u64, start: u64, end: u64) -> Option<u64> {
+    let regions = syntax.layers.view_linear()[layer].regions?
+    let slot = felix_region_at(regions.view_of(), start, end)?
+    regions[slot].child
+}
+
+priv fn felix_prepare_layer(
+    mut syntax: FelixSyntax,
+    store: red.syntax.highlighter.LanguageStore,
+    source: red.syntax.document.Source,
+    start: u64,
+    end: u64,
+    query_deadline: Option<u64>,
+    parse_deadline: Option<u64>
+) needs { Structural } fails { red.syntax.highlighter.Error } {
+    let index: u64 = 0
+    for _ in 0..red.syntax.highlighter.MAX_INJECTION_DEPTH {
+        if syntax.layers.view_linear()[index].regions.is_none() {
+            let regions = felix_collect_regions(syntax, index, store, source, query_deadline)?
+            syntax.layers[index].regions = .Some(move regions)
+        }
+        let .Some(slot) = felix_find_slot(syntax, index, start, end) else { break }
+        let .Some(existing) = felix_slot_child(syntax, index, slot) else {
+            let region_lang = felix_slot_language(syntax, index, slot)
+            let .Some(grammar) = store.language(region_lang)? else { break }
+            let (members, ranges) = felix_combined_ranges(syntax, index, slot)
+            let tree = felix_parse_injected(grammar, source, ranges.view_of(), parse_deadline)?
+            let next = syntax.layers.len_linear()
+            syntax.layers.push_linear(FelixLayer {
+                language: move region_lang, tree: move tree, parent: index, regions: .None,
+            })
+            felix_link_members(mut syntax, index, members.view_of(), next)
+            index = next
+            continue
+        }
+        index = existing
+    }
+}
+
+priv fn felix_collect_regions(
+    syntax: FelixSyntax,
+    index: u64,
+    store: red.syntax.highlighter.LanguageStore,
+    source: red.syntax.document.Source,
+    query_deadline: Option<u64>
+) -> Vec<FelixRegion> needs { Structural } fails { red.syntax.highlighter.Error } {
+    let regions: Vec<FelixRegion> = []
+    let lang = syntax.layers.view_linear()[index].language.clone()
+    if store.registry().injections(lang).is_none() { return move regions }
+    let .Some(query) = store.query(lang, .Injection)? else { return move regions }
+    defer langpack.Query.close(move query)
+    let timeout = felix_remaining(query_deadline, "structural injection query exceeded its time budget")?
+    let options = langpack.QueryOptions { timeout_micros: timeout }
+    let root = syntax.layers.view_linear()[index].tree.root_node()
+    let (captures, cancelled) = red.syntax.highlighter.collect_injections_with_options(
+        query, root, source, options, MAX_STRUCTURAL_CAPTURES + 1
+    )
+    if cancelled { fail structural_error("structural injection query exceeded its time budget") }
+    let _ = felix_remaining(query_deadline, "structural injection query exceeded its time budget")?
+    if captures.len() > MAX_STRUCTURAL_CAPTURES {
+        fail structural_error("too many syntax injections")
+    }
+    let registry = store.registry()
+    for capture in move captures {
+        if registry.id_for_injection_name(capture.language_name) is .Some(id) {
+            regions.push(FelixRegion {
+                language: id.to_owned(),
+                range: capture.content,
+                combined: capture.combined,
+                max_end: 0,
+                child: .None,
+            })
+        }
+    }
+    regions.sort_by_key { r => (r.range.start_byte.to_u64(), r.range.end_byte.to_u64()) }
+    let max_end: u64 = 0
+    for entry in mut regions {
+        max_end = std.num.max(max_end, entry.range.end_byte.to_u64())
+        entry.max_end = max_end
+    }
+    move regions
+}
+
+priv fn felix_find_slot(syntax: FelixSyntax, index: u64, start: u64, end: u64) -> Option<u64> {
+    let regions = syntax.layers.view_linear()[index].regions?
+    felix_region_for(regions.view_of(), start, end)
+}
+
+priv fn felix_slot_child(syntax: FelixSyntax, index: u64, slot: u64) -> Option<u64> {
+    let regions = syntax.layers.view_linear()[index].regions?
+    regions[slot].child
+}
+
+priv fn felix_slot_language(syntax: FelixSyntax, index: u64, slot: u64) -> str {
+    let assert .Some(regions) = syntax.layers.view_linear()[index].regions
+    regions[slot].language.clone()
+}
+
+priv fn felix_combined_ranges(
+    syntax: FelixSyntax,
+    index: u64,
+    slot: u64
+) -> (Vec<u64>, Vec<langpack.Range>) {
+    let assert .Some(regions) = syntax.layers.view_linear()[index].regions
+    let combined = regions[slot].combined
+    let members: Vec<u64> = []
+    if combined is .Some(pattern) {
+        for other in 0..regions.len() {
+            if regions[other].combined == .Some(pattern) { members.push(other) }
+        }
+    } else {
+        members.push(slot)
+    }
+    let ranges: Vec<langpack.Range> = Vec.with_capacity(members.len())
+    for member in members.view_of() {
+        let range = regions[member].range
+        // Included ranges must be ordered and disjoint; regions are sorted by start.
+        if ranges.is_empty() || ranges[ranges.len() - 1].end_byte <= range.start_byte {
+            ranges.push(range)
+        }
+    }
+    (move members, move ranges)
+}
+
+priv fn felix_parse_injected(
+    grammar: langpack.Language,
+    source: red.syntax.document.Source,
+    ranges: [langpack.Range],
+    parse_deadline: Option<u64>
+) -> langpack.Tree needs { langpack.Runtime, std.sys.Clock } fails { red.syntax.highlighter.Error } {
+    let parser = langpack.Parser.new(grammar)
+    defer langpack.Parser.close(move parser)
+    if !parser.set_included_ranges(ranges) {
+        fail structural_error("invalid injected syntax ranges")
+    }
+    let timeout = felix_remaining(parse_deadline, "injected syntax parsing exceeded its time budget")?
+    parser.parse(source, .None, timeout) catch {
+        langpack.ParseError.Cancelled =>
+            fail structural_error("injected syntax parsing exceeded its time budget"),
+        langpack.ParseError.TooLong =>
+            fail structural_error("tree-sitter input too long"),
+        langpack.ParseError.WrongLanguage =>
+            fail structural_error("incompatible injected grammar"),
+    }
+}
+
+priv fn felix_link_members(mut syntax: FelixSyntax, index: u64, members: [u64], next: u64) {
+    let assert .Some(regions) = std.mem.take(mut syntax.layers[index].regions)
+    for member in members { regions[member].child = .Some(next) }
+    syntax.layers[index].regions = .Some(move regions)
+}
+
+priv fn felix_remaining(
+    deadline: Option<u64>,
+    message: str
+) -> Option<u64> needs { std.sys.Clock } fails { red.syntax.highlighter.Error } {
+    let .Some(end) = deadline else { return .None }
+    let now = std.sys.Clock.now()
+    if now >= end { fail structural_error(message.clone()) }
+    .Some((end - now) / 1_000)
+}
+
+/// The region whose layer holds `start..end`. Like Helix, a range that leaves one
+/// region of a combined injection for another of the same injection stays in its layer.
+priv fn felix_region_for(regions: [FelixRegion], start: u64, end: u64) -> Option<u64> {
+    if felix_region_at(regions, start, end) is .Some(found) { return .Some(found) }
+    let first = felix_region_at(regions, start, start)?
+    let last = felix_region_at(regions, end, end)?
+    let pattern = regions[first].combined?
+    if regions[last].combined == .Some(pattern) { .Some(first) } else { .None }
+}
+
+priv fn felix_region_at(regions: [FelixRegion], start: u64, end: u64) -> Option<u64> {
+    let right = felix_partition_start(regions, start)
+    let left = felix_partition_max_end(regions[..right], end)
+    let best: Option<(u64, u64)> = .None
+    for i in left..right {
+        let range = regions[i].range
+        let region_end = range.end_byte.to_u64()
+        if end <= region_end {
+            let span = region_end - range.start_byte.to_u64()
+            if best is .Some((_, best_span)) && span >= best_span { continue }
+            best = .Some((i, span))
+        }
+    }
+    best.map { move found => found.0 }
+}
+
+priv fn felix_partition_start(regions: [FelixRegion], start: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = regions.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if regions[mid].range.start_byte.to_u64() <= start { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+priv fn felix_partition_max_end(regions: [FelixRegion], end: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = regions.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if regions[mid].max_end < end { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}

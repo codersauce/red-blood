@@ -1,0 +1,312 @@
+// Network simplex ranker and public rank dispatch from dugong-0.13.1/src/rank{.rs, /network_simplex/mod.rs}.
+namespace dugong
+
+@derive(Eq, Show)
+pub struct RankPlanNode {
+    pub id: str
+    pub rank: Option<i32>
+    pub min_rank: Option<i32>
+    pub max_rank: Option<i32>
+}
+
+@derive(Eq, Show)
+pub struct RankPlan {
+    pub nodes: Vec<RankPlanNode>
+    pub reversed_edges: Vec<EdgeKey>
+}
+
+pub fn rank_graph(mut g: Graph) fails { LayoutError } {
+    let budget = WorkBudget.unlimited()
+    rank_controlled(mut g, mut budget) catch { err => fail rank_error_to_layout(err) }
+}
+
+pub fn network_simplex(mut g: Graph) fails { LayoutError } {
+    let budget = WorkBudget.unlimited()
+    network_simplex_controlled(mut g, mut budget) catch { err => fail rank_error_to_layout(err) }
+}
+
+priv fn rank_controlled(mut g: Graph, mut budget: WorkBudget) fails { RankError } {
+    match g.graph_label.ranker {
+        .Some(r) => {
+            if r == "tight-tree" {
+                longest_path_controlled(mut g, mut budget)?
+                feasible_tree_on_graph_controlled(mut g, mut budget) catch { w => fail RankError.Work(w) }
+                return
+            }
+            if r == "longest-path" {
+                longest_path_controlled(mut g, mut budget)?
+                return
+            }
+            network_simplex_controlled(mut g, mut budget)?
+        },
+        .None => network_simplex_controlled(mut g, mut budget)?,
+    }
+}
+
+priv fn simplify_work_units_for(
+    nodes: u64,
+    numeric_nodes: u64,
+    numeric_adj: u64,
+    edge_slots: u64,
+    edges: u64
+) -> u64 fails { WorkError } {
+    let node_work = checked_mul(nodes, 2)?
+    let num_ord = checked_ordered_key_updates(nodes, numeric_nodes)?
+    let num_adj = checked_ordered_key_updates(nodes, numeric_adj)?
+    let slot_scan = checked_mul(edge_slots, 2)?
+    let live_edge = checked_mul(edges, 3)?
+    let ord_merge = checked_n_log_n(edges)?
+    let edge_work = checked_add(checked_add(slot_scan, live_edge)?, ord_merge)?
+    checked_add(checked_add(checked_add(node_work, num_ord)?, num_adj)?, edge_work)?
+}
+
+priv fn network_simplex_controlled(mut g: Graph, mut budget: WorkBudget) fails { RankError } {
+    let simp_work = simplify_work_units_for(
+        g.node_count(),
+        g.array_index_node_count(),
+        g.directed_array_index_adjacency_entry_count(),
+        g.edge_slot_count(),
+        g.edge_count()
+    ) catch { w => fail RankError.Work(w) }
+    budget.charge(simp_work) catch { w => fail RankError.Work(w) }
+    validate_graph_rank_arcs(g) catch { w => fail RankError.Work(w) }
+
+    let view = rank_view_simplified_from_graph(g) catch { w => fail RankError.Work(w) }
+    solve_simplified_controlled(mut view, mut budget)?
+    budget.charge(g.node_count()) catch { w => fail RankError.Work(w) }
+    for i in 0..view.source_slots.len() {
+        if view.ranks[i] is .Some(r) {
+            let src = view.source_slots[i]
+            g.update_node_by_ix(src) { mut node =>
+                node.rank = .Some(r)
+            }
+        }
+    }
+}
+
+priv fn rank_leaf_projection_controlled(
+    g: Graph,
+    mut budget: WorkBudget
+) -> LeafRankProjection fails { RankError } {
+    let proj = leaf_projection_collect(g)
+    let simp_work = simplify_work_units_for(
+        proj.slots.len(),
+        proj.numeric_nodes,
+        g.directed_array_index_adjacency_entry_count(),
+        g.edge_slot_count(),
+        g.edge_count()
+    ) catch { w => fail RankError.Work(w) }
+    budget.charge(simp_work) catch { w => fail RankError.Work(w) }
+    validate_graph_rank_arcs(g) catch { w => fail RankError.Work(w) }
+
+    let view = leaf_projection_simplify(proj, g) catch { w => fail RankError.Work(w) }
+    solve_simplified_controlled(mut view, mut budget)?
+    budget.charge(proj.slots.len()) catch { w => fail RankError.Work(w) }
+    proj.staged_ranks = move view.ranks
+    proj
+}
+
+priv fn validate_graph_rank_arcs(g: Graph) fails { WorkError } {
+    let max_m = std.i32.MAX.to_u64()
+    for e_ix in 0..g.edge_slot_count() {
+        if g.edge_label_by_ix(e_ix) is .Some(lbl) && lbl.minlen > max_m {
+            fail WorkError.ArithmeticOverflow
+        }
+    }
+}
+
+priv fn solve_simplified_controlled(mut view: RankView, mut budget: WorkBudget) fails { RankError } {
+    longest_path_view_controlled(mut view, mut budget)?
+    let seed = feasible_tree_seed_controlled(mut view, mut budget) catch { w => fail RankError.Work(w) }
+    let nodes = seed.discovery_order.len()
+    let edges = seed.edges.len()
+    let n2 = checked_add(nodes, nodes) catch { w => fail RankError.Work(w) }
+    let e2 = checked_mul(edges, 2) catch { w => fail RankError.Work(w) }
+    let te = checked_add(n2, e2) catch { w => fail RankError.Work(w) }
+    let ctor_work = checked_add(view.source_slots.len(), te) catch { w => fail RankError.Work(w) }
+    budget.charge(ctor_work) catch { w => fail RankError.Work(w) }
+
+    let ts = tree_state_from_seed(view, seed)?
+    let init_rebuild = dense_tree_rebuild_work(
+        view,
+        ts.g_ix_by_t_ix.len(),
+        ts.tree_edges_in_order.len(),
+        ts.array_index_adjacency_entry_count
+    ) catch { w => fail RankError.Work(w) }
+    budget.charge(init_rebuild) catch { w => fail RankError.Work(w) }
+    tree_state_rebuild(mut ts, view)?
+
+    let n = view.source_slots.len()
+    budget.charge(n) catch { w => fail RankError.Work(w) }
+    let rank_by_ix: Vec<i64> = Vec.with_capacity(n)
+    for i in 0..n { rank_by_ix.push((view.ranks[i] ?? 0).to_i64()) }
+
+    while ts.leave_edge_in_order is .Some(leaving) {
+        pivot_controlled(mut ts, mut view, mut rank_by_ix, leaving, mut budget)?
+    }
+}
+
+priv fn dense_tree_rebuild_work(
+    view: RankView,
+    tree_nodes: u64,
+    tree_edges: u64,
+    numeric_adj: u64
+) -> u64 fails { WorkError } {
+    let g_nodes = checked_mul(view.orig_node_slot_count, 3)?
+    let g_edges = checked_mul(view.orig_edge_slot_count, 3)?
+    let t_nodes = checked_mul(tree_nodes, 8)?
+    let t_edges = checked_mul(tree_edges, 6)?
+    let num_adj = checked_ordered_key_updates(tree_nodes, numeric_adj)?
+    checked_add(checked_add(g_nodes, g_edges)?, checked_add(checked_add(t_nodes, t_edges)?, num_adj)?)?
+}
+
+priv fn simplex_iter_work(view: RankView, ts: TreeState) -> u64 fails { WorkError } {
+    let enter_rank = checked_add(checked_mul(view.source_slots.len(), 2)?, view.arcs.len())?
+    let edge_cnt = ts.tree_edges_in_order.len()
+    let exch = checked_mul(edge_cnt, 2)?
+    let num_adj: u64 = if ts.has_array_index_nodes {
+        std.num.min(checked_mul(edge_cnt, 2)?, checked_add(ts.array_index_adjacency_entry_count, 2)?)
+    } else {
+        0
+    }
+    let rebuild = dense_tree_rebuild_work(view, ts.g_ix_by_t_ix.len(), edge_cnt, num_adj)?
+    checked_add(checked_add(enter_rank, exch)?, rebuild)?
+}
+
+priv fn pivot_controlled(
+    mut ts: TreeState,
+    mut view: RankView,
+    mut rank_by_ix: Vec<i64>,
+    leaving: OrderedTreeEdge,
+    mut budget: WorkBudget
+) fails { RankError } {
+    let units = simplex_iter_work(view, ts) catch { w => fail RankError.Work(w) }
+    budget.charge(units) catch { w => fail RankError.Work(w) }
+    let entering_ix = enter_edge_slot(mut ts, view, rank_by_ix.view_of(), leaving)?
+    let arc = view.arcs[entering_ix]
+    tree_state_exchange_arc(mut ts, leaving, arc, view)?
+    tree_state_rebuild(mut ts, view)?
+    update_ranks_fast(ts, mut view, mut rank_by_ix)?
+}
+
+priv fn enter_edge_slot(
+    mut ts: TreeState,
+    view: RankView,
+    rank_by_ix: [i64],
+    leaving: OrderedTreeEdge
+) -> u64 fails { RankError } {
+    if leaving.position >= ts.tree_edges_in_order.len() {
+        fail RankError.InvalidNetworkSimplexTree
+    }
+    let le = ts.tree_edges_in_order[leaving.position]
+    let .Some(v_g) = ts.g_ix_by_t_ix[le.tail_t_ix] else { fail RankError.InvalidNetworkSimplexTree }
+    let .Some(w_g) = ts.g_ix_by_t_ix[le.head_t_ix] else { fail RankError.InvalidNetworkSimplexTree }
+    let .Some(lu_g) = ts.g_ix_by_t_ix[leaving.v_ix] else { fail RankError.InvalidNetworkSimplexTree }
+    let .Some(lv_g) = ts.g_ix_by_t_ix[leaving.w_ix] else { fail RankError.InvalidNetworkSimplexTree }
+    if !ts.in_tree_by_g_ix[v_g] || !ts.in_tree_by_g_ix[w_g] {
+        fail RankError.InvalidNetworkSimplexTree
+    }
+
+    let v_low = ts.low_by_g_ix[v_g]
+    let v_lim = ts.lim_by_g_ix[v_g]
+    let w_low = ts.low_by_g_ix[w_g]
+    let w_lim = ts.lim_by_g_ix[w_g]
+    let (tail_low, tail_lim, flip) = if v_lim > w_lim {
+        (w_low, w_lim, true)
+    } else {
+        (v_low, v_lim, false)
+    }
+    if tail_low <= 0 || tail_low > tail_lim { fail RankError.InvalidNetworkSimplexTree }
+    let t_low_u = tail_low.to_u64()
+    let t_lim_u = tail_lim.to_u64()
+    if t_lim_u >= ts.g_ix_by_lim.len() { fail RankError.InvalidNetworkSimplexTree }
+
+    ts.tail_g_ixs.clear()
+    for l in t_low_u..=t_lim_u {
+        if ts.g_ix_by_lim[l] is .Some(g_ix) {
+            ts.tail_g_ixs.push(g_ix)
+        }
+    }
+
+    let has_best = false
+    let best_slack: i64 = 0
+    let best_ix: u64 = 0
+
+    if view.directed {
+        for node in ts.tail_g_ixs {
+            let cnt = if flip { rank_csr_count(view.outgoing, node) } else { rank_csr_count(view.incoming, node) }
+            for c in 0..cnt {
+                let slot_opt = if flip {
+                    rank_csr_slot(view.outgoing, node, c)
+                } else {
+                    rank_csr_slot(view.incoming, node, c)
+                }
+                let .Some(arc_ix) = slot_opt else { continue }
+                let arc = view.arcs[arc_ix]
+                if (arc.tail == lu_g && arc.head == lv_g) || (arc.tail == lv_g && arc.head == lu_g) {
+                    continue
+                }
+                let opp = if flip { arc.head } else { arc.tail }
+                let opp_in_tail = ts.in_tree_by_g_ix[opp]
+                    && ts.lim_by_g_ix[opp] >= tail_low
+                    && ts.lim_by_g_ix[opp] <= tail_lim
+                if !opp_in_tail && ts.in_tree_by_g_ix[opp] {
+                    let s = rank_by_ix[arc.head] - rank_by_ix[arc.tail] - arc.minlen.to_i64()
+                    if !has_best || s < best_slack || (s == best_slack && arc_ix < best_ix) {
+                        has_best = true
+                        best_slack = s
+                        best_ix = arc_ix
+                    }
+                }
+            }
+        }
+    } else {
+        for arc_ix in 0..view.arcs.len() {
+            let arc = view.arcs[arc_ix]
+            let t_in = ts.in_tree_by_g_ix[arc.tail]
+                && ts.lim_by_g_ix[arc.tail] >= tail_low
+                && ts.lim_by_g_ix[arc.tail] <= tail_lim
+            let h_in = ts.in_tree_by_g_ix[arc.head]
+                && ts.lim_by_g_ix[arc.head] >= tail_low
+                && ts.lim_by_g_ix[arc.head] <= tail_lim
+            if flip == t_in && flip != h_in {
+                let s = rank_by_ix[arc.head] - rank_by_ix[arc.tail] - arc.minlen.to_i64()
+                if !has_best || s < best_slack || (s == best_slack && arc_ix < best_ix) {
+                    has_best = true
+                    best_slack = s
+                    best_ix = arc_ix
+                }
+            }
+        }
+    }
+    if !has_best { fail RankError.InvalidNetworkSimplexTree }
+    best_ix
+}
+
+priv fn update_ranks_fast(
+    ts: TreeState,
+    mut view: RankView,
+    mut rank_by_ix: Vec<i64>
+) fails { RankError } {
+    let stack: Vec<u64> = []
+    for root_t in ts.roots {
+        if ts.g_ix_by_t_ix[root_t].is_none() { continue }
+        stack.clear()
+        stack.push(root_t)
+        while (try stack.pop()) is .Ok(parent_t) {
+            let .Some(parent_g) = ts.g_ix_by_t_ix[parent_t] else { continue }
+            let parent_rank = rank_by_ix[parent_g]
+            for child_t in ts.children[parent_t] {
+                let .Some(child_g) = ts.g_ix_by_t_ix[child_t] else { continue }
+                let .Some(pos) = ts.parent_edge_pos_by_t_ix[child_t] else { continue }
+                let edge = ts.tree_edges_in_order[pos]
+                let minlen = edge.minlen.to_i64()
+                let new_r = if edge.tail_t_ix == child_t { parent_rank - minlen } else { parent_rank + minlen }
+                let new_r32 = checked_i32_from_i64(new_r) catch { w => fail RankError.Work(w) }
+                view.ranks[child_g] = .Some(new_r32)
+                rank_by_ix[child_g] = new_r
+                stack.push(child_t)
+            }
+        }
+    }
+}

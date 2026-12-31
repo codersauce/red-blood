@@ -1,0 +1,353 @@
+// Brandes & Kopf workspace setup and adjacency preordering from dugong-0.13.1/src/position/bk/core.rs.
+namespace dugong
+
+priv const BK_NONE: u64 = std.u64.MAX
+
+@derive(Copy)
+priv struct BkNode {
+    priv graph_ix: u64
+    priv order: Option<u64>
+    priv layer_index: u64
+    priv forward_position: u64
+    priv metrics: SepNodeMetrics
+    priv is_border: bool
+    priv border_type: Option<BorderSide>
+}
+
+@derive(Copy)
+priv struct BkOrientation {
+    priv index: u64
+    priv reverse_layers: bool
+    priv reverse_inner: bool
+}
+
+priv fn bk_orientations() -> [BkOrientation; 4] {
+    [
+        BkOrientation { index: 0, reverse_layers: false, reverse_inner: false },
+        BkOrientation { index: 1, reverse_layers: false, reverse_inner: true },
+        BkOrientation { index: 2, reverse_layers: true, reverse_inner: false },
+        BkOrientation { index: 3, reverse_layers: true, reverse_inner: true },
+    ]
+}
+
+priv struct BkWorkspace {
+    priv nodesep: f64
+    priv edgesep: f64
+    priv align_opt: Option<str>
+    priv layering: Vec<Vec<u64>>
+    priv nodes: Vec<BkNode>
+    priv predecessors: Vec<Vec<u64>>
+    priv successors: Vec<Vec<u64>>
+    priv first_predecessor: Vec<Option<u64>>
+    priv first_dummy_predecessor: Vec<Option<u64>>
+    priv conflicts: Set<PairKey>
+    priv preordered_neighbors: bool
+    priv fallback_positions: Vec<u64>
+    priv fallback_scratch: Vec<u64>
+    priv root: Vec<u64>
+    priv align: Vec<u64>
+    priv coords: Vec<Vec<f64>>
+    priv root_to_block: Vec<u64>
+    priv block_roots: Vec<u64>
+    priv block_edges: Map<PairKey, f64>
+    priv block_edge_order: Vec<PairKey>
+    priv block_preds: Vec<Vec<(u64, f64)>>
+    priv block_succs: Vec<Vec<(u64, f64)>>
+    priv block_x: Vec<f64>
+    priv scheduled: Vec<bool>
+    priv stack: Vec<(u64, bool)>
+    priv layer_entries: u64
+    priv adjacent_layer_pairs: u64
+    priv predecessor_entries: u64
+    priv successor_entries: u64
+    priv predecessor_sort_work: u64
+    priv successor_sort_work: u64
+}
+
+priv fn bk_local_sort_work(degree: u64) -> u64 fails { WorkError } {
+    if degree <= 1 { return 0 }
+    checked_mul(degree, ceil_log2(degree))?
+}
+
+priv fn bk_workspace_new_indexed_controlled(
+    g: Graph,
+    source_layering: [Vec<u64>],
+    mut budget: WorkBudget
+) -> BkWorkspace fails { WorkError } {
+    charge_nonzero(mut budget, source_layering.len())?
+    let src_entries: u64 = 0
+    for layer in source_layering {
+        src_entries = checked_add(src_entries, layer.len())?
+    }
+    let edge_scan = if g.is_directed() {
+        g.edge_slot_count()
+    } else {
+        checked_add(g.edge_slot_count(), g.edge_count())?
+    }
+    let setup1 = checked_add(
+        checked_add(checked_add(source_layering.len(), src_entries)?, src_entries)?,
+        edge_scan
+    )?
+    charge_nonzero(mut budget, setup1)?
+
+    let req_slots: u64 = 0
+    let layering: Vec<Vec<u64>> = Vec.with_capacity(source_layering.len())
+    for src_layer in source_layering {
+        let layer: Vec<u64> = Vec.with_capacity(src_layer.len())
+        for g_ix in src_layer {
+            if g.node_label_by_ix(g_ix).is_none() { continue }
+            req_slots = std.num.max(req_slots, checked_add(g_ix, 1)?)
+            layer.push(g_ix)
+        }
+        layering.push(move layer)
+    }
+
+    let lookup_cap = std.num.min(src_entries, g.node_count())
+    charge_nonzero(mut budget, checked_add(std.num.min(req_slots, lookup_cap), src_entries)?)?
+
+    let graph_to_local: Map<u64, u64> = []
+    let nodes: Vec<BkNode> = Vec.with_capacity(lookup_cap)
+    let can_preorder = true
+    let layer_entries: u64 = 0
+    let adjacent_pairs: u64 = 0
+
+    for li in 0..layering.len() {
+        for pos in 0..layering[li].len() {
+            let g_ix = layering[li][pos]
+            if (try graph_to_local.get(g_ix)) is .Ok(local_ix) {
+                can_preorder = false
+                layering[li][pos] = local_ix
+                continue
+            }
+            let .Some(lbl) = g.node_label_by_ix(g_ix) else { continue }
+            let local_ix = nodes.len()
+            graph_to_local.insert(g_ix, local_ix)
+            nodes.push(BkNode {
+                graph_ix: g_ix,
+                order: lbl.order,
+                layer_index: li,
+                forward_position: pos,
+                metrics: sep_node_metrics_from_label(lbl),
+                is_border: lbl.dummy == .Some(.Border),
+                border_type: lbl.border_type,
+            })
+            layering[li][pos] = local_ix
+        }
+        layer_entries = checked_add(layer_entries, layering[li].len())?
+        adjacent_pairs = checked_add(adjacent_pairs, layering[li].len().saturating_sub(1))?
+    }
+
+    let node_count = nodes.len()
+    charge_nonzero(mut budget, node_count)?
+    let preds: Vec<Vec<u64>> = Vec.with_capacity(node_count)
+    let succs: Vec<Vec<u64>> = Vec.with_capacity(node_count)
+    let first_pred: Vec<Option<u64>> = Vec.with_capacity(node_count)
+    let first_dummy_pred: Vec<Option<u64>> = Vec.with_capacity(node_count)
+    let saw_pred: Vec<bool> = Vec.with_capacity(node_count)
+    let saw_dummy_pred: Vec<bool> = Vec.with_capacity(node_count)
+    let pred_layer: Vec<Option<u64>> = Vec.with_capacity(node_count)
+    let succ_layer: Vec<Option<u64>> = Vec.with_capacity(node_count)
+    for _ in 0..node_count {
+        preds.push([])
+        succs.push([])
+        first_pred.push(.None)
+        first_dummy_pred.push(.None)
+        saw_pred.push(false)
+        saw_dummy_pred.push(false)
+        pred_layer.push(.None)
+        succ_layer.push(.None)
+    }
+
+    let pred_entries: u64 = 0
+    let succ_entries: u64 = 0
+    let pred_sort_w: u64 = 0
+    let succ_sort_w: u64 = 0
+
+    if g.is_directed() {
+        let seen_adj: Set<PairKey> = []
+        for e_ix in 0..g.edge_slot_count() {
+            let .Some((from_g, to_g)) = g.edge_endpoints_by_ix(e_ix) else { continue }
+            let .Ok(to_l) = try graph_to_local.get(to_g) else { continue }
+            if !seen_adj.insert(PairKey { a: from_g, b: to_g }) { continue }
+            let from_l_opt: Option<u64> = match try graph_to_local.get(from_g) {
+                .Ok(ix) => .Some(ix),
+                .Err(_) => .None,
+            }
+            if !saw_pred[to_l] {
+                saw_pred[to_l] = true
+                first_pred[to_l] = from_l_opt
+            }
+            let from_is_dummy = match from_l_opt {
+                .Some(fl) => nodes[fl].metrics.is_dummy,
+                .None => match g.node_label_by_ix(from_g) {
+                    .Some(lbl) => lbl.dummy.is_some(),
+                    .None => false,
+                },
+            }
+            if from_is_dummy && !saw_dummy_pred[to_l] {
+                saw_dummy_pred[to_l] = true
+                first_dummy_pred[to_l] = from_l_opt
+            }
+            if from_l_opt is .Some(from_l) {
+                let fl = nodes[from_l].layer_index
+                let tl = nodes[to_l].layer_index
+                let diff = if fl >= tl { fl - tl } else { tl - fl }
+                let pl_ok = bk_record_layer(mut pred_layer, to_l, fl)
+                let sl_ok = bk_record_layer(mut succ_layer, from_l, tl)
+                if diff != 1 || !pl_ok || !sl_ok { can_preorder = false }
+                pred_sort_w = bk_add_sort_delta(pred_sort_w, preds[to_l].len())?
+                succ_sort_w = bk_add_sort_delta(succ_sort_w, succs[from_l].len())?
+                pred_entries = checked_add(pred_entries, 1)?
+                succ_entries = checked_add(succ_entries, 1)?
+                preds[to_l].push(from_l)
+                succs[from_l].push(to_l)
+            }
+        }
+    } else {
+        let seen_nb: Vec<Set<u64>> = Vec.with_capacity(node_count)
+        for _ in 0..node_count { seen_nb.push([]) }
+        for e_ix in 0..g.edge_slot_count() {
+            let .Some((fg, tg)) = g.edge_endpoints_by_ix(e_ix) else { continue }
+            for pair in [(fg, tg), (tg, fg)] {
+                let node_g = pair.0
+                let nb_g = pair.1
+                let .Ok(node_l) = try graph_to_local.get(node_g) else { continue }
+                if !seen_nb[node_l].insert(nb_g) { continue }
+                let nb_l_opt: Option<u64> = match try graph_to_local.get(nb_g) {
+                    .Ok(ix) => .Some(ix),
+                    .Err(_) => .None,
+                }
+                if !saw_pred[node_l] {
+                    saw_pred[node_l] = true
+                    first_pred[node_l] = nb_l_opt
+                }
+                let nb_is_dummy = match nb_l_opt {
+                    .Some(nl) => nodes[nl].metrics.is_dummy,
+                    .None => match g.node_label_by_ix(nb_g) {
+                        .Some(lbl) => lbl.dummy.is_some(),
+                        .None => false,
+                    },
+                }
+                if nb_is_dummy && !saw_dummy_pred[node_l] {
+                    saw_dummy_pred[node_l] = true
+                    first_dummy_pred[node_l] = nb_l_opt
+                }
+                if nb_l_opt is .Some(nb_l) {
+                    let nl = nodes[node_l].layer_index
+                    let nbl = nodes[nb_l].layer_index
+                    let diff = if nl >= nbl { nl - nbl } else { nbl - nl }
+                    let pl_ok = bk_record_layer(mut pred_layer, node_l, nbl)
+                    let sl_ok = bk_record_layer(mut succ_layer, node_l, nbl)
+                    if diff != 1 || !pl_ok || !sl_ok { can_preorder = false }
+                    pred_sort_w = bk_add_sort_delta(pred_sort_w, preds[node_l].len())?
+                    succ_sort_w = bk_add_sort_delta(succ_sort_w, succs[node_l].len())?
+                    pred_entries = checked_add(pred_entries, 1)?
+                    succ_entries = checked_add(succ_entries, 1)?
+                    preds[node_l].push(nb_l)
+                    succs[node_l].push(nb_l)
+                }
+            }
+        }
+    }
+
+    if can_preorder {
+        charge_nonzero(mut budget, checked_add(pred_sort_w, succ_sort_w)?)?
+        for i in 0..node_count {
+            preds[i].sort_by { a, b => nodes[a].forward_position.cmp(nodes[b].forward_position) }
+            succs[i].sort_by { a, b => nodes[a].forward_position.cmp(nodes[b].forward_position) }
+        }
+    } else {
+        charge_nonzero(mut budget, layer_entries)?
+        pred_entries = 0
+        succ_entries = 0
+        pred_sort_w = 0
+        succ_sort_w = 0
+        for layer in layering {
+            for node in layer {
+                let pd = preds[node].len()
+                let sd = succs[node].len()
+                pred_entries = checked_add(pred_entries, pd)?
+                succ_entries = checked_add(succ_entries, sd)?
+                pred_sort_w = checked_add(pred_sort_w, bk_local_sort_work(pd)?)?
+                succ_sort_w = checked_add(succ_sort_w, bk_local_sort_work(sd)?)?
+            }
+        }
+    }
+
+    let root: Vec<u64> = Vec.with_capacity(node_count)
+    let align: Vec<u64> = Vec.with_capacity(node_count)
+    let root_to_block: Vec<u64> = Vec.with_capacity(node_count)
+    let block_preds: Vec<Vec<(u64, f64)>> = Vec.with_capacity(node_count)
+    let block_succs: Vec<Vec<(u64, f64)>> = Vec.with_capacity(node_count)
+    let block_x: Vec<f64> = Vec.with_capacity(node_count)
+    let scheduled: Vec<bool> = Vec.with_capacity(node_count)
+    let fallback_pos: Vec<u64> = Vec.with_capacity(if can_preorder { 0 } else { node_count })
+    for i in 0..node_count {
+        root.push(i)
+        align.push(i)
+        root_to_block.push(BK_NONE)
+        block_preds.push([])
+        block_succs.push([])
+        block_x.push(0.0)
+        scheduled.push(false)
+        if !can_preorder { fallback_pos.push(BK_NONE) }
+    }
+
+    let coords: Vec<Vec<f64>> = Vec.with_capacity(4)
+    for _ in 0..4 {
+        let row: Vec<f64> = Vec.with_capacity(node_count)
+        for _ in 0..node_count { row.push(0.0) }
+        coords.push(move row)
+    }
+
+    BkWorkspace {
+        nodesep: g.graph_label.nodesep,
+        edgesep: g.graph_label.edgesep,
+        align_opt: clone_opt_str(g.graph_label.align),
+        layering: move layering,
+        nodes: move nodes,
+        predecessors: move preds,
+        successors: move succs,
+        first_predecessor: move first_pred,
+        first_dummy_predecessor: move first_dummy_pred,
+        conflicts: [],
+        preordered_neighbors: can_preorder,
+        fallback_positions: move fallback_pos,
+        fallback_scratch: [],
+        root: move root,
+        align: move align,
+        coords: move coords,
+        root_to_block: move root_to_block,
+        block_roots: [],
+        block_edges: [],
+        block_edge_order: [],
+        block_preds: move block_preds,
+        block_succs: move block_succs,
+        block_x: move block_x,
+        scheduled: move scheduled,
+        stack: [],
+        layer_entries,
+        adjacent_layer_pairs: adjacent_pairs,
+        predecessor_entries: pred_entries,
+        successor_entries: succ_entries,
+        predecessor_sort_work: pred_sort_w,
+        successor_sort_work: succ_sort_w,
+    }
+}
+
+priv fn bk_record_layer(mut slots: Vec<Option<u64>>, idx: u64, layer_index: u64) -> bool {
+    match slots[idx] {
+        .Some(existing) => existing == layer_index,
+        .None => {
+            slots[idx] = .Some(layer_index)
+            true
+        },
+    }
+}
+
+priv fn bk_add_sort_delta(current: u64, deg_before: u64) -> u64 fails { WorkError } {
+    let deg_after = checked_add(deg_before, 1)?
+    let before = bk_local_sort_work(deg_before)?
+    let after = bk_local_sort_work(deg_after)?
+    checked_add(current, checked_sub(after, before)?)?
+}

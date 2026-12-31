@@ -421,7 +421,7 @@ Still to do: a review, and checks with a real shell.
 | M6 | 73ff1788a (#631) | A line for a shared terminal is refused as soon as a Codex rule forbids one of its commands, even if another command can't be checked. 10 seconds for each command, 30 for the line. | **Yes, with the terminals** (W26). The port has no check of these rules yet. | 60 | Port terminals | none |
 | M7 | f55a71a0a (#632), first part | Inside tmux, red doesn't ask the terminal its questions about pictures, because tmux takes one of them for a new title of the pane. | **Yes, and it doesn't need to wait.** The port asks there too: `Detection.can_be_asked` in `red/editor/markdown/images/detection.blood` only looks at the terminal around tmux. | 10 | Port core, or Port plugins | none, but `typed_at_start` in `tools/check-editor` should get a case in tmux |
 | M8 | f55a71a0a (#632), second part | Without Codex, Flare says how to go on with Claude Code. | **Done on `flare-terminals`,** ahead of the pin, with `red-blood` in the command until the release. | 13 | Port terminals | `guide_voices.jsonl`, `codex_is_not_there`: the test names it as an exception until the pin moves |
-| M9 | 57c9d644f (#634) | Before you hand over a terminal, red says that Claude Code's rules for Bash don't apply there, and the question has to be read to its end. | **Done,** ahead of the pin: `access_question` in `red/shared_terminals/mentions.blood` and `own_terminal_question`. Checked with red's own test (`red/editor/agent/shared_terminals/requests_tests.blood`) and in the window with a stand-in for Claude Code (`handed_to_claude` in `tools/check-editor`). |
+| M9 | 57c9d644f (#634) | Before you hand over a terminal, red says that Claude Code's rules for Bash don't apply there, and the question has to be read to its end. | **Gone again** with 8983d2414 (#650), because the rules now apply there. See "Claude Code's rules for `Bash`". | 0 | Port terminals | none |
 | – | 5ab34c53f (#633) | Revide paints blood mode as a liquid. | **No.** The part in `src/editor` only tells a window what bleeds (`native_window`, `passed_on`, `bleeds_in`). In a terminal nothing changes. | 0 for the port | – | none |
 | M10 | 2e5f74f36 (#635) | **`calm_blood = true`** gives slow trails and fewer drops. By default, `:blood` flashes red over large parts of the window, which can be dangerous for people with photosensitive epilepsy. The default stays, but `default_config.toml` now says so. | **Yes.** I'd want it in the port before many people try `:blood`. | about 310, and 190 for a test that counts flashes | Port plugins | the ones of M5, and everything that holds a complete configuration, see below |
 | M11 | 519f91520 (#636) | The first `.blood` file that the user opens bleeds once by itself, always calm, and flows back. The theme stays. Not with `reduced_motion`, over SSH or in a detached session. An empty file `first-blood` next to `preferences.json` remembers it. | **Yes.** | about 260 | Port plugins | none of the shared ones: no recorded session opens a `.blood` file |
@@ -473,6 +473,27 @@ By Port plugins, on 2026-12-26, for red up to bbf225723 (#639). That's three com
 | M16 | 56f619ef7 (#643) | The agent may only read the terminals that the user names. What Flare's draft quotes keeps no `@name`, however many `@` are in front, and a message that the full queue refuses shares nothing. | **Yes, ahead of the pin.** Flare's half is on `flare-terminals`, with red's test (`handover_tests.blood`). The queue's half goes into `main` by itself. | Port terminals, Port agents |
 
 **Recordings:** the pin can't record M12 and M14, because it ends there. The next pin can, so a few sessions with `J`, `gJ`, `.` and a key for `JoinLines` belong into the new recordings.
+
+## Claude Code's rules for `Bash`, ahead of the pin
+
+From red 0.18.1: #650 (8983d2414), with its later repairs in #653, #660 and #661. The user decided on 2026-12-31 that the port follows these rules (question 9). It's a package of its own, before the pin.
+
+| Part | Rust | Blood |
+|---|---|---|
+| The verdict about a command line | `src/claude/rules.rs` | `red/providers/claude/rules/`, in `main` since the tenth package. New: it stops when its task is cancelled |
+| Refuse, ask or run, and the folder of a terminal that was handed over | `src/claude/terminal.rs` | `red/providers/claude/terminal.blood` for the decision, `red/providers/shared/commands.blood` for its steps |
+| Ask Claude Code for its settings at each turn | `src/claude/session.rs` | `send_prompt` and `take_rules` in `red/providers/claude/turns.blood` |
+
+**Different from the Rust, with the same result:** the check looks for files on the disk, so it runs in the worker that already asks Codex about its rules. Typing doesn't wait for it, and stopping the turn ends it.
+
+**Stricter than red on purpose.** In both cases the port asks:
+
+- A path that is there but can't be followed or looked up, such as a chain of links that is too long.
+- A name in very large folders, if the port would have to compare it with more than 20,000 files to know how the disk spells it (`MAX_COMPARED`). Rust asks the system for that, and Blood's library can't.
+
+**Checked with** red's two tests from `src/claude/tests.rs` (`terminal_rules_tests.blood`), and `rules_of_claude` in `tools/check-editor` for the finished program, which takes the place of `handed_to_claude`.
+
+**The recordings:** red's new request is in all 320 conversations in `claude_sessions.jsonl`, once before each message, 1,473 in all, and the numbers of the later requests moved on. The user approved that (question 16). `tools/recorder/check-rules-request` shows that nothing else changed. They come from red 0.18.1 (624916cf), with the version it tells Claude Code put back to 0.17.0, because that only changes with the pin.
 
 ## The next pin: red 0.18.0
 
@@ -607,7 +628,7 @@ The details are in the tables for 0.18.0 and 0.18.1 below.
 |---|---|
 | **In the port** | #630, #631, #632, #634, #635, #636, #637, #638, #639, #640, #642, #643, #648, #651, #652, #654, #655, #660, #661 |
 | **In the port, with something left** | #649, #653, #662 (next table) |
-| **Missing** | #650, parts D and E: Claude Code's rules for `Bash` hold in red's terminals. The check itself (A to C) is in `main`, but nothing calls it. Waits for question 9 in `QUESTIONS.md` |
+| **Done since** | #650, parts D and E: Claude Code's rules for `Bash` hold in red's terminals (question 9) |
 | **Doesn't concern the port** | #626 (Windows), #627 (Helix), #633 and #657 (Revide), #656 (a library that the port doesn't have) |
 | **Only tests, CI and packages** | #628, #629 (the port has its own check for glibc), #644, #646, #647, #658, dc4728fba, 1e992cf47, ac4251b39 |
 | **Version and texts** | d97aaeb26, d5d1ec8ee, #659: come with the pin |
@@ -658,30 +679,11 @@ The rows are counted without `calm_blood` and the configurations' names. "Flare"
 - `record-as-keys --write` comes right after `record-red unicode lib editing`, in the same copy. Tried for `unicode`: 53 of 53.
 - `editing` needs a quiet Mac: the git branch in the status line comes late in 2 to 5 sessions, others each time.
 
-### 3. Without D and E
+### 3. Claude Code's rules (D and E)
 
-At each turn, red 0.18.1 asks Claude Code for its settings. The port doesn't. That concerns the 320 sessions in `claude_sessions` and one in `claude_starts`, and also the texts: `AGENT_WORKFLOW.md` has a new section about the rules, Flare reads it, and one story of "What's new" is about them.
+**In the port since the package before the pin** (question 9, "Claude Code's rules for `Bash`" above). So the recorder needs no patch for them any more, and the port takes red's own `AGENT_WORKFLOW.md`. The 320 conversations in `claude_sessions.jsonl` already have red's new request. With the pin, only the version changes in 53 of them.
 
-| Way | What it costs | What it hides |
-|---|---|---|
-| a. Keep both files at the old pin | 53 sessions fail, because they name the version | Every other change in red's sessions with Claude Code |
-| **b. The recorder leaves out that one request**, and red goes on as with empty settings | A small patch, in `PLAN.md` until D and E come. Then all 320 change once more | Only that request |
-| c. The port's test skips the request | – | It would be a weaker check. No |
-| d. Wait for D and E | The pin waits for the user's yes, the work and a review | Nothing |
-
-**I recommend b, without waiting. Tried:** all 320 sessions recorded, 267 the same to the byte and 53 with only the version changed. All 27 of `claude_starts` are the same. None of these sessions asks about a command for a terminal, so they can't show what red does with the rules there. So it was tried apart from them, on 2026-12-30.
-
-**Red asks the same as with empty settings.** A trial in a copy, with the stand-in of red's own tests (`src/claude/tests/cli.py`), which reports empty settings. In seven turns it wants to run a command in a terminal: four times in a new one, with a no, a yes and once more after the yes, and three times in `@shell`, which the user handed over. Everything that the editor was asked, word for word:
-
-| red 0.18.1 | Result |
-|---|---|
-| as published, which asks for the settings | asks before a new terminal until there's a yes, and never for these commands in `@shell` |
-| with `red-rules.patch` | the same |
-| with the first version of the patch (f2db31fc), which only left out the request | "Red could not check this against your Claude Code rules." in each question, and a question for each command in `@shell` |
-
-**The texts the same way:** the port gets its own `AGENT_WORKFLOW.md` without the section and the sentences about the rules, and its own `campaign.toml`. The recorder builds red with these two, so the recordings show what the port shows. Then most of the 72 rows in `flare_terminals` should stay as they are (not tried): they change because of one sentence about the rules. d is cleaner, but it only saves this patch and the two texts.
-
-**A recording of handing a terminal to Claude Code** has to wait for D and E. 0.18.1 no longer says "Your Claude Code rules for Bash do not apply there.", and without D and E the port must go on saying it.
+**New:** 320 other conversations, as an additional file. Without the change in the recorder's `note()`, red 0.18.1 takes another course in 314 of the 320, because the request moves the random steps. They replace nothing.
 
 ### 4. What goes with the pin
 
@@ -701,7 +703,7 @@ At each turn, red 0.18.1 asks Claude Code for its settings. The port doesn't. Th
 | `GETTING_STARTED.md` | True. It also names Revide, as before |
 | `DETACH.md` | True once the message names `kill` |
 | `SESSION_RECOVERY.md` | True |
-| `AGENT_WORKFLOW.md` | The rules aren't true without D and E, the rest is |
+| `AGENT_WORKFLOW.md` | True, with the rules |
 | `CHANGELOG.md` | Red's own, taken as it is |
 | `campaign.toml` | Three of six stories are true: crash (without the sentence on Revide), shared terminals, detached sessions. The folder listing is true after #649. The rules and Revide stay out |
 
@@ -712,7 +714,7 @@ At each turn, red 0.18.1 asks Claude Code for its settings. The port doesn't. Th
 1. **May the recordings of section 2 change,** each group in a commit of its own with its reason?
 2. **The port's own headline and summary for "What's new",** because red's name Claude Code's rules and Revide. My proposal: "Your unsaved text comes back", and "After a crash, Red tells you about unsaved text. Agents see a terminal only when you share it, and detached sessions end in order."
 
-Question 9 (D and E) stays on its own. The pin doesn't wait for it with way b.
+**Decided on 2026-12-31:** yes to both (questions 10 and 11). The summary ends with "detached sessions end cleanly". Question 9 (D and E) is in the port before the pin.
 
 ### 6. The order
 
@@ -809,7 +811,7 @@ Compared by Port catch-up on 2026-12-28 with red's own `rules.rs` from both comm
 
 | Story | In the port |
 |---|---|
-| Claude Code's rules (#650, #653, #660, #661) | **Not true without D and E.** Leave it out until then |
+| Claude Code's rules (#650, #653, #660, #661) | True since D and E are in the port |
 | Unsaved text after a crash (#648, #655) | True, except for the sentence about `revide --resume` |
 | Revide on Linux (#657) | Leave it out, there's no Revide |
 | The folder listing (#649) | The first half is true. The second, the language server's problem after "No definition found", **has to be ported first** |
