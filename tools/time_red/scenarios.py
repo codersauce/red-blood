@@ -8,7 +8,7 @@ import time
 import typing
 from pathlib import Path
 
-from .files import ACCENTS, BIG_RUST, BIG_TEXT, END, LETTERS, LONG_ACCENTS, LONG_LINES, LUA, MARKDOWN, RUST, SIGNS, TEXT
+from .files import ACCENTS, BIG_RUST, BIG_TEXT, END, LETTERS, LONG_ACCENTS, LONG_LINES, LUA, MANY_SIGNS, MARKDOWN, RUST, SIGNS, TEXT
 
 TYPED = "let total = count + first_line(window) * 2; // the rest of it "
 BLOCK = "if ready {\rwork(count);\rlet next = Some(1);\r}\r"  # one key at a time, so every line is unfinished for a while
@@ -253,6 +253,7 @@ SCENARIOS = {
     # Each key keeps the cursor far to the right, where red has to count nearly all of the line.
     "spare-line-end": Scenario("Move and type at the end of a very long line with é, 漢 and 👋",
         keys(LONG_ACCENTS, ["5G", "$"], [*"hhhhllllbbbbwww" * 2, "A", *"some words"]), spare=True),
+    "spare-type-signs": Scenario("Type in a text file with many Chinese characters and emoji", keys(MANY_SIGNS, ["100G", "o"], TYPED * 2), spare=True),
     "spare-start-lua": Scenario("Start with a Lua file", start(LUA), runs=3, spare=True),
     "spare-type-lua": Scenario("Type in a Lua file", keys(LUA, ["50G", "o"], "local name = other.value "), spare=True),
     "spare-select": Scenario("Select lines and words", keys(RUST, ["300G"], ["v", *"wwwwjjjjjjjjbbbb", ESCAPE, "V", *"jjjjjjjjjjkkkk", ESCAPE]), spare=True),
