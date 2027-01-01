@@ -45,7 +45,7 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **Why:** numbers from the diagram are used without a check. Rust red gives each drawing a deadline that can stop it in the middle (`OperationControl::with_deadline` in `src/mermaid.rs`), but the port has no such limit. `Source.text_timed` would at least measure the time afterwards, but only tests call it. The editor and the conversations call `Source.text`, which doesn't.
 - **Repaired on 2026-12-31** for the twentieth package (d3d68b2d and the commits before it). Numbers are checked, one budget of steps covers all diagrams of a layout, and a drawing that would lose an edge, a label or a frame shows its source instead. 100,000 broken diagrams from random changes didn't end the program.
 - **One more way to end red was found and repaired the same day** (8923e833), before the twentieth package: a `gantt` chart whose `dateFormat` has letters outside ASCII, such as `YYYY年MM月DD日`, with a date that fits it. Since then, 1.8 million random diagrams with such letters in their settings didn't end the program.
-- **Still wrong in gantt charts:** `hh:mm A` draws 02:30 PM as 02:30, and a date with the name of a month is refused. The repair comes with the twenty-first package.
+- **Still wrong in gantt charts:** `hh:mm A` draws 02:30 PM as 02:30, and a date with the name of a month is refused. The repair comes with the twenty-second package.
 - **Still off by default,** in Markdown files and in conversations, because some ordinary diagrams stay source text and others are drawn less tidily than by the original. Builds of `main` from before PR 60 need `markdown_mermaid = false` in the settings.
 - **No installed package has had this mistake.**
 
