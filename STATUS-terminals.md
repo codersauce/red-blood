@@ -32,6 +32,8 @@ From the review of `with-helix` against Rust red (881ac1915) on 2026-12-31. The 
 
 **The same as in Rust red:** what's yanked in Helix mode is gone after `--resume`. Tried on 2026-12-31 with `y`, `d`, `c`, a named register and several selections: the session's `registers` stay empty. Yanks from Vim mode are kept. `:+5` goes to line 5 and `gf` finds a name next to a file that was opened without a folder, both only read, with a small test of the library calls.
 
+**Crashes in Helix mode:** `tools/crash-red --helix` (branch `crash-helix`, 1453d283) ends red at a random place while it edits two files, with many selections, shell commands and steps through the history, and then compares what `--resume` brings back. With the finished program of 8add11ce, all 200 random runs passed on 2027-01-01. With a port that saves one action too late, 11 of 24 runs noticed it. In 4 of the 200, `--resume` was killed too: red then shows its last snapshot and says that later edits are missing. Not covered: big files, two reds on one file, and a crash of the whole computer.
+
 **Random runs with split windows** (17 seeds of Port speed, and 1080 and 3030 of `compare-keys --helix`), looked at on 2026-12-31. The text is the same after every key in all 19. What differed:
 
 - **1105, 1142, 1252, 1255, 215 and 256, repaired:** after an edit that changes nothing, such as `<` on a line without indentation, Rust red still moves the other windows of the file into their bounds. The port left them alone.
