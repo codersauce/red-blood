@@ -421,7 +421,7 @@ Still to do: a review, and checks with a real shell.
 | M6 | 73ff1788a (#631) | A line for a shared terminal is refused as soon as a Codex rule forbids one of its commands, even if another command can't be checked. 10 seconds for each command, 30 for the line. | **Yes, with the terminals** (W26). The port has no check of these rules yet. | 60 | Port terminals | none |
 | M7 | f55a71a0a (#632), first part | Inside tmux, red doesn't ask the terminal its questions about pictures, because tmux takes one of them for a new title of the pane. | **Yes, and it doesn't need to wait.** The port asks there too: `Detection.can_be_asked` in `red/editor/markdown/images/detection.blood` only looks at the terminal around tmux. | 10 | Port core, or Port plugins | none, but `typed_at_start` in `tools/check-editor` should get a case in tmux |
 | M8 | f55a71a0a (#632), second part | Without Codex, Flare says how to go on with Claude Code. | **Done on `flare-terminals`,** ahead of the pin, with `red-blood` in the command until the release. | 13 | Port terminals | `guide_voices.jsonl`, `codex_is_not_there`: the test names it as an exception until the pin moves |
-| M9 | 57c9d644f (#634) | Before you hand over a terminal, red says that Claude Code's rules for Bash don't apply there, and the question has to be read to its end. | **Done,** ahead of the pin: `access_question` in `red/shared_terminals/mentions.blood` and `own_terminal_question`. Checked with red's own test (`red/editor/agent/shared_terminals/requests_tests.blood`) and in the window with a stand-in for Claude Code (`handed_to_claude` in `tools/check-editor`). |
+| M9 | 57c9d644f (#634) | Before you hand over a terminal, red says that Claude Code's rules for Bash don't apply there, and the question has to be read to its end. | **Gone again** with 8983d2414 (#650), because the rules now apply there. See "Claude Code's rules for `Bash`". | 0 | Port terminals | none |
 | – | 5ab34c53f (#633) | Revide paints blood mode as a liquid. | **No.** The part in `src/editor` only tells a window what bleeds (`native_window`, `passed_on`, `bleeds_in`). In a terminal nothing changes. | 0 for the port | – | none |
 | M10 | 2e5f74f36 (#635) | **`calm_blood = true`** gives slow trails and fewer drops. By default, `:blood` flashes red over large parts of the window, which can be dangerous for people with photosensitive epilepsy. The default stays, but `default_config.toml` now says so. | **Yes.** I'd want it in the port before many people try `:blood`. | about 310, and 190 for a test that counts flashes | Port plugins | the ones of M5, and everything that holds a complete configuration, see below |
 | M11 | 519f91520 (#636) | The first `.blood` file that the user opens bleeds once by itself, always calm, and flows back. The theme stays. Not with `reduced_motion`, over SSH or in a detached session. An empty file `first-blood` next to `preferences.json` remembers it. | **Yes.** | about 260 | Port plugins | none of the shared ones: no recorded session opens a `.blood` file |
@@ -473,3 +473,24 @@ By Port plugins, on 2026-12-26, for red up to bbf225723 (#639). That's three com
 | M16 | 56f619ef7 (#643) | The agent may only read the terminals that the user names. What Flare's draft quotes keeps no `@name`, however many `@` are in front, and a message that the full queue refuses shares nothing. | **Yes, ahead of the pin.** Flare's half is on `flare-terminals`, with red's test (`handover_tests.blood`). The queue's half goes into `main` by itself. | Port terminals, Port agents |
 
 **Recordings:** the pin can't record M12 and M14, because it ends there. The next pin can, so a few sessions with `J`, `gJ`, `.` and a key for `JoinLines` belong into the new recordings.
+
+## Claude Code's rules for `Bash`, ahead of the pin
+
+From red 0.18.1: #650 (8983d2414), with its later repairs in #653, #660 and #661. The user decided on 2026-12-31 that the port follows these rules (question 9). It's a package of its own, before the pin.
+
+| Part | Rust | Blood |
+|---|---|---|
+| The verdict about a command line | `src/claude/rules.rs` | `red/providers/claude/rules/`, in `main` since the tenth package. New: it stops when its task is cancelled |
+| Refuse, ask or run, and the folder of a terminal that was handed over | `src/claude/terminal.rs` | `red/providers/claude/terminal.blood` for the decision, `red/providers/shared/commands.blood` for its steps |
+| Ask Claude Code for its settings at each turn | `src/claude/session.rs` | `send_prompt` and `take_rules` in `red/providers/claude/turns.blood` |
+
+**Different from the Rust, with the same result:** the check looks for files on the disk, so it runs in the worker that already asks Codex about its rules. Typing doesn't wait for it, and stopping the turn ends it.
+
+**Stricter than red on purpose.** In both cases the port asks:
+
+- A path that is there but can't be followed or looked up, such as a chain of links that is too long.
+- A name in very large folders, if the port would have to compare it with more than 20,000 files to know how the disk spells it (`MAX_COMPARED`). Rust asks the system for that, and Blood's library can't.
+
+**Checked with** red's two tests from `src/claude/tests.rs` (`terminal_rules_tests.blood`), and `rules_of_claude` in `tools/check-editor` for the finished program, which takes the place of `handed_to_claude`.
+
+**The recordings:** red's new request is in all 320 conversations in `claude_sessions.jsonl`, once before each message, 1,473 in all, and the numbers of the later requests moved on. The user approved that (question 16). `tools/recorder/check-rules-request` shows that nothing else changed. They come from red 0.18.1 (624916cf), with the version it tells Claude Code put back to 0.17.0, because that only changes with the pin.
