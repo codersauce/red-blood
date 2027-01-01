@@ -20,11 +20,11 @@ In `~/code/red-port.plugins`. The first session owns `STATUS.md`, `main` and all
 **NOT READY TO MERGE: `mermaid-routing` (d2a8f1c7, pushed),** merman's layout and routing, planned for the twenty-first package. It has `mermaid-last` a6d435e1.
 - **New since ac2ea7ed:** merman's date formats are ported completely (names of months, AM and PM, offsets, excluded days in the chart's own format), with 14 new recordings in a commit of their own. Before, 02:30 PM was drawn as 02:30. No old recording changed.
 - A new random test covers settings with letters from many scripts, in every kind of diagram.
-- **No recordings of the editor have been played on this state yet.**
+- **Of the editor's recordings, only `explores.jsonl` and `flare.jsonl` have been played on this state.**
 - All nine steps are written, and the old routing is gone.
 - **`a_review` in `explores.jsonl`:** it ran into the player's time limit at step 74 once, on f921dba0. On d2a8f1c7 it passed 13 of 13 times, so the cause of that one run isn't known. `explores.jsonl` passed three times there and `flare.jsonl` once, without a failure.
 - **Before it's ready:** the rest of Port core's reading, then all recordings with `--all` and `--plugins` on the final commit.
-- **Three recordings in `flare.jsonl`** failed there too (`no_line_numbers`, `other_sizes`, `the_model_is_gone_while_it_answers`). They come from new words in the manual, and are repaired in `with-helix`. The merge has that repair, but they haven't been played on it here yet. The only other failure is the known `indent_guides_dashboard_lua`.
+- **Three recordings in `flare.jsonl`** failed on f921dba0 too (`no_line_numbers`, `other_sizes`, `the_model_is_gone_while_it_answers`), because of new words in the manual. They pass on d2a8f1c7, which has the repair from `with-helix`.
 - **For reading:** `.jobs/mermaid/reading.md` says which file comes from which of merman's, what's left out or different on purpose, where the budget is paid, and the licences (nothing new).
 - **The 2,800 ordinary diagrams** at a width of 100: 2,779 look exactly like merman's (1,163 before), 5 are refused by both, and 16 only by the port (629 before). None is drawn differently. Of merman's own 429 examples, 428 are the same and one is refused by both.
 - **The 16:** a label stands right behind an end sign, such as `o│oplaces` or `◆error`. The stricter rule for this stays, as decided.
