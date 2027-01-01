@@ -1705,6 +1705,13 @@ Read in `src/editor/terminal_windows.rs` and `src/editor/agent_watch.rs` by the 
 - **How sure:** the port did the same, and a test in `red/startup_resume_tests.blood` showed it. In Rust red it's only read.
 - **In the port:** repaired in `resume-goes-on`. It opens the same session as before and names the damaged folder.
 
+### red 881ac1915: a slow moment can leave a Mermaid diagram as source text
+
+- **Where:** the 200 ms on the clock in `src/mermaid.rs:35`. They hold for each drawing, also while the computer is busy with something else.
+- **Seen:** one of 400 flowcharts with subgraphs got another answer in one of about 60 runs on 2026-12-31, and a state diagram was refused once with "drawing takes too long", and not in 40 runs after that.
+- **Cause: likely the clock, but not proven.** merman itself gives the same answer each time.
+- **The port** counts steps instead of time, so a diagram is drawn or refused the same way on every computer.
+
 ## Codex
 
 ### "collab spawn failed" in Codex's error output, seen once and not explained
