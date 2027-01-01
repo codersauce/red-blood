@@ -1,0 +1,112 @@
+"""Everyday ways of writing a diagram: blanks at the end of lines, comments, no direction, descriptions for screen readers.
+
+Usage, from the root of the repository:
+    python3 tools/recorder/merman/reader_cases.py \
+        | cargo run --release --manifest-path tools/recorder/merman/Cargo.toml -- record-jsonl \
+        > pkg/merman/fixtures/readers.jsonl
+"""
+import json
+
+PROFILES = {"flowchart": ("Auto", "Adaptive"), "sequence": ("Auto", "Strict"), "state": ("Standard", "Adaptive")}
+
+# One small diagram of each kind: its first line, and the rest.
+SMALL = {
+    "flowchart": ("flowchart TD", "A[One] -->|x| B\nB --> C"),
+    "sequence": ("sequenceDiagram", "participant A\nA->>B: x\nNote over A: y"),
+    "class": ("classDiagram", "class A {\n+go()\n}\nA --> B : x"),
+    "state": ("stateDiagram-v2", "[*] --> A\nA --> B : x"),
+    "er": ("erDiagram", "A ||--o{ B : has\nA {\nint id\n}"),
+    "gantt": ("gantt", "dateFormat YYYY-MM-DD\nsection S\nA : a, 2024-01-01, 3d\nB : after a, 2d"),
+    "git_graph": ("gitGraph", "commit\nbranch b\ncommit"),
+    "mindmap": ("mindmap", "  a\n    b\n    c"),
+    "pie": ("pie", '"a" : 1\n"b" : 2'),
+    "timeline": ("timeline", "title T\n2020 : one : two\n2021 : three"),
+    "xychart": ("xychart-beta", "x-axis [a, b]\nbar [1, 2]"),
+    "journey": ("journey", "title T\nsection S\nA: 3: Me"),
+    "block": ("block-beta", "columns 2\na b\na --> b"),
+    "c4": ("C4Context", 'Person(a, "A")\nSystem(b, "B")\nRel(a, b, "Uses")'),
+    "architecture": ("architecture-beta", "service a(server)[A]\nservice b(disk)[B]\na:R --> L:b"),
+}
+
+
+def case(name, family, body, width=80):
+    layout, presentation = PROFILES.get(family, ("Standard", "Strict"))
+    print(json.dumps({"name": name, "family": family, "body": body, "width": width, "ascii": False,
+                      "layout_profile": layout, "graph_presentation": presentation}, ensure_ascii=False))
+
+
+def cases(name, family, head, bodies):
+    for number, body in enumerate(bodies):
+        case(f"{name}_{number}", family, head + body)
+
+
+# Blanks at the end of lines, and comments, in every kind of diagram.
+for kind, (head, rest) in SMALL.items():
+    whole = f"{head}\n{rest}"
+    for name, blank in (("one_blank", " "), ("blanks", "   "), ("tab", "\t"), ("wide_blank", "\u3000"), ("return", "\r")):
+        case(f"{kind}_{name}_after_each_line", kind, whole.replace("\n", blank + "\n") + blank)
+    case(f"{kind}_blanks_in_empty_lines", kind, whole.replace("\n", "\n  \n") + "\n  \n")
+    case(f"{kind}_comment_first", kind, "%% a comment\n" + whole)
+    case(f"{kind}_comments_first", kind, "%% one\n\n  %% two\n" + whole)
+    case(f"{kind}_comment_after_settings", kind, "%%{init: {'theme': 'dark'}}%%\n%% a comment\n" + whole)
+    case(f"{kind}_comment_after_head", kind, f"{head}\n  %% a comment\n{rest}\n%% the end")
+    case(f"{kind}_comment_after_statement", kind, whole + " %% not a comment")
+
+# Blanks at the end of every kind of statement in a flowchart.
+cases("flowchart_blanks", "flowchart", "flowchart TD\n", [
+    "A \nB", "A[x] \nB", "A{x}\t\nB", "A --> B \nB --> C", "A --> B ; \nB --> C", "A & B \nC", "A --> \nB", "A -- x --> B  \nC",
+    "A:::big \nB", "A@{ shape: cyl } \nB", "subgraph s \nA \nend \nB", "subgraph s[One two] \ndirection LR \nA --> B \nend \nB --> C",
+    "subgraph s\ndirection LR;\nA --> B\nend", "subgraph s\ndirection LR A --> B\nend", "A e1@--> B \nC", "A B", "A --> B C", "A \u00a0\nB", "A \r\nB \r\n",
+    "style A fill:#f00 \nA", "click A callback \nA", "linkStyle 0 stroke:#f00 \nA --> B",
+])
+
+# The direction in the first line, or none.
+for number, head in enumerate([
+    "flowchart", "graph", "flowchart ", "graph  ", "flowchart-elk", "flowchart TD", "flowchart  LR ", "graph TD;", "graph LR; ", "graph;",
+    "graph >", "graph <", "graph ^", "graph v", "graph v;", "flowchart BR", "flowchart XY", "flowchart TDX", "flowchart td", "flowchart LR %% x",
+]):
+    case(f"flowchart_direction_{number}", "flowchart", f"{head}\nA --> B")
+cases("flowchart_first_line", "flowchart", "", [
+    "graph TD; A --> B", "graph TD;A --> B;B --> C", "flowchart TD A --> B", "flowchart A --> B", "flowchart; A --> B", "graph\nsubgraph s\nA --> B\nend\nB --> C",
+    "flowchart\n\nTD\nA --> B", "flowchart\nLR --> B", "flowchart", "flowchart LR", "graph\n%% x\nA --> B", "flowchart\ndirection LR\nA --> B",
+])
+
+# A state belongs to the last frame that names it.
+cases("state_in_frame", "state", "stateDiagram-v2\n", [
+    "A --> B\nstate F {\nB --> C\n}", "A --> B\nstate F {\nB\n}", "A --> B\nstate F {\nB : text\n}", "A --> B\nstate F {\nstate \"Text\" as B\n}",
+    "state F {\nB --> C\n}\nA --> B", "A --> B\nstate F {\nB --> C\n}\nB --> D", "state F {\nA --> B\n}\nstate G {\nB --> C\n}",
+    "state F {\nA --> B\n}\nstate G {\nB --> C\n}\nstate F {\nB --> D\n}", "A --> C\nstate F {\nstate G {\nB --> C\n}\n}",
+    "state F {\nA --> C\nstate G {\nB --> C\n}\n}", "state F {\nstate G {\nB --> C\n}\nA --> C\n}", "F --> B\nstate F {\nB --> C\n}",
+    "A --> F\nF --> B\nstate F {\nC --> D\n}", "[*] --> A\nstate F {\n[*] --> A\nA --> [*]\n}", "state F {\nstate G {\nA\n}\n}\nstate G {\nstate F {\nB\n}\n}",
+    "state F {\nF --> A\n}", "state F {\nG --> A\n}\nstate G {\nF --> B\n}", "state G {\nA\n}\nstate F {\nG --> B\n}", "B --> C\nstate F {\nA --> B\n--\nC --> D\n}",
+    "state c <<choice>>\nA --> c\nstate F {\nc --> B\n}", "state F {\nA --> c\nstate c <<fork>>\nc --> B\n}\nc --> D", "A --> B\nnote right of B : n\nstate F {\nB --> C\n}",
+    "A --> B\nstate F {\nB --> C\nnote right of B : n\n}", "direction LR\nA --> B\nstate F {\ndirection TB\nB --> C\n}", "B:::big --> A\nstate F {\nB --> C\n}\nclassDef big fill:#f00",
+    "[*] --> Idle\nIdle --> Active : go\nIdle --> Failed\nstate Active {\n[*] --> Running\nRunning --> Failed : error\n}\nActive --> [*]",
+])
+
+# Titles and descriptions for screen readers.
+DESCRIBED = [
+    "accTitle: Short", "accTitle : Short", "accTitle:Short", "accDescr: One line", "accDescr : One line", "accDescr { One line }", "accDescr{One line}",
+    "accDescr {\nTwo\n  lines\n}", "accDescr\n{\nTwo\nlines\n}", "accDescr:\nx", "accTitle:", "accDescr {\nnever ends", "accTitle: Short\naccDescr: One line",
+    "accTitle: a; b", "accDescr { a } b", "accTitle Short", "  accTitle: Short  \n  accDescr {\n  a --> b\n  }",
+]
+for kind, (head, rest) in SMALL.items():
+    for number, text in enumerate(DESCRIBED):
+        case(f"{kind}_described_{number}", kind, f"{head}\n{text}\n{rest}")
+    case(f"{kind}_described_at_the_end", kind, f"{head}\n{rest}\naccTitle: Short\naccDescr {{\nTwo\nlines\n}}")
+cases("c4_titles", "c4", "", [
+    'C4Context\ntitle One\naccTitle: Two\nPerson(a, "A")', 'C4Context\naccTitle: Two\ntitle One\nPerson(a, "A")', 'C4Context\naccDescr: Three\nPerson(a, "A")',
+    '---\ntitle: Head\n---\nC4Context\ntitle One\nPerson(a, "A")', '---\ntitle: Head\n---\nC4Context\naccTitle: Two\nPerson(a, "A")',
+    '---\ntitle: Head\n---\nC4Context\nPerson(a, "A")',
+])
+
+# A text on a line of an architecture diagram.
+cases("architecture_line", "architecture", "architecture-beta\nservice a(server)[A]\nservice b(disk)[B]\n", [
+    "a:R -[reads]- L:b", "a:R -[reads]-> L:b", "a:R <-[reads]- L:b", "a:R <-[reads]-> L:b", "a:B -[reads and writes]- T:b", "a:R -[reads]- T:b",
+    'a:R -["reads"]- L:b', "a:R -[größe]- L:b", "a:R -[]- L:b", "a:R -[ ]- L:b", "a:R -[reads] L:b", "a:R -[reads- L:b", "a:R -[a]-[b]- L:b", "a:R -[reads]-- L:b",
+    "a:R --[reads]-- L:b", "a:R-[reads]-L:b", "a:R  -[reads]-  L:b", "a:R -[ reads ]-> L:b", "a:R -[x-y_z 1]- L:b", "a:R -[a.b]- L:b", "a:R -[a]b]- L:b",
+    "a:R - L:b", "a:R -> L:b", "a:R <- L:b", "a:R -- L:b\na:B -[x]- B:b",
+])
+cases("architecture_groups", "architecture", "architecture-beta\ngroup g(cloud)[G]\nservice a(server)[A] in g\nservice b(disk)[B]\n", [
+    "a{group}:R -[reads]-> L:b", "a{group}:R --> L:b", "a:R -[reads]- L:b",
+])
