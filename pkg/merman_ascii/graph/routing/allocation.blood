@@ -1,0 +1,364 @@
+// Lines that share their first or last part, such as those from one box to several others.
+// Ported from merman-ascii-graph-0.13.1/src/graph/routing/allocation.rs.
+namespace merman_ascii
+
+priv const READING_MARGIN: u64 = 1
+priv const TURN_CELLS: u64 = 1
+/// From a box to the channel: a cell to read by, then the turn.
+priv const CHANNEL_CLEARANCE: u64 = READING_MARGIN + TURN_CELLS
+
+@derive(Eq, Show)
+pub struct AllocatedBranch {
+    /// The first line of the group, by its place in the sorted list.
+    pub group: u64
+    pub shared_endpoint: MarkerEndpoint
+    pub attachments: NodeAttachments
+    /// The cell beside the first box, the two turns, and the cell beside the second box.
+    pub points: [CanvasCoord; 4]
+    /// The first and last cell of the part that belongs to this line alone. Its label goes there.
+    pub label_host: Option<(CanvasCoord, CanvasCoord)>
+}
+
+@derive(Copy)
+pub struct IndexedEdge {
+    pub canonical: u64
+    pub source: u64
+    pub target: u64
+    pub source_cross: u64
+    pub target_cross: u64
+}
+
+@derive(Copy)
+pub struct BranchPort {
+    pub attachment: NodeAttachment
+    pub berth: CanvasCoord
+}
+
+/// `main` is the way that the diagram goes, `cross` the other one.
+@derive(Copy)
+pub struct BranchAxis {
+    pub horizontal: bool
+}
+
+pub fn BranchAxis.main(axis: BranchAxis, coord: CanvasCoord) -> u64 { if axis.horizontal { coord.x } else { coord.y } }
+
+pub fn BranchAxis.coord(axis: BranchAxis, main: u64, cross: u64) -> CanvasCoord {
+    if axis.horizontal { CanvasCoord { x: main, y: cross } } else { CanvasCoord { x: cross, y: main } }
+}
+
+pub fn BranchAxis.near(axis: BranchAxis, node: NodeLayout) -> u64 { if axis.horizontal { node.x } else { node.y } }
+
+pub fn BranchAxis.far(axis: BranchAxis, node: NodeLayout) -> u64 {
+    if axis.horizontal { node.right() } else { node.bottom() }
+}
+
+pub fn BranchAxis.cross_near(axis: BranchAxis, node: NodeLayout) -> u64 {
+    if axis.horizontal { node.y } else { node.x }
+}
+
+pub fn BranchAxis.cross_far(axis: BranchAxis, node: NodeLayout) -> u64 {
+    if axis.horizontal { node.bottom() } else { node.right() }
+}
+
+pub fn BranchAxis.cross_center(axis: BranchAxis, node: NodeLayout) -> u64 {
+    if axis.horizontal { node.center_y() } else { node.center_x() }
+}
+
+pub fn IndexedEdge.pair(edge: IndexedEdge) -> (u64, u64) {
+    (std.num.min(edge.source, edge.target), std.num.max(edge.source, edge.target))
+}
+
+pub fn IndexedEdge.shared_box(edge: IndexedEdge, endpoint: MarkerEndpoint) -> u64 {
+    if endpoint == .Start { edge.source } else { edge.target }
+}
+
+pub fn IndexedEdge.private_cross(edge: IndexedEdge, endpoint: MarkerEndpoint) -> u64 {
+    if endpoint == .Start { edge.target_cross } else { edge.source_cross }
+}
+
+/// Labels at the ends, and signs with several characters, need a way of their own.
+pub fn AsciiGraphEdge.stands_alone(edge: AsciiGraphEdge) -> bool {
+    edge.start_label.is_some()
+        || edge.end_label.is_some()
+        || edge.start_marker is .Terminal { .. }
+        || edge.end_marker is .Terminal { .. }
+}
+
+/// The branch of each line that has one, or an empty list.
+pub fn allocate_branches(
+    input: RoutingInput,
+    layout: RoutedLayout,
+    mut ledger: merman_model.ResourceLedger
+) -> Vec<Option<AllocatedBranch>> fails { merman_model.AsciiError } {
+    let nothing: Vec<Option<AllocatedBranch>> = []
+    let count = input.edges.len()
+    if !layout.groups.is_empty() || count < 2 || layout.box_count == 0 { return move nothing }
+    let axis = BranchAxis { horizontal: input.direction.canonical() == .LeftRight }
+    ledger.charge_layout_work(layout.box_count)?
+    for index in 0..layout.box_count {
+        ledger.charge_layout_work(1 + layout.ends[index].id.len())?
+        // Two boxes with the same id.
+        if layout.end_of(layout.ends[index].id) != .Some(index) { return move nothing }
+    }
+    ledger.charge_layout_work_product(layout.box_count, 2)?
+    ledger.charge_layout_work(count)?
+    let blocked: Vec<(bool, bool)> = Vec.filled(layout.box_count, (false, false))
+    let .Some(indexed) = index_edges(input, layout, axis, mut blocked, mut ledger)? else { return move nothing }
+    block_repeated_pairs(mut indexed, mut blocked, mut ledger)?
+    ledger.charge_layout_work(count)?
+    let branches: Vec<Option<AllocatedBranch>> = []
+    for _ in 0..count { branches.push(.None) }
+    for endpoint in MARKER_ENDPOINTS {
+        allocate_fans(input, layout, axis, endpoint, blocked, mut indexed, mut branches, mut ledger)?
+    }
+    allocate_all_parallel(input, layout, axis, mut indexed, mut branches, mut ledger)?
+    allocate_all_returns(input, layout, axis, mut indexed, mut branches, mut ledger)?
+    move branches
+}
+
+priv fn index_edges(
+    input: RoutingInput,
+    layout: RoutedLayout,
+    axis: BranchAxis,
+    mut blocked: Vec<(bool, bool)>,
+    mut ledger: merman_model.ResourceLedger
+) -> Option<Vec<IndexedEdge>> fails { merman_model.AsciiError } {
+    let indexed: Vec<IndexedEdge> = []
+    for canonical in 0..input.edges.len() {
+        ledger.charge_layout_work(1)?
+        let edge = input.edges[canonical]
+        if edge.source_port.is_some() || edge.target_port.is_some() { return .None }
+        ledger.charge_layout_work(edge.from.len() + edge.to.len())?
+        let .Some(source) = layout.end_of(edge.from) else { return .None }
+        let .Some(target) = layout.end_of(edge.to) else { return .None }
+        if !edge.stroke.is_visible() { continue }
+        if source == target { blocked[source] = (true, true) }
+        if edge.stands_alone() {
+            block_start(mut blocked, source)
+            block_end(mut blocked, target)
+        }
+        indexed.push(IndexedEdge {
+            canonical,
+            source,
+            target,
+            source_cross: axis.cross_center(layout.ends[source]),
+            target_cross: axis.cross_center(layout.ends[target]),
+        })
+    }
+    .Some(move indexed)
+}
+
+priv fn block_start(mut blocked: Vec<(bool, bool)>, node: u64) {
+    let (_, end) = blocked[node]
+    blocked[node] = (true, end)
+}
+
+priv fn block_end(mut blocked: Vec<(bool, bool)>, node: u64) {
+    let (start, _) = blocked[node]
+    blocked[node] = (start, true)
+}
+
+/// Two lines between the same two boxes can't share a branch with others.
+priv fn block_repeated_pairs(
+    mut indexed: Vec<IndexedEdge>,
+    mut blocked: Vec<(bool, bool)>,
+    mut ledger: merman_model.ResourceLedger
+) fails { merman_model.AsciiError } {
+    ledger.charge_sort_work(indexed.len())?
+    indexed.sort_by { a, b =>
+        a.pair().cmp(b.pair()).then(a.source.cmp(b.source)).then(a.canonical.cmp(b.canonical))
+    }
+    for index in 1..indexed.len() {
+        ledger.charge_layout_work(1)?
+        if indexed[index - 1].pair() != indexed[index].pair() { continue }
+        for edge in [indexed[index - 1], indexed[index]] {
+            block_start(mut blocked, edge.source)
+            block_end(mut blocked, edge.target)
+        }
+    }
+}
+
+/// Lines from one box to several others, or from several boxes to one.
+priv fn allocate_fans(
+    input: RoutingInput,
+    layout: RoutedLayout,
+    axis: BranchAxis,
+    endpoint: MarkerEndpoint,
+    blocked: Vec<(bool, bool)>,
+    mut indexed: Vec<IndexedEdge>,
+    mut branches: Vec<Option<AllocatedBranch>>,
+    mut ledger: merman_model.ResourceLedger
+) fails { merman_model.AsciiError } {
+    ledger.charge_sort_work(indexed.len())?
+    indexed.sort_by { a, b =>
+        a.shared_box(endpoint).cmp(b.shared_box(endpoint))
+            .then(a.private_cross(endpoint).cmp(b.private_cross(endpoint)))
+            .then(a.canonical.cmp(b.canonical))
+    }
+    let first: u64 = 0
+    while first < indexed.len() {
+        ledger.charge_layout_work(1)?
+        let shared = indexed[first].shared_box(endpoint)
+        let end = first + 1
+        while end < indexed.len() && indexed[end].shared_box(endpoint) == shared {
+            ledger.charge_layout_work(1)?
+            end += 1
+        }
+        let (start_blocked, end_blocked) = blocked[shared]
+        let is_blocked = if endpoint == .Start { start_blocked } else { end_blocked }
+        if !is_blocked && end - first >= 2 {
+            let group = edge_group(indexed, first, end)
+            allocate_fan(input, layout, axis, group, endpoint, mut branches, mut ledger)?
+        }
+        first = end
+    }
+}
+
+priv fn edge_group(indexed: Vec<IndexedEdge>, first: u64, end: u64) -> Vec<IndexedEdge> {
+    let group: Vec<IndexedEdge> = []
+    for index in first..end { group.push(indexed[index]) }
+    move group
+}
+
+/// All lines of the fan get a branch, or none of them.
+priv fn allocate_fan(
+    input: RoutingInput,
+    layout: RoutedLayout,
+    axis: BranchAxis,
+    group: Vec<IndexedEdge>,
+    endpoint: MarkerEndpoint,
+    mut branches: Vec<Option<AllocatedBranch>>,
+    mut ledger: merman_model.ResourceLedger
+) fails { merman_model.AsciiError } {
+    let .Some(first_canonical) = fan_leader(input, group, endpoint, branches, mut ledger)? else { return }
+    let shared = layout.ends[group[0].shared_box(endpoint)]
+    let .Some(shared_port) = branch_port(shared, axis, endpoint == .Start, input.charset, mut ledger)? else { return }
+    let channel = if endpoint == .Start {
+        axis.far(shared) + CHANNEL_CLEARANCE
+    } else {
+        let .Some(before) = try_less(axis.near(shared), CHANNEL_CLEARANCE) else { return }
+        before
+    }
+    for position in 0..group.len() {
+        ledger.charge_layout_work(1)?
+        let branch = fan_branch(
+            input, layout, axis, group[position], first_canonical, endpoint, shared_port, channel, mut ledger,
+        )?
+        if branch.is_none() {
+            for previous in 0..position {
+                ledger.charge_layout_work(1)?
+                branches[group[previous].canonical] = .None
+            }
+            return
+        }
+        branches[group[position].canonical] = branch
+    }
+}
+
+/// The first line of the fan, if all of them look the same at the shared end.
+priv fn fan_leader(
+    input: RoutingInput,
+    group: Vec<IndexedEdge>,
+    endpoint: MarkerEndpoint,
+    branches: Vec<Option<AllocatedBranch>>,
+    mut ledger: merman_model.ResourceLedger
+) -> Option<u64> fails { merman_model.AsciiError } {
+    let baseline = input.edges[group[0].canonical]
+    let leader = std.u64.MAX
+    let previous: Option<u64> = .None
+    for indexed in group {
+        ledger.charge_layout_work(1)?
+        let edge = input.edges[indexed.canonical]
+        let same_marker = if endpoint == .Start {
+            edge.start_marker == baseline.start_marker
+        } else {
+            edge.end_marker == baseline.end_marker
+        }
+        let cross = indexed.private_cross(endpoint)
+        if branches[indexed.canonical].is_some() || !same_marker { return .None }
+        if edge.stroke != baseline.stroke || previous == .Some(cross) { return .None }
+        previous = .Some(cross)
+        leader = std.num.min(leader, indexed.canonical)
+    }
+    .Some(leader)
+}
+
+/// The middle of a box's side, where a branch begins or ends.
+priv fn branch_port(
+    node: NodeLayout,
+    axis: BranchAxis,
+    is_source: bool,
+    charset: GraphCharset,
+    mut ledger: merman_model.ResourceLedger
+) -> Option<BranchPort> fails { merman_model.AsciiError } {
+    ledger.charge_layout_work(1)?
+    let cross = axis.cross_center(node)
+    let probe: Option<u64> = if is_source { .Some(axis.far(node) + 1) } else { try_less(axis.near(node), 1) }
+    let .Some(probe_main) = probe else { return .None }
+    let inward: StepDirection = if axis.horizontal {
+        if is_source { .Left } else { .Right }
+    } else if is_source {
+        .Up
+    } else {
+        .Down
+    }
+    let found = NodeAttachment.resolve(node, axis.coord(probe_main, cross), inward, false, charset)
+    let .Some(attachment) = found else { return .None }
+    let contact = axis.main(attachment.contact)
+    let berth: Option<u64> = if is_source { .Some(contact + 1) } else { try_less(contact, 1) }
+    let .Some(berth_main) = berth else { return .None }
+    .Some(BranchPort { attachment, berth: axis.coord(berth_main, cross) })
+}
+
+priv fn fan_branch(
+    input: RoutingInput,
+    layout: RoutedLayout,
+    axis: BranchAxis,
+    indexed: IndexedEdge,
+    group: u64,
+    endpoint: MarkerEndpoint,
+    shared_port: BranchPort,
+    channel: u64,
+    mut ledger: merman_model.ResourceLedger
+) -> Option<AllocatedBranch> fails { merman_model.AsciiError } {
+    let edge = input.edges[indexed.canonical]
+    let source = layout.ends[indexed.source]
+    let target = layout.ends[indexed.target]
+    let source_far = axis.far(source)
+    let target_near = axis.near(target)
+    // Each extra dash of a line stands for two more cells, as in the layout.
+    let minimum = CHANNEL_CLEARANCE * 2 + edge.length.saturating_sub(1) * 2
+    let .Some(span) = try_less(target_near, source_far) else { return .None }
+    if span < minimum { return .None }
+    let is_start = endpoint == .Start
+    let private = if is_start { target } else { source }
+    let .Some(private_port) = branch_port(private, axis, !is_start, input.charset, mut ledger)? else { return .None }
+    let start = if is_start { shared_port } else { private_port }
+    let end = if is_start { private_port } else { shared_port }
+    let first = if is_start { channel + TURN_CELLS } else { source_far + CHANNEL_CLEARANCE }
+    let last = if is_start { try_less(target_near, CHANNEL_CLEARANCE) } else { try_less(channel, TURN_CELLS) }
+    let cross = indexed.private_cross(endpoint)
+    let label_host: Option<(CanvasCoord, CanvasCoord)> = match last {
+        .Some(main) if main >= first => .Some((axis.coord(first, cross), axis.coord(main, cross))),
+        _ => .None,
+    }
+    if edge.label is .Some(label) {
+        ledger.charge_layout_work(1)?
+        ledger.charge_layout_work(label.measure_work)?
+        let capacity = if label_host.is_some() { (last ?? first) - first + 1 } else { 0 }
+        let required = if axis.horizontal { label.width } else { label.lines.len() }
+        if required > capacity { return .None }
+    }
+    .Some(AllocatedBranch {
+        group,
+        shared_endpoint: endpoint,
+        attachments: NodeAttachments { start: start.attachment, end: end.attachment },
+        points: [
+            start.berth,
+            axis.coord(channel, indexed.source_cross),
+            axis.coord(channel, indexed.target_cross),
+            end.berth,
+        ],
+        label_host,
+    })
+}

@@ -1,0 +1,263 @@
+// Checks a finished plan against everything that has its place, and says how good it is.
+// Ported from merman-ascii-graph-0.13.1/src/graph/routing/occupancy.rs.
+namespace merman_ascii
+
+/// Less is better. The first number that differs decides.
+@derive(Copy, Eq, Ord, Show)
+pub struct RouteCandidateScore {
+    pub target_port_reuse: u64
+    pub source_port_reuse: u64
+    pub total_cost: u64
+    pub ambiguous_shared_cells: u64
+    pub shared_cells: u64
+    pub cell_count: u64
+    /// How many cells the drawing grows by.
+    pub scene_growth: u64
+    pub marker_pressure: u64
+}
+
+pub struct ScoredPlan {
+    pub score: RouteCandidateScore
+    pub plan: RoutePlan
+}
+
+@derive(Copy)
+priv struct PlacedLabel {
+    priv placement: RoutedLabelPlacement
+    priv anchor: LabelAnchor
+}
+
+pub fn RouteCandidateScore.has_congestion(score: RouteCandidateScore) -> bool {
+    score.target_port_reuse != 0 || score.source_port_reuse != 0 || score.ambiguous_shared_cells != 0
+}
+
+pub fn RouteCandidateScore.has_no_tie_breaker_penalties(score: RouteCandidateScore) -> bool {
+    score.ambiguous_shared_cells == 0
+        && score.shared_cells == 0
+        && score.scene_growth == 0
+        && score.marker_pressure == 0
+}
+
+/// None if anything is in the way. The labels of the result have their places.
+pub fn SceneOccupancy.admit_route(
+    scene: SceneOccupancy,
+    layout: RoutedLayout,
+    move plan: RoutePlan,
+    owner: RouteOwner,
+    mut work: RoutingWork,
+    mut ledger: merman_model.ResourceLedger
+) -> Option<ScoredPlan> fails { merman_model.AsciiError } {
+    let ends = plan.attachments
+    let shared_cells: u64 = 0
+    let ambiguous_shared_cells: u64 = 0
+    for index in 0..plan.cells.len() {
+        if plan.is_suppressed(index) { continue }
+        let coord = plan.cells[index].coord
+        let mask = plan.cells[index].mask()
+        if !scene.route_cell_is_clear(layout, owner, ends, coord, mask, mut work, mut ledger)? { return .None }
+        if scene.flags(coord) & CELL_HAS_ROUTE == 0 || !scene.route_cells.contains(cell_key(coord)) { continue }
+        let strangers = scene.congestion(owner, ends, coord, mut ledger)?
+        if owner.branch.is_none() || strangers != 0 { shared_cells += 1 }
+        ambiguous_shared_cells += strangers
+    }
+    let .Some((berths, marker_pressure)) = scene.marker_berths(layout, plan, owner, mut work, mut ledger)? else {
+        return .None
+    }
+    let .Some(placed) = scene.place_labels(layout, plan, owner, berths, mut work, mut ledger)? else { return .None }
+    for index in 0..placed.len() {
+        plan.labels[index].placement = placed[index].placement
+        plan.labels[index].anchor = placed[index].anchor
+    }
+    let cell_count = plan.active_cell_count()
+    let scene_growth = scene.growth(plan)
+    let source_port_reuse: u64 = 0
+    let target_port_reuse: u64 = 0
+    if ends is .Some(known) {
+        target_port_reuse = scene.target_port_usage(known.end)
+        if plan.requests_marker(.Start) { source_port_reuse = scene.source_port_usage(known.start) }
+    }
+    let score = RouteCandidateScore {
+        target_port_reuse,
+        source_port_reuse,
+        total_cost: cell_count + shared_cells + scene_growth,
+        ambiguous_shared_cells,
+        shared_cells,
+        cell_count,
+        scene_growth,
+        marker_pressure,
+    }
+    .Some(ScoredPlan { score, plan: move plan })
+}
+
+priv fn SceneOccupancy.growth(scene: SceneOccupancy, plan: RoutePlan) -> u64 {
+    let (body_width, body_height) = plan.body_extent()
+    let width = std.num.max(body_width, scene.occupied_extent.x + 1)
+    let height = std.num.max(body_height, scene.occupied_extent.y + 1)
+    for label in plan.labels {
+        width = std.num.max(width, label.placement.x + label.placement.width)
+        height = std.num.max(height, label.placement.y + label.descriptor.line_count)
+    }
+    width * height - (scene.occupied_extent.x + 1) * (scene.occupied_extent.y + 1)
+}
+
+/// The cells for both signs, and a number that's higher the fewer other places there are for them.
+priv fn SceneOccupancy.marker_berths(
+    scene: SceneOccupancy,
+    layout: RoutedLayout,
+    plan: RoutePlan,
+    owner: RouteOwner,
+    mut work: RoutingWork,
+    mut ledger: merman_model.ResourceLedger
+) -> Option<([Option<MarkerFootprint>; 2], u64)> fails { merman_model.AsciiError } {
+    let berths: [Option<MarkerFootprint>; 2] = [.None, .None]
+    let pressure: u64 = 0
+    for endpoint in MARKER_ENDPOINTS {
+        let .Some(candidates) = plan.marker_candidates(endpoint, mut ledger)? else {
+            work.note_restriction(mut ledger)?
+            return .None
+        }
+        if candidates.is_empty() { continue }
+        let available: u64 = 0
+        for candidate in candidates {
+            ledger.charge_layout_work(1)?
+            let found = scene.marker_disposition(
+                layout,
+                .None,
+                owner,
+                plan,
+                endpoint,
+                candidate,
+                mut work,
+                mut ledger,
+            )?
+            if found == .Blocked { break }
+            if found == .PassThrough { continue }
+            if available == 0 { berths[endpoint.index()] = .Some(plan.marker_footprint(endpoint, candidate.coord)) }
+            available += 1
+        }
+        if available == 0 { return .None }
+        pressure += MAX_MARKER_CANDIDATES.saturating_sub(available)
+    }
+    if berths[0] is .Some(start) && berths[1] is .Some(end) && start.intersects(end) {
+        work.note_restriction(mut ledger)?
+        return .None
+    }
+    .Some((berths, pressure))
+}
+
+/// Finds the place for each label that makes the drawing grow least.
+priv fn SceneOccupancy.place_labels(
+    scene: SceneOccupancy,
+    layout: RoutedLayout,
+    plan: RoutePlan,
+    owner: RouteOwner,
+    berths: [Option<MarkerFootprint>; 2],
+    mut work: RoutingWork,
+    mut ledger: merman_model.ResourceLedger
+) -> Option<Vec<PlacedLabel>> fails { merman_model.AsciiError } {
+    ledger.charge_layout_work(plan.labels.len())?
+    let placed: Vec<PlacedLabel> = []
+    if plan.labels.is_empty() { return .Some(move placed) }
+    let guards = layout.label_reading_guards(plan, mut ledger)?
+    let bounds = plan.bounds()
+    let taken: Vec<OccupiedRect> = []
+    for label in plan.labels {
+        ledger.charge_layout_work(1)?
+        let anchor = plan.resolve_label_anchor(label.anchor, label.rect_at(label.placement), mut ledger)?
+        if !scene.has_private_host(plan, owner, anchor, mut work, mut ledger)? { return .None }
+        let best: Option<(u64, RoutedLabelPlacement, OccupiedRect)> = .None
+        for place in label_places(label, anchor, bounds, scene.label_lane_radius, mut ledger)? {
+            let text = label.rect_at(place)
+            let .Some(reservation) = anchor.reservation(text, scene.label_lane_radius) else { continue }
+            if !layout.label_region_is_clear(owner, text, mut work, mut ledger)? { continue }
+            if plan.berths_conflict(berths, reservation) || touches_placed(taken, text, reservation) { continue }
+            if !label_keeps_guards(guards, text, mut ledger)? { continue }
+            if !scene.label_is_clear(layout, .None, anchor, text, reservation, mut work, mut ledger)? { continue }
+            if !plan.label_keeps_line(anchor, reservation, mut ledger)? { continue }
+            let area = scene.area_with(bounds, text)
+            if best is .Some((least, _, _)) && area >= least { continue }
+            best = .Some((area, place, reservation))
+        }
+        let .Some((_, placement, reservation)) = best else { return .None }
+        taken.push(reservation)
+        placed.push(PlacedLabel { placement, anchor })
+    }
+    .Some(move placed)
+}
+
+pub fn PlannedRouteLabel.rect_at(label: PlannedRouteLabel, place: RoutedLabelPlacement) -> OccupiedRect {
+    OccupiedRect.new(place.x, place.y, place.width, label.descriptor.line_count)
+}
+
+/// The size of the drawing with the line and this label, but not smaller than now.
+priv fn SceneOccupancy.area_with(scene: SceneOccupancy, bounds: Option<RouteBounds>, text: OccupiedRect) -> u64 {
+    let width = scene.occupied_extent.x + 1
+    let height = scene.occupied_extent.y + 1
+    if bounds is .Some(found) {
+        width = std.num.max(width, found.max_x + 1)
+        height = std.num.max(height, found.max_y + 1)
+    }
+    std.num.max(width, text.right) * std.num.max(height, text.bottom)
+}
+
+/// A label on the common trunk of several lines would seem to belong to all of them.
+priv fn SceneOccupancy.has_private_host(
+    scene: SceneOccupancy,
+    plan: RoutePlan,
+    owner: RouteOwner,
+    anchor: LabelAnchor,
+    mut work: RoutingWork,
+    mut ledger: merman_model.ResourceLedger
+) -> bool fails { merman_model.AsciiError } {
+    if owner.branch.is_none() { return true }
+    let .Segment { start, end } = anchor else { return true }
+    for index in 0..plan.cells.len() {
+        if plan.is_suppressed(index) { continue }
+        ledger.charge_layout_work(1)?
+        let coord = plan.cells[index].coord
+        if coord == start || coord == end || !anchor.contains(coord) { continue }
+        if scene.flags(coord) & CELL_HAS_ROUTE == 0 || !scene.route_cells.contains(cell_key(coord)) { continue }
+        scene.note_cell(coord, mut work, mut ledger)?
+        return false
+    }
+    true
+}
+
+priv fn RoutePlan.berths_conflict(
+    plan: RoutePlan,
+    berths: [Option<MarkerFootprint>; 2],
+    reservation: OccupiedRect
+) -> bool {
+    for endpoint in MARKER_ENDPOINTS {
+        let .Some(berth) = berths[endpoint.index()] else { continue }
+        for offset in 0..berth.width {
+            let coord = CanvasCoord { x: berth.left.x + offset, y: berth.left.y }
+            if reservation.conflicts_with_marker(coord, plan.point_direction(endpoint)) { return true }
+        }
+    }
+    false
+}
+
+/// Two labels of a line have at least one free column between them.
+priv fn touches_placed(taken: Vec<OccupiedRect>, text: OccupiedRect, reservation: OccupiedRect) -> bool {
+    taken.any { other =>
+        other.intersects(reservation)
+            || (other.y < text.bottom && text.y < other.bottom && (other.right == text.x || other.x == text.right))
+    }
+}
+
+/// The label covers only the part of the line that it belongs to.
+priv fn RoutePlan.label_keeps_line(
+    plan: RoutePlan,
+    anchor: LabelAnchor,
+    reservation: OccupiedRect,
+    mut ledger: merman_model.ResourceLedger
+) -> bool fails { merman_model.AsciiError } {
+    ledger.charge_layout_work(plan.cells.len())?
+    for index in 0..plan.cells.len() {
+        if plan.is_suppressed(index) { continue }
+        let coord = plan.cells[index].coord
+        if reservation.contains(coord) && !anchor.contains(coord) { return false }
+    }
+    true
+}

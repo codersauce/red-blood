@@ -7,6 +7,7 @@ priv const GANTT_MAX_CONSECUTIVE_EXCLUDED_DAYS: u64 = 366
 priv const GANTT_MAX_DATE_WORK: u64 = 1_000_000
 /// What one day costs in steps, because it can write and look up a date.
 priv const GANTT_STEPS_PER_DAY: u64 = 12
+priv const GANTT_STEPS_PER_PART: u64 = 4
 
 /// The days looked at so far, for all tasks of one diagram together.
 @derive(Copy)
@@ -27,26 +28,68 @@ priv fn GanttDateWork.charge_step(
     ledger.charge_parse_steps(GANTT_STEPS_PER_DAY)?
 }
 
+/// What a day costs in addition, if it's written as `dateFormat` says.
+priv fn GanttDateWork.charge_written_date(
+    mut work: GanttDateWork,
+    format: GanttDateFormat,
+    mut ledger: merman_model.ResourceLedger
+) fails { merman_model.ParseError } {
+    let steps: u64 = 0
+    for item in format.items {
+        steps += match item { .Literal(text) => text.len(), .Token(_, _) => 1 }
+    }
+    if steps > GANTT_MAX_DATE_WORK - work.steps {
+        fail .ModelLimit {
+            id: "max_gantt_date_adjustment_steps", actual: GANTT_MAX_DATE_WORK + 1, maximum: GANTT_MAX_DATE_WORK
+        }
+    }
+    work.steps += steps
+    ledger.charge_parse_steps(steps * GANTT_STEPS_PER_PART)?
+}
+
 /// The `excludes` and `includes` of one diagram, prepared once.
 pub struct GanttDateIndex {
     priv includes: Map<str, bool>
     priv excludes: Map<str, bool>
     priv excluded_weekdays: u64 = 0
+    /// If `dateFormat` is only text, every day is written as that text.
+    priv literal_included: bool = false
+    priv literal_excluded: bool = false
+    /// Whether the days also have to be compared as `dateFormat` writes them.
+    priv check_includes: bool = false
+    priv check_excludes: bool = false
     /// Excluded days on working weekdays, sorted, as days since 1970. Only without any `includes`.
     priv holidays: Option<Vec<i64>> = .None
 }
 
-pub fn GanttDateIndex.new(excludes: Vec<str>, includes: Vec<str>, weekend: str) -> GanttDateIndex {
+pub fn GanttDateIndex.new(excludes: Vec<str>, includes: Vec<str>, weekend: str, format: GanttDateFormat) -> GanttDateIndex {
     let index = GanttDateIndex { includes: Map.new(), excludes: Map.new() }
+    let literal = format.literal()
+    let longest_include: u64 = 0
+    let longest_exclude: u64 = 0
     for value in excludes {
         if gantt_excluded_weekdays(value, weekend) is .Some(mask) {
             index.excluded_weekdays |= mask
+            if literal == .Some(value.clone()) { index.literal_excluded = true }
         } else {
+            longest_exclude = std.num.max(longest_exclude, value.len())
             index.excludes.insert(value.clone(), true)
         }
     }
-    for value in includes { index.includes.insert(value.clone(), true) }
-    if index.includes.is_empty() && index.excluded_weekdays != 0 {
+    for value in includes {
+        longest_include = std.num.max(longest_include, value.len())
+        index.includes.insert(value.clone(), true)
+    }
+    if literal is .Some(text) {
+        index.literal_included = index.includes.contains(text)
+        if index.excludes.contains(text) { index.literal_excluded = true }
+    } else if !format.canonical {
+        let shortest_date = format.min_output_bytes()
+        index.check_includes = shortest_date <= longest_include
+        index.check_excludes = shortest_date <= longest_exclude
+    }
+    let only_known_days = !index.literal_excluded && index.includes.is_empty() && !index.check_excludes
+    if only_known_days && index.excluded_weekdays != 0 {
         let holidays: Vec<i64> = []
         for value in index.excludes.keys_view() {
             let .Some(day) = gantt_canonical_day(value) else { continue }
@@ -61,6 +104,7 @@ pub fn GanttDateIndex.new(excludes: Vec<str>, includes: Vec<str>, weekend: str) 
 /// Moves the end of a task past its excluded days. Returns the new end, and where the bar ends if that's earlier.
 pub fn GanttDateIndex.adjust(
     index: GanttDateIndex,
+    format: GanttDateFormat,
     task_start_ms: i64,
     task_end_ms: i64,
     mut work: GanttDateWork,
@@ -84,7 +128,7 @@ pub fn GanttDateIndex.adjust(
                 continue
             }
         }
-        let excluded = index.excludes_day(start)
+        let excluded = index.excludes_day(format, start, mut work, mut ledger)?
         if !invalid { render_end = .Some(end) }
         invalid = excluded
         if invalid {
@@ -101,17 +145,31 @@ pub fn GanttDateIndex.adjust(
     (end, render_end)
 }
 
-priv fn GanttDateIndex.excludes_day(index: GanttDateIndex, ms: i64) -> bool {
+priv fn GanttDateIndex.excludes_day(
+    index: GanttDateIndex,
+    format: GanttDateFormat,
+    ms: i64,
+    mut work: GanttDateWork,
+    mut ledger: merman_model.ResourceLedger
+) -> bool fails { merman_model.ParseError } {
     let day = gantt_day_from_ms(ms)
     let weekday_excluded = index.excluded_weekdays & gantt_weekday_mask(day) != 0
     if index.holidays is .Some(holidays) {
         let at = gantt_first_not_before(holidays, day)
         return weekday_excluded || (at < holidays.len() && holidays[at] == day)
     }
-    if index.includes.is_empty() && index.excludes.is_empty() { return weekday_excluded }
-    let key = gantt_canonical_date_str(ms)
+    if index.literal_included { return false }
+    if index.literal_excluded { weekday_excluded = true }
+    if index.includes.is_empty() && (weekday_excluded || index.excludes.is_empty()) { return weekday_excluded }
+    let key = gantt_day_key(ms)
     if index.includes.contains(key) { return false }
-    weekday_excluded || index.excludes.contains(key)
+    let excluded = weekday_excluded || index.excludes.contains(key)
+    if !index.check_includes && (excluded || !index.check_excludes) { return excluded }
+
+    work.charge_written_date(format, mut ledger)?
+    let written = format.write(ms)
+    if index.check_includes && index.includes.contains(written) { return false }
+    excluded || (index.check_excludes && index.excludes.contains(written))
 }
 
 /// Goes over as many whole weeks as it can at once, so that a long task costs no more than a short one.
@@ -179,8 +237,15 @@ priv fn gantt_weekday_mask(day: i64) -> u64 {
 
 /// The day that `value` names, if it's written just as the port writes dates.
 priv fn gantt_canonical_day(value: str) -> Option<i64> {
-    let ms = parse_iso_date_fallback(value)?
-    if gantt_canonical_date_str(ms) == value { .Some(gantt_day_from_ms(ms)) } else { .None }
+    let (year, month, day) = read_loose_date(value)?
+    let ms = gantt_ms_from_datetime(GanttDateTime { year, month, day })?
+    if gantt_day_key(ms) == value { .Some(gantt_day_from_ms(ms)) } else { .None }
+}
+
+/// A day as `excludes` names it in every format: `2024-01-02`.
+priv fn gantt_day_key(ms: i64) -> str {
+    let date = gantt_datetime_from_ms(ms)
+    "${gantt_padded_year(date.year)}-${gantt_pad2(date.month)}-${gantt_pad2(date.day)}"
 }
 
 priv fn gantt_next_day(ms: i64) -> Option<i64> {
