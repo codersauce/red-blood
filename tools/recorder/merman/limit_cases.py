@@ -124,3 +124,7 @@ for value in ("1e12", "999999999999", "1500000000000", "0.000001", "0.0000002", 
     case(f"xychart_up_to_{value}", "xychart", f"xychart-beta\nx-axis [a, b, c]\nbar [0, {value}, {value}]\n")
     case(f"xychart_range_to_{value}", "xychart", f"xychart-beta\nx-axis 0 --> {value}\nline [1, 2, 3]\n")
     case(f"pie_value_{value}", "pie", f'pie showData\n"a" : {value}\n"b" : {value}\n')
+
+# The longest chain of boxes that merman's work limit still lets through, and one box more.
+for direction, boxes in (("LR", 505), ("LR", 506), ("TD", 735), ("TD", 736)):
+    case(f"chain_{direction}_{boxes}_boxes", "flowchart", f"graph {direction}\n" + "-->".join(f"a{i}" for i in range(boxes)))
