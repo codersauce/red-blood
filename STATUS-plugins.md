@@ -22,7 +22,8 @@ In `~/code/red-port.plugins`. The first session owns `STATUS.md`, `main` and all
 - A new random test covers settings with letters from many scripts, in every kind of diagram.
 - **No recordings of the editor have been played on this state yet.**
 - All nine steps are written, and the old routing is gone.
-- **Open: `a_review` in `explores.jsonl`.** On f921dba0 all recordings were played, except the ones with terminals. This one ran into the player's time limit at step 74, once. The twentieth package's round is through, so it gets played three times alone as soon as the lane is free. If it's slow again, the time gets measured first.
+- **`a_review` in `explores.jsonl`:** it ran into the player's time limit at step 74 once, on f921dba0. On d2a8f1c7 it passed 13 of 13 times, so the cause of that one run isn't known. `explores.jsonl` passed three times there and `flare.jsonl` once, without a failure.
+- **Before it's ready:** the rest of Port core's reading, then all recordings with `--all` and `--plugins` on the final commit.
 - **Three recordings in `flare.jsonl`** failed there too (`no_line_numbers`, `other_sizes`, `the_model_is_gone_while_it_answers`). They come from new words in the manual, and are repaired in `with-helix`. The merge has that repair, but they haven't been played on it here yet. The only other failure is the known `indent_guides_dashboard_lua`.
 - **For reading:** `.jobs/mermaid/reading.md` says which file comes from which of merman's, what's left out or different on purpose, where the budget is paid, and the licences (nothing new).
 - **The 2,800 ordinary diagrams** at a width of 100: 2,779 look exactly like merman's (1,163 before), 5 are refused by both, and 16 only by the port (629 before). None is drawn differently. Of merman's own 429 examples, 428 are the same and one is refused by both.
