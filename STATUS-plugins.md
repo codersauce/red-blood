@@ -17,7 +17,7 @@ In `~/code/red-port.plugins`. The first session owns `STATUS.md`, `main` and all
 - The test of the steps has five parts now, each far below the time limit. All diagrams, all widths and the factor of 20 are as before.
 - 303,229 diagrams look the same as before the repair. 1.8 million random ones with unusual letters in the settings: none ended the program.
 
-**Ready to merge: `mermaid-routing` (d2a8f1c7, pushed),** merman's layout and routing, planned for the twenty-first package. It has `mermaid-last` a6d435e1.
+**Ready to merge: `mermaid-routing` (d2a8f1c7, pushed),** merman's layout and routing, planned for the twenty-second package. It has `mermaid-last` a6d435e1.
 - **New since ac2ea7ed:** merman's date formats are ported completely (names of months, AM and PM, offsets, excluded days in the chart's own format), with 14 new recordings in a commit of their own. Before, 02:30 PM was drawn as 02:30. No old recording changed.
 - A new random test covers settings with letters from many scripts, in every kind of diagram.
 - **All recordings were played on exactly this commit:** 3,426 of 3,679 passed, and the other 253 are the ones with terminals, which this player can't play (the same 253 as before). With plugins, 453 of 454 passed, and the one that fails is the known `indent_guides_dashboard_lua`, step 67.
