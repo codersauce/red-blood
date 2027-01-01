@@ -1,16 +1,16 @@
 # The fifth port session: catching up with red
 
-Port core owns `STATUS.md`, `main` and all merges. Last updated 2026-12-31. What each change of red means for the port is in `CATCHUP.md`. Older notes are in this file's history: Flare, the terminals, the branches of the packages 10 to 18.
+Port core owns `STATUS.md`, `main` and all merges. Last updated 2027-01-01. What each change of red means for the port is in `CATCHUP.md`. Older notes are in this file's history: Flare, the terminals, the branches of the packages 10 to 18.
 
 **In `main`:** the pin on red 881ac1915, and everything of mine up to the eighteenth package (9152f89e, PR 59).
 
-**Ready to merge:** `claude-rules-hold` at 4ba0782ab2f011a828893c8384106c409a018ba3, once the package before it is through. It has `with-helix` of the morning, not c2614db1.
+**Ready to merge:** `claude-rules-hold` at b86f8c3609173f6b4eab2298e8e1b2f22cfb2dbe, the twenty-first package. Its complete round is through, 0 failed.
 
 ## Now, in this order
 
-The user said yes to questions 9 to 14 and 16 in `QUESTIONS.md`. 18 is still open.
+The user said yes to questions 9 to 14, 16 and 18 in `QUESTIONS.md`.
 
-0. **The complete round on the twentieth package,** 8add11ce and then c30d6ef6, which only repairs Mermaid. Nearly through, nothing new is wrong. Left: `check-older` with three packages, `check-flare`, and `crash-red --start` alone.
+0. **The complete rounds on the twentieth package** (c30d6ef6, in `main`) **and on the twenty-first** (b86f8c36, Claude Code's rules for Bash) are through, and nothing new is wrong in either.
 1. **The complete round on the nineteenth package is through,** 79dac629. One failure, the expected one: "a step of an agent, seen from two windows" (question 12, repaired by 03cc77e0). Everything else is as on the eighteenth or better. Port core has the table.
    - **The 750 ms of one check in `crash-red --start`** didn't come back: repeated alone, 278 checks, at most 203 ms, 79 in the middle.
 2. **Claude Code's rules for Bash** (question 9), a package of its own: `claude-rules-hold` 35a9a746, with `with-helix` merged. Notes in `CATCHUP.md` there.
@@ -30,11 +30,11 @@ The user said yes to questions 9 to 14 and 16 in `QUESTIONS.md`. 18 is still ope
    - **In:** the version, manuals, change log, stories, and all changed recordings, one commit per reason. New ones, too: 91 sessions in `editing`, 20 in `lib`, 13 in `found`, 10 with Flare, and 320 conversations with Claude Code.
    - **Passed:** every package outside the editor, all recordings of the editor, and Flare's.
    - **A program's last output** (#653) had a small gap in the port, too. Closed at a20738ab.
-   - **For the user:** 6 of red's own new sessions end with `gv` after a join, where the port differs on purpose, as Neovim (`PLAN.md`). They're left out for now. Question 18 is whether they compare all steps before the last `gv` as usual, and only that one with Neovim's selection. Neovim's columns are known for all six, and the port has exactly those.
+   - **Question 18, yes on 2026-12-31:** the last step of 6 of red's own sessions, `gv` after a join, is compared with Neovim's selection, and all steps before it with red (868dc2ce). The port plays all six without a difference.
    - **The format of detached sessions changes:** the last picture has a new field, `stopped`, as in red (#637). Old and new packages understand each other. `check-sessions` has a new check for that, a running session with unsaved text across an update.
    - **All of the editor's tests pass:** 912 at cd09ff4f, with two corrected counts in f8a19c6b, and 928 at f8a19c6b.
    - **Only on Linux:** the gap of #653 can't happen on macOS. A trial with a held up worker is ready for the Linux round.
-   - **Missing:** the finished program, the complete round, and `with-helix` once the twentieth package is through.
+   - **Missing:** the finished program, and the complete round. The twentieth and twenty-first are merged into it.
 5. **The complete round on Linux arm64 with Flare,** after the pin.
 
 ## Files I'm changing
