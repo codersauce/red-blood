@@ -6,7 +6,7 @@ For a session that starts fresh. Session Port terminals, branch `terminals`. Las
 
 From the review of `with-helix` against Rust red (881ac1915) on 2026-12-31. The repairs are in `helix-repairs`, one commit each. Nothing below is known to lose text or to end red. Line numbers are from a6a37622.
 
-**Next, in this order:** the folders of PATH (12), `Space g` (8).
+**Next:** `Space g` (8).
 
 **Measured:**
 
@@ -27,7 +27,7 @@ From the review of `with-helix` against Rust red (881ac1915) on 2026-12-31. The 
 
 10. `:sort` and edits with very many selections take quadratic time (`command_typed.blood` 51, `command_surround.blood` 92, `felix_core.blood` 282). `:sort -i` with 20,000 selections finished in the finished program, with the same result.
 11. So do `mm`, `mim`, `mam`, `mdm` and `mrm` with very many cursors (`felix/visual.blood` 123), and the dot with a huge count builds all its steps in memory first (`repeat.blood` 92).
-12. The prompt for shell commands reads all folders of PATH for each key, Rust red once (`felix/shell_complete.blood` 108).
+12. **Repaired:** the prompt for shell commands read all folders of PATH for each key. Now it does so once per start, as in Rust red. Links that lead nowhere or to a folder count as programs there, so now they do here too.
 13. In Vim mode, two windows on the same text compute their colors twice (`rendering/colors.blood` 59), and the Helix keys are parsed at every start.
 
 **The same as in Rust red:** what's yanked in Helix mode is gone after `--resume`. Tried on 2026-12-31 with `y`, `d`, `c`, a named register and several selections: the session's `registers` stay empty. Yanks from Vim mode are kept. `:+5` goes to line 5 and `gf` finds a name next to a file that was opened without a folder, both only read, with a small test of the library calls.
