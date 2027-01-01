@@ -8,16 +8,23 @@ priv struct FelixLanguageEdit {
     priv tokens: Vec<str> = []
 }
 
+/// The text of the current buffer. Each step of a key borrows it for itself, because a copy takes longer than a cursor
+/// move in a big file.
+priv fn felix_text(documents: Documents) -> rope.Slice from { documents } {
+    let rope = current_buffer(documents).contents_snapshot()
+    rope.slice(0, rope.len_chars())
+}
+
 /// Plan a single Helix key or insert replay step against the current buffer and session.
 priv fn plan_felix_key(
     mut editor: Editor,
-    text: rope.Slice,
     initial: felix_core.Selections,
     key: str,
     register: Option<[str]>,
     replay: bool,
     language: FelixLanguageEdit
 ) -> felix_core.Plan needs { red.filetype.Callback } {
+    let text = felix_text(editor.documents)
     let tab_width = language.tab_width
     let win = window(editor.screen)
     let viewport_line = std.num.min(win.vtop, text.len_lines().saturating_sub(1))
@@ -100,23 +107,21 @@ priv fn execute_felix(
     follow_insertion(mut editor)
     let view_key = FelixViewKey { doc: owner.doc, view: owner.view }
     if input is .Key(key) { let _ = prepare_felix_snippet_input(mut editor, key) }
-    let rope = current_buffer(editor.documents).contents_snapshot().to_owned()
-    let text = rope.slice(0, rope.len_chars())
     let initial = match editor.felix.selections.get_view(view_key) {
         .Some(sel) => sel.to_owned(),
         .None => felix_selection_at_cursor(editor),
     }
     let active = active_index(editor.documents)
     let indent = indentation_for_buffer_index(editor.documents, editor.settings, mut editor.syntax, active).clone()
-    ensure_felix_indent_unit(mut editor, active, owner.doc, text, indent)
-    let language = prepare_felix_language_edit(mut editor, input, rope, initial, indent, services)
+    ensure_felix_indent_unit(mut editor, active, owner.doc, indent)
+    let language = prepare_felix_language_edit(mut editor, input, initial, indent, services)
     let .Some(language) = move language else { return }
 
     let key = felix_input_key_str(input)
-    let values = read_felix_input_register(mut editor, input, key, text, initial, services)
+    let values = read_felix_input_register(mut editor, input, key, initial, services)
     let .Some(register_values) = move values else { return }
 
-    let plan_opt = build_felix_plan(mut editor, input, text, initial, register_values, language, services)
+    let plan_opt = build_felix_plan(mut editor, input, initial, register_values, language, services)
     let .Some(plan) = move plan_opt else { return }
 
     let cwd = editor.git.working_directory.clone()
@@ -131,7 +136,9 @@ priv fn execute_felix(
     plan.apply_macro_recording(mut editor.felix.recorder)
 
     if !commit_felix_clipboard_effects(mut editor, mut plan, services) { return }
-    let viewport = plan.viewport_start.map { move offset => felix_display_col(text, offset, indent.tab_width) }
+    let viewport = plan.viewport_start.map { move offset =>
+        felix_display_col(felix_text(editor.documents), offset, indent.tab_width)
+    }
     if !plan.edits.is_empty() && current_buffer(editor.documents).directory.is_some() {
         set_legacy_message(mut editor.notifications, .Some("Directory buffers are read-only"), services.now.monotonic)
         return
@@ -140,9 +147,9 @@ priv fn execute_felix(
         felix_push_jump(mut editor.felix, FelixJumpOrigin { doc: owner.doc, view: owner.view, selection: saved.clone() })
     }
 
-    let filtering = record_felix_filter_savepoint(mut editor, input, owner, rope, text, initial, plan)
+    let filtering = record_felix_filter_savepoint(mut editor, input, owner, initial, plan)
     record_felix_insert_history(mut editor, input, mut plan)
-    apply_felix_plan_edits(mut editor, view_key, rope, initial, mut plan, viewport, services)
+    apply_felix_plan_edits(mut editor, view_key, initial, mut plan, viewport, services)
 
     if plan.shell is .Some((kind, command)) {
         if (try start_felix_shell(mut editor, kind, command.clone(), initial, services)) is .Err(error) {
@@ -183,11 +190,10 @@ priv fn ensure_felix_indent_unit(
     mut editor: Editor,
     active: u64,
     doc: red.text.buffer.BufferId,
-    text: rope.Slice,
     indent: Indentation
 ) needs { red.filetype.Callback } {
     if editor.felix.indent.contains(doc) { return }
-    let detected = felix_core.detect_indent(text)
+    let detected = felix_core.detect_indent(felix_text(editor.documents))
     if move detected is .Some(unit) {
         editor.felix.indent.insert(doc, move unit)
         return
@@ -246,7 +252,6 @@ priv fn felix_input_key_str(input: FelixInput) -> Option<view str> from { input 
 priv fn prepare_felix_language_edit(
     mut editor: Editor,
     input: FelixInput,
-    rope: rope.Rope,
     initial: felix_core.Selections,
     indent: Indentation,
     services: Services
@@ -276,6 +281,7 @@ priv fn prepare_felix_language_edit(
         if needs_break {
             if current_language_id(editor.documents, editor.settings, mut editor.syntax) is .Some(lang) {
                 language.tokens = felix_line_comment_tokens(lang)
+                let rope = current_buffer(editor.documents).contents_snapshot()
                 language.indents = felix_break_indents(editor, rope, initial, k, lang, indent, services.buffer_ids)
             }
         }
@@ -288,7 +294,6 @@ priv fn read_felix_input_register(
     mut editor: Editor,
     input: FelixInput,
     key: Option<view str>,
-    text: rope.Slice,
     initial: felix_core.Selections,
     services: Services
 ) -> Option<Option<Vec<str>>> needs { ActionServices } {
@@ -313,13 +318,12 @@ priv fn read_felix_input_register(
     } else {
         ""
     }
-    .Some(.Some(editor.felix.registers.read(name, text, initial, doc_name)))
+    .Some(.Some(editor.felix.registers.read(name, felix_text(editor.documents), initial, doc_name)))
 }
 
 priv fn build_felix_plan(
     mut editor: Editor,
     input: FelixInput,
-    text: rope.Slice,
     initial: felix_core.Selections,
     register_values: Option<Vec<str>>,
     language: FelixLanguageEdit,
@@ -327,32 +331,34 @@ priv fn build_felix_plan(
 ) -> Option<felix_core.Plan> needs { ActionServices } {
     let plan: felix_core.Plan = match input {
         .Key(k) => match register_values {
-            .Some(v) => plan_felix_key(mut editor, text, initial, k, .Some(v.view_of()), false, language),
-            .None => plan_felix_key(mut editor, text, initial, k, .None, false, language),
+            .Some(v) => plan_felix_key(mut editor, initial, k, .Some(v.view_of()), false, language),
+            .None => plan_felix_key(mut editor, initial, k, .None, false, language),
         },
         .Replay(step) => match step.event {
             .Key(k) => match register_values {
-                .Some(v) => plan_felix_key(mut editor, text, initial, k, .Some(v.view_of()), true, language),
-                .None => plan_felix_key(mut editor, text, initial, k, .None, true, language),
+                .Some(v) => plan_felix_key(mut editor, initial, k, .Some(v.view_of()), true, language),
+                .None => plan_felix_key(mut editor, initial, k, .None, true, language),
             },
-            .Completion(change) => editor.felix.session.replay_completion(text, initial, change),
+            .Completion(change) => editor.felix.session.replay_completion(felix_text(editor.documents), initial, change),
         },
         .ShellResult(kind, outputs) => editor.felix.session.shell_result(initial, kind, outputs.view_of()),
-        .Bracketed(value) => editor.felix.session.bracketed_paste(text, initial, value),
+        .Bracketed(value) => editor.felix.session.bracketed_paste(felix_text(editor.documents), initial, value),
         .Sort { reverse, insensitive } =>
-            editor.felix.session.sort_selections(text, initial, felix_core.SortOptions { reverse, insensitive }),
+            editor.felix.session.sort_selections(
+                felix_text(editor.documents), initial, felix_core.SortOptions { reverse, insensitive }
+            ),
         .ReplaceEach(fragments) =>
             editor.felix.session.replace_each_selection(initial, fragments.clone()),
         .Comment(mode) => {
             let lang = current_language_id(editor.documents, editor.settings, mut editor.syntax)
             let (line, blocks) = felix_comment_tokens(lang)
-            editor.felix.session.toggle_comments(text, initial, mode, line, blocks.view_of())
+            editor.felix.session.toggle_comments(felix_text(editor.documents), initial, mode, line, blocks.view_of())
         },
         .ClipboardYank { primary } => {
-            let p = plan_felix_key(mut editor, text, initial, "y", .None, false, language)
+            let p = plan_felix_key(mut editor, initial, "y", .None, false, language)
             let values: Vec<str> = if primary {
                 let r = initial.primary()
-                [text.slice(r.start(), r.end()).to_str()]
+                [felix_text(editor.documents).slice(r.start(), r.end()).to_str()]
             } else {
                 p.register.take() ?? []
             }
@@ -373,7 +379,7 @@ priv fn build_felix_plan(
                 },
             }
             let .Some(values) = move read else { return .None }
-            editor.felix.session.paste(text, initial, values.view_of(), placement)
+            editor.felix.session.paste(felix_text(editor.documents), initial, values.view_of(), placement)
         },
         .ClipboardReplace => {
             let read = read_felix_clipboard(editor.settings, editor.felix, std.text.Char('+')) catch {
@@ -383,7 +389,7 @@ priv fn build_felix_plan(
                 },
             }
             let .Some(values) = move read else { return .None }
-            plan_felix_key(mut editor, text, initial, "R", .Some(values.view_of()), false, language)
+            plan_felix_key(mut editor, initial, "R", .Some(values.view_of()), false, language)
         },
     }
     .Some(move plan)

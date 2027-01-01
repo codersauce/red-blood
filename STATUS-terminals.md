@@ -6,11 +6,11 @@ For a session that starts fresh. Session Port terminals, branch `terminals`. Las
 
 From the review of `with-helix` against Rust red (881ac1915) on 2026-12-31. The repairs are in `helix-repairs`, one commit each. Nothing below is known to lose text or to end red. Line numbers are from a6a37622.
 
-**Next, in this order:** moving in big files (1), the folders of PATH (12), `Space g` (8).
+**Next, in this order:** the folders of PATH (12), `Space g` (8).
 
 **Measured:**
 
-1. Every key gets slower with the size of the file. With 20 MB, `l` takes 4.2 ms (Rust red 0.5) and `j` 3.8 ms (0.7). Typing is faster than in Rust red, 3.8 against 9.2 ms. With 1 MB all of them stay under 3 ms. Probable cause, only read: each key copies the whole text (`red/editor/felix/apply.blood` 101, `plan_apply.blood` 155).
+1. Every key gets slower with the size of the file. With 20 MB, `l` takes 4.2 ms (Rust red 0.5) and `j` 3.8 ms (0.7). Typing is faster than in Rust red, 3.8 against 9.2 ms. With 1 MB all of them stay under 3 ms. **Repaired for moves, not yet measured in the finished program:** each key copied the whole text twice. Now it only gets copied when typing starts, and when something keeps it. In a test without a screen, `l` in 20 MB went from 0.7 to 0.01 ms.
 
 **Only read, not tried, with another result than Rust red:**
 
