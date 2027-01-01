@@ -879,7 +879,6 @@ Nothing gets lost in any of these, and only the last one was tried.
 - **Way out:** switch off what ends red, if you know it, then `red --resume`. In the trial that was `markdown_mermaid`, and all the text came back. If there's a `replaying.json` in the session's folder, delete it first.
 - **Status:** tried on 2026-12-31 with a build of the twentieth package (8add11ce), diagrams switched on and the `gantt` chart from the entry about Mermaid: four of four starts ended. For the nineteenth it's only read in the code, because no text is known that ends it. Rust red has no marker at all, so it probably does the same, but that hasn't been tried.
 - **Repair:** after two early ends in a row, a start without diagrams, pictures, colors and plugins, on the same branch (`PLAN.md`, "If repeating the journal goes wrong").
-- **What stays after that:** if `--resume` ended early four times or more, and an older package then opened the session and worked on it, the old count is still there. With nothing older to go back to, the new package refuses the session at first, although it may open well by now. The message names the folder and the way out: delete `early-ends.json` there and start `red --resume` again. Nothing is lost.
 
 ### The port: `red --resume` can name a session that it can't read only once
 

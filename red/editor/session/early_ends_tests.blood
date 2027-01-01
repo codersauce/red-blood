@@ -16,12 +16,15 @@ priv fn resume_that_ends(
     let ids = red.text.buffer.BufferIds.new()
     let result: Result<(red.session.SessionSnapshot, FirstSnapshot, bool), red.session.Error> = try {
         if how == .Repeating {
-            let attempt = claim.begin_attempt()?
+            let attempt = claim.begin_attempt(base.generation)
             let (snapshot, first) = recover_session_journal(
-                claim, config, ids, move base, { _ => () }, attempt.may_repeat_journal()
+                claim, config, ids, move base, { _ => () }, attempt.replay_rule()
             )?
             (move snapshot, move first, attempt.is_careful())
-        } else { resume_session(claim, config, ids, move base)? }
+        } else {
+            let (snapshot, first, attempt) = resume_session(claim, config, ids, move base)?
+            (move snapshot, move first, attempt.is_careful())
+        }
     }
     if result is .Err(error) { fail session_error(error) }
     let assert .Ok((snapshot, first, is_plain)) = move result
@@ -81,7 +84,7 @@ test "session a crash long after a refused first snapshot doesn't count against 
         let full = red.session.Error.Io(std.sys.IoError { path: "latest.json", kind: .Other(std.os.ENOSPC) })
         for _ in 0..3 {
             let life = EditorLife {
-                refusal: .Some(full.clone()), marker_stuck: true, works_then_crashes: true, typed: "two "
+                refusal: .Some(full.clone()), marker_stuck: true, works: .Some(10), typed: "two "
             }
             assert live_once(config, life)? == "two one value\n"
             let session = config.join_str("sessions/editor-twice")
@@ -93,7 +96,62 @@ test "session a crash long after a refused first snapshot doesn't count against 
     }
 }
 
-test "session the note about early ends goes after ten seconds of work, or with an orderly end" {
+test "session edits that only the journal has are never refused, but go into the archive" {
+    provide { RestartHost } {
+        std.sys.Env.Test.set("HOME", "/home/user")
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let config = std.path.OsPath.from_str(dir.path())
+        let _ = live_once(config, EditorLife { resumes: false, typed: "one " })?
+        for _ in 0..3 { let _ = resume_that_ends(config, .Showing)? }
+        // The plain window opens, but the disk is full. Red takes back the marker and crashes soon after.
+        let full = red.session.Error.Io(std.sys.IoError { path: "latest.json", kind: .Other(std.os.ENOSPC) })
+        assert live_once(config, EditorLife { refusal: .Some(move full), works: .Some(3) })? == "one value\n"
+        let marker = config.join_str("sessions/editor-twice/replaying.json")
+        assert !std.sys.Fs.exists_os(marker)?
+        for _ in 0..2 { assert resume_that_ends(config, .Showing)? == ("value\n", true, true) }
+        assert archived_journals(config)? == 1
+        let assert .Err(refused) = try resume_that_ends(config, .Showing)
+        assert refused.message.contains("even plainly") && refused.message.contains("failed-journals")
+    }
+}
+
+test "session edits from a plain window that crashes after its first snapshot aren't refused either" {
+    provide { RestartHost } {
+        std.sys.Env.Test.set("HOME", "/home/user")
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let config = std.path.OsPath.from_str(dir.path())
+        let _ = live_once(config, EditorLife { resumes: false, typed: "one " })?
+        for _ in 0..3 { let _ = resume_that_ends(config, .Showing)? }
+        assert live_once(config, EditorLife { works: .Some(3), typed: "two " })? == "two one value\n"
+        // Four ends in all, and the last one counts although the session has a newer snapshot by now.
+        assert resume_that_ends(config, .Showing)? == ("one value\n", true, true)
+        assert archived_journals(config)? == 1
+    }
+}
+
+test "session early ends don't count any more once an older red has gone on with the session" {
+    provide { RestartHost } {
+        std.sys.Env.Test.set("HOME", "/home/user")
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let config = std.path.OsPath.from_str(dir.path())
+        let _ = live_once(config, EditorLife { resumes: false, typed: "one " })?
+        for _ in 0..4 { let _ = resume_that_ends(config, .Showing)? }
+        // It sees the marker and opens the older snapshot. It doesn't know the note.
+        assert live_once(config, EditorLife { falls_back: true, typed: "two " })? == "two value\n"
+        assert std.sys.Fs.exists_os(config.join_str("sessions/editor-twice/early-ends.json"))?
+        assert resume_that_ends(config, .Showing)? == ("two value\n", false, false)
+    }
+}
+
+/// Every session of these tests shares the folder.
+priv fn archived_journals(config: std.path.OsPath) -> u64 needs { RestartHost } fails { std.sys.IoError } {
+    std.sys.Fs.list(config.join_str("failed-journals").to_str_lossy())?.len()
+}
+
+test "session the note about early ends goes after ten seconds of work, or when the user quits" {
     provide { RestartHost } {
         std.sys.Env.Test.set("HOME", "/home/user")
         let dir = std.r#test.TempDir.new()?
@@ -101,14 +159,17 @@ test "session the note about early ends goes after ten seconds of work, or with 
         let config = std.path.OsPath.from_str(dir.path())
         let _ = live_once(config, EditorLife { resumes: false, typed: "one " })?
         let note = config.join_str("sessions/editor-twice/early-ends.json")
-        for works in [true, false] {
-            let _ = resume_that_ends(config, .Showing)?
-            assert std.sys.Fs.exists_os(note)?
+        for (works, quits) in [(true, false), (false, true), (false, false)] {
+            for _ in 0..2 { let _ = resume_that_ends(config, .Showing)? }
+            let before = std.sys.Fs.read_text_os(note)?
             let host = SessionHost.new()
             let checked = try check_proof(host, config, note, works)
+            if quits { host.note_quit() }
             SessionHost.close(move host)?
             (move checked)?
-            assert !std.sys.Fs.exists_os(note)?
+            if works || quits { assert !std.sys.Fs.exists_os(note)? }
+            // A signal or an error, for example. That says nothing about the two ends before it.
+            else { assert std.sys.Fs.read_text_os(note)? == before }
         }
     }
 }
@@ -121,41 +182,34 @@ priv fn check_proof(
 ) needs { RestartHost, std.r#test.Asserts } fails { Error } {
     let services = input_services()
     services.session = .Some(host)
-    let editor = proving_editor(services, config)?
-    assert proof_deadline(editor) == LONGEST_PROVEN_TURN
+    let editor = resumed_editor(services, config, false, true)?
+    let assert .Some(shown) = editor.notifications.last_error
+    assert shown.contains("ended early twice") && proof_deadline(editor) == LONGEST_PROVEN_TURN
     if !works { return }
+    work_for(mut editor, mut services, 1)
     // Asleep for an hour. That only counts as one second.
-    services.now.monotonic = seconds(3600)
+    services.now.monotonic += seconds(3600)
     prove_resume(mut editor, services)
-    for _ in 0..8 {
-        services.now.monotonic += seconds(1)
-        prove_resume(mut editor, services)
-    }
-    assert std.sys.Fs.exists_os(note) ?? false
-    // Behind a dialog no time counts, and nothing has to wake red up.
+    work_for(mut editor, mut services, 8)
+    // Behind a dialog no time counts, and nothing has to wake red up. That's also true for the turns in which it opens
+    // and closes, because the text behind it isn't drawn yet.
     let menu = red.ui.ActionMenuDialog.new([red.ui.UiAction.new("select", "Enter", "Select")])
     editor.dialogs.current_dialog = .Some(.ActionMenu(move menu))
-    for _ in 0..5 {
-        services.now.monotonic += seconds(1)
-        prove_resume(mut editor, services)
-    }
-    assert proof_deadline(editor) == std.u64.MAX && (std.sys.Fs.exists_os(note) ?? false)
+    work_for(mut editor, mut services, 5)
+    assert proof_deadline(editor) == std.u64.MAX
     editor.dialogs.current_dialog = .None
+    work_for(mut editor, mut services, 1)
     assert proof_deadline(editor) == services.now.monotonic + LONGEST_PROVEN_TURN
-    services.now.monotonic += seconds(1)
-    prove_resume(mut editor, services)
+    assert std.sys.Fs.exists_os(note) ?? false
+    work_for(mut editor, mut services, 1)
     assert !(std.sys.Fs.exists_os(note) ?? true) && proof_deadline(editor) == std.u64.MAX
 }
 
-priv fn proving_editor(
-    services: Services,
-    config: std.path.OsPath
-) -> Editor needs { RestartHost, std.r#test.Asserts } fails { Error } {
-    let editor = resumed_editor(services, config, true)?
-    editor.watch_resume(services, true)
-    let assert .Some(shown) = editor.notifications.last_error
-    assert shown.contains("ended early twice")
-    move editor
+priv fn work_for(mut editor: Editor, mut services: Services, turns: u64) needs { RestartHost } {
+    for _ in 0..turns {
+        services.now.monotonic += seconds(1)
+        prove_resume(mut editor, services)
+    }
 }
 
 test "session a plain start leaves out what red works out from a text" {
