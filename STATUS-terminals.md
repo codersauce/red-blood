@@ -6,7 +6,7 @@ For a session that starts fresh. Session Port terminals, branch `terminals`. Las
 
 From the review of `with-helix` against Rust red (881ac1915) on 2026-12-31. The repairs are in `helix-repairs`, one commit each. Nothing below is known to lose text or to end red. Line numbers are from a6a37622.
 
-**Next:** `Space g` (8).
+**Next:** new random keys with `compare-keys --helix`. The repair of 8 is on the branch `helix-changed-files`, all others are on `helix-repairs`.
 
 **Measured:**
 
@@ -20,7 +20,7 @@ From the review of `with-helix` against Rust red (881ac1915) on 2026-12-31. The 
 5. The patterns `a)|(b`, `(?x)foo # note` and `\0`.
 6. `Ctrl-a` on `0x+ff`.
 7. A paste or replacement above 64 MiB is refused (`pkg/felix_core/command_context.blood` 5 and 191).
-8. `Space g` doesn't cancel older scans, and one of several quick requests can get lost (`felix/git_workers.blood` 118).
+8. **Repaired:** `Space g` a second time waited for the scan before, up to 30 s in a slow repository, and of more than four waiting ones the newest got lost. Now only the last one counts, and Git stops for the others.
 9. A completion list that's open and filtered, and then a second request: Rust red keeps the first request's place in the text, the port takes the new one. That only matters for an answer without a range of its own.
 
 **Only read, slow in extreme cases:**

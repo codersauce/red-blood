@@ -20,7 +20,7 @@ priv struct FelixGitHeadRequest {
 priv fn run_felix_changed_files_worker(
     host: ChildHost,
     waker: tty.Waker
-) needs { red.system.children.Host, std.sys.Fs, tty.WakeSys } {
+) needs { red.system.children.Host, std.sys.Fs, tty.WakeSys, std.tasks.Tasks } {
     provide { red.system.children.Programs.Shared(host.service) } {
         serve_felix_changed_files(host, waker)
     }
@@ -29,10 +29,10 @@ priv fn run_felix_changed_files_worker(
 priv fn serve_felix_changed_files(
     host: ChildHost,
     waker: tty.Waker
-) needs { GitDiscovery, GitProgram, tty.WakeSys } {
+) needs { GitDiscovery, GitProgram, tty.WakeSys, std.tasks.Tasks } {
     while (try host.felix.changed_requests.recv()) is .Ok(req) {
         let picker_id = req.picker_id
-        let outcome = try felix_changed_files_scan(req.cwd)
+        let .Some(outcome) = wanted_changed_files(host, req) else { continue }
         let items: Result<Vec<red.config.PickerItem>, str> = match move outcome {
             .Ok(list) => .Ok(move list),
             .Err(Error { message }) => .Err(move message),
@@ -42,6 +42,37 @@ priv fn serve_felix_changed_files(
         }
         waker.wake()
     }
+}
+
+/// Scans for the list that was opened last. Opening another one stops the scan, and Git with it.
+priv fn wanted_changed_files(
+    host: ChildHost,
+    req: FelixChangedFilesRequest
+) -> Option<Result<Vec<red.config.PickerItem>, Error>> needs { GitDiscovery, GitProgram, std.tasks.Tasks } {
+    let cancel = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move cancel)
+    host.felix.changed_cancel.with { slot =>
+        if std.mem.replace(mut slot, .Some(cancel.share())) is .Some(before) { std.tasks.CancelSource.close(move before) }
+    }
+    // Only now, so that a list opened in between either shows here or cancels.
+    if !wants_changed_files(host, req.picker_id) { return .None }
+    scope {
+        let scan = fork {
+            let found = try felix_changed_files_scan(req.cwd)
+            cancel.cancel()
+            found
+        }
+        cancel.token().wait()
+        if !wants_changed_files(host, req.picker_id) {
+            std.tasks.Task.cancel(move scan)
+            return .None
+        }
+        .Some(std.tasks.Task.join_ok(move scan))
+    }
+}
+
+priv fn wants_changed_files(host: ChildHost, picker_id: i32) -> bool {
+    host.felix.changed_wanted.with { wanted => wanted == .Some(picker_id) }
 }
 
 /// Worker loop servicing `git cat-file --filters HEAD:./name` for Helix `[g`/`]g` hunk jumps.
@@ -115,15 +146,13 @@ priv fn felix_changed_files_scan(
 
 priv fn start_felix_changed_files(cwd: std.path.OsPath, picker_id: i32, services: Services) {
     let .Some(host) = services.children else { return }
-    let _ = host.felix.changed_requests.try_send(FelixChangedFilesRequest { picker_id, cwd: cwd.clone() })
+    want_changed_files(host, .Some(picker_id))
+    let _ = host.felix.changed_requests.send(FelixChangedFilesRequest { picker_id, cwd: cwd.clone() })
 }
 
-priv fn cancel_felix_changed_files(services: Services) {
-    let .Some(host) = services.children else { return }
-    cancel_felix_changed_files_on(host)
-}
-
-priv fn cancel_felix_changed_files_on(host: ChildHost) {
+/// Stops the scan for any other list. With none, for all of them.
+priv fn want_changed_files(host: ChildHost, picker_id: Option<i32>) {
+    host.felix.changed_wanted.with { wanted => wanted = picker_id }
     if host.felix.changed_cancel.with({ slot => slot.take() }) is .Some(source) {
         source.cancel()
         std.tasks.CancelSource.close(move source)
