@@ -12,19 +12,25 @@ For a session that starts fresh. The worktree is `.jobs/speed/bundle` in the aud
 
 **Pasting:** the 15% more instructions since PR 48 come from the compiler, which builds `parse_csi` as a function of its own (`SPEED.md`, "What the table says"). `@inline` was tried (`inline-paste-check`, 774daf36, not for merging) and changes nothing. "Look only for the end of a paste" in `IDEAS.md` would help. Port core asks the user.
 
-**`walk-pieces-once`** makes counting in very long lines faster, with the user's yes of 2026-12-31, for the twentieth package. It's joined with Port core's `with-helix` (6409fdd7), the nineteenth package together with Helix mode and Mermaid. Built, and its tests, `blood check` and the linter are fine. **Still to do on the second Mac,** as soon as the nineteenth package's round is through: two release builds (a6a37622 without the change), `tools/time-red` before and after and against Rust red, the recordings, and then `SPEED.md` and `IDEAS.md`.
+**`walk-pieces-once`** makes moving and typing in very long lines faster, with the user's yes of 2026-12-31, for the twentieth package. It's merged into `with-helix` (8add11ce), measured, and all recordings that my player can play pass. Those with terminals come in the package's round. The numbers are in `SPEED.md`, "What was tried".
 
-**Port core's three questions about code that Helix mode and Mermaid share with Vim mode** go into the same comparison, between 03cc77e0 and a6a37622: the start with its memory, two windows on the same file (`spare-split`, `spare-split-type`, `spare-split-big`), and long code blocks in an answer that's still being written. All recordings also get played once without the second round of colors for two windows, to see which one needs it. The scripts are ready. If something costs noticeable time, there's only a suggestion, nothing gets built.
+**Port core's three questions about code that Helix mode and Mermaid share with Vim mode,** 03cc77e0 against a6a37622, M3 Max, nine rounds:
+
+- **Two windows on the same file:** typing took about 28% longer, because red asked for all colors twice after each letter. Rust red draws twice there, so the second round is needed. Now the first one only notes what it would parse (e1754657), and typing is within the spread of the nineteenth package again. 1,200 random runs give the same as before.
+- **The start:** 1% more instructions, nothing in time beyond the spread, and about half a megabyte more memory without a file. It stays (`IDEAS.md`).
+- **Long code blocks in an answer that's still being written:** 38 µs for 5,000 lines, and drawing them takes 4,354. It stays.
+
+**36 of those 1,200 random runs differ from Rust red,** with and without this change: 17 in Helix mode (Port terminals looks into them) and 19 in Vim mode (here, after the round). Seeds, script and the first difference of each are in `.jobs/speed/split-seeds` in the audit checkout, not in Git.
 
 **`helix-cursor-tests`** (a6a37622, from `with-helix`) only has tests: in Helix mode the cursor may stand behind the last character of a line. They fail if one of the three places that limit its column forgets that.
 
-**`count-to-cursor`** (from 9152f89e) has the two repairs that the user said yes to on 2026-12-30: counting a line only up to the cursor, and the common letters without the table. Measured, the tests and the recordings for motions, selections and wrapped lines pass. Port core merges it for the nineteenth package, with the complete round. The next idea for such text is in `IDEAS.md` and waits for the user.
+**`count-to-cursor`** (from 9152f89e) has the two repairs that the user said yes to on 2026-12-30: counting a line only up to the cursor, and the common letters without the table. Measured, the tests and the recordings for motions, selections and wrapped lines pass. Port core merges it for the nineteenth package, with the complete round. The next idea for such text is `walk-pieces-once`.
 
 **The three slowest scenarios** (starting with 60 MB, long lines with `é`, quitting) are taken apart, in `main` since 2026-12-29, only documents. Causes and steps are in `SPEED.md`, "The three slowest scenarios, step by step", and four ideas in `IDEAS.md`. Nothing is built. Port core takes the best ones to the user.
 
 **The test files:** `tools/time-red` copies them from `.rust/red-plain`. On the second Mac that's red at the pin, and on the user's Mac an older version. So compare instructions of Rust files only between runs on the same Mac.
 
-**Not before the user has said yes:** sending a detached session's answer before the background work, and walking through the text's pieces once while counting (`IDEAS.md`).
+**Not before the user has said yes:** sending a detached session's answer before the background work (`IDEAS.md`).
 
 **Measurements** on the second Mac only while nothing else runs in either lane.
 

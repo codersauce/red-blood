@@ -195,20 +195,9 @@ This was called "Save the preferences and the last snapshot at the same time whi
 - **Effort:** small to medium, but it touches crash safety: a review by Ada and Port core, and `crash-red`.
 - **My advice:** only together with "Take keys while the first snapshot is written", because both change the same order of steps. By itself, 4.5 ms aren't worth it.
 
-## Text outside ASCII: walk through the text's pieces once while counting
+## Start: read Helix's keys only in Helix mode
 
-Three repairs for such text are built: counting in groups (`count-in-groups`), counting a line only up to the cursor, and the common letters without a table (both `count-to-cursor`, the user's yes of 2026-12-30). What they brought is in `SPEED.md`, "What was tried".
-
-**A mistake in this entry until 2026-12-31:** it said that the table for letters takes 40% of the work while typing with one `é` in each line. That profile came from a text with 漢字 and 👋 after every third word. With one `é` in each line, nothing was gained.
-
-- **Where:** `seek_text`, `rope_printable_prefix` and `row_grapheme` in `red/editor/display_layout/text.blood`. Rust red goes through the pieces of the text only once.
-- **Today:** a long text is kept in many small pieces. While counting a line, the port looks for the right piece again for each short run of ASCII and for each other character (`Slice.chunk_at_byte`). When it still counted the whole line after each key, that was 391 of 648 ms of work (profile of 2026-12-29).
-- **What one notices:** at the end of a line of about 29,000 characters with `é`, 漢 and 👋, moving and typing is half as fast as in Rust red (0.49 in time, 0.17 in instructions, `spare-line-end`, M3 Max, 2026-12-31).
-- **Better:** remember the piece and go on in it until it ends.
-- **Saves:** more than half of the counting, estimated from that profile. Not tried.
-- **Could break:** a character made of several parts can lie across two pieces, and then both have to be read together, as today. The tests in `red/editor/cursor_column_tests.blood` compare the counting in random texts, cut into pieces at random places.
-- **Effort:** small to medium. It doesn't come near saving or crash recovery.
-- **My advice:** yes, but it only matters in very long lines with many such characters.
+Since Helix mode, red reads `felix_bindings.toml` at every start, in Vim mode too. That's about 1% of a start's instructions, and no difference in time stands out from the spread (M3 Max, 2026-12-31). The three places that use the keys already cope with them missing. **My advice:** not worth a special case, says Port core too. Only do it if the start gets changed there anyway.
 
 ## Look only for the end of a paste
 
