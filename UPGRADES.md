@@ -17,7 +17,73 @@ What we learned from each new version, so that the next evaluation can start her
 4. Look for changes that nothing refuses: read `UPGRADE.md` and `api-diff.txt` of the release, compare the sources of the parts of `std` and the packages that we use, and run the same program with both versions.
 5. Try the mistakes in `BUGS.md` again. Ways around them may be able to go.
 6. Run every test, also those right in `red/` (`blood test red/*_tests.blood`). `blood test` with each package's folder leaves them out.
-7. Build the finished program before anything long runs. `blood check` and `blood lint` don't notice if code outside of tests uses something from a test file.
+7. Delete `.blood/store-main` in checkouts that an older version used, or `tools/test-parts` stops at a store that Blood calls `Corrupt`.
+8. Build the finished program before anything long runs. `blood check` and `blood lint` don't notice if code outside of tests uses something from a test file.
+
+## 0.0.30
+
+**Tried on 2026-12-31 and 2027-01-01, branch `blood-30-trial`.** 0.0.29 was tried first, and 0.0.30 came out in the middle of that. It only repairs mistakes and changes no public signature, so the big runs were done with 0.0.30 only. Nobody has moved yet.
+
+**It builds after one change,** and 0.0.28 accepts it too: whoever reads or writes a file that red was given (`/dev/fd/3`), watches files or gives back a lock has to declare `std.os.Libc`. `Buffer` does the first, so it reaches 46 signatures and 2 tests in 22 files. No other line changes (branch `declare-libc`, 8d800223). The rule is new in 0.0.29.
+
+`blood lint` gives 15 new hints, `omitted_default_field`, and still ends with 0.
+
+**It behaves the same.** All on b7e47afa, which is main c5ab7938 with that change and the new packages:
+
+| What | Result | Cache |
+|---|---|---|
+| `blood check` | nothing refused | empty |
+| Tests of all packages | 4,064 run, 0 failed | the trial's own |
+| The editor's tests | 1,845 run, 0 failed | a new store |
+| All recordings, and those with plugins | 3,679 and 454, line by line as with 0.0.28 (c30d6ef6) | the trial's own |
+| Recordings with terminals and Flare's | 145 and 113, all pass | the trial's own |
+| Finished program: `check-editor`, `check-tty` | 62 of 62, 25 of 25 | |
+| Finished program: `check-sessions`, alone and both ways with c30d6ef6 | pass | |
+| `crash-red`, `--start`, `check-recovery` | 200 crashes and 278 checks, 0 failed. Only the known seed 80 differs from Rust red | the trial's own |
+| Completion scripts, 500 command lines, watched files | the same as c30d6ef6 | |
+| 17 zip archives, 16 of them unsafe | the same 16 are refused, with other messages | the trial's own |
+| Seven programs that compare numbers, texts, JSON and regular expressions | the same lines as with 0.0.28 | the trial's own |
+
+**Builds are a little faster,** measured on the second Mac (M3 Max) with the same source, one version after the other and nothing beside them. `n` says how many runs, without it it's one:
+
+| | 0.0.28 | 0.0.30 |
+|---|---|---|
+| Release build from nothing (n=2) | 103 s, 17.8 GB | 91 s, 17.1 GB |
+| Release build after a small change (n=2) | 25 s, 5.3 GB | 20 s, 5.4 GB |
+| Release build without a change (n=2) | 6.7 s, 5.5 GB | 6.0 s, 5.4 GB |
+| `blood check` after a small change | 20 s, 4.5 GB | 18 s, 4.0 GB |
+| Tests: pickers and theme browser | 60 s, 19.3 GB | 58 s, 18.3 GB |
+| Tests: comments, macros, shortcuts, substitute | 46 s, 17.5 GB | 45 s, 17.5 GB |
+| Tests of `red/detach` | 48 s, 14.0 GB | 48 s, 13.0 GB |
+| Tests of `red/terminal_recordings` | 42 s, 13.1 GB | 41 s, 12.5 GB |
+| The finished program | 45.5 MB | 43.5 MB |
+| Quitting, in the middle (n=60) | 81 ms | 79 ms |
+
+Two parts of the measurement are missing, because the disk got too full: short repeated runs of `blood test` after a comment or no change, and `blood test --list`.
+
+**The finished program is as fast as before.** `tools/time-red` played 32 scenarios with both builds in turns, 5 rounds each: 1.00 in time and 1.01 in instructions over all of them, where more than 1 means that 0.0.30 is better. Saving the session twice with 60 MB of text took longer with 0.0.30 in all 5 rounds (0.85 in time, from 0.80 to 0.98), with the same number of instructions. That's being repeated.
+
+### What changes without a word from the compiler
+
+| Change | What it means for us |
+|---|---|
+| With an empty cache, `blood test` refuses tests that use helpers of another package, until `blood check` has run once | 0.0.28 runs them right away. Tried with `red/ui`. `tools/test-parts` and `tools/check-linux` check first anyway, and `PORTING.md` asks for it. Not tried in 0.0.29. |
+| A store from 0.0.28 can't be opened, and neither can 0.0.28 open one from 0.0.30. The message is `store recovery failed: DiskFault.Corrupt` | Nothing is damaged. Delete `.blood/store-main` in the checkout, and the next check makes a new one. Only `tools/test-parts` uses such a store. |
+| `zip` checks the names in an archive by itself (0.0.29) | We only use it on Windows, which we don't build for. |
+| `regex` and `watch` are largely rewritten (0.0.29) | Nothing found: see the table above. |
+
+**Mistakes that we have ways around:** none of those tried is gone. That's 39 small examples, `LenderKilled` in `red/filetype` and the buffer that grows (`BUGS.md`).
+
+**Stricter in 0.0.30:** a borrowed local can't be set again while something still borrows from inside it. No place of ours is refused, and 216 small forms with short texts are refused or right in 0.0.28 too. So it points to no mistake in red.
+
+**Not tried:** Linux, Codex's jail, and long use by a person.
+
+### If we move
+
+- `declare-libc` goes into main before that.
+- The version in `workspace.blood`, `tools/own-blood` and `tools/linux/install-blood`, then `package.lock` and `third_party/blood-packages`. All of that is on the branch.
+- `tools/test-parts` puts the version into the name of its store, so that nobody meets the message about the older one.
+- The complete round, also on Linux.
 
 ## 0.0.28
 
