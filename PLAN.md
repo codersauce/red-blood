@@ -854,6 +854,7 @@ From steps 3a and 3b:
 - A motion that goes nowhere, such as `3k` on the first line, draws the cursor again. Rust red shows the terminal's own cursor until the next key.
 - After `0`, `^` or `$` in a first line that's partly scrolled out, no empty or wrongly cut row appears on top (`BUGS.md`).
 - If the last line is taller than the window and there's a `scrolloff`, `G` moves the view up by the margin at once. Rust red does that at its next full paint.
+- In Helix mode, an edit close to the top or bottom of the window scrolls at once, so that the cursor keeps the distance that `scrolloff` asks for. Rust red only does that with a later key.
 - The same goes for `p`, `gc` and other edits that end on such a last line. Rust red paints the view with the margin too, but then puts the cursor on the first row, as if the line started there (`BUGS.md`). The port has it where the line is.
 - An edit that changes nothing, such as `:s/x*/$1/` without an `x`, leaves the other windows of the file alone. Rust red moves one whose cursor is below its edge after a split, by whole lines.
 - A `scrolloff` or `sidescrolloff` takes at most half the window, as in Vim, and a `sidescroll` ends before the other margin. With larger ones, Rust red's view jumps back and forth. You approved this (improvement 33).
