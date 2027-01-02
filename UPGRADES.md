@@ -17,7 +17,7 @@ What we learned from each new version, so that the next evaluation can start her
 4. Look for changes that nothing refuses: read `UPGRADE.md` and `api-diff.txt` of the release, compare the sources of the parts of `std` and the packages that we use, and run the same program with both versions.
 5. Try the mistakes in `BUGS.md` again. Ways around them may be able to go.
 6. Run every test, also those right in `red/` (`blood test red/*_tests.blood`). `blood test` with each package's folder leaves them out.
-7. Delete `.blood/store-main` in checkouts that an older version used, or `tools/test-parts` stops at a store that Blood calls `Corrupt`.
+7. Run `blood check` before any tests if the cache is empty.
 8. Build the finished program before anything long runs. `blood check` and `blood lint` don't notice if code outside of tests uses something from a test file.
 
 ## 0.0.30
@@ -67,8 +67,8 @@ Two parts of the measurement are missing, because the disk got too full: short r
 
 | Change | What it means for us |
 |---|---|
-| With an empty cache, `blood test` refuses tests that use helpers of another package, until `blood check` has run once | 0.0.28 runs them right away. Tried with `red/ui`. `tools/test-parts` and `tools/check-linux` check first anyway, and `PORTING.md` asks for it. Not tried in 0.0.29. |
-| A store from 0.0.28 can't be opened, and neither can 0.0.28 open one from 0.0.30. The message is `store recovery failed: DiskFault.Corrupt` | Nothing is damaged. Delete `.blood/store-main` in the checkout, and the next check makes a new one. Only `tools/test-parts` uses such a store. |
+| With an empty cache, `blood test` refuses tests that use helpers of another package, until `blood check` has run once | 0.0.28 runs them right away. Tried with `red/ui`. `tools/test-parts`, `tools/check-linux` and `tools/linux/check` check first anyway, and `PORTING.md` asks for it. `tools/real-servers` and the workflow `terminal-tests.yml` do it now. Not tried in 0.0.29. |
+| A store from 0.0.28 can't be opened, and neither can 0.0.28 open one from 0.0.30. The message is `store recovery failed: DiskFault.Corrupt` | Nothing is damaged, and a new store is made where there's none. Only `tools/test-parts` uses one. It has the version in its name now (`.blood/store-0.0.30`), so the older one can go once nobody needs the older version: it takes over 10 GB. |
 | `zip` checks the names in an archive by itself (0.0.29) | We only use it on Windows, which we don't build for. |
 | `regex` and `watch` are largely rewritten (0.0.29) | Nothing found: see the table above. |
 
@@ -82,7 +82,7 @@ Two parts of the measurement are missing, because the disk got too full: short r
 
 - `declare-libc` goes into main before that.
 - The version in `workspace.blood`, `tools/own-blood` and `tools/linux/install-blood`, then `package.lock` and `third_party/blood-packages`. All of that is on the branch.
-- `tools/test-parts` puts the version into the name of its store, so that nobody meets the message about the older one.
+- The commit on `blood-30-trial` for the test tools: the store's name, and a check before the tests.
 - The complete round, also on Linux.
 
 ## 0.0.28
