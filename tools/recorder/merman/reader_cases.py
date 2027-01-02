@@ -140,3 +140,26 @@ cases("state_made_up_name", "state", "stateDiagram-v2\n", [
     f"state F {{\nstate F__div_1 {{\na --> x\n}}\n--\n{TWICE}\n}}", "state F {\na --> F__div_2\n--\nb --> F__div_1\n}",
     f"state a----note-0 {{\na --> b\nnote right of a: Text\n{TWICE}\n}}", f"state a----parent {{\na --> b\nnote right of a: Text\n{TWICE}\n}}",
 ])
+# Each frame has one start and one end, however often they are named.
+cases("state_one_end", "state", "stateDiagram-v2\n", [
+    "[*] --> Active\nActive --> Done\nActive --> Failed\nDone --> [*]\nFailed --> [*]", "[*] --> A\n[*] --> B", "[*] --> A\n[*] --> B\nA --> [*]\nB --> [*]",
+    "[*] --> [*]", "[*] --> A : one\n[*] --> A : two", "state F {\n[*] --> a\n[*] --> b\na --> [*]\nb --> [*]\n}\nF --> [*]\n[*] --> F",
+    "state F {\n[*] --> a\na --> [*]\n--\n[*] --> b\nb --> [*]\n}", "state F {\n[*] --> a\n}\nstate G {\n[*] --> b\n}\na --> [*]\nb --> [*]", "[*] --> A\nroot_start --> B",
+    "direction LR\n[*] --> A\nA --> [*]\nB --> [*]", "[*]\n[*] --> A", "state F {\n[*] --> a\n}\nstate F {\n[*] --> b\n}",
+])
+# Several notes beside a state, and notes beside a state that's named later.
+cases("state_notes", "state", "stateDiagram-v2\n", [
+    "A --> B\nnote right of A: One\nnote right of A: Two", "A --> B\nnote left of A: One\nnote right of A: Two", "note right of A: One\nA --> B",
+    "note right of A: One\nnote right of B: Two\nA --> B", "A --> B\nnote right of A\nOne\nTwo\nend note\nnote right of B: Three", "state F {\na --> b\nnote right of a: One\nnote right of a: Two\n}",
+    "state F {\nnote right of a: One\na --> b\n}", "A --> B\nnote left of B: One\nnote left of B: Two\nnote left of B: Three", "state F {\na --> b\n}\nnote right of F: One",
+])
+# Frames with nothing in them, and texts on all kinds of states.
+cases("state_empty_frame", "state", "stateDiagram-v2\n", [
+    "state A {\n}\nA --> B", "state A {\nA --> B\n}", "state A {\nA --> A\n}", 'state "Long name" as A {\n}\nA --> B', "state A {\n}\nnote right of A: One", "state A {\nstate B {\n}\n}",
+    "state A {\n%% nothing\n}", "state A {\ndirection LR\n}\nA --> B",
+])
+cases("state_texts", "state", "stateDiagram-v2\n", [
+    "state c <<choice>>\nA --> c\nc : text", "state c <<fork>>\nc : text\nA --> c", "A : A\nA : two\nA --> B", "A : one\nA : two\nA : three\nA --> B", 'state "One" as A\nA : two\nA --> B',
+    'A : one\nstate "Two" as A\nA --> B', "state F {\na --> b\n}\nF : text", "F : text\nstate F {\na --> b\n}", "F : one\nF : two\nstate F {\na --> b\n}", "state F {\na --> b\n}\nF : one\nF : two",
+    "state A {\n}\nA : text", "A :\nA --> B", "A : \nA : text\nA --> B",
+])
