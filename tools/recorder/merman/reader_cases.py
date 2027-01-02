@@ -128,3 +128,8 @@ cases("state_declared_late", "state", "stateDiagram-v2\n", [
     "A --> c\nc --> B\nstate c <<join>>", "state F {\nA --> c\nstate c <<fork>>\nc --> B\n}", "state F {\nA --> c\n}\nstate c <<fork>>", "c : text\nstate c <<fork>>\nA --> c",
     "state c\nstate c <<choice>>\nA --> c", "state c <<fork>>\nstate c <<choice>>\nA --> c",
 ])
+# `state c` alone draws nothing.
+cases("state_alone", "state", "stateDiagram-v2\n", [
+    "state c", "state c\nA --> B", "state B\nstate A\nA --> B", "A --> B\nstate c\nB --> c", "state c:::x\nA --> B", "state F {\nstate c\nA --> c\n}",
+    "state F {\nA\n}\nstate F\nF --> B", "state c %% x\nA --> B", "state c;\nA --> B", 'state "Long" as c\nA --> B', "state c\nc : text\nA --> c",
+])
