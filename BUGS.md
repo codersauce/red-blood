@@ -126,9 +126,17 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **Way out:** `u` takes the change back, after `2.` once for each line. Or press Escape twice after the selection, and then `i` again.
 - **Related:** in both reds, Ctrl-o, `v` and Escape in Insert mode end in Normal mode, in Neovim in Insert mode.
 - **Status:** tried on 2027-01-01 in the finished twenty-first package and in Rust red 0.18.1, both alike. Found with seed 8721 of `tools/compare-keys --more`. There, `q b` was typed, and `.` started to record a macro in Rust red.
-- **Repaired in Rust red** on the branch `fix/dot-after-mouse-selection` (3eeb81bcf, and 08e9546f2 for macros), which isn't released yet. A click or a selection that moves the cursor ends the recorded insertion, and a new one starts at the new place. A click on the cursor's own place doesn't.
-- **Repaired in the port** on `dot-after-mouse` in the same way. So after a click, too, `.` repeats only what was typed after it. Before, it repeated the letters from before the click as well. After a command on the selection, such as `d` or `c`, `.` repeats the text typed after it, or the command if nothing was typed. Helix mode has an insertion of its own and stays as it was. Tests: `red/editor/insert_keys/mouse_tests.blood` and `red/editor/felix/typing_with_mouse_tests.blood`.
+- **Repaired in Rust red** on the branch `fix/dot-after-mouse-selection` (3eeb81bcf, 08e9546f2 for macros, and ced5f7181 for `J`, `gJ`, `gq` and `gc`), which isn't released yet. A click or a selection that moves the cursor ends the recorded insertion, and a new one starts at the new place. A click on the cursor's own place doesn't.
+- **Repaired in the port** on `dot-after-mouse` in the same way. So after a click, too, `.` repeats only what was typed after it. Before, it repeated the letters from before the click as well. After a command on the selection, such as `d` or `c`, `.` repeats the text typed after it, or the command if nothing was typed. `J`, `gJ`, `gq` and `gc` are repeated on as many lines as the selection had, and a count before `.` doesn't matter for them, as in Neovim. Helix mode has an insertion of its own and stays as it was. Tests: `red/editor/insert_keys/mouse_tests.blood` and `red/editor/felix/typing_with_mouse_tests.blood`.
 - **Not part of it:** playing macros that were recorded with the mouse. They hold only the typed keys.
+
+### red 0.18.1 and the port: redo after a click in Insert mode puts the cursor where the click was
+
+- **What happens:** in `Ab Cd Ef`, press `i`, type `x`, and select a word further right with the mouse. Press `u` for lower case, type `Y`, press Escape, then `uuu` and Ctrl-r. The `x` comes back, but the cursor is where the mouse was pressed or one place before it, not at the `x`.
+- **In Neovim** (0.12.1) the cursor is at the `x`.
+- **Why:** the undo step of the `x` ends only when the selection starts. So it notes the cursor from after the click.
+- **What's lost:** nothing, the text is right.
+- **Red's repair of `.`** (the entry above) moves that cursor one place to the right, and the port follows it. Both reds are wrong with and without it.
 
 ### red 881ac1915 and the port: after a key to another file in Insert mode, Ctrl-U can delete older text there
 
