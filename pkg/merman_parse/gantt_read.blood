@@ -1,0 +1,382 @@
+// Reads the dates of a Gantt chart: first strictly in its `dateFormat`, then as JavaScript's `new Date()` would.
+// Ported from merman-core-structured-0.13.1/src/gantt/date.rs. As in merman's fixed setting, local time is UTC and
+// today is 1970-01-01.
+namespace merman_parse
+
+/// Beyond these years, merman refuses what its loose reader found.
+priv const GANTT_LOOSE_MAX_YEAR: i64 = 10_000
+priv const GANTT_ORDINAL_SUFFIXES: Vec<str> = ["st", "nd", "rd", "th"]
+
+priv struct GanttDateParts {
+    year: Option<i64> = .None
+    month: Option<u64> = .None
+    day: Option<u64> = .None
+    hour24: Option<u64> = .None
+    hour12: Option<u64> = .None
+    minute: u64 = 0
+    second: u64 = 0
+    millis: u64 = 0
+    is_pm: bool = false
+    offset_minutes: i64 = 0
+    unix_ms: Option<i64> = .None
+}
+
+/// The start of a task. With `x` and with `X`, plain digits count as milliseconds, as in Mermaid.
+pub fn gantt_parse_start_ms(format: GanttDateFormat, raw: str) -> Option<i64> {
+    let s = trim_ecmascript_ws(raw)
+    if format.timestamp && is_all_digits_gantt(s) {
+        if (try std.num.parse_i64(s)).ok() is .Some(v) && gantt_in_range(v) is .Some(ms) { return .Some(ms) }
+    }
+    if gantt_parse_strict_ms(format, s) is .Some(ms) { return .Some(ms) }
+    gantt_parse_loose_ms(s)
+}
+
+/// A date that's written just as `dateFormat` says.
+pub fn gantt_parse_strict_ms(format: GanttDateFormat, input: str) -> Option<i64> {
+    if format.empty { return .None }
+    let parts = GanttDateParts {}
+    let at: u64 = 0
+    let digits_end: u64 = 0
+    for item in format.items {
+        match item {
+            .Literal(text) => {
+                if !input.matches_at(at, text) { return .None }
+                at += text.len()
+            },
+            .Token(token, reserve) => {
+                let max_digits: u64 = 2
+                if reserve > 0 {
+                    // Parts side by side share one count of the digits.
+                    if at >= digits_end { digits_end = at + gantt_leading_digits(input, at) }
+                    let free = (digits_end - at).saturating_sub(reserve)
+                    if free == 0 { return .None }
+                    max_digits = std.num.min(free, 2)
+                }
+                at = read_gantt_token(token, input, at, max_digits, mut parts)?
+            },
+        }
+    }
+    if at != input.len() { return .None }
+    resolve_gantt_parts(parts)
+}
+
+/// Returns where the text goes on. Months, days and times out of range don't match at all.
+priv fn read_gantt_token(
+    token: GanttDateToken,
+    input: str,
+    at: u64,
+    max_digits: u64,
+    mut parts: GanttDateParts
+) -> Option<u64> {
+    match token {
+        .Year4 => {
+            let (year, next) = take_fixed_digits(input, at, 4)?
+            parts.year = .Some(year.to_i64())
+            .Some(next)
+        },
+        .Year2 => {
+            let (year, next) = take_fixed_digits(input, at, 2)?
+            parts.year = .Some((if year <= 68 { 2000 + year } else { 1900 + year }).to_i64())
+            .Some(next)
+        },
+        .MonthNameShort | .MonthNameLong => {
+            let (month, next) = take_gantt_name(input, at, GANTT_MONTHS)?
+            parts.month = .Some(month + 1)
+            .Some(next)
+        },
+        .WeekdayLong | .WeekdayShort => {
+            let (_, next) = take_gantt_name(input, at, GANTT_WEEKDAYS)?
+            .Some(next)
+        },
+        .DayOrdinal => {
+            let (day, end) = take_gantt_number(input, at, 1, 31, 1, 2)?
+            parts.day = .Some(day)
+            for suffix in GANTT_ORDINAL_SUFFIXES {
+                if gantt_word_at(input, end, suffix) { return .Some(end + 2) }
+            }
+            .None
+        },
+        .Millis3 | .Millis2 | .Millis1 => {
+            let (width, scale): (u64, u64) = match token { .Millis3 => (3, 1), .Millis2 => (2, 10), _ => (1, 100) }
+            let (millis, next) = take_fixed_digits(input, at, width)?
+            parts.millis = millis * scale
+            .Some(next)
+        },
+        .OffsetColon | .OffsetNoColon => {
+            let (minutes, next) = take_gantt_offset(input, at, token == .OffsetColon)?
+            parts.offset_minutes = minutes
+            .Some(next)
+        },
+        .AmPmUpper | .AmPmLower => {
+            parts.is_pm = gantt_word_at(input, at, "pm")
+            if parts.is_pm || gantt_word_at(input, at, "am") { .Some(at + 2) } else { .None }
+        },
+        .UnixMs | .UnixSec => {
+            let (stamp, next) = take_gantt_stamp(input, at)?
+            parts.unix_ms = .Some((try stamp.checked_mul(if token == .UnixSec { 1000 } else { 1 })).ok()?)
+            .Some(next)
+        },
+        _ => read_gantt_number(token, input, at, max_digits, mut parts),
+    }
+}
+
+/// The parts of one or two digits.
+priv fn read_gantt_number(
+    token: GanttDateToken,
+    input: str,
+    at: u64,
+    max_digits: u64,
+    mut parts: GanttDateParts
+) -> Option<u64> {
+    let (low, high): (u64, u64) = match token {
+        .Month1 | .Month2 => (1, 12),
+        .Day1 | .Day2 => (1, 31),
+        .Hour24_1 | .Hour24_2 => (0, 23),
+        .Hour12_1 | .Hour12_2 => (1, 12),
+        _ => (0, 59),
+    }
+    let min_digits: u64 = if is_variable_gantt_number(token) { 1 } else { 2 }
+    let (value, next) = take_gantt_number(input, at, low, high, min_digits, std.num.max(min_digits, max_digits))?
+    match token {
+        .Month1 | .Month2 => parts.month = .Some(value),
+        .Day1 | .Day2 => parts.day = .Some(value),
+        .Hour24_1 | .Hour24_2 => parts.hour24 = .Some(value),
+        .Hour12_1 | .Hour12_2 => parts.hour12 = .Some(value),
+        .Minute1 | .Minute2 => parts.minute = value,
+        _ => parts.second = value,
+    }
+    .Some(next)
+}
+
+priv fn take_gantt_number(
+    input: str,
+    at: u64,
+    low: u64,
+    high: u64,
+    min_digits: u64,
+    max_digits: u64
+) -> Option<(u64, u64)> {
+    let digits: u64 = 0
+    while digits < max_digits && at + digits < input.len() && is_ascii_digit_b(input.byte(at + digits)) { digits += 1 }
+    if digits < min_digits { return .None }
+    let (value, next) = take_fixed_digits(input, at, digits)?
+    if value < low || value > high { return .None }
+    .Some((value, next))
+}
+
+/// Which of these names stands here, also with only its first three letters.
+priv fn take_gantt_name(input: str, at: u64, names: Vec<str>) -> Option<(u64, u64)> {
+    for i in 0..names.len() {
+        if gantt_word_at(input, at, names[i]) { return .Some((i, at + names[i].len())) }
+    }
+    for i in 0..names.len() {
+        if gantt_word_at(input, at, names[i][..3]) { return .Some((i, at + 3)) }
+    }
+    .None
+}
+
+/// `word` is ASCII, and upper and lower case count as the same. So the end is always the start of a letter.
+priv fn gantt_word_at(input: str, at: u64, word: str) -> bool {
+    if at + word.len() > input.len() { return false }
+    for i in 0..word.len() {
+        if std.text.ascii_lower(input.byte(at + i)) != std.text.ascii_lower(word.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn take_gantt_offset(input: str, at: u64, with_colon: bool) -> Option<(i64, u64)> {
+    let i = at
+    if i < input.len() && input.byte(i) is ' ' | '\t' { i += 1 }
+    if i >= input.len() { return .None }
+    let sign: i64 = match input.byte(i) {
+        'Z' => return .Some((0, i + 1)),
+        '+' => 1,
+        '-' => -1,
+        _ => return .None,
+    }
+    let (hours, after_hours) = take_fixed_digits(input, i + 1, 2)?
+    let minutes_at = after_hours
+    if with_colon {
+        if !input.matches_at(after_hours, ":") { return .None }
+        minutes_at += 1
+    }
+    let (minutes, next) = take_fixed_digits(input, minutes_at, 2)?
+    if hours > 23 || minutes > 59 { return .None }
+    .Some((sign * (hours * 60 + minutes).to_i64(), next))
+}
+
+priv fn take_gantt_stamp(input: str, at: u64) -> Option<(i64, u64)> {
+    let negative = at < input.len() && input.byte(at) == '-'
+    let start = if negative { at + 1 } else { at }
+    let end = start + gantt_leading_digits(input, start)
+    if end == start { return .None }
+    let value = (try std.num.parse_i64(input[start..end])).ok()?
+    .Some((if negative { -value } else { value }, end))
+}
+
+/// What the format leaves out is the start of the next larger part: only a year is January 1st.
+priv fn resolve_gantt_parts(parts: GanttDateParts) -> Option<i64> {
+    if parts.unix_ms is .Some(ms) { return gantt_in_range(ms) }
+    let hour12 = match parts.hour12 {
+        .Some(hour) => hour % 12 + (if parts.is_pm { 12 } else { 0 }),
+        .None => 0,
+    }
+    let ms = gantt_ms_from_datetime(GanttDateTime {
+        year: parts.year ?? 1970,
+        month: parts.month ?? 1,
+        day: parts.day ?? 1,
+        hour: parts.hour24 ?? hour12,
+        minute: parts.minute,
+        second: parts.second,
+        millis: parts.millis,
+    })?
+    .Some(ms - parts.offset_minutes * GANTT_MS_PER_MIN)
+}
+
+/// What `new Date()` makes of the text, as far as merman follows it.
+priv fn gantt_parse_loose_ms(raw: str) -> Option<i64> {
+    let s = merman_model.trim_unicode(raw)
+    if read_loose_ymd(s) is .Some(ms) { return gantt_in_loose_years(ms) }
+    if read_loose_mdy(s) is .Some(ms) { return gantt_in_loose_years(ms) }
+    if !is_all_digits_gantt(s) { return .None }
+    let number = (try std.num.parse_i64(s)).ok()?
+    let year = if s.len() <= 2 { 2000 + number } else { number }
+    if year > GANTT_LOOSE_MAX_YEAR { return .None }
+    gantt_ms_from_datetime(GanttDateTime { year, month: 1, day: 1 })
+}
+
+priv fn gantt_in_loose_years(ms: i64) -> Option<i64> {
+    let year = gantt_datetime_from_ms(ms).year
+    if year < -GANTT_LOOSE_MAX_YEAR || year > GANTT_LOOSE_MAX_YEAR { .None } else { .Some(ms) }
+}
+
+/// `2024-1-2`, `2024/01/02 10:30`, `-000400-01-01` or `2024-01-02T10:30:15.250+02:00`.
+priv fn read_loose_ymd(s: str) -> Option<i64> {
+    let end: u64 = 0
+    while end < s.len() {
+        let d = s.decode_char(end)
+        if d.c == 'T' || d.c == 't' || merman_model.is_unicode_whitespace(d.c) { break }
+        end += d.len
+    }
+    let (year, month, day) = read_loose_date(s[..end])?
+    let date = GanttDateTime { year, month, day }
+    let rest = merman_model.trim_start_unicode(s[end..])
+    if rest.is_empty() { return gantt_ms_from_datetime(date) }
+    if rest.starts_with("T") || rest.starts_with("t") { rest = rest[1..] }
+    read_loose_time(merman_model.trim_start_unicode(rest), mut date)
+}
+
+priv fn read_loose_date(s: str) -> Option<(i64, u64, u64)> {
+    let sep: u8 = if s.contains("-") { '-' } else if s.contains("/") { '/' } else { return .None }
+    let day_at = gantt_last_byte(s, sep)?
+    let month_at = gantt_last_byte(s[..day_at], sep)?
+    let year_text = s[..month_at]
+    let signed = year_text.starts_with("+") || year_text.starts_with("-")
+    let digits = if signed { year_text[1..] } else { year_text }
+    if !is_all_digits_gantt(digits) { return .None }
+    if signed && (sep != '-' || digits.len() != 6) { return .None }
+    if !signed && digits.len() > 4 { return .None }
+    if year_text == "-000000" { return .None }
+    let year = (try std.num.parse_i64(digits)).ok()?
+    let month = gantt_digits_value(s[month_at + 1..day_at])?
+    let day = gantt_digits_value(s[day_at + 1..])?
+    .Some((if year_text.starts_with("-") { -year } else { year }, month, day))
+}
+
+priv fn read_loose_time(s: str, mut date: GanttDateTime) -> Option<i64> {
+    let colon = find_byte_gantt(s, 0, ':')?
+    date.hour = gantt_digits_value(s[..colon])?
+    let (minute, at) = take_loose_pair(s, colon + 1)?
+    date.minute = minute
+    if s.matches_at(at, ":") {
+        let (second, after) = take_loose_pair(s, at + 1)?
+        date.second = second
+        at = after
+        if s.matches_at(at, ".") {
+            let digits = gantt_leading_digits(s, at + 1)
+            if digits == 0 { return .None }
+            date.millis = gantt_loose_millis(s[at + 1..at + 1 + digits])
+            at += 1 + digits
+        }
+    }
+    let ms = gantt_ms_from_datetime(date)?
+    let zone = merman_model.trim_start_unicode(s[at..])
+    if zone.is_empty() { return .Some(ms) }
+    .Some(ms - read_loose_zone(zone)? * GANTT_MS_PER_MIN)
+}
+
+/// Milliseconds from the first three digits behind the point.
+priv fn gantt_loose_millis(digits: str) -> u64 {
+    let value: u64 = 0
+    for i in 0..3 {
+        value = value * 10 + (if i < digits.len() { (digits.byte(i) - '0').to_u64() } else { 0 })
+    }
+    value
+}
+
+/// `Z`, `+02:00` or `+0200`, up to the end of the text.
+priv fn read_loose_zone(s: str) -> Option<i64> {
+    if s.starts_with("Z") || s.starts_with("z") {
+        return if merman_model.trim_unicode(s[1..]).is_empty() { .Some(0) } else { .None }
+    }
+    if !s.starts_with("+") && !s.starts_with("-") { return .None }
+    let (hours, at) = take_loose_pair(s, 1)?
+    if s.matches_at(at, ":") { at += 1 }
+    let (minutes, end) = take_loose_pair(s, at)?
+    if hours > 23 || minutes > 59 || !merman_model.trim_unicode(s[end..]).is_empty() { return .None }
+    let total = (hours * 60 + minutes).to_i64()
+    .Some(if s.starts_with("-") { -total } else { total })
+}
+
+/// `08-08-09-01:00` is month, day, year and time to V8. It ignores what comes behind them.
+priv fn read_loose_mdy(s: str) -> Option<i64> {
+    let day_at = find_byte_gantt(s, 0, '-')? + 1
+    let year_at = find_byte_gantt(s, day_at, '-')? + 1
+    let time_at = find_byte_gantt(s, year_at, '-')? + 1
+    let month = gantt_digits_value(s[..day_at - 1])?
+    let day = gantt_digits_value(s[day_at..year_at - 1])?
+    let year_text = s[year_at..time_at - 1]
+    let year_digits = if year_text.starts_with("+") { year_text[1..] } else { year_text }
+    let year = gantt_digits_value(year_digits)?
+    if year > GANTT_LOOSE_MAX_YEAR.to_u64() { return .None }
+    if year_text.len() == 2 && !year_text.starts_with("+") { year += if year <= 49 { 2000 } else { 1900 } }
+    if year_text.len() == 2 && year_text.starts_with("+") { year += 2000 }
+
+    let colon = find_byte_gantt(s, time_at, ':')?
+    let hour = gantt_digits_value(s[time_at..colon])?
+    let (minute, at) = take_loose_pair(s, colon + 1)?
+    let date = GanttDateTime { year: year.to_i64(), month, day, hour, minute }
+    if s.matches_at(at, ":") {
+        let (second, after) = take_loose_pair(s, at + 1)?
+        date.second = second
+        if s.matches_at(after, ".") {
+            let digits = gantt_leading_digits(s, after + 1)
+            let millis = gantt_digits_value(s[after + 1..after + 1 + digits]) ?? 0
+            date.millis = std.num.min(millis, 999)
+        }
+    }
+    gantt_ms_from_datetime(date)
+}
+
+/// One or two digits. A single one has to be the end of the text.
+priv fn take_loose_pair(s: str, at: u64) -> Option<(u64, u64)> {
+    let digits = std.num.min(gantt_leading_digits(s, at), 2)
+    if digits == 0 || (digits == 1 && at + 1 < s.len()) { return .None }
+    take_fixed_digits(s, at, digits)
+}
+
+/// Only digits, and no more than a u32 holds.
+priv fn gantt_digits_value(s: str) -> Option<u64> {
+    if !is_all_digits_gantt(s) { return .None }
+    let value = (try std.num.parse_u64(s)).ok()?
+    if value > 4_294_967_295 { .None } else { .Some(value) }
+}
+
+priv fn gantt_last_byte(s: str, needle: u8) -> Option<u64> {
+    let i = s.len()
+    while i > 0 {
+        i -= 1
+        if s.byte(i) == needle { return .Some(i) }
+    }
+    .None
+}

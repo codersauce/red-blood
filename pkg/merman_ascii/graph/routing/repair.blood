@@ -1,0 +1,227 @@
+// If a line finds no place, the lines in its way give up theirs, and get new ones after it.
+// Ported from merman-ascii-graph-0.13.1/src/graph/routing/repair.rs.
+namespace merman_ascii
+
+/// The lines that could move, by their place in the sorted list.
+priv struct RepairQueue {
+    priv conflicts: Vec<u64> = []
+    /// All of them together first, then one by one.
+    priv try_all: bool = true
+    priv next: u64 = 0
+}
+
+/// True if the line has its place now. Otherwise everything stays as it was.
+pub fn ScenePass.repair(
+    mut pass: ScenePass,
+    owner: RouteOwner,
+    blockers: Vec<u64>,
+    input: RoutingInput,
+    layout: RoutedLayout,
+    mut work: RoutingWork,
+    mut budget: merman_model.GraphPlanningBudget,
+    mut ledger: merman_model.ResourceLedger
+) -> bool fails { merman_model.AsciiError } {
+    let start_work = ledger.layout_work_used
+    let initial = budget.replacement.work
+    if budget.repair_attempts == 0 || pass.scene.routes.is_empty() { return false }
+    let queue = RepairQueue {}
+    for blocker in blockers {
+        ledger.charge_layout_work(pass.scene.routes.len())?
+        if pass.scene.has_edge(blocker) { queue.conflicts.push(blocker) }
+    }
+    while budget.repair_attempts != 0 {
+        budget.account_scene_work(.Replacement, start_work, initial, ledger)
+        if budget.replacement.work == 0 { return false }
+        let moving = queue.next_conflicts()
+        if moving.is_empty() { break }
+        let omitted = pass.scene.conflict_closure(moving, mut ledger)?
+        // merman's list of lines has room for at least four.
+        ledger.charge_layout_work(omitted.len() + std.num.max(pass.scene.route_capacity, 4))?
+        budget.repair_attempts -= 1
+        let trial = pass.scene.without(input, layout, omitted, mut ledger)?
+        work.begin_collecting(mut ledger)?
+        let is_repaired = trial.place_again(
+            pass.scene,
+            omitted,
+            owner,
+            input,
+            layout,
+            mut start_work,
+            mut work,
+            mut budget,
+            mut ledger,
+        ) catch {
+            merman_model.AsciiError.RoutingSearchExhausted { .. } => false,
+            err => fail err,
+        }
+        if is_repaired {
+            budget.account_scene_work(.Replacement, start_work, initial, ledger)
+            pass.scene = move trial
+            pass.quality_requested = true
+            return true
+        }
+        queue.add(work.take_blockers(), pass.scene, mut ledger)?
+    }
+    budget.account_scene_work(.Replacement, start_work, initial, ledger)
+    false
+}
+
+/// Empty if nothing is left to try.
+priv fn RepairQueue.next_conflicts(mut queue: RepairQueue) -> Vec<u64> {
+    if queue.try_all {
+        queue.try_all = false
+        return queue.conflicts.clone()
+    }
+    if queue.next == queue.conflicts.len() || queue.conflicts.len() == 1 { return [] }
+    queue.next += 1
+    [queue.conflicts[queue.next - 1]]
+}
+
+/// What was in the way of the last try as well.
+priv fn RepairQueue.add(
+    mut queue: RepairQueue,
+    blockers: Option<Vec<u64>>,
+    scene: SceneOccupancy,
+    mut ledger: merman_model.ResourceLedger
+) fails { merman_model.AsciiError } {
+    let .Some(found) = blockers else { return }
+    for blocker in found {
+        ledger.charge_layout_work(scene.routes.len() + queue.conflicts.len())?
+        let is_new = !queue.conflicts.contains(blocker)
+            && queue.conflicts.len() < MAX_BLOCKER_WITNESSES
+            && scene.has_edge(blocker)
+        if !is_new { continue }
+        queue.conflicts.push(blocker)
+        queue.try_all = true
+    }
+    queue.conflicts.sort_by { a, b => a.cmp(b) }
+}
+
+pub fn SceneOccupancy.has_edge(scene: SceneOccupancy, edge: u64) -> bool {
+    scene.routes.any { route => route.owner.edge == edge }
+}
+
+/// The places of these lines in the scene, together with all lines of their branches.
+priv fn SceneOccupancy.conflict_closure(
+    scene: SceneOccupancy,
+    edges: Vec<u64>,
+    mut ledger: merman_model.ResourceLedger
+) -> Vec<u64> fails { merman_model.AsciiError } {
+    let branches: Vec<u64> = []
+    for route in scene.routes {
+        ledger.charge_layout_work(edges.len())?
+        if !edges.contains(route.owner.edge) { continue }
+        if route.owner.shared_channel() is .Some(branch) { branches.push(branch) }
+    }
+    let omitted: Vec<u64> = []
+    for index in 0..scene.routes.len() {
+        ledger.charge_layout_work(edges.len() + branches.len())?
+        let owner = scene.routes[index].owner
+        let is_in_branch = if owner.shared_channel() is .Some(branch) { branches.contains(branch) } else { false }
+        if edges.contains(owner.edge) || is_in_branch { omitted.push(index) }
+    }
+    move omitted
+}
+
+/// The line that had no place goes first, then the ones that made room for it.
+priv fn SceneOccupancy.place_again(
+    mut trial: SceneOccupancy,
+    before: SceneOccupancy,
+    omitted: Vec<u64>,
+    owner: RouteOwner,
+    input: RoutingInput,
+    layout: RoutedLayout,
+    mut start_work: u64,
+    mut work: RoutingWork,
+    mut budget: merman_model.GraphPlanningBudget,
+    mut ledger: merman_model.ResourceLedger
+) -> bool fails { merman_model.AsciiError } {
+    let line_start = ledger.layout_work_used
+    let credit = budget.feasibility.work
+    let selected = try trial.select_again(input, layout, owner, false, mut work, mut budget, mut ledger)
+    budget.account_scene_work(.Feasibility, line_start, credit, ledger)
+    start_work += ledger.layout_work_used - line_start
+    let .Some(plan) = selected? else { return false }
+    trial.append_again(input, layout, move plan, owner.clone(), mut work, mut ledger)?
+    for index in omitted {
+        let displaced = before.routes[index].owner.clone()
+        ledger.charge_layout_work(input.owner_size(displaced))?
+        displaced.branch = .None
+        let found = trial.select_again(input, layout, displaced, true, mut work, mut budget, mut ledger)?
+        let .Some(moved) = found else { return false }
+        trial.append_again(input, layout, move moved, move displaced, mut work, mut ledger)?
+    }
+    if trial.first_invalid(input, layout, mut work, mut ledger)?.is_some() { return false }
+    work.take_blockers()
+    true
+}
+
+/// What merman counts for a copy of the owner.
+pub fn RoutingInput.owner_size(input: RoutingInput, owner: RouteOwner) -> u64 {
+    let edge = input.edges[owner.edge]
+    edge.from.len() + edge.to.len() + owner.boundary_groups.len()
+}
+
+/// The line has no branch here, because one that keeps to its branch has its place already.
+priv fn SceneOccupancy.select_again(
+    trial: SceneOccupancy,
+    input: RoutingInput,
+    layout: RoutedLayout,
+    owner: RouteOwner,
+    is_displaced: bool,
+    mut work: RoutingWork,
+    mut budget: merman_model.GraphPlanningBudget,
+    mut ledger: merman_model.ResourceLedger
+) -> Option<RoutePlan> fails { merman_model.AsciiError } {
+    let forward = input.forward_direction(layout, owner, mut ledger)?
+    let line = LineSearch { owner: owner.clone(), forward }
+    let loops = plan_self_loops(input, layout, owner, mut ledger)?
+    line.selected = trial.best_loop(move loops, input, layout, owner, mut work, mut ledger)?
+    let direct = trial.plan_direct_route(input, layout, owner, mut work, mut ledger)?
+    line.keep_better(move direct)
+    if line.selected.is_none() || line.could_improve(false) {
+        let incumbent: Option<RouteRank> = .None
+        if line.selected is .Some(known) { incumbent = .Some(RouteRank.of(known, forward)) }
+        let found: Option<ScoredPlan> = .None
+        if is_displaced {
+            found = trial.find_route(
+                input,
+                layout,
+                owner,
+                move incumbent,
+                true,
+                mut budget.replacement,
+                mut work,
+                mut ledger,
+            )?
+        } else {
+            found = trial.find_route(
+                input,
+                layout,
+                owner,
+                move incumbent,
+                false,
+                mut budget.feasibility,
+                mut work,
+                mut ledger,
+            )?
+        }
+        if found.is_some() { line.selected = move found }
+    }
+    match line.selected { .Some(found) => .Some(found.plan.clone()), .None => .None }
+}
+
+priv fn SceneOccupancy.append_again(
+    mut trial: SceneOccupancy,
+    input: RoutingInput,
+    layout: RoutedLayout,
+    move plan: RoutePlan,
+    move owner: RouteOwner,
+    mut work: RoutingWork,
+    mut ledger: merman_model.ResourceLedger
+) fails { merman_model.AsciiError } {
+    ledger.charge_layout_work(input.owner_size(owner) + plan.cells.len())?
+    let route = trial.routes.len()
+    trial.append_plan(input, layout, move plan, move owner, mut work, mut ledger)?
+    trial.allocate_labels(input, layout, route, mut work, mut ledger)?
+}

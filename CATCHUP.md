@@ -413,7 +413,7 @@ Still to do: a review, and checks with a real shell.
 
 | | Commit | What it changes | Does the port need it? | Size | Who | Recordings that change |
 |---|---|---|---|---|---|---|
-| M1 | 4dc3eb854 (#627) | The first Alt-o in a Markdown file no longer fails on a busy computer, because the time limit leaves out compiling a query. | **No.** It's Helix mode, which the port leaves out. | 9 | – | none |
+| M1 | 4dc3eb854 (#627) | The first Alt-o in a Markdown file no longer fails on a busy computer, because the time limit leaves out compiling a query. | Yes, since the port has Helix mode. | 9 | `red/syntax/textobjects/felix/` | done on `after-next-package` |
 | M2 | 7a61be724 (#626) | Git status, its picker and the Git plugin leave out folders whose repository is in another place. | **No.** `APPLIES` in `src/git_scope.rs` is only true on Windows and in Rust's tests. Elsewhere the arguments of Git stay the same. | about 700 | – | none |
 | M3 | a7c22aee3 (#628) | A test of the terminals waits for a new prompt. | **No,** a test. Whoever ports that test takes the newer one. | 0 | Port terminals | none |
 | M4 | 5c2cefd65 (#629) | Red starts on Linux with glibc 2.34 again. `hypotf` needs 2.35 and `atan2f` 2.43 if the build machine is newer. | **To check when packaging.** `red/blood_mode` calls `std.f32.hypot` and `std.f32.atan2`. I haven't checked where Blood takes them from on Linux. `objdump -T` on the release build shows which glibc it needs. | 10 | Port plugins, with the packaging | none |
@@ -421,7 +421,7 @@ Still to do: a review, and checks with a real shell.
 | M6 | 73ff1788a (#631) | A line for a shared terminal is refused as soon as a Codex rule forbids one of its commands, even if another command can't be checked. 10 seconds for each command, 30 for the line. | **Yes, with the terminals** (W26). The port has no check of these rules yet. | 60 | Port terminals | none |
 | M7 | f55a71a0a (#632), first part | Inside tmux, red doesn't ask the terminal its questions about pictures, because tmux takes one of them for a new title of the pane. | **Yes, and it doesn't need to wait.** The port asks there too: `Detection.can_be_asked` in `red/editor/markdown/images/detection.blood` only looks at the terminal around tmux. | 10 | Port core, or Port plugins | none, but `typed_at_start` in `tools/check-editor` should get a case in tmux |
 | M8 | f55a71a0a (#632), second part | Without Codex, Flare says how to go on with Claude Code. | **Done on `flare-terminals`,** ahead of the pin, with `red-blood` in the command until the release. | 13 | Port terminals | `guide_voices.jsonl`, `codex_is_not_there`: the test names it as an exception until the pin moves |
-| M9 | 57c9d644f (#634) | Before you hand over a terminal, red says that Claude Code's rules for Bash don't apply there, and the question has to be read to its end. | **Done,** ahead of the pin: `access_question` in `red/shared_terminals/mentions.blood` and `own_terminal_question`. Checked with red's own test (`red/editor/agent/shared_terminals/requests_tests.blood`) and in the window with a stand-in for Claude Code (`handed_to_claude` in `tools/check-editor`). |
+| M9 | 57c9d644f (#634) | Before you hand over a terminal, red says that Claude Code's rules for Bash don't apply there, and the question has to be read to its end. | **Gone again** with 8983d2414 (#650), because the rules now apply there. See "Claude Code's rules for `Bash`". | 0 | Port terminals | none |
 | – | 5ab34c53f (#633) | Revide paints blood mode as a liquid. | **No.** The part in `src/editor` only tells a window what bleeds (`native_window`, `passed_on`, `bleeds_in`). In a terminal nothing changes. | 0 for the port | – | none |
 | M10 | 2e5f74f36 (#635) | **`calm_blood = true`** gives slow trails and fewer drops. By default, `:blood` flashes red over large parts of the window, which can be dangerous for people with photosensitive epilepsy. The default stays, but `default_config.toml` now says so. | **Yes.** I'd want it in the port before many people try `:blood`. | about 310, and 190 for a test that counts flashes | Port plugins | the ones of M5, and everything that holds a complete configuration, see below |
 | M11 | 519f91520 (#636) | The first `.blood` file that the user opens bleeds once by itself, always calm, and flows back. The theme stays. Not with `reduced_motion`, over SSH or in a detached session. An empty file `first-blood` next to `preferences.json` remembers it. | **Yes.** | about 260 | Port plugins | none of the shared ones: no recorded session opens a `.blood` file |
@@ -473,3 +473,407 @@ By Port plugins, on 2026-12-26, for red up to bbf225723 (#639). That's three com
 | M16 | 56f619ef7 (#643) | The agent may only read the terminals that the user names. What Flare's draft quotes keeps no `@name`, however many `@` are in front, and a message that the full queue refuses shares nothing. | **Yes, ahead of the pin.** Flare's half is on `flare-terminals`, with red's test (`handover_tests.blood`). The queue's half goes into `main` by itself. | Port terminals, Port agents |
 
 **Recordings:** the pin can't record M12 and M14, because it ends there. The next pin can, so a few sessions with `J`, `gJ`, `.` and a key for `JoinLines` belong into the new recordings.
+
+## Claude Code's rules for `Bash`, ahead of the pin
+
+From red 0.18.1: #650 (8983d2414), with its later repairs in #653, #660 and #661. The user decided on 2026-12-31 that the port follows these rules (question 9). It's a package of its own, before the pin.
+
+| Part | Rust | Blood |
+|---|---|---|
+| The verdict about a command line | `src/claude/rules.rs` | `red/providers/claude/rules/`, in `main` since the tenth package. New: it stops when its task is cancelled |
+| Refuse, ask or run, and the folder of a terminal that was handed over | `src/claude/terminal.rs` | `red/providers/claude/terminal.blood` for the decision, `red/providers/shared/commands.blood` for its steps |
+| Ask Claude Code for its settings at each turn | `src/claude/session.rs` | `send_prompt` and `take_rules` in `red/providers/claude/turns.blood` |
+
+**Different from the Rust, with the same result:** the check looks for files on the disk, so it runs in the worker that already asks Codex about its rules. Typing doesn't wait for it, and stopping the turn ends it.
+
+**Stricter than red on purpose.** In both cases the port asks:
+
+- A path that is there but can't be followed or looked up, such as a chain of links that is too long.
+- A name in very large folders, if the port would have to compare it with more than 20,000 files to know how the disk spells it (`MAX_COMPARED`). Rust asks the system for that, and Blood's library can't.
+
+**Checked with** red's two tests from `src/claude/tests.rs` (`terminal_rules_tests.blood`), and `rules_of_claude` in `tools/check-editor` for the finished program, which takes the place of `handed_to_claude`.
+
+**The recordings:** red's new request is in all 320 conversations in `claude_sessions.jsonl`, once before each message, 1,473 in all, and the numbers of the later requests moved on. The user approved that (question 16). `tools/recorder/check-rules-request` shows that nothing else changed. They come from red 0.18.1 (624916cf), with the version it tells Claude Code put back to 0.17.0, because that only changes with the pin.
+
+## The next pin: red 0.18.0
+
+Decided by the user on 2026-12-27: tag `v0.18.0`, commit 1e992cf47c84bbd5d0006433d2ac87f62270e2f7. It comes once Flare is switched on. By Port catch-up on the same day, **only by reading:** the final code of 0.18.0 against `main` at 6b9ad2fe and `flare-terminals` at cff1242b. Only the recorder was built and tried after that, see "The recorder is ready". The numbers M1 to M15 are the rows of the section above. M16 (#643) is on `flare-terminals`.
+
+**In short:** 22 commits. Two small pieces of behavior are still to port, a sentence and a hint. After them come the version number, four bundled documents and the recordings. No library changes, vimlet stays at 0.2.2, and nothing needs a new dependency.
+
+### The 22 commits
+
+| Commit | What | State |
+|---|---|---|
+| 4dc3eb854 (#627), M1 | Helix: compiling a query doesn't count as its time | Done, since the port has Helix mode |
+| 7a61be724 (#626), M2 | Git status on Windows | Doesn't concern the port. `APPLIES` in `src/git_scope.rs` is only true on Windows and in tests |
+| a7c22aee3 (#628), M3 | A test of the terminals | Nothing to do |
+| 5c2cefd65 (#629), M4 | Starts with glibc 2.34 | Done in its own way: `tools/linux/needed-glibc` fails above 2.34 |
+| 21177f2ad (#630), M5 | Deleted text, errors and saves bleed | Done, PR 35 |
+| 73ff1788a (#631), M6 | A forbidden command decides for the whole line of a Codex rule check | Done in `red/terminal/approval/rules.blood`, compared line by line: 10 s for a command, 30 for the line, nothing asked after a refusal |
+| f55a71a0a (#632), M7 | In tmux, red asks the terminal nothing | Done, `Detection.can_be_asked` |
+| f55a71a0a (#632), **M8** | Without Codex, Flare says how to go on with Claude Code | **To port** |
+| 57c9d644f (#634), **M9** | The question before you hand over a terminal says that Claude Code's rules for Bash don't apply there | **Done** on `handed-over-rules`, for the next bundle |
+| 5ab34c53f (#633) | Revide paints blood as a liquid | Doesn't concern the port |
+| 2e5f74f36 (#635), M10 | `calm_blood` | Done, PR 35 |
+| 519f91520 (#636), M11 | The first `.blood` file bleeds once | Done, PR 35 |
+| 23ff7163f (#638), M12 | Joining a selection ends Visual mode | The port did that before |
+| 70695f2d3 (#640), M13 | Flare's search no longer hangs red | Done in 69acc688 |
+| bbf225723 (#639), M14 | `.` after `J` on a selection | The port did that before |
+| 7d8321b76 (#642), M15 | The text of a deleted file counts as unsaved | Done, `detach_backing_file` |
+| c9adbf5aa (#644) | CI | Nothing to do |
+| 56f619ef7 (#643), M16 | The agent reads only the terminals that the user names | Done on `flare-terminals`, both halves. For waiting messages the port goes further (`PLAN.md`) |
+| d97aaeb26, d5d1ec8ee | Version, change log, README and the release's stories | **To take over,** see "Version and documents" |
+| ac4251b39 | A test wrote the version by hand | **The port's tools do the same,** see there |
+| dc4728fba, 1e992cf47 | A test of the CI, and the merge | Nothing to do |
+
+### What's still to port
+
+- **M9, first.** In `access_question` (`red/shared_terminals/mentions.blood`), " Your Claude Code rules for Bash do not apply there." follows "… until you press Ctrl-w Enter.", but only for Claude Code and only when it asks to run commands. The dialog in `red/editor/agent/shared_terminals/requests.blood` then gets `must_be_read()`, so "Hand over" only works once the end was in sight. The port's terminals are in daily use, and this is a warning about permissions. So I'd do it now and not wait for the pin. No recording changes, because their agent is Codex. Port terminals has the files.
+- **M8, with Flare.** `spawn_guide` in `red/providers/flare/program.blood` only says "Codex was not found". 0.18.0 adds: "Install it, or start Red with `red -c agent.backend=claude` to use Claude Code." The sentence for Claude Code stays. **To decide:** the port's own messages say `red-blood` until the release, so the command should probably say that too. One row of `guide_voices.jsonl` has the old sentence, so it changes with the pin.
+
+### Is what came ahead of the pin complete?
+
+Compared with the final code, because later commits could have changed it again:
+
+- **Blood mode (M5, M10, M11):** the six files of `src/editor/blood_mode` are the same in 519f91520, which the port follows, and in 0.18.0.
+- **#631, #632 (tmux), #640, #642:** the port has the final rules. In Flare, `searching` belongs to a step, a new offer empties the queue and ends the search, and a search that nobody needs ends.
+- **#638 and #639:** the port goes another way with the same result by its tests and by M12 and M14. **Now also tried:** the port plays red's new tests for both, 92 sessions with counts, `u` and dot, without a difference.
+- **#643:** `main` still has the older `without_mentions` for Flare's draft, which takes only one `@` off a name. `flare-terminals` replaces it. So this one is complete only after that merge.
+- **`gv` after `gJ`** works in 0.18.0 too now. The difference in `PLAN.md` and the row in `BUGS.md` can go once a recording confirms it.
+
+### Version and documents
+
+- **The number:** `RED_VERSION` in `red/editor/onboarding/state.blood` and `VERSION` in `red/update/update.blood`. A test compares the two.
+- **Tools that write "0.17.0" by hand:** `tools/check-editor` (two places), `tools/crash-red`, `tools/time-plugins`, `tools/time_red/terminal.py` and `tools/recorder/record-copilot`. **They have to change in the same commit.** Otherwise red opens its release notes over the file, and `crash-red` would type into those and report lost work that isn't lost. **So the first commit of the pin's branch** makes all five read it from one place, `RED_VERSION`, and only the second one changes it. `tools/check-older` starts older packages in the home that today's `crash-red` makes (`tools/older_home.py`), so there the version has to come from the program (`--version`), as in red's own test since ac4251b39.
+- **Four bundled files,** then `make-embed`: `manual/GETTING_STARTED.md` (blood mode), `manual/AGENT_WORKFLOW.md` (Claude Code's rules), `release/CHANGELOG.md` and `release/campaign.toml`. The other ten manuals are the same. `default_config.toml` already has `calm_blood`, and Flare's lines come with its switch.
+- **"What's new" shows the first five stories** of the release: terminals, Flare, pictures for the agent, long answers, and "See more Mermaid diagrams". The port has no Mermaid. **A question for the user:** leave that one out in the port? I'd leave it out and list it under the differences.
+
+### Recordings
+
+**These change, all without a change in behavior,** as far as the code shows. Counted on `flare-terminals`:
+
+| What | Where |
+|---|---|
+| The version on the empty screen | `editing` 17, `unicode` 9, `completion` 4, `lib` 3, `inline_comments` 2, `insert` 1, `simple_unicode` 1 |
+| The version that red tells other programs | `copilot` 129, `guide_voices` 85, `claude_sessions` 53, `codex_starts` 15, and `red_version` in `author` |
+| Release notes and the welcome window | the first 7 rows of `whats_new`, and those of `welcomes` that show 0.17.0 with its stories |
+| `calm_blood` | `config/default.json`, about 13 new rows in `settings`, nearly every entry of the three `configs.json`, with their names in the sessions, and 2 answers in `requests` and `typed` |
+| The two changed manuals | `red/guide/fixtures/manual.jsonl`. A changed section can also move others, because rare words count more |
+| M8 | one row of `guide_voices` |
+
+"0.17.0" in `lifecycle`, `packages`, `plugins.json`, `agent_plugin_calls` and `signatures` is something else, such as the plugin API's version. It stays. For the terminals' `programs` and `screens`, one row each names red's version. Their tests pass that number in by hand.
+
+I expect no old session to change because of `J`, `gJ` or `.`: those that join a selection leave Visual mode right after it anyway. A comparison without the version, `calm_blood` and the configurations' names has to confirm that nothing else changes.
+
+**New ones,** which the old pin couldn't play or doesn't have:
+
+1. **Red's own three new tests in `tests/editing.rs`,** by `record-red editing`: about 93 sessions (6 with a key of your own for joining, 12 for dot, 75 for every key of Visual mode with dot after it). **The 75 needed care:** the test takes the keys from a `HashMap`, so their order, and with it each session's number, would change with every run. `edit-red` sorts them now. At the old pin that changes nothing, because the test isn't there.
+2. **`found`:** `J` and `gJ` with `gv` after it, `3.` then `u` and `.`, a selection of one line, empty lines, and a macro with `J` and `.`.
+3. **Flare:** `edit.join` in all three Visual modes, and the five cases of #640, where the old pin hangs. `guide_search_tests.blood` has them as tests so far.
+4. **Handing over a terminal to Claude Code** (M9) needs no recording any more: since #650 the question is the same for both agents, and the recordings with red 0.18.1 come out as they were.
+
+**Recorded:** 1 with 97 sessions, 2 with 13 (`JOINED` in `record-dialogs`), and 3 with 10. Six of red's own sessions in `editing`, `a_key_that_only_joins_lines_ends_visual_mode_too`, end with `gv` after a join. There red selects the whole joined line, and the port, as Neovim, the text that was selected before (`PLAN.md`). So only their last step is compared with Neovim's selection, and everything before it with red (question 18, yes on 2026-12-31). In Neovim, all six select from the first column to column 8 after `J` and to column 10 after `gJ`. Of #640's five cases, the one with a second offer stays a test only: its key waits 280 ms for a word, and the search can end meanwhile, so a recording would differ from run to run.
+
+`red/blood_mode/fixtures/spills.jsonl` stays. `record-blood` can use the pinned copy afterwards instead of one of its own.
+
+**The recorder is ready for it,** tried on 2026-12-27 in a folder of its own (`.jobs/pin-018`). Its examples, red's tests and the part with terminals compile, with these changes that belong into the pin's commit:
+
+1. `red-removed.patch` goes, because red has it itself: the file, its line in `setup` and the one in `save-patch`. All other patches apply. `edit-red` changes the same 78 lines as at the old pin.
+2. `Fact` in `red_parts/guide.rs` needs `searching: false`. Nothing that draws asks for it.
+3. `red_parts/welcome.rs` picks one of three versions, and 0.17.0 there stands for red's own. It has to become 0.18.0, or no welcome window shows the new stories.
+
+**No session of the terminals changes** in what I played: 97 of `shared_terminals` and 84 of `agent_terminals` are the same to the byte.
+
+**`editing`, recorded twice with 0.18.0 as a trial:**
+
+- **Old sessions:** 779 of 817 are the same except for the version and the configuration's name. The other 38 are the ones in `as-keys.tsv`, which `record-as-keys` records again afterwards.
+- **New ones:** 92 of 93, the same in both takes. The 75 keep their order now. `a_key_that_only_joins_lines_ends_visual_mode_too-6` dropped out both times because of the branch, see below.
+- **The port plays these 92 without a difference** (d6f527ba, 1,505 steps with their screens, on the trial branch `joins-trial`).
+- **Record it on a quiet Mac.** The branch in the status line comes from the background. With six reds at once it was late in 3 to 5 sessions per take, others each time, and `record-red` then leaves them out. That's the known "replays differently", not a change in red.
+
+**The places with the pin:** `tools/recorder/setup`, `tools/recorder/record-terminals`, `PLAN.md`, and the jail. `NEWER_SETTINGS` in `red/config/recordings_tests.blood` and "Blood mode is newer than the pin" in `PLAN.md` go.
+
+### Libraries
+
+`Cargo.toml` and `Cargo.lock` differ in one thing: the version of red and Revide, 0.18.0. vimlet 0.2.2 (4a021dc7), ghostty-vt 0.9.0 and all others stay. Nothing to ask the user.
+
+### What a user of 0.18.0 has and the port doesn't
+
+For the user, in one list. Smaller differences are in `PLAN.md`.
+
+- **Flare** (Alt-g), until it's switched on.
+- **Helix mode.** Red says so if the settings ask for it.
+- **Husk plugins.** Decided: never. The 13 bundled plugins are Lua and work.
+- **Mermaid diagrams.** The port shows their source. 0.18.0 draws 15 kinds, also in the agent's conversation.
+- **Revide,** the desktop app. It keeps using Rust red.
+- **Windows, Intel Macs, and macOS before 15.** On Linux x86-64 the port also needs a processor with AVX2 for now.
+- **Updates by `:update`.** The port has no public releases yet.
+- **Two sentences:** the warning about Claude Code's rules (M9) and Flare's hint without Codex (M8).
+
+### Order
+
+1. M9 now, by Port terminals. M8 with Flare or right after it.
+2. After Flare's switch: the pin in one commit with the recorder, then the version, the documents and the tools in another one.
+3. Record `apart` and `together` on the second Mac, compare without the version and `calm_blood`, and look at whatever is left.
+4. The changed recordings need the user's yes, one commit for each reason. The new ones come in a commit of their own.
+
+## The pin to 0.18.1: what it takes
+
+By Port catch-up on 2026-12-30, for `main` at c55094d7. Tried with a recorder built from 624916cf, in a copy (`pin-red-0181` has its changes). **No recording in the project has changed.** Port core decides when the pin goes to `main`, after PR 56 and the selections.
+
+### 1. The 40 commits since 881ac1915
+
+The details are in the tables for 0.18.0 and 0.18.1 below.
+
+| State | Commits |
+|---|---|
+| **In the port** | #630, #631, #632, #634, #635, #636, #637, #638, #639, #640, #642, #643, #648, #651, #652, #654, #655, #660, #661 |
+| **In the port, with something left** | #649, #653, #662 (next table) |
+| **Done since** | #650, parts D and E: Claude Code's rules for `Bash` hold in red's terminals (question 9) |
+| **Doesn't concern the port** | #626 (Windows), #633 and #657 (Revide), #656 (a library that the port doesn't have) |
+| **Only tests, CI and packages** | #628, #629 (the port has its own check for glibc), #644, #646, #647, #658, dc4728fba, 1e992cf47, ac4251b39 |
+| **Version and texts** | d97aaeb26, d5d1ec8ee, #659: come with the pin |
+
+What's left to port, all small. It can go on the pin's branch:
+
+| From | What |
+|---|---|
+| #649 | One rule in `blood.scm`, for the color of `provide { app.Host }` |
+| #649 | "No definition found" also names the language server's last problem |
+| #662 | The message of `red --stop` names the `kill` command, as `DETACH.md` says |
+| #662 | A changed but empty text without a name doesn't keep a session from stopping |
+| #653 | Ctrl-w Tab in the frozen output of a terminal of one's own |
+
+**Done on `pin-red-0181`:** the reason after "No definition found" (7466bffd) and both points of #662 (03fcf4a0). Against the code before, their new tests fail: `an_empty_answer_comes_with_the_problem_that_the_server_reports` and "session a text without a name and without a letter keeps nobody from stopping". The color rule and Ctrl-w Tab change recordings, so they come together with those, after the user's yes.
+
+To compare once: the last picture of #637.
+
+### 2. The recordings that change
+
+The rows are counted without `calm_blood` and the configurations' names. "Flare" is `flare` and `flare_terminals`.
+
+| Reason | Rows |
+|---|---|
+| **The version, #659** | `copilot` 126, `guide_voices` 85, `claude_sessions` 53, `editing` 17, `codex_starts` 15, `unicode` 9, `completion` 4, `lib` 2, `inline_comments` 2, `insert`, `simple_unicode`, the terminals' `programs` and `screens` 1 each |
+| **The release's stories, #659** | `welcomes` 61, `whats_new` 7, `lib` 1 |
+| **The manuals, #635, #636, #648, #650 to #652 and #662** | `manual` 16, `sights` 25, `flare` 16, `flare_terminals` 72. In Flare only the parts of the manual that go to the model change |
+| **`calm_blood`, #635** | `settings` 14 new rows, `default.json` one line |
+| **The end of a detached session, #637** | `session_ipc` 15, a new field |
+| **Resuming, #648** | `split_views` 22, a new field in `.back` |
+| **The color in Blood files, #649** | `colors` 2, `color_edits` 1, `viewports` 1, all from `samples/blood.txt` |
+| **Ctrl-w Tab in frozen output, #653 and #654** | `terminal_windows` 3: `prefix_shows_its_keys`, `random_14`, `random_69` |
+| **Without Codex, #632** | `guide_voices` 1 |
+
+**New recordings:** 14 sessions of #655 in `lib` (`a_resumed_editor…`), about 93 of #638 and #639 in `editing`, and those listed under 0.18.0 below: `gv` after `gJ`, a macro with `J` and dot, Flare's joins and the five cases of #640.
+
+**Everything else stays as it is.** What I found there:
+
+- **`record-red --check` played all 3,633 old sessions with 0.18.1.** Apart from the version, the manuals and `calm_blood`, two in `lib` differ, both known: the number of commands in a palette with Helix (`later.tsv`), and `copy_on_select`, which that old recording doesn't name. `pictures`, `terminal_windows` and `flare_terminals` can't be played that way. Their own recorders ran instead.
+- **The ten with an undo while typing** give the same in 0.18.1, both times. So `undo_while_typing.jsonl` stays as PR 56 brings it, and so does question 6.
+- **Only `calm_blood` is no reason to record again.** It would rename the configuration in more than 3,000 rows without a new answer. So a recorder now leaves such a row as it is and says how many there were, and `record-red --check` plays it with red's default for the setting and says that too. With that, 3,095 of the 3,633 old sessions play the same in 0.18.1. The others are the ones with the version or the manuals, and `pictures`, `terminal_windows` and `flare_terminals`.
+- **Many files have an older configuration than red's own:** without Ctrl-w, Ctrl-u, Ctrl-r and Ctrl-c in Insert mode, and Alt-d, Alt-g, Alt-u and Ctrl-w t in Normal mode. Everything else is the same. Their recorders name it now, as `older_config` in `tools/compare-keys`. Before, they took the one that most recordings have, and with that, 12 sessions in `completions` and 21 in `dialogs` got other answers without a change in red.
+- **Tried with both changes:** 33 files of `record-dialogs`, `record-servers`, `record-editor-plugins`, `record-markdown`, `record-changes` and `record-flare` came out the same to the byte. In `copilot`, `flare`, `flare_terminals` and `terminal_windows` only the rows of the table changed. `rare` has one session (`composer`) with a configuration from before the last pin, and `dialogs` sometimes gets a session that the recorder left out before (`shortcuts_random_10`). Neither is needed.
+
+**For whoever records:**
+
+- **Not from Rex.** red takes Rex for a multiplexer, and there it numbers its pictures at random, so `pictures` is never the same twice. Over ssh, on the second Mac, that shouldn't happen (not tried).
+- `record-as-keys --write` comes right after `record-red unicode lib editing`, in the same copy. Tried for `unicode`: 53 of 53.
+- `editing` needs a quiet Mac: the git branch in the status line comes late in 2 to 5 sessions, others each time.
+
+### 3. Claude Code's rules (D and E)
+
+**In the port since the package before the pin** (question 9, "Claude Code's rules for `Bash`" above). So the recorder needs no patch for them any more, and the port takes red's own `AGENT_WORKFLOW.md`. The 320 conversations in `claude_sessions.jsonl` already have red's new request. With the pin, only the version changes in 53 of them.
+
+**New:** 320 other conversations in `claude_answered_sessions.jsonl`, in which Claude Code may also answer that request. That moves the random steps, so 314 of the 320 take another course. They replace nothing, and the recorder writes both files. The port plays all of them the same.
+
+**Mermaid and Helix between the two pins,** as work of their own, since both are in the port now:
+
+- **Mermaid:** nothing changed in red.
+- **Helix:** one change, #627 (4dc3eb854). Compiling a query for a language no longer counts against the time that a structural command may take, so the first one in a large language doesn't fail on a busy computer. The port had the same gap in `red/syntax/textobjects/felix/layers.blood`, and it's closed there. It was smaller than in red, because the port keeps one compiled query for the coloring and for Helix mode, and the coloring usually needs it first.
+
+### 4. What goes with the pin
+
+**More than the two exceptions.** Each of these is only there because the pin was older:
+
+1. `red/editor/recordings/newer_rows.blood`, its test, its call in `suite.blood` and `red/fixtures/next/prefix_keys.jsonl`. In `tools/compare-terminals`: `with_newer_list`, `row_of`, `LIST_OF_KEYS` and `prefix_keys_screen.json`.
+2. `NEWER_SETTINGS` in `red/config/recordings_tests.blood`.
+3. Flare's "Codex was not found" in `red/providers/flare/recordings_tests.blood`.
+4. The condition for Tab in `add_control_keys` (`red/editor/terminals/keys.blood`).
+5. `red-removed.patch` in the recorder.
+6. The entries "newer than the pin" in `PLAN.md`.
+
+**The bundled files,** then `make-embed`:
+
+| File | Against the port |
+|---|---|
+| `GETTING_STARTED.md` | True. It also names Revide, as before |
+| `DETACH.md` | True once the message names `kill` |
+| `SESSION_RECOVERY.md` | True |
+| `AGENT_WORKFLOW.md` | True, with the rules |
+| `CHANGELOG.md` | Red's own, taken as it is |
+| `campaign.toml` | Three of six stories are true: crash (without the sentence on Revide), shared terminals, detached sessions. The folder listing is true after #649. The rules and Revide stay out |
+
+`blood.scm` is a seventh. `default_config.toml` already has `calm_blood`.
+
+### 5. What the user has to decide
+
+1. **May the recordings of section 2 change,** each group in a commit of its own with its reason?
+2. **The port's own headline and summary for "What's new",** because red's name Claude Code's rules and Revide. My proposal: "Your unsaved text comes back", and "After a crash, Red tells you about unsaved text. Agents see a terminal only when you share it, and detached sessions end in order."
+
+**Decided on 2026-12-31:** yes to both (questions 10 and 11). The summary ends with "detached sessions end cleanly". Question 9 (D and E) is in the port before the pin.
+
+### 6. The order
+
+1. The tools read the version from one place (done, 6901ce42). Changes nothing else.
+2. The five small pieces.
+3. The pin, the recorder, the version and the texts.
+4. The recordings, one commit for each reason, then the new ones. If the port differs in a new one: first Neovim, then Rust red, and the list goes to the user.
+5. The big runs on the second Mac, after PR 56 and the selections.
+
+## Red 0.18.1
+
+**Released on 2026-12-30: tag `v0.18.1`, 624916cf1105fa60df03de9b2a464e29b9ca3895.** It's the next pin (the user's yes of 2026-12-28), as soon as Port core says so. Compared with what was read before, nothing changed:
+
+- **Code:** that of 69f0af6e4 (#662). The one commit after it (#659) only changes the version, the changelog, the README and `release/campaign.toml`.
+- **Claude Code's rules:** `src/claude` is the same as at ac77eb881, from which `newer-bash-rules` was recorded. So A to C are done.
+- **vimlet** stays at 0.2.2.
+- **Texts:** the same as in 62d0e1565, read once more, see below.
+
+By Port catch-up on 2026-12-27 and 28: the commits after 0.18.0 up to 69f0af6e4, read in the code. "Tried" means the finished port 77acd65e and Rust red 0.18.0, each in a home of its own. No library changes, and vimlet stays.
+
+| Commit | What | In the port |
+|---|---|---|
+| bbf764858 (#646), c9de53dd1 (#647) | CI and packages | Nothing to do |
+| bf8d02c20 (#648) | After a crash, red says that `--resume` has text, and an empty or discarded session no longer hides it | **The same mistake,** tried. In `main` with the tenth package, see `tasks/unsaved-after-crash.md` |
+| 9adf71fff (#649), 1st part | A folder listing stays stuck after `d` or `y` | **Repaired earlier.** Tried: 0.18.0 stays stuck, and no key got out. The port refuses the operator, and Escape always ends it. What's left: after `d`, then Enter, `-` or a click, the operator still waits and takes the next key. In red #649, too, only the refusal ends it |
+| #649, 2nd part | `provide { app.Host }` gets its color in Blood files | To take over, one rule in `blood.scm`. Colors in the recordings may change |
+| #649, 3rd part | "No definition found" also says what the language server complained about | **To port.** Small: the port already watches those lines in `red/lsp/client/stderr_watch.blood`, but only after the first edit |
+| 6979b1759 (#637) | A detached session that ends takes its window along in order | Tried: after `:q`, the port's window ends with status 0. **To compare:** the last picture |
+| 64f6b643b (#652) | `red --stop` waits until the session is really gone, and tells its windows | **The same mistake,** tried: right after `--stop`, `--detach` with the same name fails with "already running", and the window that was open ends with "Broken pipe". No text is lost by that |
+| b8c1e59f8 (#651) | A message shares only the terminals that it names itself, and only once it's sent | On `mentions-as-red`, read against red |
+| 8983d2414 (#650) | Claude Code's rules for `Bash` also hold in red's terminals | **To port,** see below |
+| d9c5bcd40 (#653) | Ctrl-w Enter in every terminal of one's own | On `mentions-as-red` |
+| #653 | A program's end is only reported after its last output | **Done** on `pin-red-0181`. In the port one thread reads and also notices the end, so it took a worker without any time for half a second right between the two. That can only happen on Linux: macOS keeps the program until its output is read, and in 150 runs with a worker that stands still, nothing came after the end. **Still to see once on Linux,** in the round of the pin. The window now asks the system, as red does, and looks again every 10 ms |
+| #653 | Two gaps in the rules from #650 | Ported together with #650 |
+| e03a7092 (#654) | The user's own Ctrl-w Enter and Ctrl-w Tab stay theirs in a terminal that isn't shared, and so does a prefix that means something else in Normal mode | In the ninth package (0eef93c0) |
+| 2432fabb9 (#655) | A resumed editor no longer drops scratchpads that it never had open | **Never in the port.** Only #648 brought that mistake into red, and no release had it. `unsaved-after-crash` has the repaired form |
+| 00ed41099 (#657), fefc084fe (#656) | Revide on Linux | Nothing to do |
+| b4459e206 (#658) | Tests start their stand-in programs through a shell | Nothing to do |
+| 80fc24c2a (#660) | One limit for all the work on a line with nested commands | Done on `newer-bash-rules`, see "What #660 and #661 change" |
+| ac77eb881 (#661), 1st part | Claude Code's rules take `GIT` for `git`, and options before a subcommand and files inside a word lead to a question | Done on `newer-bash-rules`, see there |
+| #661, 2nd part | `RM -f x` and `SUDO x` count as commands that can do harm, for Claude Code and for Codex | **The same mistake,** tried: in a terminal that the user handed over, the port asks before `rm -rf x`, but runs `RM -rf x` without a question. On a Mac both are the same program. It's in every package with terminals, and in red 0.18.0. Small: `destructive_word` in `red/terminal/approval/checks.blood`, with red's `fold_case`. In `main` with the tenth package |
+| 69f0af6e4 (#662) | `red --stop` fails if unsaved text can't be saved, and the session goes on | **Repaired earlier,** in `main` with the tenth package (`stop-keeps-text`). What's left is in "What #662 does differently" |
+
+**None of these repairs lost text or an ending red that the port has too,** except #648, which is in work.
+
+### How big #650 is
+
+- **Code:** `src/claude/rules.rs` has 770 lines and `rules_tests.rs` 613, both at d9c5bcd40. About 130 lines of `terminal.rs` change with it, and a few in `session.rs`. The rules read the line with the Bash grammar, which the port has for its colors.
+- **The sentence** "Your Claude Code rules for Bash do not apply there." and the need to scroll to it go away again. So does the difference in `PLAN.md`.
+- **Recordings:** at the start of each turn, red asks Claude Code for its settings. All 320 sessions in `claude_sessions.jsonl` send a message, so expect a change in all of them, and in one of the 27 in `claude_starts.jsonl`. The stand-in for Claude Code has to answer that question. `shared_terminals.jsonl` doesn't have the sentence.
+- **It decides what an agent may run.** So red's tests come first, and somebody else reviews it.
+
+### #650 in parts
+
+| Part | Rust | Check | Before the pin? |
+|---|---|---|---|
+| A. Compare a pattern with a command, and read the rules and hooks from Claude Code's answer | `matches` to `overlap`, `from_settings` | 3,000 pairs of a pattern and a text, and the settings of C | **Yes, done** |
+| B. Find every command in a line, also behind `sudo`, in `$(…)` or `sh -c` | `Line` | 4,943 lines with their commands, words, folders and variables | **Yes, done** |
+| C. The verdict, with files, folders and links | `check` | 7,380 verdicts under 82 settings, and all 13 tests of `rules_tests.rs` | **Yes, done** |
+| D. Refuse, ask each time or run in a terminal, and look at the folder of a terminal that was handed over | `terminal.rs` | red's tests there, new sessions | No, it needs E |
+| E. Ask Claude Code for its settings at each turn | `session.rs` | `claude_sessions.jsonl` and `claude_starts.jsonl` | No, all 320 sessions change |
+
+A to C are on `claude-bash-rules` (e26d4132), written by Port catch-up, in `red/providers/claude/rules/`. **Nothing in red calls them yet.** Port core compared them with `rules.rs` function by function, and a separate Claude compared about 126,500 results with red's own code. Their five findings are handled in e26d4132. Run again after that, 117,267 of these results had no wrong one.
+
+**No model outside of Claude has read this part.** OpenAI's filter refused the job for Ada as a possible security risk on 2026-12-28, and it isn't sent again. **The user should know that before D and E connect it to anything,** because it decides what an agent may run.
+
+**In two places the port is stricter than red, on purpose,** and asks:
+
+- A path that is there but can't be followed or looked up, such as a chain of links that is too long. The test for a name that isn't valid UTF-8 needs Linux and hasn't run yet. It goes with the next Linux run that takes place anyway.
+- A line that reads itself again and again. In red's `main` that takes exponential time (`BUGS.md` on `claude-bash-rules`).
+
+ `tools/recorder/record-claude-rules` makes the recording from b4459e206 and has a pin of its own. The 13 lines that are built to take long need 0.4 s together, as in Rust.
+
+**For D and E, from Port core's review:** `check` asks the disk for up to 1,000 words in up to nine folders, and lists folders. In a folder with 100,000 files or on a network drive that can take noticeably long. So it must not run in the editor's main loop, but where the agent's request is handled, and the user can cancel meanwhile (improvement 3). It needs a test that keys still work during a slow check.
+
+### What #660 and #661 change
+
+Compared by Port catch-up on 2026-12-28 with red's own `rules.rs` from both commits in a small program, not in the editor.
+
+- **The recording:** with the same inputs, 41 of 4,943 lines are now "unclear", and 20 of 7,380 verdicts change, all from "clear" to "can't tell". All 3,000 patterns stay the same. So `recorded.jsonl` changes in existing rows, which needs the user's yes and a commit of its own. The new lines in red's tests also change the inputs that are made from them.
+- **The limit:** all the work on a line, 1 MB, with 8 bytes per node and 64 per read. What runs inside a command gets half of it, so red still sees a forbidden command after a nested one. `MAX_COMMANDS` goes. In the port this replaces `MAX_READ_AGAIN` (256 KB), and with it the second of its two differences above. Red now needs less than 0.01 s for 40 nested `eval`.
+- **Capital letters:** only in a command's name (`name_length`, `same`), not in what follows it, nor in `X=1`. `Rscript` stays its own program, because the shell's `r` only counts as a small letter. `ſ` and similar letters are folded, and a name outside ASCII is always a doubt.
+- **Options before a subcommand:** `git -C folder push x` is "can't tell" (`may_match_without_options`).
+- **Files inside a word:** `dd if=one`, `grep -fone x`, `--file=one`, `curl -d @one` and `HEAD:one` are "can't tell" (`values`).
+- **Still "clear" in red:** `grep -r x`, `git grep x`, `tar cf - sub`, `perl -e`, `python3 -c` and `awk` with a command inside, `PROMPT_COMMAND='git push x'` and `GIT_PAGER='git push x' git log`. Red's manual now says that a rule can't see which files a program opens that the line doesn't name. The port follows red. These verdicts belong into `recorded.jsonl`, too.
+
+**Done, and in `main` with the twelfth package** (dc03138a, on top of `destructive-capitals`). The recording is from ac77eb881, in a commit of its own (0d59621a) with every changed row. It also has how much work red needs for each of 6,017 lines, and the port needs exactly the same. Three more rounds with other random inputs had no difference either. When 0.18.1 is out, compare its `rules.rs` with ac77eb881 once more. If it's the same file, nothing is left to do for A to C.
+
+### Texts of 0.18.1
+
+- **Six bundled files change** from the pin to 0.18.1, two more than with 0.18.0: `manual/DETACH.md` (#652) and `manual/SESSION_RECOVERY.md` (#648). Copy all six from the release and run `make-embed`.
+- **`DETACH.md` has one more paragraph** since #662, about a session that can't be stopped. It's true for the port once the message names `kill`, see below.
+- **"What's new" has six stories, and other ones than 0.18.0.** There's no Mermaid story any more, so that question to the user is gone. Each one against the port:
+
+| Story | In the port |
+|---|---|
+| Claude Code's rules (#650, #653, #660, #661) | True since D and E are in the port |
+| Unsaved text after a crash (#648, #655) | True, except for the sentence about `revide --resume` |
+| Revide on Linux (#657) | Leave it out, there's no Revide |
+| The folder listing (#649) | The first half is true. The second, the language server's problem after "No definition found", **has to be ported first** |
+| When the agent sees a terminal (#651, #653, #654) | True. The key Ctrl-w Tab in frozen output comes with the pin, but the story doesn't mention that |
+| Detached sessions (#637, #652, #662) | True |
+
+- **The headline and the summary, too:** "Your rules apply, and your unsaved text comes back" and "Claude Code now follows your Bash rules in Red's terminals too" are only true with D and E, and the summary also names Revide. If the port shows them, it needs its own.
+- What's left out goes into `PLAN.md` (Port core, 2026-12-28).
+
+### What #662 does differently
+
+Merged on 2026-12-28 as 69f0af6e4 and in 0.18.1. Read against `main` at e703b840, nothing tried. Both refuse in the same case: there's unsaved text, and it can't be written for `--resume`. After a yes, neither lets anything change the text any more.
+
+- **The message, to change with the pin.** Red's says: "the session was not stopped, because its unsaved text can't be kept for `red --resume`: REASON. Fix that and try again, or attach and save the text somewhere else. To end the session without the text, run `kill PID`". The port's names the texts, but no `kill`. The new `DETACH.md` says that the message names the command, so that sentence would be wrong for the port. I'd take red's message and keep the names of the texts in it. The command itself works in the port: the owner of a detached session ends at once then (`PLAN.md`, "Ending from outside"; only a red with a window of its own saves first). Its language servers and plugins' programs aren't stopped in order by that, so try that once when the message changes.
+- **When a snapshot is written:** red always tries one before it answers. The port doesn't need to if its journal has everything, so it also stops on a full disk if no text is lost by that. This stays, and is a line for `PLAN.md`.
+- **An empty text without a name** that was changed doesn't count for red. `unsaved_texts` in `red/editor/session/before_stop.blood` counts it, so the port can refuse although nothing would be lost. Small, to port with the pin.
+- **How long the client waits:** red's up to 15 seconds for the answer, the port's 10.
+- **`HeadlessClient.stop`** passes red's reason on. The port's says "unexpected stop response" with the whole answer in it. `red --stop` doesn't use it.
+
+With the pin, the entry "`red --stop` refuses if unsaved text would be lost" in `PLAN.md` goes, except for the second point.
+
+**A to C are in `main`** with the tenth package. Nothing calls them yet. Their changes from #660 and #661 are on `newer-bash-rules`.
+
+With D and E, the sentence "Your Claude Code rules for Bash do not apply there." goes, and so does the difference in `PLAN.md`.
+
+### The recorder with b4459e206
+
+**It builds,** with and without `terminal`, with at most 6.5 GB, in a folder of its own (`.jobs/pin-018/.rust/at-654`). On top of the three changes for 0.18.0, `tools/recorder/copy-terminals` needs other counts for `session.rs`: `now=7, elapsed=3` instead of 8 and 4, because #653 reads the clock once and passes it on. At e03a7092 it recorded all 145 sessions of the terminals twice, the same both times. Nothing has been recorded at b4459e206 yet.
+
+### Also for the pin's branch
+
+Sent by Port agents on 2026-12-28:
+
+- **`empty_home` in `tools/crash-red`** writes `last_seen_version` 0.17.0 into `preferences.json`. With a newer red the release notes then cover the screen. All nine scenes of `compare-terminals` differed because of that. It belongs to the tools that read the version from one place.
+- **Two exceptions go,** and both fail by themselves with the new pin: `red/editor/recordings/newer_rows.blood` with its test, its call in `suite.blood` and `red/fixtures/next/prefix_keys.jsonl`, and in `tools/compare-terminals` `with_newer_list`, `row_of` and `LIST_OF_KEYS` with `red/fixtures/next/prefix_keys_screen.json`. They're on `list-of-prefix-keys-2` (ceca6f5f). The recording `prefix_shows_its_keys` has to be made again then.
+- **Ctrl-w Tab in frozen output:** the condition for Tab in `add_control_keys` goes, see "For the next pin" in `PLAN.md`.
+
+### What a user of 0.18.1 has and the port doesn't
+
+As of 69f0af6e4, compared with `main` at e703b840. The list for 0.18.0 above still holds, except for Flare and the two sentences, which `main` has. New since then:
+
+- **Claude Code's rules for Bash in red's terminals** (#650). `claude-bash-rules` has the check itself, but nothing calls it. Until D and E are there, the port asks before every new command, as 0.18.0 does, and says that the rules don't apply.
+- **The reason after "No definition found"** (#649).
+- **The color of `provide { app.Host }`** in Blood files (#649).
+- **Ctrl-w Tab in the frozen output** of a terminal of one's own (#653). It comes with the pin.
+
+### After 0.18.1, ahead of the next pin
+
+- **#673 (51d669179) is Port agents' work,** on `later-edits`, for the twenty-first package. Don't port it again with the next pin. Its five repairs: reverting a step with several Backspaces, or one that deletes and types at the same place; an agent's inline change while text is being typed is a step of its own; `.` after the answer to `:s///c`; Enter edits only what it changes, so a snippet keeps its places; and Ctrl-U and Ctrl-W after a key to another file, where the port has a repair of its own that red's tests are played against. #678 (marks after undo) isn't part of it.
+
+### 0.18.0 or 0.18.1 as the next pin?
+
+**Decided by the user on 2026-12-28: 0.18.1, if it's out by the time the ninth package is done. Otherwise 0.18.0, without waiting.** The reasons:
+
+- The recordings would only change once. With 0.18.0 first, all 320 sessions with Claude Code change again a little later.
+- 0.18.0 has mistakes that the port should never copy: the stuck listing, and text that's hidden after a crash. With 0.18.1 they aren't differences any more.
+- What's prepared for 0.18.0 stays useful: 0.18.1 changes no library. The recorder needs one more trial.
+- Against it: the rest of #650 has to be ported first, or be listed as missing.

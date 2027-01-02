@@ -12,7 +12,9 @@ const SESSIONS: usize = 320;
 const PICTURES: usize = 260;
 const PLAYERS: usize = 4;
 
-pub async fn sessions(work: &Path) -> anyhow::Result<Vec<Value>> {
+/// With `rules_answered`, Claude may also answer red's question about the user's rules (#650). That changes the course of a
+/// conversation, so the recordings from before that question go without.
+pub async fn sessions(work: &Path, rules_answered: bool) -> anyhow::Result<Vec<Value>> {
     trust(work, &work.join("w"))?;
     // Every conversation has a program of its own, so several can run at once.
     let mut players = tokio::task::JoinSet::new();
@@ -22,7 +24,7 @@ pub async fn sessions(work: &Path) -> anyhow::Result<Vec<Value>> {
             let mut rows = vec![];
             for number in (first..SESSIONS).step_by(PLAYERS) {
                 let random = Random(7000 + number as u64);
-                rows.push((number, conversation(&work, number, random).await.map_err(|error| error.context(format!("conversation {number}")))?));
+                rows.push((number, conversation(&work, number, random, rules_answered).await.map_err(|error| error.context(format!("conversation {number}")))?));
             }
             anyhow::Ok(rows)
         });
@@ -50,17 +52,18 @@ struct Script {
     named: u64,
     asked: i64,
     pictures: bool,
+    rules_answered: bool,
 }
 
-async fn conversation(work: &Path, number: usize, mut random: Random) -> anyhow::Result<Value> {
+async fn conversation(work: &Path, number: usize, mut random: Random, rules_answered: bool) -> anyhow::Result<Value> {
     let sensitive = random.below(4) == 0;
     let effort = [json!("high"), json!(null)][random.below(2)].clone();
     let model = json!({"model": "opus", "effort": effort});
-    let mut program = Program::new(&work.join(format!("claude{number}")))?;
+    let mut program = Program::new(&work.join(format!("claude{number}{}", if rules_answered { "-answered" } else { "" })))?;
     let session = Session::open(work, &mut program, sensitive, &model).await?;
     let mut script = Script {
         random, session, steps: vec![], turn: String::new(), accepted: false, offers: vec![], questions: vec![], open: vec![],
-        turns: 0, named: 0, asked: 0, pictures: number >= PICTURES,
+        turns: 0, named: 0, asked: 0, pictures: number >= PICTURES, rules_answered,
     };
     let length = 20 + script.random.below(50);
     for _ in 0..length {
@@ -89,8 +92,11 @@ impl Script {
     async fn note(&mut self, step: Value, refused: Option<String>) -> anyhow::Result<()> {
         let mut noted = self.session.note(step).await?;
         if let Some(message) = refused { noted["refused"] = json!(message) }
-        for frame in noted["frames"].as_array().into_iter().flatten() {
-            if frame["type"] == "control_request" { self.open.push(frame.clone()) }
+        let frames = noted["frames"].as_array().cloned().unwrap_or_default();
+        for (index, frame) in frames.iter().enumerate() {
+            // Red asks for the rules right before a message.
+            let asks_for_rules = frame["request"]["subtype"] == "get_settings" && frames.get(index + 1).is_some_and(|next| next["type"] == "user");
+            if frame["type"] == "control_request" && (self.rules_answered || !asks_for_rules) { self.open.push(frame.clone()) }
         }
         if self.session.turn.is_none() { self.turn.clear() }
         self.steps.push(noted);

@@ -1,0 +1,289 @@
+// Whether the sign at the end of a line may stand in a cell.
+// Ported from merman-ascii-graph-0.13.1/src/graph/routing/occupancy.rs and occupancy/marker.rs.
+namespace merman_ascii
+
+@derive(Copy, Eq, Show)
+pub enum MarkerDisposition {
+    Available
+    /// The same sign stands here for another line, so this one can stand behind it.
+    PassThrough
+    Blocked
+}
+
+/// `route` is the line itself if it has its place already.
+pub fn SceneOccupancy.marker_disposition(
+    scene: SceneOccupancy,
+    layout: RoutedLayout,
+    route: Option<u64>,
+    owner: RouteOwner,
+    plan: RoutePlan,
+    endpoint: MarkerEndpoint,
+    candidate: MarkerCandidate,
+    mut work: RoutingWork,
+    mut ledger: merman_model.ResourceLedger
+) -> MarkerDisposition fails { merman_model.AsciiError } {
+    if !scene.marker_sides_are_clear(owner, plan, endpoint, candidate, mut work, mut ledger)? { return .Blocked }
+    if plan.terminal_markers[endpoint.index()] is .Some(marker) {
+        if !scene.footprint_is_clear(layout, route, candidate.coord, marker.footprint, mut work, mut ledger)? {
+            return .Blocked
+        }
+    }
+    if layout.protected.may_contain(candidate.coord) {
+        if !layout.allows_marker(owner, plan, endpoint, candidate, mut ledger)? {
+            work.note_restriction(mut ledger)?
+            return .Blocked
+        }
+    }
+    let key = cell_key(candidate.coord)
+    if scene.markers.get_cloned(key) is .Some(marker) {
+        let found = scene.disposition_behind(owner, endpoint, candidate, marker)
+        if found == .Blocked { scene.note_marker(candidate.coord, marker, mut work, mut ledger)? }
+        return found
+    }
+    let end = owner.endpoint(endpoint)
+    let is_free = if route is .Some(own) {
+        scene.own_marker_fits(own, end, candidate, mut work, mut ledger)?
+    } else {
+        scene.marker_fits(end, candidate, mut work, mut ledger)?
+    }
+    if is_free { .Available } else { .Blocked }
+}
+
+/// Labels keep a free column to signs on vertical lines, and two signs on the same line don't touch.
+priv fn SceneOccupancy.marker_sides_are_clear(
+    scene: SceneOccupancy,
+    owner: RouteOwner,
+    plan: RoutePlan,
+    endpoint: MarkerEndpoint,
+    candidate: MarkerCandidate,
+    mut work: RoutingWork,
+    mut ledger: merman_model.ResourceLedger
+) -> bool fails { merman_model.AsciiError } {
+    let direction = candidate.point_direction
+    if !direction.is_horizontal() {
+        let sides: [StepDirection; 2] = [.Left, .Right]
+        for side in sides {
+            let .Some(coord) = step_from(candidate.coord, side) else { continue }
+            ledger.charge_layout_work(1)?
+            if scene.flags(coord) & CELL_HAS_LABEL == 0 || !scene.labels.contains(cell_key(coord)) { continue }
+            scene.note_labels(coord, mut work, mut ledger)?
+            return false
+        }
+    }
+    let ways: [StepDirection; 2] = if direction.is_horizontal() { [.Left, .Right] } else { [.Up, .Down] }
+    for way in ways {
+        let .Some(coord) = step_from(candidate.coord, way) else { continue }
+        ledger.charge_layout_work(1)?
+        if scene.flags(coord) & CELL_HAS_MARKER == 0 { continue }
+        let .Some(marker) = scene.markers.get_cloned(cell_key(coord)) else { continue }
+        if !scene.is_same_sign(marker, owner.endpoint(endpoint), direction) { continue }
+        let existing = scene.routes[marker.route]
+        let is_twin = owner.from == existing.owner.from
+            && owner.to == existing.owner.to
+            && plan.labels.is_empty()
+            && existing.plan.labels.is_empty()
+        if is_twin { continue }
+        scene.note_marker(coord, marker, mut work, mut ledger)?
+        return false
+    }
+    true
+}
+
+/// The sign belongs to a line at the same box, and points the same way.
+priv fn SceneOccupancy.is_same_sign(
+    scene: SceneOccupancy,
+    marker: MarkerOccupant,
+    end: u64,
+    direction: StepDirection
+) -> bool {
+    let route = scene.routes[marker.route]
+    route.owner.endpoint(marker.endpoint) == end && route.plan.point_direction(marker.endpoint) == direction
+}
+
+priv fn SceneOccupancy.disposition_behind(
+    scene: SceneOccupancy,
+    owner: RouteOwner,
+    endpoint: MarkerEndpoint,
+    candidate: MarkerCandidate,
+    marker: MarkerOccupant
+) -> MarkerDisposition {
+    if !scene.is_same_sign(marker, owner.endpoint(endpoint), candidate.point_direction) { return .Blocked }
+    let is_shared = marker.endpoint == endpoint
+        && marker.shared_group.is_some()
+        && marker.shared_group == owner.shared_marker_group(endpoint, candidate.coord)
+    if is_shared { .Available } else { .PassThrough }
+}
+
+/// Every cell of a sign with several characters has to be free.
+priv fn SceneOccupancy.footprint_is_clear(
+    scene: SceneOccupancy,
+    layout: RoutedLayout,
+    route: Option<u64>,
+    anchor: CanvasCoord,
+    footprint: MarkerFootprint,
+    mut work: RoutingWork,
+    mut ledger: merman_model.ResourceLedger
+) -> bool fails { merman_model.AsciiError } {
+    for offset in 0..footprint.width {
+        ledger.charge_layout_work(1)?
+        let coord = CanvasCoord { x: footprint.left.x + offset, y: footprint.left.y }
+        let key = cell_key(coord)
+        let is_reserved = scene.labels.contains(key) || scene.markers.contains(key)
+        if scene.route_cells.get_view(key) is .Some(owners) {
+            ledger.charge_layout_work(owners.len())?
+            if (owners.any { owner => route != .Some(owner.route) }) { is_reserved = true }
+        }
+        if scene.claims.get_view(key) is .Some(claims) {
+            ledger.charge_layout_work(claims.len())?
+            for claim in claims {
+                if route == .Some(claim.route) { continue }
+                scene.note_route(claim.route, mut work, mut ledger)?
+                is_reserved = true
+            }
+        }
+        if is_reserved {
+            scene.note_cell(coord, mut work, mut ledger)?
+            return false
+        }
+        if coord == anchor { continue }
+        let walk = protected_at(coord)
+        while layout.protected.next(mut walk, mut ledger)? is .Some(found) {
+            if !found.rect.contains(coord) { continue }
+            work.note_restriction(mut ledger)?
+            return false
+        }
+    }
+    true
+}
+
+/// Only a sign right at its box may stand on anything of the layout.
+priv fn RoutedLayout.allows_marker(
+    layout: RoutedLayout,
+    owner: RouteOwner,
+    plan: RoutePlan,
+    endpoint: MarkerEndpoint,
+    candidate: MarkerCandidate,
+    mut ledger: merman_model.ResourceLedger
+) -> bool fails { merman_model.AsciiError } {
+    let coord = candidate.coord
+    let end = owner.endpoint(endpoint)
+    let walk = protected_at(coord)
+    while layout.protected.next(mut walk, mut ledger)? is .Some(found) {
+        if !found.rect.contains(coord) { continue }
+        if candidate.position != 0 { return false }
+        let is_allowed = found.allows_endpoint_port(end, coord)
+            || found.is_own_escape(end, plan.attachment(endpoint), coord)
+            || layout.divider_allows_marker(found, plan.attachment(endpoint), candidate)
+            || (found.kind == .GroupBorder
+                && (found.allows_endpoint_port(owner.from, coord) || found.allows_endpoint_port(owner.to, coord)))
+        if !is_allowed { return false }
+    }
+    true
+}
+
+/// The sign is in its own box's rectangle, but outside of its shape.
+priv fn ProtectedGeometry.is_own_escape(
+    protected: ProtectedGeometry,
+    end: u64,
+    attachment: Option<NodeAttachment>,
+    coord: CanvasCoord
+) -> bool {
+    let .Some(found) = attachment else { return false }
+    protected.kind == .Node && protected.owner == end && coord != found.contact && found.allows_escape(coord)
+}
+
+/// The line between two regions of a state can run right where a sign has to be.
+priv fn RoutedLayout.divider_allows_marker(
+    layout: RoutedLayout,
+    protected: ProtectedGeometry,
+    attachment: Option<NodeAttachment>,
+    candidate: MarkerCandidate
+) -> bool {
+    if protected.kind != .GroupBorder { return false }
+    if layout.groups[protected.owner - layout.box_count].kind != .Divider { return false }
+    let .Some(found) = attachment else { return false }
+    step_distance(found.contact, candidate.coord) == 1
+        && found.allows_escape(candidate.coord)
+        && protected.crossed_border(candidate.coord, axis_mask(candidate.point_direction)).is_some()
+}
+
+/// A claim of another line that would put the same sign there.
+priv fn SceneOccupancy.is_same_claim(
+    scene: SceneOccupancy,
+    claim: TerminalClaim,
+    end: u64,
+    direction: StepDirection
+) -> bool {
+    claim.point_direction == direction && scene.routes[claim.route].owner.endpoint(claim.endpoint) == end
+}
+
+/// For a line that has no place yet.
+priv fn SceneOccupancy.marker_fits(
+    scene: SceneOccupancy,
+    end: u64,
+    candidate: MarkerCandidate,
+    mut work: RoutingWork,
+    mut ledger: merman_model.ResourceLedger
+) -> bool fails { merman_model.AsciiError } {
+    let key = cell_key(candidate.coord)
+    let direction = candidate.point_direction
+    let is_clear = true
+    let claims = scene.claims.get_cloned(key) ?? []
+    for claim in claims {
+        ledger.charge_layout_work(1)?
+        if scene.is_same_claim(claim, end, direction) { continue }
+        scene.note_route(claim.route, mut work, mut ledger)?
+        if !work.is_collecting { return false }
+        is_clear = false
+    }
+    if !is_clear { return false }
+    let .Some(owners) = scene.route_cells.get_view(key) else { return true }
+    for owner in owners {
+        if claims.is_empty() && !work.is_collecting { return false }
+        ledger.charge_layout_work(1)?
+        let is_matched = for claim in claims {
+            ledger.charge_layout_work(1)?
+            if claim.route == owner.route && scene.is_same_claim(claim, end, direction) { break true }
+        } else {
+            false
+        }
+        if is_matched { continue }
+        scene.note_route(owner.route, mut work, mut ledger)?
+        if !work.is_collecting { return false }
+        is_clear = false
+    }
+    is_clear
+}
+
+/// For a line that has its place, so that the cell is one of its own.
+priv fn SceneOccupancy.own_marker_fits(
+    scene: SceneOccupancy,
+    route: u64,
+    end: u64,
+    candidate: MarkerCandidate,
+    mut work: RoutingWork,
+    mut ledger: merman_model.ResourceLedger
+) -> bool fails { merman_model.AsciiError } {
+    let key = cell_key(candidate.coord)
+    let .Some(owners) = scene.route_cells.get_view(key) else { return false }
+    ledger.charge_layout_work(owners.len())?
+    if !owners.contains(RouteCellOwner { route, cell: candidate.cell }) { return false }
+    let claims = scene.claims.get_cloned(key) ?? []
+    if claims.is_empty() && !work.is_collecting { return owners.len() == 1 }
+    let is_clear = true
+    for owner in owners {
+        if owner.route == route {
+            if owner.cell != candidate.cell { return false }
+            continue
+        }
+        ledger.charge_layout_work(std.num.max(claims.len(), 1))?
+        let is_shared = claims.any { claim =>
+            claim.route == owner.route && scene.is_same_claim(claim, end, candidate.point_direction)
+        }
+        if is_shared { continue }
+        scene.note_route(owner.route, mut work, mut ledger)?
+        if !work.is_collecting { return false }
+        is_clear = false
+    }
+    is_clear
+}

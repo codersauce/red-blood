@@ -217,6 +217,8 @@ struct Walk {
     shells: Vec<Shell>,
     /// Calls in their order, and where their answers come out.
     calls: Vec<Option<oneshot::Receiver<Answer>>>,
+    /// What the messages name that aren't sent yet.
+    named: Vec<BufferId>,
     steps: Vec<Value>,
     panes: Value,
     question: bool,
@@ -274,6 +276,7 @@ impl Walk {
             kinds: setting.kinds,
             shells: vec![],
             calls: vec![],
+            named: vec![],
             steps: vec![],
             panes: json!([]),
             question: false,
@@ -373,15 +376,21 @@ impl Walk {
             }
             Do::Mention(text) => {
                 step["do"] = json!(["mention", text]);
-                self.editor.note_terminal_mentions(&text);
+                self.editor.allow_terminal_requests();
+                for id in self.editor.terminals_named_in(&text) {
+                    if !self.named.contains(&id) { self.named.push(id); }
+                }
             }
             Do::Send(session) => {
                 step["do"] = json!(["send", session]);
-                step["note"] = json!(self.editor.share_mentioned_terminals(session));
+                let named = std::mem::take(&mut self.named);
+                let (shared, note) = self.editor.terminals_to_share(session, &named);
+                self.editor.share_named_terminals(session, &shared);
+                step["note"] = json!(note);
             }
             Do::Forget => {
                 step["do"] = json!(["forget"]);
-                self.editor.forget_terminal_mentions();
+                self.named.clear();
             }
             Do::Answer(access) => {
                 step["do"] = json!(["answer", access]);

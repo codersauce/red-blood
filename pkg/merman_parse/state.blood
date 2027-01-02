@@ -5,7 +5,11 @@ namespace merman_parse
 priv struct StateScopeFrame {
     priv owner_id: Option<str>
     priv active_parent: Option<str>
+    /// How many states there were when the frame began.
+    priv first_child: u64 = 0
     priv has_divider: bool = false
+    /// Whether anything stands after the last divider.
+    priv region_filled: bool = false
 }
 
 /// Parses a `stateDiagram` or `stateDiagram-v2` Mermaid source string into `StateDiagramModel`.
@@ -18,7 +22,6 @@ pub fn parse_state(input: str) -> merman_model.StateDiagramModel fails { merman_
     let model = merman_model.StateDiagramModel { title: fm_title }
     let node_index: Map<str, u64> = Map.new()
     let scope_stack: Vec<StateScopeFrame> = [StateScopeFrame { owner_id: .None, active_parent: .None }]
-    let pseudo_counter: u64 = 0
     let edge_counter: u64 = 0
     let div_counter: u64 = 0
     let header_seen = false
@@ -28,8 +31,8 @@ pub fn parse_state(input: str) -> merman_model.StateDiagramModel fails { merman_
     let note_lines: Vec<str> = []
     let note_counter: u64 = 0
 
-    let lines = split_state_lines(source)
-    for raw_line in lines {
+    let lines = StatementLines { source: move source }
+    while lines.next_line() is .Some(raw_line) {
         let trimmed = merman_model.trim_unicode(raw_line)
         if in_multiline_note {
             if trimmed == "end note" {
@@ -70,9 +73,10 @@ pub fn parse_state(input: str) -> merman_model.StateDiagramModel fails { merman_
 
         if trimmed == "}" {
             if scope_stack.len() > 1 {
-                let _ = scope_stack.pop() catch {
+                let scope = scope_stack.pop() catch {
                     std.NotFound => StateScopeFrame { owner_id: .None, active_parent: .None },
                 }
+                if scope.has_divider && !scope.region_filled { drop_empty_last_region(mut model, mut node_index) }
             }
             continue
         }
@@ -85,23 +89,25 @@ pub fn parse_state(input: str) -> merman_model.StateDiagramModel fails { merman_
                     mut model,
                     mut node_index,
                     oid,
+                    scope_stack[top_idx].first_child,
                     scope_stack[top_idx].has_divider,
                     mut div_counter,
                 )
                 scope_stack[top_idx].has_divider = true
+                scope_stack[top_idx].region_filled = false
                 scope_stack[top_idx].active_parent = .Some(move next_div)
             }
             continue
         }
-        if trimmed.starts_with("direction ") || trimmed.starts_with("direction\t") {
-            let dir_val = merman_model.trim_unicode(trimmed[10..]).to_owned()
+        scope_stack[top_idx].region_filled = true
+        if read_state_direction(trimmed.to_owned()) is .Some(dir_val) {
             if scope_stack[top_idx].owner_id is .Some(pid) {
                 if node_index.get_view(pid) is .Some(pidx) {
-                    model.nodes[pidx].dir = .Some(move dir_val)
+                    model.nodes[pidx].dir = .Some(dir_val.clone())
                     model.nodes[pidx].explicit_dir = true
                 }
             } else {
-                model.direction = move dir_val
+                model.direction = dir_val.clone()
             }
             continue
         }
@@ -109,12 +115,12 @@ pub fn parse_state(input: str) -> merman_model.StateDiagramModel fails { merman_
             model.title = .Some(merman_model.trim_unicode(trimmed[5..]).to_owned())
             continue
         }
-        if trimmed.starts_with("accTitle:") {
-            model.acc_title = .Some(merman_model.trim_unicode(trimmed[9..]).to_owned())
-            continue
-        }
-        if trimmed.starts_with("accDescr:") {
-            model.acc_descr = .Some(merman_model.trim_unicode(trimmed[9..]).to_owned())
+        if lines.read_description(true) is .Some(found) {
+            if found.is_title {
+                model.acc_title = .Some(move found.text)
+            } else {
+                model.acc_descr = .Some(move found.text)
+            }
             continue
         }
         if trimmed == "-" {
@@ -185,7 +191,6 @@ pub fn parse_state(input: str) -> merman_model.StateDiagramModel fails { merman_
             parent,
             mut model,
             mut node_index,
-            mut pseudo_counter,
             mut edge_counter,
         ) {
             continue
@@ -201,22 +206,16 @@ pub fn parse_state(input: str) -> merman_model.StateDiagramModel fails { merman_
                 }
             }
             if !sid.is_empty() {
-                let idx = ensure_state_node(mut model, mut node_index, sid, parent)
-                if !desc.is_empty() {
-                    if model.nodes[idx].description.is_empty() && model.nodes[idx].label == .Some(model.nodes[idx].id.clone()) {
-                        model.nodes[idx].label = .Some(desc.clone())
-                    } else if model.nodes[idx].shape == "rect" {
-                        model.nodes[idx].shape = "rectWithTitle"
-                    }
-                    model.nodes[idx].description.push(move desc)
-                }
+                let id = resolve_state_endpoint(sid, true, parent, mut model, mut node_index)
+                let idx = ensure_state_node(mut model, mut node_index, id, parent)
+                add_state_text(mut model.nodes[idx], desc)
             }
             continue
         }
 
         let bare = strip_state_class_suffix(trimmed.to_owned())
         if !bare.is_empty() {
-            let _ = ensure_state_node(mut model, mut node_index, bare, parent)
+            let _ = resolve_state_endpoint(bare, true, parent, mut model, mut node_index)
         }
     }
 
@@ -224,6 +223,14 @@ pub fn parse_state(input: str) -> merman_model.StateDiagramModel fails { merman_
         fail merman_model.ParseError.DiagramParse {
             diagram_type: "stateDiagram-v2",
             message: "Missing stateDiagram header",
+        }
+    }
+    for node in model.nodes {
+        if node.is_group && !node.description.is_empty() {
+            fail merman_model.ParseError.DiagramParse {
+                diagram_type: "stateDiagram",
+                message: "Group nodes can only have label",
+            }
         }
     }
     move model
@@ -270,20 +277,32 @@ priv fn handle_state_keyword_line(
 
     let id = strip_state_class_suffix(id_part)
     if id.is_empty() { return }
+    if !opens && shape == "rect" && label_opt.is_none() && is_plain_state_name(id_part) { return }
+    let is_new = node_index.get_view(id).is_none()
     let idx = ensure_state_node(mut model, mut node_index, id.clone(), parent)
-    if label_opt is .Some(lbl) {
-        model.nodes[idx].label = .Some(move lbl)
-    }
-    if shape != "rect" {
+    // A state that an arrow or a frame named before stays a box in Mermaid.
+    if is_new && shape != "rect" {
         model.nodes[idx].shape = move shape
     }
+    if label_opt is .Some(label) { add_state_text(mut model.nodes[idx], label) }
     if opens {
+        if !model.nodes[idx].is_group { model.nodes[idx].shape = "roundedWithTitle" }
         model.nodes[idx].is_group = true
         scope_stack.push(StateScopeFrame {
             owner_id: .Some(id.clone()),
             active_parent: .Some(move id),
+            first_child: model.nodes.len(),
         })
     }
+}
+
+/// `state c` alone draws nothing in Mermaid. Only an arrow or a description makes the box.
+priv fn is_plain_state_name(text: str) -> bool {
+    let name = match find_state_substr(text, "%%") {
+        .Some(comment) => merman_model.trim_unicode(text[..comment]).to_owned(),
+        .None => text.clone(),
+    }
+    for c in name.chars() { if c == ' ' || c == '\t' || c == '"' { break false } } else { true }
 }
 
 priv fn try_parse_state_transition(
@@ -291,7 +310,6 @@ priv fn try_parse_state_transition(
     parent: Option<str>,
     mut model: merman_model.StateDiagramModel,
     mut node_index: Map<str, u64>,
-    mut pseudo_counter: u64,
     mut edge_counter: u64
 ) -> bool {
     let .Some(arrow_pos) = find_state_substr(line, "-->") else { return false }
@@ -313,7 +331,6 @@ priv fn try_parse_state_transition(
         parent,
         mut model,
         mut node_index,
-        mut pseudo_counter,
     )
     let end_id = resolve_state_endpoint(
         strip_state_class_suffix(rhs_raw),
@@ -321,7 +338,6 @@ priv fn try_parse_state_transition(
         parent,
         mut model,
         mut node_index,
-        mut pseudo_counter,
     )
     edge_counter += 1
     model.edges.push(merman_model.StateEdge {
@@ -339,28 +355,16 @@ priv fn resolve_state_endpoint(
     is_start: bool,
     parent: Option<str>,
     mut model: merman_model.StateDiagramModel,
-    mut node_index: Map<str, u64>,
-    mut pseudo_counter: u64
+    mut node_index: Map<str, u64>
 ) -> str {
-    if token == "[*]" {
-        let prefix = parent ?? "root"
-        let base_id = if is_start { "${prefix}_start" } else { "${prefix}_end" }
-        let shape = if is_start { "stateStart" } else { "stateEnd" }
-        let final_id = if node_index.get_view(base_id).is_some() {
-            pseudo_counter += 1
-            "${base_id}_$pseudo_counter"
-        } else {
-            base_id
-        }
-        let idx = model.nodes.len()
-        let _ = node_index.insert(final_id.clone(), idx)
-        model.nodes.push(merman_model.StateNode {
-            id: final_id.clone(),
-            parent_id: parent.clone(),
-            shape: move shape,
-        })
-        return move final_id
+    if token != "[*]" {
+        let _ = ensure_state_node(mut model, mut node_index, token, parent)
+        return token.clone()
     }
-    let _ = ensure_state_node(mut model, mut node_index, token, parent)
-    token.clone()
+    // Each frame has one start and one end, however often they are named.
+    let id = "${parent ?? "root"}_${if is_start { "start" } else { "end" }}"
+    let is_new = node_index.get_view(id).is_none()
+    let index = ensure_state_node(mut model, mut node_index, id, parent)
+    if is_new { model.nodes[index].shape = if is_start { "stateStart" } else { "stateEnd" } }
+    move id
 }

@@ -28,7 +28,10 @@ pub fn run(root: &Path) -> anyhow::Result<()> {
     }
     if wants("claude") {
         std::fs::write(folder.join("claude_texts.json"), serde_json::to_string_pretty(&claude::texts())? + "\n")?;
-        std::fs::write(folder.join("claude_sessions.jsonl"), super::lines(runtime.block_on(claude::sessions(&work))?))?;
+        for (name, rules_answered) in [("claude_sessions", false), ("claude_answered_sessions", true)] {
+            let sessions = runtime.block_on(claude::sessions(&work, rules_answered))?;
+            std::fs::write(folder.join(format!("{name}.jsonl")), super::lines(sessions))?;
+        }
         std::fs::write(folder.join("claude_starts.jsonl"), super::lines(runtime.block_on(claude::starts(&work))?))?;
         std::fs::write(folder.join("claude_history.jsonl"), super::lines(runtime.block_on(claude::history(&work))?))?;
     }

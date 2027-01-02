@@ -105,6 +105,17 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **Status:** tried on 2026-12-29 with the finished fourteenth package and 881ac1915, both the same.
 - **Repaired in the port** on `edits-while-typing`: in Insert mode, the cursor stays with its text, and so does the start of the insertion. Ctrl-U then deletes what was typed, before and after such an edit, and nothing older. Outside of Insert mode, since `selection-after-reload`: after a reload, a formatter or trimming, cursor, running selection and window follow the text. After an agent's or a server's edit, they're as in Rust red 881ac1915. Tests: `outside_edits_tests.blood`, `outside_edits_random_tests.blood` and `edits_while_typing_tests.blood` in `red/editor/edit`.
 
+### red 0.18.1 and the port: after a selection with the mouse in Insert mode, `.` runs the typed text as commands
+
+- **What happens:** in Insert mode you double-click a word, or drag over some text. Escape ends the selection, and you're back in Insert mode. You type something and press Escape. Now `.` doesn't insert that text again, it runs its letters as commands. After `dd`, the line is gone. Other texts can change, yank or record something.
+- **What's right:** the text that you type goes into the file as it should. A single click does no harm. `ZQ` doesn't quit.
+- **In Neovim** (0.12.1, tried with `i`, Ctrl-o, `v`, Escape, `dd`, Escape, `.`), `.` inserts the text again.
+- **Where:** `record_semantic_change_event` in `src/editor.rs:12595`, and in the port `red/editor/repeat/record.blood`. It collects the keys of a change from its start. The selection ends the insertion, and after Escape a new change starts when Insert mode is already on. So the key that started Insert mode is missing, and `.` plays the letters in Normal mode.
+- **With a count or in a macro** it's the same: `2.` deletes two lines.
+- **Way out:** `u` takes the change back, after `2.` once for each line. Or press Escape twice after the selection, and then `i` again.
+- **Related:** in both reds, Ctrl-o, `v` and Escape in Insert mode end in Normal mode, in Neovim in Insert mode.
+- **Status:** tried on 2027-01-01 in the finished twenty-first package and in Rust red 0.18.1, both alike. Found with seed 8721 of `tools/compare-keys --more`. There, `q b` was typed, and `.` started to record a macro in Rust red. Open in both.
+
 ### red 881ac1915 and the port: after a key to another file in Insert mode, Ctrl-U can delete older text there
 
 - **Where:** `insertion_stop` in `src/editor/insert_keys.rs` and `red/editor/insert_keys/stop.blood`. It keeps the place where the insertion started in the old file.
@@ -775,6 +786,16 @@ On a drive that doesn't number its files, red asks before it repairs a file that
 - **Fixed in red** with 3e11bc81d (#588). Two gaps are left there: if the installation record itself is broken, `red plugin install` fails, although the message says to install the package again. Only `red plugin remove` helps. And `red plugin update --all` skips a damaged package without a word.
 - **The port** does what the newer red does, with recordings from it, also in the two gaps. Found by Ada in the review `plugins-review-session-data`.
 
+### red 0.18.1 and the port: a detached session that can't start on a full disk doesn't say why
+
+- **Where:** `bind_session` in `src/session_ipc/endpoint.rs`, and `wait_for_detached_owner` in `red/detach/owner.blood`. The session's process ends with "No space left on device", but its output goes to `/dev/null`.
+- **What happens:** on a full disk, `red --detach=work text` waits, and then only says "detached owner did not create its socket; run red --self-check". The self-check is about something else. No text is lost.
+- **Only the port up to the seventeenth package:** the same happens with the name of a session that was ended with `kill`, as `red --stop` suggests on a full disk. Rust red starts there, because it takes the old folder again. The port wanted a new folder for crash recovery, and `claim_session` in `red/startup.blood` only went on without one in a normal window.
+- **Also:** without a terminal, `--attach` to a session that's gone says "/dev/tty: Unknown error: 6" in the port, because it looks for the terminal first. Rust red says "Connection refused (os error 61)", and so does the port in a terminal.
+- **Way out:** make room, then start it again.
+- **Status:** tried by Port catch-up on macOS on 2026-12-30, with the published 0.18.1 and the port at 82cb54f2 and 08b3ac91.
+- **Fix:** since the eighteenth package, the port starts with the name of a killed session. A new name still fails there as in Rust red, and the message stays as it is until Rust red has a better one.
+
 ### The port: after dismissing the warning about crash recovery, only a hint about older text is left
 
 - **Where:** `sync_persistent_notification` in `red/editor/notifications/persistent.blood` doesn't publish a dismissed warning again, and `report_unsaved_text` in `publish.blood` doesn't say which session it means.
@@ -1394,6 +1415,7 @@ None of them loses work, and the port does the same unless noted.
 | `src/editor.rs:7874`, `check_bounds` | If `scrolloff` is at least half the window's height, the view jumps up and down with every key, because the upper and the lower margin take turns. It takes a small window, such as a split with 6 rows and `scrolloff = 4`. Vim limits the margin to half the window. With `wrap = true` red does so too, but only in one of two places. |
 | `src/editor.rs:5860`, `horizontal_scroll_settings` | The same happens sideways if `sidescrolloff` is about half the window's width. |
 | `src/editor.rs:22613` | After `0` or `^` in a first line that's partly scrolled out, with a `scrolloff`, an empty row appears on top, until the view moves again. |
+| `src/editor.rs:29217`, `ensure_cursor_visible` | After a far jump to the end of a long wrapped line, the first Ctrl-y moves the cursor but not the text. If the view has to move by more rows than the window has, red takes the row's number times the width as its start (`skipcol`). A tab or a wide character that didn't fit has moved the real start further left: 128, and red remembers 130. Ctrl-y then only goes from 130 to 128. Seen with `G`, `k`, `$`, Ctrl-y in a window of 7 rows with 26 columns of text. Tried on 2027-01-02 in Rust red 0.18.1 and in the finished twenty-first package, both alike. **Open difference:** in one recording the port already has 128 right after the jump (seed 8565 of `tools/compare-keys --more`, shortened to `C-n C-n i ( Tab Esc C-Down $`). The rows on the screen are the same. Why it takes another way only there isn't known. |
 | `src/editor.rs:5546`, `layout_for_window` | In Markdown, the last line of the window can stay empty until the view moves. It happens if the window starts with a table row or picture that `skipcol` hides, for example with `wrap = false` after moving past a picture. red reads as many lines as the window has rows, and the hidden one counts too. The port does the same (`hidden_row_1` in `markdown_motions.jsonl`). |
 | `src/editor/rendering.rs:1670` | If the last line is taller than the window and there's a `scrolloff`, `G` shows it from its start, and the next full paint moves the view up by the margin. In red 119a2d73e, a window of 4 rows then draws from one line earlier than it says it does, so the cursor sits on the wrong line until the view moves (a trial recording: `G`, Ctrl-w `s`, `gg`, Ctrl-w `j`). The port draws the cursor on its line. `tools/compare-keys` also finds it with seed 7424 (`--edit`). Seed 7402 (`--more`) looks the same, but its cause isn't followed in the code. |
 | `src/editor.rs`, motions | A movement that goes nowhere, such as `3k` on the first line, takes away the cursor that red draws and shows the terminal's instead, until the next key. |
@@ -1480,7 +1502,6 @@ None of them loses work, and the port does the same unless noted.
 | `src/undo.rs:157`, marks of a selection | After `gq` over several lines, the range has a line too many: `Vjgq` makes one line of two, and then `gvd` or `:'<,'>` also takes the line below, which nobody selected. In Neovim it's only the joined line. Confirmed with 881ac1915 and Neovim 0.12.2. **The port** does the same, also in the fourteenth package. After `u` it's right since the seventeenth package. |
 | `src/editor/file_vim`, the last line of a file | `dd` or `Vd` on the last line also takes the line break before it, so the file ends without one. In `one` and `two`, `Gdd` and `:w` leave `one` without a line break, Neovim leaves one. Confirmed with 881ac1915 and Neovim 0.12.2. The port does the same as red. |
 | `src/editor/file_vim`, `V` in Visual mode | `V` after `v` doesn't take whole lines: `vlVd` deletes two characters, in Neovim the line. Confirmed with 881ac1915 and Neovim 0.12.2. The port does the same as red. |
-| `src/editor.rs`, `join_line_range` | After `gJ` over a selection, `gv` selects what was selected before that, or says "last visual selection is not set". Joining forgets the selection before Visual mode ends. After `J`, which goes through vimlet, `gv` works, as in Neovim. The port keeps the selection after both, so `:'<,'>` after `gJ` changes other lines, too. |
 | `src/editor.rs`, `join_line_range` | `:join` over an empty line leaves a space at the end, as after `:2,4j` with two empty lines. If the first line is empty, there's a space at the start. Neovim leaves none, and neither does red's own `J`. The port leaves none. |
 | vimlet's `engine/put.rs`, join | `J` in Visual mode with only one line selected does nothing. Neovim joins at least two lines (`:help v_J`), and so does red's own `gJ`. The port does the same as red for both. |
 | vimlet's `engine/put.rs`, join, and `src/undo.rs:157` | After `J`, marks inside the joined lines move to the start or the end of the joined line, because vimlet replaces all of it at once. So `gv` selects the whole line, even if only a few characters were selected, and `gvd` or `gv~` changes all of it. Shortest: `one two` and an indented `three four`, then `wvjJ`, Escape, `gvd`. red deletes the whole line, Neovim leaves `one hree four`. It's the same if the selection was made earlier and `J` comes from the line above, and after undo and redo. `` `a `` jumps to the end of the line. Confirmed with 881ac1915 and Neovim 0.12.2. **The port** did the same up to the fifteenth package, also after `gJ`. Since the seventeenth, both ends of a selection stay on their text, as in Neovim, because following Rust red would delete text that nobody selected (decided by the first session, 2026-12-29). Ordinary marks stay as in Rust red. |
@@ -1707,6 +1728,13 @@ Read in `src/editor/terminal_windows.rs` and `src/editor/agent_watch.rs` by the 
 - **What happens:** if a crashed session has neither a readable `latest.json` nor a readable `previous.json`, `--resume` opens another one, even one without unsaved text, and nothing says that the crashed one is there. If no session can be opened, the error can be about another folder.
 - **How sure:** the port did the same, and a test in `red/startup_resume_tests.blood` showed it. In Rust red it's only read.
 - **In the port:** repaired in `resume-goes-on`. It opens the same session as before and names the damaged folder.
+
+### red 881ac1915: a slow moment can leave a Mermaid diagram as source text
+
+- **Where:** the 200 ms on the clock in `src/mermaid.rs:35`. They hold for each drawing, also while the computer is busy with something else.
+- **Seen:** one of 400 flowcharts with subgraphs got another answer in one of about 60 runs on 2026-12-31, and a state diagram was refused once with "drawing takes too long", and not in 40 runs after that.
+- **Cause: likely the clock, but not proven.** merman itself gives the same answer each time.
+- **The port** counts steps instead of time, so a diagram is drawn or refused the same way on every computer.
 
 ## Codex
 

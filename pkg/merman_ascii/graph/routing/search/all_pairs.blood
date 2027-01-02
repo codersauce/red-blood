@@ -1,0 +1,351 @@
+// Looks from all starts for all ends at once. That's faster than one pair after the other in a crowded drawing.
+// Ported from merman-ascii-graph-0.13.1/src/graph/routing/terminal.rs.
+namespace merman_ascii
+
+/// After this many states it's worth finding out whether the ends can be reached at all.
+priv const POCKET_PROBE_AFTER: u64 = 64
+
+/// Ports that can be used, and the state that a line has there.
+pub struct PortSet {
+    pub ports: Vec<TerminalPort> = []
+    pub states: Vec<u64> = []
+}
+
+/// Ports with the same number of lines, which are searched together.
+@derive(Copy)
+priv struct PortTier {
+    priv start_usage: u64
+    priv end_usage: u64
+    /// Only ports that follow the diagram's direction.
+    priv only_forward: bool
+}
+
+priv enum TierOutcome {
+    Found(ScoredPlan)
+    /// Nothing better can come.
+    Stop
+    Next
+}
+
+/// What the search in one tier found out besides a line.
+@derive(Copy)
+priv struct TierNotes {
+    priv has_rejected: bool = false
+    priv is_exhausted: bool = false
+}
+
+pub fn TerminalSearch.run_together(
+    mut search: TerminalSearch,
+    scene: SceneOccupancy,
+    input: RoutingInput,
+    layout: RoutedLayout,
+    owner: RouteOwner,
+    mut work: RoutingWork,
+    mut ledger: merman_model.ResourceLedger
+) -> Option<ScoredPlan> fails { merman_model.AsciiError } {
+    if search.starts.is_empty() || search.ends.is_empty() { return .None }
+    let end_usages = port_usage_tiers(search.ends, mut ledger)?
+    let start_usages = port_usage_tiers(search.starts, mut ledger)?
+    let starts = search.usable_ports(scene, layout, owner, .Start, search.ends, mut work, mut ledger)?
+    let ends = search.usable_ports(scene, layout, owner, .End, starts.ports, mut work, mut ledger)?
+    if starts.ports.is_empty() || ends.ports.is_empty() { return .None }
+    for end_usage in end_usages {
+        for start_usage in start_usages {
+            let turns: Vec<bool> = if search.forward.is_none() { [false] }
+                else if search.allow_fallback { [true, false] }
+                else { [true] }
+            for only_forward in turns {
+                let tier = PortTier { start_usage, end_usage, only_forward }
+                let allowed = search.allow_fallback
+                let outcome = search.run_tier(tier, starts, ends, scene, input, layout, owner, mut work, mut ledger)?
+                search.allow_fallback = allowed
+                match outcome {
+                    .Found(found) => return .Some(found.clone()),
+                    .Stop => return .None,
+                    .Next => {},
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// The ports of one end that a line can leave. `others` are the ports of the other end.
+priv fn TerminalSearch.usable_ports(
+    search: TerminalSearch,
+    scene: SceneOccupancy,
+    layout: RoutedLayout,
+    owner: RouteOwner,
+    endpoint: MarkerEndpoint,
+    others: Vec<TerminalPort>,
+    mut work: RoutingWork,
+    mut ledger: merman_model.ResourceLedger
+) -> PortSet fails { merman_model.AsciiError } {
+    let index = TerminalPortIndex.try_new(others, mut ledger)?
+    let is_start = endpoint == .Start
+    let ports = if is_start { search.starts } else { search.ends }
+    let usable = PortSet {}
+    for port in ports {
+        ledger.charge_layout_work(1)?
+        let sample = if is_start { search.ends[0] } else { search.starts[0] }
+        if index.first_escape(others, port.berth) is .Some(at) { sample = others[at] }
+        let start = if is_start { port } else { sample }
+        let end = if is_start { sample } else { port }
+        let both = NodeAttachments { start: start.attachment, end: end.attachment }
+        if !search.berth_is_clear(scene, layout, owner, both, port, mut work, mut ledger)? { continue }
+        if index.at_berth(port.berth).is_none() {
+            let is_open = search.corridor_is_open(
+                scene,
+                layout,
+                owner,
+                start,
+                end,
+                endpoint,
+                mut work,
+                mut ledger,
+            )?
+            if !is_open { continue }
+        }
+        let outward = port.attachment.outward
+        let heading = if is_start { outward } else { outward.opposite() }
+        let .Some(state) = search.axes.locate(port.berth, heading, mut ledger)? else { continue }
+        usable.ports.push(port)
+        usable.states.push(state)
+    }
+    move usable
+}
+
+priv fn PortSet.in_tier(set: PortSet, usage: u64, forward: Option<StepDirection>) -> PortSet {
+    let found = PortSet {}
+    for index in 0..set.ports.len() {
+        let port = set.ports[index]
+        if port.usage != usage { continue }
+        if forward is .Some(way) && port.attachment.outward != way { continue }
+        found.ports.push(port)
+        found.states.push(set.states[index])
+    }
+    move found
+}
+
+priv fn TerminalSearch.run_tier(
+    mut search: TerminalSearch,
+    tier: PortTier,
+    all_starts: PortSet,
+    all_ends: PortSet,
+    scene: SceneOccupancy,
+    input: RoutingInput,
+    layout: RoutedLayout,
+    owner: RouteOwner,
+    mut work: RoutingWork,
+    mut ledger: merman_model.ResourceLedger
+) -> TierOutcome fails { merman_model.AsciiError } {
+    if search.is_spent(ledger) { return .Stop }
+    let forward: Option<StepDirection> = if tier.only_forward { search.forward } else { .None }
+    let backward: Option<StepDirection> = if forward is .Some(way) { .Some(way.opposite()) } else { .None }
+    ledger.charge_layout_work(all_starts.ports.len() + all_ends.ports.len())?
+    let starts = all_starts.in_tier(tier.start_usage, forward)
+    let ends = all_ends.in_tier(tier.end_usage, backward)
+    if starts.ports.is_empty() || ends.ports.is_empty() { return .Next }
+
+    let end_index = TerminalPortIndex.try_new(ends.ports, mut ledger)?
+    ledger.charge_layout_work(ends.ports.len() + starts.ports.len())?
+    // Boxes so close that a line has only one cell.
+    for start in 0..starts.ports.len() {
+        for end in 0..ends.ports.len() {
+            if starts.states[start] != ends.states[end] { continue }
+            ledger.charge_layout_work(1)?
+            let both = NodeAttachments { start: starts.ports[start].attachment, end: ends.ports[end].attachment }
+            let path: Vec<CanvasCoord> = [starts.ports[start].berth]
+            let found = search.admit_path(path, both, scene, input, layout, owner, mut work, mut ledger)?
+            if found is .Some(plan) { return .Found(plan.clone()) }
+        }
+    }
+
+    let notes = TierNotes {}
+    let outcome = search.flood(
+        starts,
+        ends,
+        end_index,
+        mut notes,
+        scene,
+        input,
+        layout,
+        owner,
+        mut work,
+        mut ledger,
+    )?
+    if !(outcome is .Next) { return move outcome }
+    let saw_everything = !notes.has_rejected
+        && !tier.only_forward
+        && notes.is_exhausted
+        && starts.ports.len() == all_starts.ports.len()
+    if saw_everything {
+        ledger.charge_layout_work(search.ends.len())?
+        if !search.reaches_more_ends(all_ends, tier.end_usage, work.table, mut ledger)? { return .Stop }
+    }
+    if notes.has_rejected && !search.is_spent(ledger) {
+        // Another pair can have room for its sign or label, although it's not the shortest.
+        search.allow_fallback = !tier.only_forward
+        let found = search.try_pairs(
+            starts.ports,
+            ends.ports,
+            .None,
+            scene,
+            input,
+            layout,
+            owner,
+            mut work,
+            mut ledger,
+        )?
+        if found is .Some(plan) { return .Found(plan.clone()) }
+    }
+    .Next
+}
+
+/// Whether the search came next to an end that has more lines already.
+priv fn TerminalSearch.reaches_more_ends(
+    search: TerminalSearch,
+    ends: PortSet,
+    usage: u64,
+    table: SearchTable,
+    mut ledger: merman_model.ResourceLedger
+) -> bool fails { merman_model.AsciiError } {
+    for index in 0..ends.ports.len() {
+        if ends.ports[index].usage <= usage { continue }
+        ledger.charge_layout_work(1)?
+        let outward = ends.ports[index].attachment.outward
+        let .Some(state) = search.axes.neighbor(ends.states[index], outward) else { continue }
+        for heading in STEP_DIRECTIONS { if table.contains(turned_state(state, heading)) { return true } }
+    }
+    false
+}
+
+/// The least distance to any end. For many ends, only the rectangle around them counts.
+priv fn distance_to_ends(coord: CanvasCoord, ends: Vec<TerminalPort>, area: RouteBounds) -> u64 {
+    if ends.len() > 16 {
+        let x = std.num.max(area.min_x.saturating_sub(coord.x), coord.x.saturating_sub(area.max_x))
+        let y = std.num.max(area.min_y.saturating_sub(coord.y), coord.y.saturating_sub(area.max_y))
+        return x + y
+    }
+    let best = std.u64.MAX
+    for end in ends { best = std.num.min(best, step_distance(coord, end.berth)) }
+    best
+}
+
+/// The box with one free cell around it.
+pub fn margin_box(node: NodeLayout) -> OccupiedRect {
+    OccupiedRect {
+        x: node.x.saturating_sub(1),
+        y: node.y.saturating_sub(1),
+        right: node.right() + 2,
+        bottom: node.bottom() + 2,
+    }
+}
+
+/// The end whose way out leads over this cell. That only matters near the box, or where something is.
+pub fn escape_at(
+    scene: SceneOccupancy,
+    margin: OccupiedRect,
+    index: TerminalPortIndex,
+    ports: Vec<TerminalPort>,
+    cell: CanvasCoord
+) -> NodeAttachment {
+    if !margin.contains(cell) && !scene.has_route_or_marker(cell) { return ports[0].attachment }
+    match index.first_escape(ports, cell) { .Some(at) => ports[at].attachment, .None => ports[0].attachment }
+}
+
+priv fn TerminalSearch.flood(
+    mut search: TerminalSearch,
+    starts: PortSet,
+    ends: PortSet,
+    end_index: TerminalPortIndex,
+    mut notes: TierNotes,
+    scene: SceneOccupancy,
+    input: RoutingInput,
+    layout: RoutedLayout,
+    owner: RouteOwner,
+    mut work: RoutingWork,
+    mut ledger: merman_model.ResourceLedger
+) -> TierOutcome fails { merman_model.AsciiError } {
+    let area = RouteBounds.at(ends.ports[0].berth)
+    for end in ends.ports { area = area.with_cell(end.berth) }
+    let open: std.BinaryHeap<std.Reverse<OpenState>> = std.BinaryHeap.new()
+    let sequence: u64 = 0
+    work.table.begin(search.axes.state_count())
+    ledger.charge_layout_work(starts.ports.len())?
+    for index in 0..starts.ports.len() {
+        let state = starts.states[index]
+        if work.table.contains(state) { continue }
+        work.table.insert(state, SearchCost {}, .None)
+        let distance = distance_to_ends(starts.ports[index].berth, ends.ports, area)
+        open.push(OpenState.new(state, index, SearchCost {}, distance, 0, sequence))
+        sequence += 1
+    }
+    let to_margin = margin_box(layout.ends[owner.to])
+    let seen: u64 = 0
+    while open.pop() is .Some(top) {
+        let entry = top.into_inner()
+        ledger.charge_layout_work(1)?
+        let cost = entry.cost()
+        if work.table.cost(entry.state) is .Some(known) && known.is_less(cost) { continue }
+        if search.is_spent(ledger) { return .Stop }
+        if seen == POCKET_PROBE_AFTER {
+            // An end that's walled in is found out faster from its own side.
+            if search.ends_are_trapped(starts, ends, scene, layout, owner, mut work, mut ledger)? {
+                open.clear()
+                break
+            }
+            if search.is_spent(ledger) { return .Stop }
+        }
+        search.expansions_left -= 1
+        seen += 1
+        let start = starts.ports[entry.start]
+        if ends.states.contains(entry.state) {
+            let path = work.table.path_to(search.axes, entry.state, mut ledger)?
+            for index in 0..ends.ports.len() {
+                if ends.states[index] != entry.state { continue }
+                let both = NodeAttachments { start: start.attachment, end: ends.ports[index].attachment }
+                let found = search.admit_path(path, both, scene, input, layout, owner, mut work, mut ledger)?
+                if found is .Some(plan) { return .Found(plan.clone()) }
+                notes.has_rejected = true
+            }
+            continue
+        }
+        let coord = search.axes.coord(entry.state)
+        let came = state_heading(entry.state)
+        let must_leave = cost.length == 0
+        let pending: u64 = 0
+        for heading in STEP_DIRECTIONS {
+            pending += 1
+            let is_fixed = (must_leave && heading != came)
+                || (start.marker_span > 1 && start.spans(coord) && heading != start.attachment.outward)
+            if heading == came.opposite() || is_fixed { continue }
+            pending += 1
+            let .Some(state) = search.axes.neighbor(entry.state, heading) else { continue }
+            let next = search.axes.coord(state)
+            if end_index.at_berth(next) is .Some(at) {
+                if !ends.states.contains(state) { continue }
+                if ends.ports[at].marker_span > 1 && ends.ports[at].spans(coord) && came != heading { continue }
+            }
+            ledger.charge_layout_work(pending)?
+            pending = 0
+            let step = SegmentStep { from: coord, came, to: next, heading }
+            let added = search.segment_cost(scene, layout, owner, step, mut work, mut ledger) { cell =>
+                NodeAttachments {
+                    start: start.attachment,
+                    end: escape_at(scene, to_margin, end_index, ends.ports, cell),
+                }
+            }?
+            let .Some(segment) = added else { continue }
+            let reached = cost.with_segment(segment, heading != came)
+            if work.table.cost(state) is .Some(known) && !reached.is_less(known) { continue }
+            work.table.insert(state, reached, .Some(entry.state))
+            sequence += 1
+            let distance = distance_to_ends(next, ends.ports, area)
+            open.push(OpenState.new(state, entry.start, reached, distance, 0, sequence))
+        }
+        ledger.charge_layout_work(pending)?
+    }
+    notes.is_exhausted = open.is_empty()
+    .Next
+}

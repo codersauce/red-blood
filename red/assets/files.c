@@ -27,16 +27,16 @@
     X(20, "red/assets/bundled/default_config.toml", 29836, "c22567f3ac8efd01ed29ac220bdb5e6d4ca85bb18c57a34efde8307a165cb46f") \
     X(21, "red/assets/bundled/felix_bindings.toml", 3443, "dd8c59d36f6d754cf8923f71958877c30ad53a2362ba599b977225b0281e2917") \
     X(22, "red/assets/bundled/initialize.json", 6862, "2391da046029feaf4744422e426ae2286dec2dc2e06b6c51834bf11bfd3b29c3") \
-    X(23, "red/assets/bundled/manual/AGENT_WORKFLOW.md", 56084, "2e0879fd38a3ceb1e0eebe9ecc932c0b66f8b58a224b9c24eb661cd797b7a3a3") \
+    X(23, "red/assets/bundled/manual/AGENT_WORKFLOW.md", 57650, "5cc6d1cacd25ad4b16c444da21a3e806abdb9bd0bf585cc44727379dea564b5c") \
     X(24, "red/assets/bundled/manual/CLIPBOARD.md", 5960, "6cd4f59b4a27ea362149cad0d9690bec523df84a4cf29e374f2eec5b9683b4da") \
-    X(25, "red/assets/bundled/manual/DETACH.md", 3841, "512a3251c88ab03b332e390826229d4879f043360db34bf43abb310a1c77a2e3") \
+    X(25, "red/assets/bundled/manual/DETACH.md", 4439, "798913402f6c560d8ae8d8f891413db3027504ea9e8699a728bb81c5d2998eb8") \
     X(26, "red/assets/bundled/manual/EXPLORE.md", 6519, "a476f52e71eb36394f2e197e82d50fd3a9193b97e756dcc795a1cebd0e57230c") \
-    X(27, "red/assets/bundled/manual/GETTING_STARTED.md", 41197, "eda44a6d4d8f966b42498d3b4e554af185d1713af92dc9eaaa265b2537e3c4c4") \
+    X(27, "red/assets/bundled/manual/GETTING_STARTED.md", 42391, "451c0a07492ebf852ccd687fa0103ab2ce937195293a4226a974de0d5eb35da6") \
     X(28, "red/assets/bundled/manual/KEYBOARD.md", 3637, "77f31fc42d351f08c063aa0fff63ed3358af3ad60c0d559aacff047416a72be3") \
     X(29, "red/assets/bundled/manual/LANGUAGES.md", 33758, "f7b1b9e04190fb6eb7e1cd87505399c9b31ea9255ff87a13f42a03fa012d4637") \
     X(30, "red/assets/bundled/manual/MARKDOWN.md", 15523, "db8058604e3c2b5785917e64eaaf99c86de6c58c52acf6f0b0c40d899d5ae185") \
     X(31, "red/assets/bundled/manual/MESSAGES.md", 1659, "57e512a82881e0e09d11efed2341c51287f2a659047380960a983efb5a2b1b6c") \
-    X(32, "red/assets/bundled/manual/SESSION_RECOVERY.md", 6438, "885af4e7b5c74774d19dfbabd09f1fd5ec7a844e0cd4df322c48e9f4a537f7b1") \
+    X(32, "red/assets/bundled/manual/SESSION_RECOVERY.md", 7389, "d4f247f83f217708b19419ad5e5aacc85df4397592c1485d7456de02548966a1") \
     X(33, "red/assets/bundled/manual/UPDATING.md", 4038, "8cbb538eb3bb1dede921b66b28096d200e0626bb97bb88b307c3e213eabafe45") \
     X(34, "red/assets/bundled/manual/VIM_COMPATIBILITY.md", 21154, "a54adea96dca53cb71d72f1322085c4ba235a50d6221a067a64bfe7c57e0f26e") \
     X(35, "red/assets/bundled/plugins/agent.lua", 706, "553bf8732e14ce81e3b2a2d5ab4e6f0108c3a270c9a4d6c3c81ae83202dcb261") \
@@ -139,7 +139,7 @@
     X(132, "red/assets/bundled/queries/grammars/toml.scm", 501, "2fb5c61d33a70389312254c9c392e2c5dd6313d958d6e5f8f74cadd5e0811707") \
     X(133, "red/assets/bundled/queries/grammars/typescript.scm", 515, "e0c35adb819127bfd4f853fac5419e7d8ba44760246201d04a4a5ce0228a10c5") \
     X(134, "red/assets/bundled/queries/grammars/yaml.scm", 962, "2fbfbbd5ca0928d0a7e09e59f8f2964b14a328a7ee0ce799270d9013dcce49a0") \
-    X(135, "red/assets/bundled/queries/highlights/blood.scm", 4398, "6f218be103667174f752f5ed686ad8c4f3d92cb9d6f22db5314cba14413a33e9") \
+    X(135, "red/assets/bundled/queries/highlights/blood.scm", 4563, "3728c21b58daa137bc343fe3c298c8bee42c1dc0429ed6c272ec555f6623692c") \
     X(136, "red/assets/bundled/queries/highlights/python.scm", 898, "6b162ddcd1c2ebfca37edfd2c53648cbf836bbc6ec54a8b137c913c5be026c5e") \
     X(137, "red/assets/bundled/queries/indents/bash.scm", 562, "9ed7af4703ec9e61db08748fc08c43b24770eaa3079644117441fb446b9e02ef") \
     X(138, "red/assets/bundled/queries/indents/blood.scm", 295, "c6bbdb61c7ff3c08b900684e3ec3b10c7b9f6ce09afc2025bcdf566d3b8f72ec") \
@@ -182,8 +182,8 @@
     X(175, "red/assets/bundled/queries/textobjects/typescript.scm", 1481, "d41e0324a5edc583dfa55b3c62688f6c3686bfcd0b21c061502861f294ca8546") \
     X(176, "red/assets/bundled/queries/textobjects/vue.scm", 117, "d7c95a40d3a3afa3e77db38392521e2d50c4ef69c55842ab20f6e6afee0ff781") \
     X(177, "red/assets/bundled/queries/textobjects/yaml.scm", 411, "e18ebeaab90b5c27e2ac49f8273bc912efeacad57de84f17f1d6a230d629e3ce") \
-    X(178, "red/assets/bundled/release/CHANGELOG.md", 145107, "f64113ecf78324d1b6c88fa1d87d4d00fb6477a21977122fdaf9a8e331d721f9") \
-    X(179, "red/assets/bundled/release/campaign.toml", 1918, "91b148407063663edbb176fe23f1be4dfc3ec085c4bee080f0eb98fcf911c257") \
+    X(178, "red/assets/bundled/release/CHANGELOG.md", 169255, "ebbf5a38142649c405141a9492e2d3a73b37d83c7a740f56f44efaf0d1b81b89") \
+    X(179, "red/assets/bundled/release/campaign.toml", 2939, "ee043e7143fdb5bca8660b6b6360ee5c7a0cd2b39e70584239224220c0b1e435") \
     X(180, "red/assets/bundled/themes/THIRD_PARTY.md", 15222, "057d9f72f819bc259e1c7e18f19e298d49ada88f5a533905c8c6dc17b0af1a1e") \
     X(181, "red/assets/bundled/themes/andromeda-bordered.json", 11667, "c2325a533457185cc24c333c85eb44fa2873d0ff8080d4d88c2f129018b0e74f") \
     X(182, "red/assets/bundled/themes/andromeda-colorizer.json", 5102, "2f730ddc10e9169534160604cc262c74c852241c0313ebd52bd53a195d3e833c") \

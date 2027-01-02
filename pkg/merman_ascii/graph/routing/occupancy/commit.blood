@@ -1,0 +1,265 @@
+// Gives a line its place: its cells, its signs and its labels.
+// Ported from merman-ascii-graph-0.13.1/src/graph/routing/occupancy.rs, occupancy/marker.rs and occupancy/labels.rs.
+namespace merman_ascii
+
+priv struct PendingMarker {
+    priv endpoint: MarkerEndpoint
+    priv candidates: Vec<MarkerCandidate>
+}
+
+/// Adds the line's cells, and its claims for the two signs.
+pub fn SceneOccupancy.commit_route(
+    mut scene: SceneOccupancy,
+    move route: PreparedRoute,
+    start: MarkerCandidate,
+    end: MarkerCandidate,
+    mut ledger: merman_model.ResourceLedger
+) fails { merman_model.AsciiError } {
+    let index = scene.routes.len()
+    scene.add_route(move route, mut ledger)?
+    for endpoint in MARKER_ENDPOINTS {
+        ledger.charge_layout_work(1)?
+        let candidate = if endpoint == .Start { start } else { end }
+        let point_direction = candidate.point_direction
+        let claim = TerminalClaim { route: index, endpoint, point_direction, primary: true }
+        scene.add_claim(cell_key(candidate.coord), claim)
+        scene.grid.add(candidate.coord, CELL_HAS_CLAIM)
+    }
+}
+
+/// The line goes behind the ones that are there already.
+pub fn SceneOccupancy.add_route(
+    mut scene: SceneOccupancy,
+    move route: PreparedRoute,
+    mut ledger: merman_model.ResourceLedger
+) fails { merman_model.AsciiError } {
+    let index = scene.routes.len()
+    if route.plan.attachments is .Some(ends) {
+        ledger.charge_layout_work(1)?
+        let target = port_key(ends.end)
+        scene.target_ports.insert(target, (scene.target_ports.get(target) ?? 0) + 1)
+        if route.plan.requests_marker(.Start) {
+            ledger.charge_layout_work(1)?
+            let source = port_key(ends.start)
+            scene.source_ports.insert(source, (scene.source_ports.get(source) ?? 0) + 1)
+        }
+    }
+    for cell in 0..route.plan.cells.len() {
+        ledger.charge_layout_work(1)?
+        if route.plan.is_suppressed(cell) { continue }
+        let coord = route.plan.cells[cell].coord
+        scene.include(coord)
+        scene.grid.add(coord, CELL_HAS_ROUTE)
+        scene.add_cell_owner(cell_key(coord), RouteCellOwner { route: index, cell })
+    }
+    scene.route_bounds.push(route.plan.bounds())
+    scene.routes.push(move route)
+}
+
+priv fn SceneOccupancy.include(mut scene: SceneOccupancy, coord: CanvasCoord) {
+    scene.occupied_extent.x = std.num.max(scene.occupied_extent.x, coord.x)
+    scene.occupied_extent.y = std.num.max(scene.occupied_extent.y, coord.y)
+}
+
+priv fn SceneOccupancy.add_cell_owner(mut scene: SceneOccupancy, key: u64, owner: RouteCellOwner) {
+    let owners = scene.route_cells.remove(key) ?? []
+    owners.push(owner)
+    scene.route_cells.insert(key, move owners)
+}
+
+pub fn SceneOccupancy.add_claim(mut scene: SceneOccupancy, key: u64, claim: TerminalClaim) {
+    let claims = scene.claims.remove(key) ?? []
+    claims.push(claim)
+    scene.claims.insert(key, move claims)
+}
+
+/// Puts the signs of a line where they fit. Other lines may want to share the place next to the box.
+pub fn SceneOccupancy.allocate_markers(
+    mut scene: SceneOccupancy,
+    input: RoutingInput,
+    layout: RoutedLayout,
+    route: u64,
+    mut work: RoutingWork,
+    mut ledger: merman_model.ResourceLedger
+) fails { merman_model.AsciiError } {
+    let pending: Vec<PendingMarker> = []
+    for endpoint in MARKER_ENDPOINTS {
+        let .Some(candidates) = scene.routes[route].plan.marker_candidates(endpoint, mut ledger)? else {
+            fail merman_model.AsciiError.UnsupportedFeature {
+                diagram_type: input.diagram_type.clone(),
+                feature: "endpoint markers without a straight terminal berth",
+            }
+        }
+        if candidates.is_empty() { continue }
+        for candidate in candidates {
+            if candidate.position == 0 { continue }
+            ledger.charge_layout_work(1)?
+            let point_direction = candidate.point_direction
+            let claim = TerminalClaim { route, endpoint, point_direction, primary: false }
+            scene.add_claim(cell_key(candidate.coord), claim)
+            scene.grid.add(candidate.coord, CELL_HAS_CLAIM)
+        }
+        pending.push(PendingMarker { endpoint, candidates: move candidates })
+    }
+    // The one with fewer places goes first.
+    if pending.len() == 2 {
+        ledger.charge_layout_work(4)?
+        if pending[1].candidates.len() < pending[0].candidates.len() { pending.reverse() }
+    }
+    for marker in pending { scene.allocate_marker(input, layout, route, marker, mut work, mut ledger)? }
+}
+
+priv fn SceneOccupancy.allocate_marker(
+    mut scene: SceneOccupancy,
+    input: RoutingInput,
+    layout: RoutedLayout,
+    route: u64,
+    marker: PendingMarker,
+    mut work: RoutingWork,
+    mut ledger: merman_model.ResourceLedger
+) fails { merman_model.AsciiError } {
+    let selected: Option<u64> = .None
+    for candidate in marker.candidates {
+        ledger.charge_layout_work(1)?
+        let found = scene.marker_disposition(
+            layout,
+            .Some(route),
+            scene.routes[route].owner,
+            scene.routes[route].plan,
+            marker.endpoint,
+            candidate,
+            mut work,
+            mut ledger,
+        )?
+        if found == .PassThrough { continue }
+        if found == .Available { selected = .Some(candidate.position) }
+        break
+    }
+    let .Some(position) = selected else { fail input.exhausted(scene.routes[route].owner.edge) }
+    scene.routes[route].plan.materialize_marker_at(marker.endpoint, marker.candidates, position, input.charset)
+    scene.remove_tail(route, marker.candidates, position, mut ledger)?
+    scene.occupy_marker(input, route, marker.endpoint, mut ledger)?
+}
+
+/// The search found no place for a line, named by its place in the sorted list.
+pub fn RoutingInput.exhausted(input: RoutingInput, edge: u64) -> merman_model.AsciiError {
+    .RoutingSearchExhausted { diagram_type: input.diagram_type.clone(), edge_index: input.source_indices[edge] }
+}
+
+/// The cells between a sign and its box aren't the line's any more.
+priv fn SceneOccupancy.remove_tail(
+    mut scene: SceneOccupancy,
+    route: u64,
+    candidates: Vec<MarkerCandidate>,
+    count: u64,
+    mut ledger: merman_model.ResourceLedger
+) fails { merman_model.AsciiError } {
+    if count == 0 { return }
+    for index in 0..count {
+        let coord = candidates[index].coord
+        let key = cell_key(coord)
+        let .Some(owners) = scene.route_cells.remove(key) else { continue }
+        ledger.charge_layout_work(owners.len())?
+        let removed = RouteCellOwner { route, cell: candidates[index].cell }
+        let kept: Vec<RouteCellOwner> = []
+        for owner in owners { if owner != removed { kept.push(owner) } }
+        if kept.is_empty() { scene.grid.clear(coord, CELL_HAS_ROUTE) } else { scene.route_cells.insert(key, move kept) }
+    }
+    ledger.charge_layout_work(scene.routes[route].plan.active_cell_count())?
+    scene.route_bounds[route] = scene.routes[route].plan.bounds()
+}
+
+pub fn SceneOccupancy.occupy_marker(
+    mut scene: SceneOccupancy,
+    input: RoutingInput,
+    route: u64,
+    endpoint: MarkerEndpoint,
+    mut ledger: merman_model.ResourceLedger
+) fails { merman_model.AsciiError } {
+    if !scene.routes[route].plan.requests_marker(endpoint) { return }
+    let coord = scene.routes[route].plan.marker_coord(endpoint)
+    let footprint = scene.routes[route].plan.marker_footprint(endpoint, coord)
+    let marker = MarkerOccupant {
+        route,
+        endpoint,
+        point_direction: scene.routes[route].plan.point_direction(endpoint),
+        shared_group: scene.routes[route].owner.shared_marker_group(endpoint, coord),
+    }
+    for offset in 0..footprint.width {
+        ledger.charge_layout_work(1)?
+        let cell = CanvasCoord { x: footprint.left.x + offset, y: footprint.left.y }
+        if scene.markers.get_cloned(cell_key(cell)) is .Some(existing) {
+            let is_shared = marker.shared_group.is_some()
+                && marker.shared_group == existing.shared_group
+                && marker.endpoint == existing.endpoint
+                && marker.point_direction == existing.point_direction
+            if is_shared { continue }
+            fail merman_model.AsciiError.UnsupportedFeature {
+                diagram_type: input.diagram_type.clone(),
+                feature: "conflicting edge marker ownership",
+            }
+        }
+        scene.markers.insert(cell_key(cell), marker)
+        scene.include(cell)
+        scene.grid.add(cell, CELL_HAS_MARKER)
+    }
+}
+
+/// Puts the labels of a line where they fit now.
+pub fn SceneOccupancy.allocate_labels(
+    mut scene: SceneOccupancy,
+    input: RoutingInput,
+    layout: RoutedLayout,
+    route: u64,
+    mut work: RoutingWork,
+    mut ledger: merman_model.ResourceLedger
+) fails { merman_model.AsciiError } {
+    if scene.routes[route].plan.labels.is_empty() { return }
+    let guards = layout.label_reading_guards(scene.routes[route].plan, mut ledger)?
+    for index in 0..scene.routes[route].plan.labels.len() {
+        let label = scene.routes[route].plan.labels[index].clone()
+        let anchor = scene.routes[route].plan.resolve_label_anchor(
+            label.anchor,
+            label.rect_at(label.placement),
+            mut ledger,
+        )?
+        scene.routes[route].plan.labels[index].anchor = anchor
+        let selected: Option<(RoutedLabelPlacement, OccupiedRect)> = .None
+        for place in label_places(label, anchor, scene.route_bounds[route], scene.label_lane_radius, mut ledger)? {
+            let text = label.rect_at(place)
+            if !label_keeps_guards(guards, text, mut ledger)? { continue }
+            let .Some(reservation) = anchor.reservation(text, scene.label_lane_radius) else { continue }
+            if !layout.label_region_is_clear(scene.routes[route].owner, text, mut work, mut ledger)? { continue }
+            let own: Option<u64> = .Some(route)
+            if !scene.label_is_clear(layout, own, anchor, text, reservation, mut work, mut ledger)? { continue }
+            selected = .Some((place, reservation))
+            break
+        }
+        let edge = scene.routes[route].owner.edge
+        let .Some((placement, reservation)) = selected else { fail input.exhausted(edge) }
+        scene.routes[route].plan.labels[index].placement = placement
+        scene.occupy_label(label.rect_at(placement), reservation, edge, mut ledger)?
+    }
+}
+
+pub fn SceneOccupancy.occupy_label(
+    mut scene: SceneOccupancy,
+    text: OccupiedRect,
+    reservation: OccupiedRect,
+    edge: u64,
+    mut ledger: merman_model.ResourceLedger
+) fails { merman_model.AsciiError } {
+    ledger.charge_layout_work(1)?
+    scene.label_owners.push(LabelOccupant { reservation, edge })
+    scene.include(CanvasCoord { x: reservation.right - 1, y: reservation.bottom - 1 })
+    for y in reservation.y..reservation.bottom {
+        for x in reservation.x..reservation.right {
+            ledger.charge_layout_work(1)?
+            let coord = CanvasCoord { x, y }
+            let is_text = text.contains(coord)
+            scene.labels.insert(cell_key(coord), is_text)
+            scene.grid.clear(coord, CELL_HAS_LABEL)
+            scene.grid.add(coord, if is_text { CELL_HAS_LABEL_TEXT } else { CELL_HAS_LABEL_GAP })
+        }
+    }
+}
