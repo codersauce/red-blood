@@ -1,6 +1,17 @@
 # The fourth port session: phase 10, "Agents"
 
-**In work: `later-edits`,** for the twenty-first package, on `with-helix` c2614db1. It brings over red's pull request 673 (51d669179) before the pin moves, as agreed with Port core on 2026-12-31. Nothing here is ready to merge yet.
+**In work: `dot-after-mouse`** (ede6689c), for the twenty-third package, on `package-23` 9bbe2f81. It takes over red's own repair of `.` after the mouse was used in Insert mode: 3eeb81bcf, 08e9546f2 and ced5f7181, which aren't released yet. The user said yes to it (Port core, 2027-01-02). It waits for the answer about the recordings.
+- **Files I'm changing:** `red/editor/file_vim.blood`, `red/editor/file_vim/{apply,bindings,commands,insertion}.blood`, `red/editor/repeat/record.blood`, `red/editor/input/{enter_mode,modes}.blood`, `red/editor/mouse/{gestures,operators,selection}.blood`, `red/editor/events/process.blood`, `red/editor/insert_keys/mouse_tests.blood`, `red/editor/felix/typing_with_mouse_tests.blood`, `tools/recorder/{setup,save-patch,red-dot-after-mouse.patch}`, `BUGS.md`, `PLAN.md`.
+- **Tests:** all of red's new ones are in the port and fail without the repair. Helix mode gives the same 16 results as before, and its 75 tests pass. So do the tests of `insert_keys`, `file_vim`, `repeat` and the undo and typing tests around them.
+- **Compared with red** built from 624916cf with these three commits: 974 new scenes (818 with the mouse and 156 joins) match at every step, with the screen. Of the 548 of these that red's session had played before, 51 end differently from Neovim, in both reds alike.
+- **Recordings:** 102 change in red itself, 81 of them in what one sees and 21 only in the list of actions. Nothing in `red/fixtures` has changed. Port core asks the user once. The new ones are prepared on `dot-recordings`.
+- **Found by the comparison, and passed on by Port core:** red's repair makes `gv` select too much after `u`, `U` or `~` on a mouse selection. Red has repaired it (#685). The port never had it, and has a test for it.
+- **Trial branches, never to be merged:** `dot-after-mouse-{trial,old,first,commands,compare}`, `agents-record-dot`, `agents-record-dot3` and `agents-record-dot4`.
+- **For the next pin:** the end of the last selection when `p` replaces it, and the nine scenes with `gv`.
+
+**Waiting: `later-edits`,** measured on 2027-01-02: Enter changes 84 messages to language servers in the recordings, all with the same text. Three rows differ in something else, and red at 51d669179 has to play them first: `undo_in_a_snippet` in `completions`, `random_12` and `random_24` in `servers`.
+
+**In work: `later-edits`,** for a later package, on `with-helix` c2614db1. It brings over red's pull request 673 (51d669179) before the pin moves, as agreed with Port core on 2026-12-31. Nothing here is ready to merge yet.
 - **Files I'm changing:** `red/text/undo/revert*.blood`, `red/text/buffer/{history,revert_tests}.blood`, `red/editor/edit_history.blood`, `red/editor/inline/{apply_result,undo_while_typing_tests}.blood`, `red/editor/repeat/record.blood`, `red/editor/actions/edits.blood` (Enter), `red/editor/edit/compound_edits_tests.blood`, `BUGS.md`.
 - **Written:** the revert (ede955d4), the inline change as a step of its own (073ed56d), `.` after `:s///c` (ef32d027), and Enter (4b42e488).
 - **Tests,** side lane, 2026-12-31, on 4b42e488 and 288d8a67: red's cases for all of them pass, and on the old code the four new ones fail. Ctrl-U in another file passes on both, because the port has a repair of its own. The tests around them pass too, with all 21 in `undo_in_insert_tests` and all 11 in `edit_history_tests`.
