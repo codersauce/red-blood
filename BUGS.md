@@ -105,6 +105,16 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **Status:** tried on 2026-12-29 with the finished fourteenth package and 881ac1915, both the same.
 - **Repaired in the port** on `edits-while-typing`: in Insert mode, the cursor stays with its text, and so does the start of the insertion. Ctrl-U then deletes what was typed, before and after such an edit, and nothing older. Outside of Insert mode, since `selection-after-reload`: after a reload, a formatter or trimming, cursor, running selection and window follow the text. After an agent's or a server's edit, they're as in Rust red 881ac1915. Tests: `outside_edits_tests.blood`, `outside_edits_random_tests.blood` and `edits_while_typing_tests.blood` in `red/editor/edit`.
 
+### red 0.18.1 and the port: after a selection with the mouse in Insert mode, `.` runs the typed text as commands
+
+- **What happens:** in Insert mode you double-click a word, or drag over some text. Escape ends the selection, and you're back in Insert mode. You type something and press Escape. Now `.` doesn't insert that text again, it runs its letters as commands. After `dd`, the line is gone. Other texts can change, yank or record something.
+- **What's right:** the text that you type goes into the file as it should. A single click does no harm. `ZQ` doesn't quit.
+- **In Neovim** (0.12.1, tried with `i`, Ctrl-o, `v`, Escape, `dd`, Escape, `.`), `.` inserts the text again.
+- **Where:** `record_semantic_change_event` in `src/editor.rs:12595`, and in the port `red/editor/repeat/record.blood`. It collects the keys of a change from its start. The selection ends the insertion, and after Escape a new change starts when Insert mode is already on. So the key that started Insert mode is missing, and `.` plays the letters in Normal mode.
+- **Way out:** `u` takes the change back. Or press Escape twice after the selection, and then `i` again.
+- **Related:** in both reds, Ctrl-o, `v` and Escape in Insert mode end in Normal mode, in Neovim in Insert mode.
+- **Status:** tried on 2027-01-01 in the finished twenty-first package and in Rust red 0.18.1, both alike. Found with seed 8721 of `tools/compare-keys --more`. There, `q b` was typed, and `.` started to record a macro in Rust red. Open in both.
+
 ### red 881ac1915 and the port: after a key to another file in Insert mode, Ctrl-U can delete older text there
 
 - **Where:** `insertion_stop` in `src/editor/insert_keys.rs` and `red/editor/insert_keys/stop.blood`. It keeps the place where the insertion started in the old file.
