@@ -193,3 +193,10 @@ cases("block_parts", "block", "block-beta\n", [
     'a<["Text"]>(right) b', 'a<["Text"]>(up, down)', 'a<["Text"]>(wrong)', 'a<["Text"]>()', 'a<["Text"]>(x)\nb --> a', "a\nclassDef red fill:#f00\nclass a red", "a\nclass a,b red", "a\nclass b red\nb", "a\nstyle a fill:#f00", "a\nstyle b fill:#f00",
     "a\nclassDef re-d fill:#f00", "a\nclass", "a\nstyle", "title One\na", "a:", "a:x", ": a", "a:1.5", "a -->", "--> a", "a --> end",
 ])
+# A frame of a flowchart that's opened again, and frames that want to be inside of each other.
+cases("flowchart_again", "flowchart", "flowchart TD\n", [
+    "subgraph A\na\nend\nsubgraph A\nb\nend", "subgraph A [One]\na\nend\nsubgraph A [Two]\nb\nend", "subgraph A\na\nend\nsubgraph B\nsubgraph A\nb\nend\nend", "subgraph A\na\nend\nsubgraph B\na\nend", "subgraph A\na\nend\nsubgraph A\nend",
+    "subgraph A\nend\nsubgraph A\na\nend", "subgraph A\ndirection LR\na --> b\nend\nsubgraph A\ndirection TB\nc --> d\nend", "subgraph A\nB\nend\nsubgraph B\nA\nend", "subgraph A\nsubgraph B\na\nend\nend\nsubgraph B\nA\nend", "subgraph A\nsubgraph B\na\nend\nend\nsubgraph B\nsubgraph A\nb\nend\nend",
+    "subgraph A\nA\nend", "subgraph A\nsubgraph A\na\nend\nend", "subgraph A\na\nend\nsubgraph A\nb\nend\nA --> c", "subgraph A\na\nend\nsubgraph A\na\nend", "subgraph A\na\nend\nsubgraph B\nb\nend\nsubgraph A\nb\nend", "subgraph One Two\na\nend\nsubgraph One Two\nb\nend",
+    "subgraph A\na\nend\nsubgraph B\nb\nend\nsubgraph C\nA\nB\nend\nsubgraph A\nC\nend", "subgraph A\na\nend\nsubgraph A\nb\nend\nsubgraph A\nc\nend", "subgraph\na\nend\nsubgraph\nb\nend",
+])
