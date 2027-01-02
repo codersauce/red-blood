@@ -50,14 +50,14 @@ The same: the cursor's shape, key hints, prompts and their completion, the comma
 **More of them on 2027-01-02,** with the repair for typing without an undo step (c4fb550b and 9bbe2f81): plain 3000 to 3299 and auto 1000 to 1249, 549 sequences that Rust red could play. 544 are the same. Without the repair, the same five differ at the same keys:
 
 - **3152, 1092, 1143 and 1132:** the cursor is one column further right on a line that ends with a lone carriage return, as in 1099.
-- **1018, open:** one row of scrolling in its shortest form (`%so*<Enter>f"10o<Esc>CA<Esc>r2` in a window of 40 columns and 20 rows, with `scrolloff` 5). It may have the cause of 81 below, but that isn't checked.
+- **1018, stays:** one row of scrolling in its shortest form (`%so*<Enter>f"10o<Esc>CA<Esc>r2` in a window of 40 columns and 20 rows, with `scrolloff` 5). The cause is the second step of 81 below: after an edit in Helix mode, Rust red only draws the windows (`felix.rs` 2058 to 2060), and the port also brings back the margin of `scrolloff` (`check_bounds`). Only read, not tried with a changed program.
 
 - **3166, which Rust red can't play in time:** both finished programs get through and end with the same text. Rust red's slowest key is a `q` that repeats a macro ten times, with 284 s, and the port needs 3 s for it. The port's slowest was a `C` with 124 s, which is 5 s since 227f1bd2 (Rust red: 3 s). `BUGS.md` has the cause.
 
 **And once more with the new sorts** (9ba79603): plain 4000 to 4299 and auto 2000 to 2249, 548 sequences that Rust red could play. 545 are the same, and with the old sorts the same three differ at the same keys:
 
 - **4055 and 2242:** the lone carriage return again.
-- **2173, open:** one row of scrolling, in its shortest form `210o<C-d>` in a window of 60 columns and 14 rows, with `scrolloff` 99. Like 1018, the cause isn't checked.
+- **2173, stays:** one row of scrolling, in its shortest form `210o<C-d>` in a window of 60 columns and 14 rows, with `scrolloff` 99. The same cause as 1018: the cursor is on the second line, the margin is 6, so the port goes back to the first line.
 - **4168 and 4171** weren't recorded, but the finished programs end with the same text and need at most 0.5 s for a key.
 
 **Typing without an undo step:** `resume_felix_insertion` in `insert_keys/stop.blood` opens one whenever Helix's session still types and something else has ended the typing. In Rust red, that text is missing in the undo history. An action that starts typing the Vim way while Helix's session is in Normal leaves its step open, as in Rust red, and the next edit joins it.
