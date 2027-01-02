@@ -202,3 +202,9 @@ cases("flowchart_again", "flowchart", "flowchart TD\n", [
 ])
 # A class whose type is empty or blank.
 cases("class_no_type", "class", "classDiagram\n", ['class A~~["Label"]', "class A~~", 'class A~ ~["Label"]', 'class A~~["Label"] {\n+run()\n}', 'class `A b`~~["Label"]', "A~~ --> B", 'class A~["Label"]'])
+# Class names of several words, and what stands behind the direction of a state diagram.
+cases("class_words", "class", "classDiagram\n", [
+    "class A B", "class Big Cat {\n+run()\n}", "class A B\nA --> C", 'class A B["Label"]', "class A B~T~", "class A B:::red", "A B --> C", "A --> B C : text", "A --> B\nclass A red", "A --> B\nlinkStyle 0 stroke:#f00",
+    "A B : +run()", "namespace One Two {\nclass A\n}", "class A\tB", "class Größe Zwei", "A --> B\nclassDef red fill:#f00", "<<interface>> A B",
+])
+cases("state_direction", "state", "stateDiagram-v2\n", ["direction LR;\na --> b", "direction lr\na --> b", "direction LR %% text\na --> b", "direction LRx\na --> b", "state F {\ndirection LR;\na --> b\n}", "direction  RL\na --> b", "Direction LR\na --> b"])
