@@ -17,6 +17,13 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **Status:** tried on 2027-01-02 in a finished program (57acc2cc). Its code for Flare, typing and undo steps is the same as in the twenty-second package. Vim mode isn't affected.
 - **To be repaired** in the twenty-third package. Flare's part is in `package-23`, and the repair for all ways is on `helix-typing-step`.
 
+### The port with Helix mode (up to the twenty-second package): a key can stop red for minutes with a huge number of selections
+
+- **Where:** four sorts in `pkg/felix_core` were written by hand, and their time grows with the square of the number of entries. They're behind every new set of selections, `:sort`, `&` and changes of surrounding pairs. Rust red uses its standard library.
+- **How bad it is:** in a random sequence with a text of 1.6 MB at the end, one `C` took 124 s. Rust red needs 3 s. In a small test, `:sort` with 100,000 selections wasn't done after 30 s. Nothing gets lost, and red goes on afterwards.
+- **Status:** tried on 2027-01-02 in finished programs (9bbe2f81 and Rust red 0.18.1). The twenty-second package has the same sorts.
+- **Repaired** on `helix-many-selections` (227f1bd2): the same `C` takes 5 s, and the text is the same as in Rust red. Test: `pkg/felix_core/many_selections_tests.blood`.
+
 ### The port with Helix mode (`main` since b878aac4): after going to another undo branch, a crash loses what was typed since the last snapshot
 
 - **Where:** `Buffer.choose_redo_node` in `red/text/buffer/history.blood`, called by `navigate_felix_history` in `red/editor/felix/navigation.blood`. It chooses the branch for the next redo, but the journal doesn't learn of the choice.
