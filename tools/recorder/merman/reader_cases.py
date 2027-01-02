@@ -200,3 +200,5 @@ cases("flowchart_again", "flowchart", "flowchart TD\n", [
     "subgraph A\nA\nend", "subgraph A\nsubgraph A\na\nend\nend", "subgraph A\na\nend\nsubgraph A\nb\nend\nA --> c", "subgraph A\na\nend\nsubgraph A\na\nend", "subgraph A\na\nend\nsubgraph B\nb\nend\nsubgraph A\nb\nend", "subgraph One Two\na\nend\nsubgraph One Two\nb\nend",
     "subgraph A\na\nend\nsubgraph B\nb\nend\nsubgraph C\nA\nB\nend\nsubgraph A\nC\nend", "subgraph A\na\nend\nsubgraph A\nb\nend\nsubgraph A\nc\nend", "subgraph\na\nend\nsubgraph\nb\nend",
 ])
+# A class whose type is empty or blank.
+cases("class_no_type", "class", "classDiagram\n", ['class A~~["Label"]', "class A~~", 'class A~ ~["Label"]', 'class A~~["Label"] {\n+run()\n}', 'class `A b`~~["Label"]', "A~~ --> B", 'class A~["Label"]'])
