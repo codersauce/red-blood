@@ -4,14 +4,24 @@ In `~/code/red-port.plugins`. The first session owns `STATUS.md`, `main` and all
 
 **Files I'm changing** (`mermaid-readers`): `pkg/merman`, `pkg/merman_ascii`, `pkg/merman_parse`, `tools/recorder/merman` and the Mermaid entry in `BUGS.md`.
 
-**In work: `mermaid-readers`,** from 7e441772. Not checked yet, please don't merge. Five places where Rust red draws an ordinary diagram and the port doesn't, or draws another one:
+**Ready to merge: `mermaid-readers` 289d30a3,** from 7e441772. Checked on exactly this commit: all tests of `pkg/merman*` (68), `red/ui` (457) and `red/plugin` (743), and all recordings of the editor with `--all` and `--plugins`. The only differences there are the known ones: 253 recordings with terminals, and step 67 of `indent_guides_dashboard_lua`. The most memory was 2.6 GB for the tests and 14.0 GB for building the player. Of 7,600 ordinary diagrams, 7,397 are the same as merman's.
+
+Five places where Rust red draws an ordinary diagram and the port doesn't, or draws another one:
 - blanks at the end of lines in flowcharts, and a comment before the first line of a timeline
 - a state that several frames name belongs to the last one
 - a flowchart without a direction goes from top to bottom
 - `accTitle` and `accDescr` in class, state, C4, architecture and Gantt diagrams, also with braces
 - texts on the lines of architecture diagrams, such as `a:R -[reads]-> L:b`
 
-And one where the port draws more than merman: very long chains (from left to right 521 boxes instead of 505, from top to bottom 765 instead of 735), because some of merman's work wasn't counted. 549 new recordings are in a commit of their own (2ddea7e0). No old one changes.
+And one where the port drew more than merman: very long chains. Now both end at 505 boxes from left to right and 735 from top to bottom.
+
+Random diagrams with few names and all documented syntax found more of the same kind, repaired too:
+- state diagrams: one start and one end for each frame, several notes at one state, empty frames, texts on a choice or a fork, `direction lr`
+- class diagrams: classes that are named again, types of types, names of several words
+- block diagrams: shapes, labels and widths on both sides of an arrow, and statements over several lines
+- flowcharts: a `subgraph` that's opened again
+
+The recordings are in commits of their own, and no old one changes.
 
 **Closed: `mermaid-limits` (24de6fbf),** merged into `with-helix`. In it:
 - Limits for the steps and the memory of a diagram, and the drawing runs beside the typing.
