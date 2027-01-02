@@ -47,6 +47,21 @@ The same: the cursor's shape, key hints, prompts and their completion, the comma
 - **360 sequences, about 28,000 keys:** the text was the same after every key. Three differ by one row of scrolling (1021, 1037, 1105), with the cause of 81 below. One differs in the cursor's place on a last line that is only a carriage return (1099), because that's a letter in the port and ends a line in Rust red (improvement 32).
 - **Rust red couldn't play two of them in time.** 1137 puts up to 81,000 selections, and the port plays it, with at most 0.13 s for a key. 1036 repeats a macro ten times that pastes three copies of the text at every selection. Rust red wasn't through after 2 minutes, and the port was stopped at a limit of 10 GB, so this one isn't compared.
 
+**More of them on 2027-01-02,** with the repair for typing without an undo step (c4fb550b and 9bbe2f81): plain 3000 to 3299 and auto 1000 to 1249, 549 sequences that Rust red could play. 544 are the same. Without the repair, the same five differ at the same keys:
+
+- **3152, 1092, 1143 and 1132:** the cursor is one column further right on a line that ends with a lone carriage return, as in 1099.
+- **1018, open:** one row of scrolling in its shortest form (`%so*<Enter>f"10o<Esc>CA<Esc>r2` in a window of 40 columns and 20 rows, with `scrolloff` 5). It may have the cause of 81 below, but that isn't checked.
+
+- **3166, which Rust red can't play in time:** both finished programs get through and end with the same text. Rust red's slowest key is a `q` that repeats a macro ten times, with 284 s, and the port needs 3 s for it. The port's slowest was a `C` with 124 s, which is 5 s since 227f1bd2 (Rust red: 3 s). `BUGS.md` has the cause.
+
+**And once more with the new sorts** (9ba79603): plain 4000 to 4299 and auto 2000 to 2249, 548 sequences that Rust red could play. 545 are the same, and with the old sorts the same three differ at the same keys:
+
+- **4055 and 2242:** the lone carriage return again.
+- **2173, open:** one row of scrolling, in its shortest form `210o<C-d>` in a window of 60 columns and 14 rows, with `scrolloff` 99. Like 1018, the cause isn't checked.
+- **4168 and 4171** weren't recorded, but the finished programs end with the same text and need at most 0.5 s for a key.
+
+**Typing without an undo step:** `resume_felix_insertion` in `insert_keys/stop.blood` opens one whenever Helix's session still types and something else has ended the typing. In Rust red, that text is missing in the undo history. An action that starts typing the Vim way while Helix's session is in Normal leaves its step open, as in Rust red, and the next edit joins it.
+
 **Crashes in Helix mode:** `tools/crash-red --helix` (branch `crash-helix`, 1453d283) ends red at a random place while it edits two files, with many selections, shell commands and steps through the history, and then compares what `--resume` brings back. With the finished program of 8add11ce, all 200 random runs passed on 2027-01-01. With a port that saves one action too late, 11 of 24 runs noticed it. In 4 of the 200, `--resume` was killed too: red then shows its last snapshot and says that later edits are missing. Not covered: big files, two reds on one file, and a crash of the whole computer.
 
 **Random runs with split windows** (17 seeds of Port speed, and 1080 and 3030 of `compare-keys --helix`), looked at on 2026-12-31. The text is the same after every key in all 19. What differed:
