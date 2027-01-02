@@ -172,3 +172,8 @@ cases("git_merge", "git_graph", "gitGraph\n", [
     "commit\nmerge main", "commit\nbranch b\nmerge main", "commit\nbranch b\ncommit\nmerge b", "commit\nbranch b\nmerge b", "commit\nbranch b\ncheckout main\nmerge b", "branch b\nmerge main", "branch b\ncommit\nmerge main",
     "commit\nbranch b\nbranch c\nmerge b", "merge main", "commit\nmerge x", 'commit id: "a"\nbranch b\ncommit\ncheckout main\nmerge b id: "a"', "commit\nbranch b\ncommit\ncheckout main\nmerge b\nmerge b",
 ])
+# Types of types, and types in names, labels and members.
+cases("class_types", "class", "classDiagram\n", [
+    "class A {\n  +List~List~int~~ rows\n  -Map~String, List~Int~~ table\n}", "A : +find(Map~K, V~ m) List~T~", "A : +get~T~(id) T", "A : ~List~int~ rows", "class A~Map~K,V~~", 'class A~T[]~["Rows"]', "class A~T[]~",
+    "A : List~T rows", "A : a~b~c~d", "class A~List~T~~ {\n  id\n}", "A~List~T~~ --> B", "A : Box~List~String~[]~ boxes", "A : f(a~, b~)", "class A~T~:::red", "class A~T~ {\n}", "A : +Option~&str~ name",
+])
