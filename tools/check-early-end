@@ -1,0 +1,499 @@
+#!/usr/bin/env python3
+"""Ends `red --resume` early, several times in a row, and checks that the newest text still comes back.
+
+    tools/check-early-end [--only WORDS ...] [--at-once 4] [--red BINARY] [--older NAME=BINARY ...]
+
+It builds a copy of the port that ends on purpose, as after a mistake: at the first picture as often as the file `ends` in
+its home says, while it repeats the journal as often as `ends-repeating` says, and whenever it draws a diagram with the words
+"ends red". --red takes such a copy that's built already. --older are the programs of earlier packages, which don't know the
+note about early ends. Each trial has a home of its own in the system's temporary folder, and only stops programs that it
+started.
+
+What has to hold (PLAN.md, "If repeating the journal goes wrong"): however often `--resume` ended before, the next one that
+stays open has the newest text, and saving works. A text that ends red whenever it's drawn may do so twice. After that,
+`--resume` has to open it. Only a journal that ends red twice while it's repeated gives way to the older snapshot.
+"""
+import sys
+
+sys.dont_write_bytecode = True  # Before the modules next to this file.
+
+import argparse
+import json
+import os
+import shutil
+import signal
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+from older_home import ESCAPE, Home, check_sessions, crash_files, crash_red, end, quits, screen, until
+
+ROOT = Path(__file__).resolve().parents[1]
+ENDING = ROOT / ".rust/check-early-end/red-ending"
+FREEZE = "/// Compare the complete revision set before freezing any text."
+END = """
+/// Only in a copy for tools/check-early-end.
+pub fn end_on_purpose(file: str) needs { std.sys.Fs } {
+    let text: Option<str> = try std.sys.Fs.read_text(file)
+    let left = if text is .Some(count) { std.text.parse_u64(count) ?? 0 } else { 0 }
+    if left == 0 { return }
+    let _: Option<()> = try std.sys.Fs.write(file, std.bytes.of_str("${left - 1}"))
+    assert false
+}
+
+/// The same, but once the snapshot that was just sent off is there, and before red hears of it.
+pub fn end_after_saving(file: str) needs { std.sys.Fs, std.sys.Clock } {
+    if !(std.sys.Fs.exists(file) ?? false) { return }
+    std.sys.Clock.sleep(std.time.millis(500))
+    end_on_purpose(file)
+}
+
+""" + FREEZE
+PICTURE = "let reason: red.session.Capture = if first is .Replayed"
+DRAWS = "    let outcome = run_draw(source.body, width, ascii, mut control)\n"
+REPEATS = "        let state = begin_journal_replay(ids, mut snapshot)?\n"
+FIRST_SNAPSHOT = "        start_session_after_draw(mut editor, services)\n"
+LATER_SNAPSHOT = "    if waits {\n        receive_session_writer("
+CHANGES = [
+    ("red/editor/run_loop.blood", FIRST_SNAPSHOT,
+     f'{FIRST_SNAPSHOT}        red.session.end_on_purpose("../ends-after-snapshot")\n'),
+    ("red/editor/session/snapshot.blood", LATER_SNAPSHOT,
+     f'    if !waits {{ red.session.end_after_saving("../ends-while-saving") }}\n{LATER_SNAPSHOT}'),
+    ("red/editor/session/snapshot.blood", PICTURE, f'red.session.end_on_purpose("../ends")\n    {PICTURE}'),
+    ("red/editor/session/replay_journal.blood", REPEATS,
+     f'{REPEATS}        red.session.end_on_purpose("../ends-repeating")\n'),
+    ("red/ui/mermaid/mermaid.blood", DRAWS, f'    assert !source.body.contains("ends red")\n{DRAWS}'),
+]
+CHART = "```mermaid\ngraph LR\n  Start --> {}\n```\n"
+SNAPSHOT_SECONDS = 6.5  # Red takes one every five seconds.
+OLD, NEWEST = "in the snapshot", "typed last"
+
+
+def killed(window):
+    """Like a power cut. Given time to end by itself, red would save all it has."""
+    end(window, signal.SIGKILL)
+
+
+def shows(window, words):
+    """Red only draws what changes, so a word can come in pieces with other things in between. Spaces don't count."""
+    return "".join(words.split()) in "".join(crash_files.plain(window.seen).split())
+
+
+class Desk(Home):
+    """A home whose red was killed with unsaved text."""
+
+    def __init__(self, text, diagrams=False):
+        super().__init__()
+        self.note, self.settings = self.folder / "note.md", self.config / "config.toml"
+        self.note.write_text(text)
+        with open(self.settings, "a") as file:
+            file.write("\n[lsp]\nenabled = false\n")  # It can't be started everywhere, and then a message hides others.
+        self.on_disk = text
+        self.without_diagrams = self.settings.read_text()
+        self.diagrams = diagrams
+
+    def crashes(self, in_journal):
+        """Types two lines. The second one is only in the journal, or in the snapshot, too."""
+        for _ in range(5):
+            window = self.start(ENDING, str(self.note))
+            window.type(f"ggO{OLD}{ESCAPE}")
+            window.read(SNAPSHOT_SECONDS)
+            before = self.latest().stat().st_mtime_ns
+            window.type(f"ggO{NEWEST}{ESCAPE}")
+            window.read(0.4 if in_journal else SNAPSHOT_SECONDS)
+            has_newest = self.latest().stat().st_mtime_ns != before
+            killed(window)
+            if has_newest != in_journal:
+                break
+            shutil.rmtree(self.config / "sessions")
+        else:
+            raise AssertionError("a snapshot came at the wrong moment each time")
+        if self.diagrams:
+            self.settings.write_text(f"markdown_mermaid = true\n{self.without_diagrams}")
+
+    def resumes(self, program=None):
+        """Starts --resume. Returns the window, or None if red ended by itself."""
+        window = self.open(program or ENDING, "--resume")
+        limit = time.time() + 3
+        while time.time() < limit:
+            if not window.read(0.1):
+                window.ended = True
+                window.end(None)
+                return None
+        assert b"NORMAL" in window.seen, f"--resume shows nothing: {screen(window)}"
+        return window
+
+    def early_ends(self):
+        """The note about them, or None."""
+        return next((self.config / "sessions").glob("*/early-ends.json"), None)
+
+    def saves(self, window, what, first=""):
+        """Saves the text and compares the file. Without a plugin, because a start after early ends may leave those out."""
+        window.seen = b""
+        window.type(f"{ESCAPE}:w\r")
+        assert window.wait_for(rb"written"), f"{what}: saving doesn't work: {screen(window)}"
+        found, wanted = self.note.read_text(), f"{first}{NEWEST}\n{OLD}\n{self.on_disk}"
+        assert found == wanted, f"{what}: --resume had {found[:60]!r}, not {wanted[:60]!r}"
+
+    def brings_back(self, window, first=""):
+        """Takes the journal out of the archive, with the steps from BUGS.md. It holds single keys, so nobody can
+        search it."""
+        archives = list((self.config / "failed-journals").glob("*/journal"))
+        assert len(archives) == 1, f"the journal isn't in the archive: {archives}"
+        killed(window)
+        session = self.latest().parent
+        (session / "previous.json").unlink(missing_ok=True)
+        assert not (session / "replaying.json").exists(), "the older snapshot was shown, and the marker is still there"
+        shutil.copyfile(archives[0].parent / "base.json", session / "latest.json")
+        shutil.copyfile(archives[0], session / "journal")
+        for name in ("latest.json", "journal"):
+            (session / name).chmod(0o600)
+        window = self.resumes()
+        assert window, "red doesn't open the session with the journal from the archive"
+        self.saves(window, "from the archive", first)
+        quits(window)
+
+    def comes_through(self, tries):
+        """The first --resume that stays open, after at most this many that ended."""
+        for _ in range(tries + 1):
+            if window := self.resumes():
+                return window
+        raise AssertionError(f"--resume ended {tries + 1} times in a row")
+
+
+def ends_at_first_picture(times, in_journal):
+    with Desk("a note\n") as desk:
+        desk.crashes(in_journal)
+        (desk.path / "ends").write_text(str(times))
+        for _ in range(times):
+            assert desk.resumes() is None, "red didn't end on purpose"
+        window = desk.resumes()
+        assert window, "red ended once more"
+        desk.saves(window, f"after {times} early ends")
+        quits(window)
+
+
+def text_ends_red(in_journal):
+    """A mistake in drawing. Two ends are enough to know that trying again doesn't help."""
+    with Desk(CHART.format("ends red"), diagrams=True) as desk:
+        desk.crashes(in_journal)
+        window = desk.comes_through(2)
+        desk.saves(window, "with a text that ends red")
+        quits(window)
+        assert desk.settings.read_text() == f"markdown_mermaid = true\n{desk.without_diagrams}", "config.toml changed"
+
+
+def never_shows():
+    """Everything is in the snapshot, and even a plain window ends red. After four times, --resume says so, and changes
+    nothing."""
+    with Desk("a note\n") as desk:
+        desk.crashes(False)
+        session = desk.latest().parent
+        (desk.path / "ends").write_text("9")
+        for _ in range(4):
+            assert desk.resumes() is None, "red didn't end on purpose"
+        before = {path.name: path.read_bytes() for path in session.iterdir()}
+        for _ in range(2):
+            window = desk.open(ENDING, "--resume")
+            assert window.wait_for(rb"even plainly"), f"--resume doesn't say why it ends: {screen(window)}"
+            status = end(window, None)
+            assert status not in (0, None), f"--resume ends with status {status}"
+            told = "".join(crash_files.plain(window.seen).split())
+            assert session.name in told and "early-ends.json" in told, f"--resume says {screen(window)}"
+            after = {path.name: path.read_bytes() for path in session.iterdir()}
+            assert after == before, "--resume changed the session's files"
+        assert NEWEST.encode() in before["latest.json"], "the snapshot lacks the newest text"
+        (session / "early-ends.json").unlink()
+        (desk.path / "ends").unlink()
+        window = desk.resumes()
+        assert window, "red ended once more"
+        desk.saves(window, "after the way out that --resume names")
+        quits(window)
+
+
+def typed_in_a_plain_window():
+    """The fourth early end comes after red has shown the text plainly, and after the user has typed something. Nobody has
+    seen that again, so --resume may not refuse. It opens the snapshot, and the rest is in the archive."""
+    with Desk("a note\n") as desk:
+        desk.crashes(True)
+        (desk.path / "ends").write_text("3")
+        for _ in range(3):
+            assert desk.resumes() is None, "red didn't end on purpose"
+        window = desk.resumes()
+        assert window and b"shows your text plainly" in window.seen, "the fourth start isn't plain"
+        window.type(f"ggOfrom the plain window{ESCAPE}")
+        window.read(0.4)
+        killed(window)
+        window = desk.resumes()
+        assert window, "--resume refuses a session with edits that only the journal has"
+        assert shows(window, NEWEST), f"the snapshot of the plain window isn't shown: {screen(window)}"
+        desk.brings_back(window, "from the plain window\n")
+
+
+def ends_after_the_first_snapshot():
+    """The session has a newer snapshot each time, and the early ends count all the same."""
+    with Desk("a note\n") as desk:
+        desk.crashes(True)
+        (desk.path / "ends-after-snapshot").write_text("2")
+        for _ in range(2):
+            before = json.loads(desk.latest().read_text())["generation"]
+            assert desk.resumes() is None, "red didn't end on purpose"
+            assert json.loads(desk.latest().read_text())["generation"] > before, "there's no new snapshot"
+        window = desk.resumes()
+        assert window and b"shows your text plainly" in window.seen, "the early ends weren't counted"
+        desk.saves(window, "after two ends right after the first snapshot")
+        quits(window)
+
+
+def ends_while_saving():
+    """Red doesn't wait for later snapshots, so it can end when one is there already and the note doesn't have its number."""
+    with Desk("a note\n") as desk:
+        desk.crashes(True)
+        (desk.path / "ends-while-saving").write_text("2")
+        for number in (1, 2):
+            window = desk.resumes()
+            assert window, "red ended at the start"
+            window.type(f"ggOline {number}{ESCAPE}")
+            limit = time.time() + 9
+            while window.read(0.1):
+                assert time.time() < limit, "red didn't end on purpose"
+            window.ended = True
+            window.end(None)
+            saved, note = (json.loads(path.read_text()) for path in (desk.latest(), desk.early_ends()))
+            assert saved["generation"] == note["generation"] + 1 == note["on_its_way"], \
+                f"it didn't end in between: {saved['generation']}, {note}"
+        window = desk.resumes()
+        assert window and b"shows your text plainly" in window.seen, "the early ends weren't counted"
+        window.seen = b""
+        window.type(f"{ESCAPE}:w\r")
+        assert window.wait_for(rb"written"), f"saving doesn't work: {screen(window)}"
+        found, wanted = desk.note.read_text(), f"line 2\nline 1\n{NEWEST}\n{OLD}\na note\n"
+        assert found == wanted, f"--resume had {found[:80]!r}"
+        quits(window)
+
+
+def other_windows_are_as_always():
+    """Another session's early ends change nothing in a window that has nothing to do with them."""
+    with Desk(CHART.format("ends red"), diagrams=True) as desk:
+        desk.crashes(True)
+        for _ in range(2):
+            desk.resumes()
+        other = desk.folder / "other.md"
+        other.write_text("Text\n\n" + CHART.format("Finish"))
+        window = desk.start(ENDING, str(other))
+        assert "┌" in crash_files.plain(window.seen), f"the other window draws no diagram: {screen(window)}"
+        quits(window)
+
+
+def ends_while_repeating(times):
+    """The journal itself can be what ends red. It gets a second try, and then only the older snapshot is left."""
+    with Desk("a note\n") as desk:
+        desk.crashes(True)
+        (desk.path / "ends-repeating").write_text(str(times))
+        for _ in range(times):
+            assert desk.resumes() is None, "red didn't end on purpose"
+        window = desk.resumes()
+        assert window, "red ended once more"
+        archives = list((desk.config / "failed-journals").glob("*/journal"))
+        if times == 1:
+            assert not archives, "the journal went to the archive after one early end"
+            desk.saves(window, "after one end while it repeated the journal")
+            quits(window)
+        else:
+            assert shows(window, OLD) and not shows(window, NEWEST), f"the older snapshot isn't shown: {screen(window)}"
+            desk.brings_back(window)
+
+
+def two_at_once():
+    """Only one of them gets the session. The other one neither counts as an early end nor takes the note away."""
+    with Desk("a note\n") as desk:
+        desk.crashes(True)
+        (desk.path / "ends").write_text("2")
+        for _ in range(2):
+            assert desk.resumes() is None, "red didn't end on purpose"
+        windows = [desk.open(ENDING, "--resume") for _ in range(2)]
+        limit = time.time() + 3
+        open_ones = list(windows)
+        while time.time() < limit:
+            for window in list(open_ones):
+                if not window.read(0.05):
+                    window.ended = True
+                    window.end(None)
+                    open_ones.remove(window)
+        having = [window for window in open_ones if shows(window, NEWEST)]
+        assert len(having) == 1, f"{len(having)} of the {len(open_ones)} open windows have the text"
+        desk.saves(having[0], "with two --resume at once")
+        for window in open_ones:
+            quits(window)
+
+
+def full_disk():
+    """Nothing can be written, not even the note. Later there's room again, and all the text is still there."""
+    with Desk("a note\n") as desk:
+        desk.crashes(True)
+        with check_sessions.small_disk(desk.config):
+            (desk.path / "ends").write_text("1")
+            assert desk.resumes() is None, "red didn't end on purpose"
+            filler = desk.config / "filler"
+            check_sessions.fill(filler)
+            if window := desk.resumes():
+                quits(window)
+            filler.unlink()
+            window = desk.resumes()
+            assert window, "red doesn't start with room on the disk"
+            if shows(window, NEWEST):
+                desk.saves(window, "after a full disk")
+                quits(window)
+            else:
+                desk.brings_back(window)
+
+
+def note_is_blocked():
+    """Something else has the note's name. Then an early end has the same effect as in the packages before the note."""
+    with Desk("a note\n") as desk:
+        desk.crashes(True)
+        (desk.latest().parent / "early-ends.json").mkdir()
+        (desk.path / "ends").write_text("1")
+        assert desk.resumes() is None, "red didn't end on purpose"
+        window = desk.resumes()
+        assert window, "red ended once more"
+        assert shows(window, OLD) and not shows(window, NEWEST), f"the older snapshot isn't shown: {screen(window)}"
+        assert len(list((desk.config / "failed-journals").glob("*/journal"))) == 1, "the journal isn't in the archive"
+        quits(window)
+
+
+def note_goes_after_ten_seconds():
+    """Time in which red is stopped, as with a closed laptop, doesn't count."""
+    with Desk("a note\n") as desk:
+        desk.crashes(True)
+        window = desk.resumes()
+        assert window and desk.early_ends(), "there's no note about this start"
+        os.kill(window.pid, signal.SIGSTOP)
+        time.sleep(9)
+        os.kill(window.pid, signal.SIGCONT)
+        window.read(2)
+        assert desk.early_ends(), "the note went although red was stopped for most of the time"
+        until(lambda: desk.early_ends() is None, "the note stays", window, seconds=10)
+        desk.saves(window, "after ten seconds")
+        quits(window)
+
+
+def plain_start_changes_nothing():
+    """What the user sees is plain, but no setting, no preference and nothing else in the session is different."""
+    with Desk("# Title\n\n| a | b |\n|---|---|\n| 1 | 2 |\n") as desk:
+        preferences = desk.config / "preferences.json"
+        saved = json.loads(preferences.read_text()) if preferences.exists() else {}
+        preferences.write_text(json.dumps(saved | {"plugin_storage": {"somebody:words": {"a": [1, None], "b": "é"}}}))
+        desk.crashes(False)
+        settings = desk.settings.read_text()
+        (desk.path / "ends").write_text("2")
+        before = json.loads(desk.latest().read_text())
+        for _ in range(2):
+            assert desk.resumes() is None, "red didn't end on purpose"
+        window = desk.resumes()
+        assert window and b"shows your text plainly" in window.seen, "red doesn't say why the text looks plain"
+        assert "|---|---|" in crash_files.plain(window.seen), f"the table isn't plain: {screen(window)}"
+        window.read(1)
+        after = json.loads(desk.latest().read_text())
+        # Every --resume notes which saved session of the folder it has seen.
+        moving = {"generation", "saved_at_ms", "red-blood.journal", "opened_session"}
+        changed = [key for key in before.keys() | after.keys() if key not in moving and before.get(key) != after.get(key)]
+        assert after["generation"] > before["generation"] and not changed, f"the session has other {changed}"
+        desk.saves(window, "in a plain window")
+        quits(window)
+        assert desk.settings.read_text() == settings, "config.toml changed"
+        stored = json.loads(preferences.read_text())["plugin_storage"]
+        assert stored == {"somebody:words": {"a": [1, None], "b": "é"}}, f"the preferences have {stored}"
+        window = desk.start(ENDING, str(desk.note))
+        assert "|---|---|" not in crash_files.plain(window.seen), "the start after that is plain, too"
+        quits(window)
+
+
+def in_turns_with_an_older_one(older, in_journal):
+    """An older package ignores the note. What's typed there comes back here, although the note still has four early ends."""
+    with Desk("a note\n") as desk:
+        desk.crashes(in_journal)
+        (desk.path / "ends").write_text("4")
+        for _ in range(4):
+            assert desk.resumes() is None, "red didn't end on purpose"
+        window = desk.resumes(older)
+        assert window, "the older package doesn't open the session"
+        assert shows(window, OLD) and shows(window, NEWEST) != in_journal, f"the older package shows {screen(window)}"
+        assert desk.early_ends(), "the older package has removed the note"
+        for words in ("from the older one", "and only in its journal"):
+            window.type(f"ggO{words}{ESCAPE}")
+            window.read(SNAPSHOT_SECONDS if words.startswith("from") else 0.4)
+        killed(window)
+        window = desk.resumes()
+        assert window, "red doesn't open what the older package left"
+        assert b"shows your text plainly" not in window.seen, "the old note still counts"
+        window.seen = b""
+        window.type(f"{ESCAPE}:w\r")
+        assert window.wait_for(rb"written"), f"saving doesn't work: {screen(window)}"
+        lines = desk.note.read_text().splitlines()
+        assert lines[:2] == ["and only in its journal", "from the older one"], f"the text starts with {lines[:3]}"
+        quits(window)
+        assert desk.early_ends() is None, "the note stays after an orderly end"
+
+
+def trials(older):
+    for times in (1, 2, 3):
+        for in_journal in (True, False):
+            where = "with edits in the journal" if in_journal else "with everything in the snapshot"
+            yield f"ends {times} times at the first picture, {where}", ends_at_first_picture, (times, in_journal)
+    yield "a text ends red, with edits in the journal", text_ends_red, (True,)
+    yield "a text ends red, with everything in the snapshot", text_ends_red, (False,)
+    yield "a session that can't be shown at all", never_shows, ()
+    yield "edits from a plain window that ended early", typed_in_a_plain_window, ()
+    yield "ends right after the first snapshot", ends_after_the_first_snapshot, ()
+    yield "ends while a later snapshot is being saved", ends_while_saving, ()
+    yield "another window after early ends", other_windows_are_as_always, ()
+    yield "ends once while it repeats the journal", ends_while_repeating, (1,)
+    yield "ends twice while it repeats the journal", ends_while_repeating, (2,)
+    yield "two --resume at the same moment", two_at_once, ()
+    if sys.platform == "darwin":  # Only a Mac makes a small disk without asking for rights.
+        yield "a full disk", full_disk, ()
+    yield "something else has the note's name", note_is_blocked, ()
+    yield "the note goes after ten seconds of work", note_goes_after_ten_seconds, ()
+    yield "a plain start changes nothing", plain_start_changes_nothing, ()
+    for name, program in older:
+        for in_journal in (True, False):
+            where = "with edits in the journal" if in_journal else "with everything in the snapshot"
+            yield f"in turns with {name}, {where}", in_turns_with_an_older_one, (program, in_journal)
+
+
+def attempt(trial):
+    name, function, arguments = trial
+    try:
+        function(*arguments)
+        return name, None
+    except Exception as error:  # Every kind of failure belongs in the report.
+        return name, f"{type(error).__name__}: {error}"
+
+
+def main():
+    global ENDING
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--only", nargs="+", default=[])
+    parser.add_argument("--at-once", type=int, default=4)
+    parser.add_argument("--red", type=Path)
+    parser.add_argument("--older", nargs="+", default=[], metavar="NAME=BINARY")
+    options = parser.parse_args()
+    if options.red:
+        ENDING = options.red.resolve()
+    else:
+        ENDING.parent.mkdir(parents=True, exist_ok=True)
+        crash_red.build_changed(ENDING, "red/session/store.blood", "\n" + FREEZE, END, more=CHANGES)
+    older = [(name, Path(path).resolve()) for name, path in (each.split("=", 1) for each in options.older)]
+    chosen = [trial for trial in trials(older) if not options.only or any(words in trial[0] for words in options.only)]
+    failed = 0
+    with ThreadPoolExecutor(options.at_once) as pool:
+        for name, error in pool.map(attempt, chosen):
+            failed += error is not None
+            print(f"failed  {name}\n        {error[:700]}" if error else f"ok      {name}", flush=True)
+    print(f"{len(chosen)} trials, {failed} failed")
+    sys.exit(failed > 0 or not chosen)
+
+
+if __name__ == "__main__":
+    main()

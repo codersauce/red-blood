@@ -25,7 +25,17 @@ pub struct ReplayMarker {
     pub archived_journal_sha256: Option<str>
 }
 
-/// Never try a second replay when a marker survives.
+/// What may happen to a journal that a start before this one may have failed on.
+@derive(Copy, Eq, Show)
+pub enum ReplayRule {
+    /// A surviving marker means that it goes into the archive.
+    Once
+    /// It's repeated despite a marker, if nothing is archived yet.
+    Again
+    /// If the snapshot doesn't have all of it, it goes into the archive, with or without a marker.
+    Never
+}
+
 pub enum ResumeJournal {
     SnapshotOnly
     Replay(ReplayMarker)
@@ -41,7 +51,8 @@ pub struct FailedJournal {
 }
 
 /// Check the marker first, even if the journal is gone. An existing marker
-/// means SetAside, unless a newer snapshot exists. No journal on a legacy
+/// means SetAside, unless a newer snapshot exists or `rule` allows another
+/// try and nothing is archived yet. A repeated one keeps its marker. No journal on a legacy
 /// or initial sequence-zero snapshot means SnapshotOnly. Never interpret a missing nonzero stream as empty.
 /// A verified, fully covered journal with no live transaction also needs
 /// no replay. Otherwise publish a no-replace marker with Exact(0600)
@@ -54,11 +65,13 @@ pub struct FailedJournal {
 pub fn begin_replay(
     claim: EditorClaim,
     snapshot: SessionSnapshot,
-    observe: Step -> ()
+    observe: Step -> (),
+    rule: ReplayRule = .Once
 ) -> ResumeJournal needs { std.sys.Fs, std.os.Libc, red.system.file_io.RenameSys } fails { Error } {
     let lock = journal_lock(claim)?
     defer release_journal_lock(move lock)?
     let directory: view SnapshotWriteDirectory = claim.directory
+    let kept: Option<ReplayMarker> = .None
     if read_marker(directory)? is .Some(saved) {
         let is_archived = saved.archived_journal_sha256.is_some()
         // latest.json was damaged later. The archive has a good base.
@@ -68,11 +81,13 @@ pub fn begin_replay(
         let superseded = snapshot.generation > saved.generation ||
             ((snapshot.generation == saved.generation || !is_archived) &&
                 (try replay_base(directory, saved)) is .Err(.Journal(_)))
-        if !superseded { return .SetAside(saved.clone()) }
+        let repeats = rule == .Again && !is_archived && !has_damaged_checkpoint(snapshot) && snapshot.journal.is_some() &&
+            entry_metadata(directory, JOURNAL_NAME)?.is_some()
+        if !superseded && !repeats { return .SetAside(saved.clone()) }
         let _ = checked_checkpoint(snapshot)?
         // The marked replay or fallback was drawn and saved, or Rust red went on with the session. Going back to the
         // marked snapshot would lose what came after it.
-        clear_marker(claim, saved, observe)?
+        if superseded { clear_marker(claim, saved, observe)? } else { kept = .Some(saved.clone()) }
     }
     let binding = checked_checkpoint(snapshot)?
     if entry_metadata(directory, JOURNAL_NAME)?.is_none() {
@@ -87,7 +102,11 @@ pub fn begin_replay(
         verify_lock(directory, SNAPSHOT_LOCK, lock)?
         return .SetAside(move marker)
     }
-    let (marker, is_latest) = make_marker(directory, snapshot, .Some(saved.position))?
+    let (fresh, is_latest) = make_marker(directory, snapshot, .Some(saved.position))?
+    // At no moment may a journal that has ended red be without its marker.
+    let is_kept = kept is .Some(old) && old.generation == fresh.generation &&
+        old.base_sha256 == fresh.base_sha256 && old.position == fresh.position
+    let marker = if is_kept && move kept is .Some(old) { move old } else { move fresh }
     let file = private_file(directory, JOURNAL_NAME)?
     defer std.sys.Fs.close_quiet(move file)
     let before = session_metadata(file)?
@@ -98,14 +117,18 @@ pub fn begin_replay(
     // Without a marker, the next snapshot wouldn't pass over a damaged latest.json.
     if is_latest && scan is .Ok(result) && result.0.position == saved.position &&
         !saved.buffers.any({ b => b.active_history.is_some() || b.active_insert_end.is_some() }) {
+        if read_marker(directory)? is .Some(old) { clear_marker(claim, old, observe)? }
         return .SnapshotOnly
     }
     // An error before the replay isn't a crash either.
-    errdefer { let _ = try clear_marker(claim, marker, observe) }
-    publish_marker(claim, marker, false, observe)?
+    errdefer { if !is_kept { let _ = try clear_marker(claim, marker, observe) } }
+    if !is_kept {
+        if read_marker(directory)? is .Some(old) { clear_marker(claim, old, observe)? }
+        publish_marker(claim, marker, false, observe)?
+    }
     verify_lock(directory, SNAPSHOT_LOCK, lock)?
     check_private_entry(directory, JOURNAL_NAME, before)?
-    if scan.is_err() { .SetAside(move marker) } else { .Replay(move marker) }
+    if scan.is_err() || rule == .Never { .SetAside(move marker) } else { .Replay(move marker) }
 }
 
 /// Call only after the first successful draw and one synced Replayed

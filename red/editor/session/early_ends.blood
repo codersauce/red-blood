@@ -1,0 +1,125 @@
+// What `red --resume` does after it ended early, from PLAN.md, Crash safety. There is no Rust counterpart.
+namespace red.editor
+
+/// Drawing a text that ends red does so at once, or at the first keys. Then the note about early ends can go.
+priv const TIME_UNTIL_PROVEN: u64 = 10_000_000_000
+/// Red wakes up at least this often meanwhile. More time in one turn means that it was suspended, or the computer was.
+priv const LONGEST_PROVEN_TURN: u64 = 1_000_000_000
+
+/// How long red has worked since `--resume`, in monotonic ns.
+@derive(Copy)
+priv struct ResumeProof {
+    priv worked: u64
+    priv seen_at: u64
+    /// Whether the text was in front at that time. Each turn draws what the one before it has changed.
+    priv was_visible: bool
+}
+
+/// Repeats the journal of a claimed session. After an early end it's tried again. Hand the attempt to
+/// `set_session_store` with the claim, or take it back if red ends before that.
+pub fn resume_session(
+    claim: red.session.EditorClaim,
+    config_dir: std.path.OsPath,
+    ids: red.text.buffer.BufferIds,
+    move base: red.session.SessionSnapshot
+) -> (
+    red.session.SessionSnapshot, FirstSnapshot, red.session.ResumeAttempt
+) needs { SessionStorage } fails { red.session.Error } {
+    let attempt = claim.begin_attempt(base.generation)
+    // Red says why and ends in order, or goes on to another session.
+    errdefer { let _ = try attempt.take_back(claim) }
+    let (snapshot, first) = recover_session_journal(
+        claim, config_dir, ids, move base, { _ => () }, attempt.replay_rule()
+    )?
+    let goes_back = first is .Archived { .. }
+    attempt.check_left(goes_back)?
+    attempt.journal_is_done(claim, goes_back)
+    (move snapshot, move first, move attempt)
+}
+
+/// Leaves out everything that red works out from a text to show it. Only this window is different: `config` is a copy, and
+/// no session knows whether a text has colors.
+pub fn show_plainly(mut config: red.config.Config, mut buffers: Vec<red.text.buffer.Buffer>) {
+    config.plugins.clear()
+    config.markdown_tables = .Some(false)
+    config.markdown_conceal = .Some(false)
+    config.markdown_extended_marks = .Some(false)
+    config.markdown_mermaid = .Some(false)
+    config.markdown_frontmatter = .Some(false)
+    config.markdown_math = .Some(false)
+    config.markdown_images = .Off
+    // All else that a language server has drawn comes from plugins.
+    config.show_diagnostics = false
+    for i in 0..buffers.len() { buffers[i].set_syntax_selection(.Off) }
+}
+
+/// The host has the attempt by now. From here on, red shows that it works.
+priv fn watch_resume(mut editor: Editor, now: red.config.NotificationTime, attempt: red.session.ResumeAttempt) {
+    let is_plain = attempt.is_careful()
+    let .Some(manager) = editor.sessions.take() else { return }
+    manager.proof = .Some(ResumeProof { worked: 0, seen_at: now.monotonic, was_visible: false })
+    manager.keeps_panels = is_plain
+    editor.sessions = .Some(move manager)
+    if !is_plain { return }
+    let details = "red --resume ended early twice in a row while it showed this session."
+    details.push(" So this window has no colors, formatting, pictures or plugins. Your settings are unchanged.")
+    details.push(" Save your text as always. The next start is a normal one.")
+    report_issue_details(mut editor.notifications, "recovery-plain",
+        "red ended early twice, so it shows your text plainly. Save it with :w.",
+        details, now)
+}
+
+/// Counts the time in which red works and shows the text, not a menu or a dialog in front of it. The turn in which a
+/// dialog opens or closes doesn't count, because the text behind it may not be drawn yet.
+priv fn prove_resume(mut editor: Editor, services: Services) needs { SessionStorage } {
+    if !(editor.sessions is .Some(waiting) && waiting.proof.is_some()) { return }
+    let is_visible = !has_dialog(editor)
+    let assert .Some(manager) = editor.sessions.take()
+    let assert .Some(proof) = manager.proof.take()
+    let now = services.now.monotonic
+    if is_visible && proof.was_visible {
+        proof.worked += std.num.min(now.saturating_sub(proof.seen_at), LONGEST_PROVEN_TURN)
+    }
+    proof.seen_at = now
+    proof.was_visible = is_visible
+    let proven = proof.worked >= TIME_UNTIL_PROVEN
+    if !proven { manager.proof = .Some(move proof) }
+    editor.sessions = .Some(move manager)
+    if !proven { return }
+    let .Some(host) = services.session else { return }
+    if host.files.with({ files => try forget_early_ends(mut files) }) is .Err(error) {
+        log_session_error(editor.settings, services.now, "session_early_ends_stay", session_error(error).message)
+    }
+}
+
+/// Without a terminal, nothing else wakes red up. Behind a dialog no time counts, so the key that closes it is soon enough.
+priv fn proof_deadline(editor: Editor) -> u64 {
+    if has_dialog(editor) { return std.u64.MAX }
+    if editor.sessions is .Some(manager) && manager.proof is .Some(proof) {
+        return proof.seen_at.saturating_add(LONGEST_PROVEN_TURN)
+    }
+    std.u64.MAX
+}
+
+priv fn forget_early_ends(mut files: SessionFiles) needs { SessionStorage } fails { red.session.Error } {
+    let .Some(attempt) = files.attempt.take() else { return }
+    attempt.has_worked()
+    // After an error, SessionHost.close tries again.
+    errdefer { files.attempt = .Some(attempt.clone()) }
+    if files.claim is .Some(claim) { attempt.take_back(claim)? }
+}
+
+/// The note about early ends goes along with the session, or the next start would take it for an old one. Without a
+/// generation, the next snapshot is only on its way.
+priv fn carry_early_ends(services: Services, saved: Option<u64>) needs { SessionStorage } {
+    let .Some(host) = services.session else { return }
+    host.files.with { files =>
+        if files.attempt.take() is .Some(attempt) {
+            if files.claim is .Some(claim) {
+                if saved is .Some(generation) { attempt.snapshot_saved(claim, generation) }
+                else { attempt.snapshot_starts(claim) }
+            }
+            files.attempt = .Some(move attempt)
+        }
+    }
+}

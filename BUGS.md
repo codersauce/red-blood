@@ -893,12 +893,24 @@ Nothing gets lost in any of these, and only the last one was tried.
 - **What happens:** the `--resume` after that opens the last snapshot and moves the journal to `failed-journals`. This is on purpose, because a text that ends red would otherwise do it again each time (`PLAN.md`, "If repeating the journal goes wrong"). A message says that later edits are missing and where the journal is. Later starts don't say it again.
 - **What's missing on the screen:** what was typed after the last snapshot. Red saves one every five seconds, and in the trial up to 4.8 seconds were missing. Nothing gets lost on the disk.
 - **Rust red** has no journal, so after every crash it brings back the last snapshot only, not just after a second one. In the same trial, up to 4.8 seconds were missing there too, and they weren't on the disk either.
-- **How to get the text back:** tried four times, each time complete.
+- **Which ends do this:** a crash or `kill -9`, also right at the first picture. After Ctrl-C, `kill` or a closed terminal, the next `--resume` shows everything.
+- **The simplest way out, before the next try:** delete `replaying.json` in the session's folder, then `red --resume`. Tried after one and after two early ends, each time complete. If it was the text itself that ended red, it does so again.
+- **How to get the text back after the next try:** complete in all eight trials.
   1. Close red. In red's folder, copy the session's folder `sessions/editor-…` to another place, because these steps replace what's in it.
   2. Delete `previous.json` in the session's folder. The folder must not have a `replaying.json` any more.
   3. Copy `base.json` from `failed-journals/failed-…` over `latest.json`, and `journal` from there over `journal`.
   4. Start `red --resume` and save the text. If it was the text itself that ended red, it does so again.
-- **Status:** tried on 2026-12-31 with the eighteenth package, stopped with `kill -9` while `replaying.json` was there, and with Rust red 881ac1915.
+- **Status:** tried on 2026-12-31 with the eighteenth, the nineteenth and a build of the twentieth package (8add11ce), stopped with `kill -9` while `replaying.json` was there, and with Rust red 881ac1915.
+- **Repair:** one more try before the journal goes into the archive (question 19, the user said yes). It's written on `resume-ends-early` for the twenty-second package. `tools/check-early-end` tries it with the real program.
+
+### The port: a text that ends red when it's drawn can end every `red --resume`
+
+- **When:** the last snapshot already has everything, and red ends while it draws the first picture. Then there's nothing to repeat from the journal, so red leaves no marker, and the next `--resume` does the same again. The one after that, too.
+- **Also with newer edits in the journal,** if the snapshot before them has such a text. The first `--resume` ends, the second puts the journal into the archive, and still ends.
+- **What's lost:** nothing on the disk. But nobody sees the text, and red doesn't say why it ends.
+- **Way out:** switch off what ends red, if you know it, then `red --resume`. In the trial that was `markdown_mermaid`, and all the text came back. If there's a `replaying.json` in the session's folder, delete it first.
+- **Status:** tried on 2026-12-31 with a build of the twentieth package (8add11ce), diagrams switched on and the `gantt` chart from the entry about Mermaid: four of four starts ended. For the nineteenth it's only read in the code, because no text is known that ends it. Rust red has no marker at all, so it probably does the same, but that hasn't been tried.
+- **Repair:** after two early ends in a row, a start without diagrams, pictures, colors and plugins, on the same branch (`PLAN.md`, "If repeating the journal goes wrong").
 
 ### The port: `red --resume` can name a session that it can't read only once
 
@@ -1312,6 +1324,7 @@ None of them loses work, and the port does the same unless noted.
 | `src/ui/signature_help.rs:198` | If a server marks an overload that doesn't exist, such as the third of two, the popup says `2/2` and shows the first one. The port does the same. Confirmed with recordings. |
 | `src/ui/signature_help.rs:46` | If a server names one parameter by its place and the next by its text, and both are called the same, the popup marks the first one twice. For `f(x,x)` with the labels `[2, 3]` and `"x"` the second `x` never lights up. The port does the same. Confirmed with recordings. |
 | `src/window.rs:1361` | Restoring a layout with one missing file loses the whole layout. The comment at line 1624 says that only happens when every file is missing. |
+| `src/editor.rs:27044`, `replace_range`, with `src/window.rs:957` | Enter in one window can move the view of another window on the same file to an empty place. It happens if the other window's view starts at the end of a long wrapped line, you press Enter at that end, and the new line gets a big indent, as after an open bracket. red lets the other windows follow after each replacement. After the line break, their view falls to the start of the new line, and it stays there when the indent arrives as a second replacement. So the other window shows the rows of the indent and pushes its text down. Seen in red 0.18.1's release build in a window of 50 by 13 with `wrap` and `scrolloff = 0`. Line 2 is `w1` to `w30`, ` (aZ ` and `v1` to `v30`, with 19 short lines around it. Keys: Ctrl-w `v`, `10j`, Ctrl-w `w`, `j`, `fZ`, `C`, Enter. **The port** lets them follow once per key, so the other window's text stays where it was, except that it also goes to the new line, to the end of its indent. **Neovim 0.12.1** with `smoothscroll` keeps the view in the long line. An open difference. Found by `tools/compare-keys --more`, seed 8454. |
 | `src/window.rs:1540` | After an edit in another window, a wrapped line can stay scrolled past the cursor, as in recording 346 of `follow_edits.jsonl`. |
 | `src/window.rs:1810` | `set_active` with a number that doesn't exist leaves no window marked as active. |
 | `src/assets.rs:300,624` | A file of the wrong kind is accepted: `resolve_plugin("unicode_demo.md")` finds one. |

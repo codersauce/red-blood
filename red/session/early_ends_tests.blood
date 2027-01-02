@@ -1,0 +1,228 @@
+// The note about early ends of `red --resume`, from PLAN.md, Crash safety. Red itself has no such note.
+namespace red.session
+
+/// The generation of the snapshot in these tests.
+priv const NOW: u64 = 1
+
+/// One start with this claim. It ends without taking anything back, as after a crash.
+priv fn ends_early(claim: EditorClaim, while_repeating: bool, generation: u64 = NOW) needs { red.system.file_io.TestFiles } {
+    let attempt = claim.begin_attempt(generation)
+    if !while_repeating { attempt.journal_is_done(claim, false) }
+}
+
+/// What the next start would do with the journal, and whether it would show the text plainly. Then it ends in order.
+priv fn next_start(
+    claim: EditorClaim,
+    generation: u64 = NOW
+) -> (ReplayRule, bool) needs { red.system.file_io.TestFiles } fails { Error } {
+    let attempt = claim.begin_attempt(generation)
+    attempt.take_back(claim)?
+    (attempt.replay_rule(), attempt.is_careful())
+}
+
+/// Files can't be written any more, but they can be deleted.
+priv layer NoRoom: std.sys.Fs needs { std.sys.Fs } {
+    fn allow_native_child_mutations(dir: std.os.Fd) -> bool { std.sys.Fs.allow_native_child_mutations(dir) }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        std.sys.Fs.close(move fd)?
+        fail std.sys.io_of(std.os.ENOSPC, "note")
+    }
+    ..
+}
+
+test "early ends of a resume change how the next one goes about it" {
+    provide { red.system.file_io.TestFiles } {
+        let dir = session_temp()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let store = test_owner(std.path.OsPath.from_str(dir.path()), "early", clean_image())?
+        let note = store.directory.join_str(EARLY_ENDS)
+        let claim = test_claim(store)?
+        defer EditorClaim.release(move claim)?
+        // How often red ended while it repeated the journal, and after that. Then what the next one does.
+        let cases: Vec<(u64, u64, ReplayRule, bool)> = [
+            (0, 0, .Again, false), (1, 0, .Again, false), (2, 0, .Never, false), (0, 1, .Again, false),
+            (1, 1, .Again, false), (0, 2, .Again, true), (1, 3, .Again, true), (2, 2, .Never, true), (0, 4, .Never, true)
+        ]
+        for (repeating, showing, rule, careful) in cases {
+            for _ in 0..repeating { ends_early(claim, true) }
+            for _ in 0..showing { ends_early(claim, false) }
+            // Ending in order takes back that one attempt, and nothing else.
+            for _ in 0..2 { assert next_start(claim)? == (rule, careful) }
+            assert std.sys.Fs.exists_os(note)? == (repeating + showing > 0)
+            let attempt = claim.begin_attempt(NOW)
+            attempt.has_worked()
+            attempt.take_back(claim)?
+            assert !std.sys.Fs.exists_os(note)?
+        }
+    }
+}
+
+test "early ends count for the snapshot that they were about, and for those that the attempt saves itself" {
+    provide { red.system.file_io.TestFiles } {
+        let dir = session_temp()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let store = test_owner(std.path.OsPath.from_str(dir.path()), "early", clean_image())?
+        let claim = test_claim(store)?
+        defer EditorClaim.release(move claim)?
+        for generation in 1u64..5 {
+            let attempt = claim.begin_attempt(generation)
+            assert attempt.before.showing == generation - 1
+            attempt.journal_is_done(claim, false)
+            attempt.snapshot_saved(claim, generation + 1)
+        }
+        assert next_start(claim, 5)? == (.Never, true)
+        // The next one was on its way, and nobody knows whether it's there.
+        for (saved, showing) in [(5u64, 5u64), (6, 6)] {
+            let attempt = claim.begin_attempt(5)
+            attempt.journal_is_done(claim, false)
+            attempt.snapshot_starts(claim)
+            assert claim.begin_attempt(saved).before.showing == showing
+        }
+        // Now none is. Another one is from an older red, which has gone on with the session and left the note.
+        assert claim.begin_attempt(6).before.showing == 6
+        assert next_start(claim, 7)? == (.Again, false)
+    }
+}
+
+test "a session that can't be shown even plainly stays as it is, with a way to try again" {
+    provide { red.system.file_io.TestFiles } {
+        let dir = session_temp()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let store = test_owner(std.path.OsPath.from_str(dir.path()), "early", clean_image())?
+        let note = store.directory.join_str(EARLY_ENDS)
+        let claim = test_claim(store)?
+        defer EditorClaim.release(move claim)?
+        for ends in 0u64..8 {
+            let attempt = claim.begin_attempt(NOW)
+            // Without an older snapshot, and with one that this attempt has gone back to, or an earlier one.
+            assert (try attempt.check_left(false)).is_err() == (ends >= 4)
+            assert (try attempt.check_left(true)).is_ok()
+            attempt.was_archived = true
+            assert (try attempt.check_left(true)).is_err() == (ends >= 6)
+            attempt.journal_is_done(claim, ends == 5)
+        }
+        let before = std.sys.Fs.read_text_os(note)?
+        let attempt = claim.begin_attempt(NOW)
+        let assert .Err(.Invalid(message)) = try attempt.check_left(false)
+        assert message.contains("even plainly") && message.contains(EARLY_ENDS) && message.contains(FAILED_JOURNALS)
+        attempt.take_back(claim)?
+        assert std.sys.Fs.read_text_os(note)? == before
+        std.sys.Fs.remove(note.to_str_lossy())?
+        assert next_start(claim)? == (.Again, false)
+    }
+}
+
+test "a full disk never makes an early end count against the journal" {
+    provide { red.system.file_io.TestFiles } {
+        let dir = session_temp()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let store = test_owner(std.path.OsPath.from_str(dir.path()), "early", clean_image())?
+        let note = store.directory.join_str(EARLY_ENDS)
+        let claim = test_claim(store)?
+        defer EditorClaim.release(move claim)?
+        ends_early(claim, true)
+        // The second try gets through the journal, and only then the disk is full. Now red ends while it draws.
+        let attempt = claim.begin_attempt(NOW)
+        provide { NoRoom } { attempt.journal_is_done(claim, false) }
+        assert !std.sys.Fs.exists_os(note)?
+        assert next_start(claim)? == (.Again, false)
+
+        // Full from the start. What the note says stays true, and it's all there is to go by.
+        for _ in 0..2 { ends_early(claim, false) }
+        let before = std.sys.Fs.read_text_os(note)?
+        provide { NoRoom } {
+            for _ in 0..2 { ends_early(claim, false) }
+            assert next_start(claim)? == (.Once, true)
+        }
+        assert std.sys.Fs.read_text_os(note)? == before
+    }
+}
+
+test "a note about early ends that can't be read or written changes nothing" {
+    provide { red.system.file_io.TestFiles } {
+        let dir = session_temp()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let store = test_owner(std.path.OsPath.from_str(dir.path()), "early", clean_image())?
+        let note = store.directory.join_str(EARLY_ENDS)
+        let claim = test_claim(store)?
+        defer EditorClaim.release(move claim)?
+        for text in ["", "not a note", r#"{"version":1,"repeating":0,"showing":3}"#, "[${"1,".repeat(3000)}1]"] {
+            // Private already, because the first start has made it.
+            ends_early(claim, false)
+            std.sys.Fs.write_os(note, std.bytes.of_str(text))?
+            assert next_start(claim)? == (.Once, false)
+            // That one has removed it, so the start after that counts again.
+            assert next_start(claim)? == (.Again, false)
+        }
+        std.sys.Fs.create_dir_os(note)?
+        for _ in 0..3 { ends_early(claim, false) }
+        let attempt = claim.begin_attempt(NOW)
+        assert attempt.replay_rule() == .Once && !attempt.is_careful()
+        // Whoever has put something else there can have it.
+        assert (try attempt.take_back(claim)).is_err() && std.sys.Fs.exists_os(note)?
+    }
+}
+
+test "a marked journal is repeated again only if the rule allows it and nothing is archived" {
+    provide { red.system.file_io.TestFiles } {
+        let dir = session_temp()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let store = test_owner(std.path.OsPath.from_str(dir.path()), "early", clean_image())?
+        let claim = test_claim(store)?
+        defer EditorClaim.release(move claim)?
+        let first = prepare_archive(claim)?
+        let snapshot = read_generation(claim.directory, LATEST, .Recover)?
+        let marker = store.directory.join_str(REPLAY_MARKER)
+        let written = std.sys.Fs.stat_os(marker)?.file_id()
+        // The marker stays where it is, so a crash at any moment still finds it.
+        let steps: u64 = 0
+        let .Replay(second) = begin_replay(claim, snapshot, { _ => steps += 1 }, .Again)? else { assert false }
+        assert second == first && steps == 0 && std.sys.Fs.stat_os(marker)?.file_id() == written
+        assert read_test_actions(claim, second)?.tail == .Incomplete
+        for rule in [ReplayRule.Once, ReplayRule.Never] {
+            let .SetAside(third) = begin_replay(claim, snapshot, { _ => () }, rule)? else { assert false }
+            assert third == second
+        }
+
+        let config = store.directory.join_str("config")
+        let _ = set_aside(claim, config, second, { _ => () })?
+        let .SetAside(archived) = begin_replay(claim, snapshot, { _ => () }, .Again)? else { assert false }
+        assert archived.archived_journal_sha256.is_some()
+    }
+}
+
+test "after the last try, a journal goes into the archive even without a marker" {
+    provide { red.system.file_io.TestFiles } {
+        let dir = session_temp()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let store = test_owner(std.path.OsPath.from_str(dir.path()), "early", clean_image())?
+        let claim = test_claim(store)?
+        defer EditorClaim.release(move claim)?
+        // All of it is in the snapshot, so there's nothing to put away.
+        let writer = start_test_journal(claim)?
+        JournalWriter.close(move writer)?
+        let covered = read_generation(claim.directory, LATEST, .Recover)?
+        assert begin_replay(claim, covered, { _ => () }, .Never)? is .SnapshotOnly
+        std.sys.Fs.remove(store.directory.join_str(JOURNAL_NAME).to_str_lossy())?
+
+        abandon_replay(claim, prepare_archive(claim)?, { _ => () })?
+        let snapshot = read_generation(claim.directory, LATEST, .Recover)?
+        let journal = std.sys.Fs.read_os(store.directory.join_str(JOURNAL_NAME))?
+        let .SetAside(marker) = begin_replay(claim, snapshot, { _ => () }, .Never)? else { assert false }
+        let kept = set_aside(claim, store.directory.join_str("config"), marker, { _ => () })?
+        assert std.sys.Fs.read_os(kept.archive.join_str(JOURNAL_NAME))? == journal
+    }
+}
+
+test "the cleanup of old sessions takes the note about early ends along" {
+    provide { red.system.file_io.TestFiles } {
+        let dir = session_temp()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let store = test_owner(std.path.OsPath.from_str(dir.path()), "early", clean_image())?
+        let claim = test_claim(store)?
+        defer EditorClaim.release(move claim)?
+        ends_early(claim, false)
+        let .Some(old) = inspect_old_session(claim)? else { assert false }
+        assert old.leaves.contains(EARLY_ENDS)
+    }
+}
