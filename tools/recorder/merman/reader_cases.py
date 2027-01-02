@@ -121,3 +121,10 @@ cases("xychart_semicolon", "xychart", "xychart-beta\n", [
     "accDescr: a; b\nx-axis [a, b]\nbar [1, 2]", "accTitle : a; bar [3, 4]\nbar [1, 2]", "  accTitle: a; b;\nbar [1, 2]; line [2, 1]",
     "title One; accTitle: a; b\nbar [1, 2]", "ACCTITLE: a; b\nbar [1, 2]",
 ])
+
+# A state that is named before it is declared as a fork or a choice.
+cases("state_declared_late", "state", "stateDiagram-v2\n", [
+    "A --> c\nstate c <<fork>>\nc --> B", "state c <<fork>>\nA --> c\nc --> B", "A --> c\nstate c <<choice>>\nc --> B", "state c <<choice>>\nA --> c\nc --> B",
+    "A --> c\nc --> B\nstate c <<join>>", "state F {\nA --> c\nstate c <<fork>>\nc --> B\n}", "state F {\nA --> c\n}\nstate c <<fork>>", "c : text\nstate c <<fork>>\nA --> c",
+    "state c\nstate c <<choice>>\nA --> c", "state c <<fork>>\nstate c <<choice>>\nA --> c",
+])
