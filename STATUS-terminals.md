@@ -54,6 +54,12 @@ The same: the cursor's shape, key hints, prompts and their completion, the comma
 
 - **3166, which Rust red can't play in time:** both finished programs get through and end with the same text. Rust red's slowest key is a `q` that repeats a macro ten times, with 284 s, and the port needs 3 s for it. The port's slowest was a `C` with 124 s, which is 5 s since 227f1bd2 (Rust red: 3 s). `BUGS.md` has the cause.
 
+**And once more with the new sorts** (9ba79603): plain 4000 to 4299 and auto 2000 to 2249, 548 sequences that Rust red could play. 545 are the same, and with the old sorts the same three differ at the same keys:
+
+- **4055 and 2242:** the lone carriage return again.
+- **2173, open:** one row of scrolling, in its shortest form `210o<C-d>` in a window of 60 columns and 14 rows, with `scrolloff` 99. Like 1018, the cause isn't checked.
+- **4168 and 4171** weren't recorded, but the finished programs end with the same text and need at most 0.5 s for a key.
+
 **Typing without an undo step:** `resume_felix_insertion` in `insert_keys/stop.blood` opens one whenever Helix's session still types and something else has ended the typing. In Rust red, that text is missing in the undo history. An action that starts typing the Vim way while Helix's session is in Normal leaves its step open, as in Rust red, and the next edit joins it.
 
 **Crashes in Helix mode:** `tools/crash-red --helix` (branch `crash-helix`, 1453d283) ends red at a random place while it edits two files, with many selections, shell commands and steps through the history, and then compares what `--resume` brings back. With the finished program of 8add11ce, all 200 random runs passed on 2027-01-01. With a port that saves one action too late, 11 of 24 runs noticed it. In 4 of the 200, `--resume` was killed too: red then shows its last snapshot and says that later edits are missing. Not covered: big files, two reds on one file, and a crash of the whole computer.
