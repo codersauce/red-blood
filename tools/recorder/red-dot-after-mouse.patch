@@ -1,0 +1,554 @@
+--- a/src/editor/file_vim/apply.rs
++++ b/src/editor/file_vim/apply.rs
+@@ -1,8 +1,9 @@
+ //! Apply revision-checked operations to Red's native transaction, history and plugin services.
+ 
+-use super::{REPEAT_HOST_CHANGE, REPEAT_VISUAL_JOIN};
++use super::{REPEAT_HOST_CHANGE, REPEAT_VISUAL_COMMAND};
+ use crate::editor::{
+-    set_line_ending, Action, Editor, KeyAction, Mode, RenderBuffer, Runtime, TextRange,
++    set_line_ending, Action, Editor, KeyAction, Mode, RenderBuffer, Runtime, TextPosition,
++    TextRange,
+ };
+ use crossterm::event::{Event, KeyCode, KeyModifiers};
+ use vimlet::{
+@@ -38,11 +39,11 @@
+             let Some(change) = self
+                 .last_semantic_change
+                 .clone()
+-                .filter(|_| [REPEAT_HOST_CHANGE, REPEAT_VISUAL_JOIN].contains(&command.id))
++                .filter(|_| [REPEAT_HOST_CHANGE, REPEAT_VISUAL_COMMAND].contains(&command.id))
+             else {
+                 return Ok(HostOutcome::Rejected);
+             };
+-            let count = if command.id == REPEAT_VISUAL_JOIN {
++            let count = if command.id == REPEAT_VISUAL_COMMAND {
+                 1
+             } else {
+                 count
+@@ -248,6 +249,8 @@
+         }
+         let paste = matches!(semantic, Some(vimlet::Action::Paste { .. }));
+         let visual = self.is_visual();
++        let lines_column =
++            (self.mode == Mode::VisualLine).then(|| self.cursor_text_position().character);
+         if visual {
+             self.execute(&Action::EnterMode(Mode::Normal), buffer, runtime)
+                 .await?;
+@@ -414,6 +417,25 @@
+                         self.insertion_edited(from);
+                     }
+                 } else {
++                    // Insert mode goes on in the same column after whole lines are deleted, and
++                    // after pasted text.
++                    let insert_at = match (semantic, lines_column) {
++                        (
++                            Some(vimlet::Action::Operate {
++                                operator: Operator::Delete,
++                                ..
++                            }),
++                            Some(column),
++                        ) => TextPosition::new(pos.line, column),
++                        _ if paste
++                            && edits.iter().any(|edit| !edit.inserted.is_empty())
++                            && edits.iter().all(|edit| !edit.inserted.contains('\n')) =>
++                        {
++                            TextPosition::new(pos.line, pos.character + 1)
++                        }
++                        _ => pos,
++                    };
++                    self.mouse_selection.insert_return_goes_to(insert_at);
+                     self.move_to_text_position(pos);
+                     self.window_mut().cx =
+                         self.window().cx.min(self.line_length().saturating_sub(1));
+--- a/src/editor/file_vim/bindings.rs
++++ b/src/editor/file_vim/bindings.rs
+@@ -61,7 +61,7 @@
+     }
+ 
+     pub(in crate::editor) fn file_binding(&mut self, ev: &Event, mapping: KeyAction) -> KeyAction {
+-        if self.learn_session.is_some() || self.mouse_selection.returns_to_insert() {
++        if self.learn_session.is_some() {
+             return mapping;
+         }
+         let Event::Key(event) = ev else {
+@@ -153,6 +153,10 @@
+             [Action::JoinLines(n)] => (Vim::Join { spaces: true }, usize::from(*n)),
+             [Action::JoinLinesKeepSpaces(n)] => (Vim::Join { spaces: false }, usize::from(*n)),
+             [Action::EnterMode(Mode::Normal)] if self.is_visual() => {
++                if self.mouse_selection.returns_to_insert() {
++                    // Insert mode goes on at the end of the selection, even after the line.
++                    return mapping;
++                }
+                 self.sync_file_mode();
+                 return KeyAction::Single(Action::VimletInput(Input::key(Key::Escape)));
+             }
+@@ -186,7 +190,10 @@
+                     prefix,
+                 )
+             }
+-            [Action::JoinLines(n), Action::EnterMode(Mode::Normal)] if self.is_visual() => {
++            // Red's own command also joins the next line to a single one.
++            [Action::JoinLines(n), Action::EnterMode(Mode::Normal)]
++                if self.is_visual() && !self.mouse_selection.returns_to_insert() =>
++            {
+                 (Vim::Join { spaces: true }, usize::from(*n))
+             }
+             [Action::ChangeSelection] if self.is_visual() => (
+--- a/src/editor/file_vim/insertion.rs
++++ b/src/editor/file_vim/insertion.rs
+@@ -1,9 +1,14 @@
+ //! Edits that Insert-mode keys make inside the insertion that Vimlet records for dot.
+ 
+-use super::FileVim;
++use super::{FileGeometry, FileVim};
+ use crate::config::EditingModel;
++use crate::editing::RopeText;
+ use crate::editor::{insert_keys::InsertEdit, Action, Editor, RenderBuffer, Runtime, TextPosition};
+-use vimlet::{Binding, Command, HostCommand, Input, Key, Lifecycle, Mode};
++use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
++use vimlet::{
++    Binding, Command, HostCommand, HostOutcome, HostResult, Input, InputOrigin, Key, Lifecycle,
++    Mode, Step,
++};
+ 
+ /// The host commands from this number on are entries of [`InsertEdits`].
+ const FIRST_EDIT: u64 = 16;
+@@ -78,6 +83,60 @@
+         if !self.file_vim.inserting() && self.vim_insertion_takes_keys() {
+             self.file_vim.restart_insertion();
+         }
++    }
++
++    /// Lets dot repeat what was typed so far, because the mouse is about to move the cursor.
++    /// Call [`Self::record_insertion_anew`] after that.
++    pub(in crate::editor) fn end_recorded_insertion(&mut self) {
++        if !self.is_insert() || !self.vim_insertion_takes_keys() {
++            return;
++        }
++        if self.file_insertion_is_running() {
++            self.break_vim_insertion();
++        } else if let Some(mut change) = self.pending_semantic_change.take() {
++            if change.buffer_id == self.current_buffer().id() {
++                let escape = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
++                change.events.push(Event::Key(escape));
++                self.keep_semantic_change(change);
++            }
++        }
++        self.begin_semantic_change(/*inserting*/ true);
++    }
++
++    /// Ends Vimlet's recording as an arrow key does, but leaves the cursor and the text alone.
++    fn break_vim_insertion(&mut self) {
++        let mut vim = std::mem::take(&mut self.file_vim);
++        let rope = RopeText(self.current_buffer().contents_snapshot());
++        let geometry = FileGeometry(self.active_tab_stops().clone());
++        let view = self.file_view(&rope, &geometry);
++        let mut arrow = Input::key(Key::Left);
++        // Nobody typed it, so it doesn't belong in a macro that is being recorded.
++        arrow.origin = InputOrigin::Injected;
++        if let Step::HostOperation(op) = vim.session.handle(&mut vim.state, arrow, view) {
++            let result = HostResult {
++                operation: op.id,
++                before: op.expected,
++                after: view.version,
++                cursor: view.cursor,
++                selection: None,
++                outcome: HostOutcome::Applied {
++                    edits: vec![],
++                    changed: false,
++                },
++            };
++            vim.session.resume(&mut vim.state, result, view);
++        }
++        self.file_vim = vim;
++    }
++
++    /// From here on, dot repeats only what is typed now.
++    pub(in crate::editor) fn record_insertion_anew(&mut self) {
++        if !self.is_insert() || !self.vim_insertion_takes_keys() || self.current_buffer().terminal {
++            return;
++        }
++        self.file_vim.restart_insertion();
++        self.file_vim.document = Some(self.file_version());
++        self.begin_semantic_change(/*inserting*/ true);
+     }
+ 
+     /// Whether typed text goes to an insertion that Vimlet records.
+--- a/src/editor/file_vim.rs
++++ b/src/editor/file_vim.rs
+@@ -28,7 +28,7 @@
+ 
+ pub(super) const REPEAT_HOST_CHANGE: u64 = 1;
+ /// Like the one above, but a count before `.` does not matter, as in Neovim.
+-const REPEAT_VISUAL_JOIN: u64 = 3;
++pub(super) const REPEAT_VISUAL_COMMAND: u64 = 3;
+ 
+ #[derive(Default)]
+ pub(super) struct FileVim {
+@@ -278,6 +278,9 @@
+                     | Action::DeleteToLineStart
+                     | Action::InsertRegister
+                     | Action::InsertFromRegister(_)
++                    // These end the recorded insertion themselves if the cursor moves.
++                    | Action::MousePress { .. }
++                    | Action::MouseDrag { .. }
+             ) && self.file_vim.document == Some(self.file_version())
+             {
+                 return Ok(false);
+@@ -455,6 +458,8 @@
+             }
+         }
+         let join = self.join_to_repeat(&input);
++        let selected_by_mouse = self.mouse_visual_allows_line_end();
++        self.mouse_selection.hold_insert_return();
+         // Native insert and mode hooks dispatch nested actions. They share the open Red
+         // transaction, while this invocation retains the outstanding Vimlet operation.
+         let mut vim = std::mem::take(&mut self.file_vim);
+@@ -497,13 +502,19 @@
+         self.end_register_use(&mut vim, command);
+         self.file_vim = vim;
+         if let Some((_, join)) = join.filter(|(before, _)| *before != self.file_version()) {
+-            self.file_vim.session.record_host_change(REPEAT_VISUAL_JOIN);
++            self.file_vim
++                .session
++                .record_host_change(REPEAT_VISUAL_COMMAND);
+             self.last_semantic_change =
+                 Some(SemanticChange::Recipe(vec![SemanticChangeStep::Action(
+                     Action::VimletInput(join),
+                 )]));
+         }
+-        result
++        result?;
++        if selected_by_mouse && self.is_insert() {
++            self.record_text_after_mouse_change();
++        }
++        self.resume_insert_return(buffer, runtime).await
+     }
+ 
+     /// Vimlet joins a selection, but fails when `.` repeats that. So `.` joins as many lines
+--- a/src/editor/mouse.rs
++++ b/src/editor/mouse.rs
+@@ -56,18 +56,44 @@
+     last_scroll: Instant,
+ }
+ 
++/// Insert mode comes back after the command that is running on the selection.
++struct HeldInsertReturn {
++    owner: MouseSelectionOwner,
++    /// Where the command left the cursor, which can be after the last character of a line.
++    cursor: Option<TextPosition>,
++}
++
+ #[derive(Default)]
+ pub(super) struct MouseSelectionState {
+     pub(super) gesture: Option<MouseGesture>,
+     pub(super) last_click: Option<MouseClick>,
+     return_to_insert: Option<MouseSelectionOwner>,
++    held_return: Option<HeldInsertReturn>,
+     visual_owner: Option<MouseSelectionOwner>,
++    /// What dot repeats if Red's own command changes the text after this revision.
++    command_to_repeat: Option<(u64, Vec<SemanticChangeStep>)>,
+ }
+ 
+ impl MouseSelectionState {
+     pub(super) fn returns_to_insert(&self) -> bool {
+         self.return_to_insert.is_some()
+     }
++
++    /// Keeps Insert mode from coming back before a command on the selection has ended.
++    pub(super) fn hold_insert_return(&mut self) {
++        self.held_return = self.return_to_insert.take().map(|owner| HeldInsertReturn {
++            owner,
++            cursor: None,
++        });
++    }
++
++    /// Notes where the command leaves the cursor, because Normal mode can't keep it at the end
++    /// of a line.
++    pub(super) fn insert_return_goes_to(&mut self, cursor: TextPosition) {
++        if let Some(held) = &mut self.held_return {
++            held.cursor = Some(cursor);
++        }
++    }
+ }
+ 
+ impl Editor {
+@@ -150,6 +176,104 @@
+         false
+     }
+ 
++    /// Prepares dot for Red's own commands on whole lines, because Vimlet doesn't record them.
++    /// Call this with the command for a selection that returns to Insert mode.
++    pub(super) fn command_on_inserting_selection(&mut self, action: KeyAction) -> KeyAction {
++        self.mouse_selection.command_to_repeat = None;
++        let command = match &action {
++            KeyAction::Repeating(_, inner) => inner.as_ref(),
++            action => action,
++        };
++        let KeyAction::Multiple(actions) = command else {
++            return action;
++        };
++        let ([command, Action::EnterMode(Mode::Normal)], Some(selection)) =
++            (actions.as_slice(), self.selection)
++        else {
++            return action;
++        };
++        let lines = selection.y0.abs_diff(selection.y1) + 1;
++        let count = u16::try_from(lines).unwrap_or(u16::MAX);
++        let (command, steps) = match command {
++            // These leave Visual mode by themselves. Leaving once more would end Insert mode too.
++            Action::JoinLines(_) => (
++                KeyAction::Single(command.clone()),
++                vec![Action::JoinLines(count)],
++            ),
++            Action::JoinLinesKeepSpaces(_) => (
++                KeyAction::Single(command.clone()),
++                vec![Action::JoinLinesKeepSpaces(count)],
++            ),
++            Action::FormatSelection | Action::ToggleCommentSelection => {
++                let mut steps = vec![Action::EnterMode(Mode::VisualLine)];
++                steps.extend(std::iter::repeat_n(Action::MoveDown, lines - 1));
++                steps.extend(actions.iter().cloned());
++                (KeyAction::Multiple(actions.clone()), steps)
++            }
++            _ => return action,
++        };
++        let steps = steps.into_iter().map(SemanticChangeStep::Action).collect();
++        self.mouse_selection.command_to_repeat = Some((self.current_buffer().revision(), steps));
++        command
++    }
++
++    /// Lets dot repeat the command of [`Self::command_on_inserting_selection`] if it changed
++    /// the text.
++    pub(super) fn repeat_command_on_inserting_selection(&mut self) {
++        if let Some((revision, steps)) = self.mouse_selection.command_to_repeat.take() {
++            if self.current_buffer().revision() != revision {
++                self.file_vim
++                    .session
++                    .record_host_change(file_vim::REPEAT_VISUAL_COMMAND);
++                self.file_vim.forget_repeat_register();
++                self.last_semantic_change = Some(SemanticChange::Recipe(steps));
++            }
++        }
++    }
++
++    /// Goes back to Insert mode after the command that [`MouseSelectionState::hold_insert_return`]
++    /// waited for.
++    pub(super) async fn resume_insert_return(
++        &mut self,
++        buffer: &mut RenderBuffer,
++        runtime: &mut Runtime,
++    ) -> anyhow::Result<()> {
++        let Some(held) = self
++            .mouse_selection
++            .held_return
++            .take()
++            .filter(|held| self.mouse_owner_matches(held.owner))
++        else {
++            return Ok(());
++        };
++        if self.is_visual() {
++            self.mouse_selection.return_to_insert = Some(held.owner);
++        } else if self.is_normal() {
++            if let Some(cursor) = held.cursor {
++                self.move_to_insert_text_position(cursor);
++            }
++            self.execute_enter_mode(Mode::Insert, buffer, runtime)
++                .await?;
++            self.record_insertion_anew();
++        }
++        Ok(())
++    }
++
++    /// `c` on a mouse selection goes on typing. Nothing but Vimlet knows what it changed, so if
++    /// Vimlet's recording ends early, dot repeats only the typed text.
++    pub(super) fn record_text_after_mouse_change(&mut self) {
++        let has_recipe = self
++            .pending_semantic_change
++            .as_ref()
++            .is_some_and(|change| change.repeat_recipe.is_some());
++        if !has_recipe {
++            self.begin_semantic_change(/*inserting*/ true);
++            if let Some(change) = &mut self.pending_semantic_change {
++                change.vimlet = true;
++            }
++        }
++    }
++
+     pub(super) fn handle_captured_mouse_selection(
+         &mut self,
+         event: &MouseEvent,
+@@ -305,7 +429,13 @@
+                 self.execute_enter_mode(Mode::Normal, buffer, runtime)
+                     .await?;
+             }
++            if !same_window {
++                self.end_recorded_insertion();
++            }
+             self.set_active_window(index);
++            if !same_window {
++                self.record_insertion_anew();
++            }
+             self.mouse_selection.return_to_insert = None;
+             let local_y = pointer.y.saturating_sub(window.position.y);
+             if local_y < self.window_content_top(&window) {
+@@ -377,8 +507,20 @@
+                 return self.render(buffer);
+             }
+             self.clear_multi_cursor();
+-            self.execute(&Action::SetCursor(point.x, point.y), buffer, runtime)
+-                .await?;
++            // As in Neovim, the insertion goes on if the cursor is there already.
++            let stays = same_window
++                && self.is_insert()
++                && self.vim_insertion_takes_keys()
++                && point == Point::new(self.window().cx, self.buffer_line());
++            if !stays {
++                self.end_recorded_insertion();
++                self.execute(&Action::SetCursor(point.x, point.y), buffer, runtime)
++                    .await?;
++                if self.is_insert() {
++                    self.insertion_cursor_moved();
++                    self.record_insertion_anew();
++                }
++            }
+             let owner = MouseSelectionOwner {
+                 window: window.id,
+                 buffer: self.current_buffer().id(),
+@@ -521,6 +663,7 @@
+                 .map(|window| self.mouse_buffer_point(window, pointer));
+             if !gesture.started {
+                 if self.is_insert() {
++                    self.end_recorded_insertion();
+                     self.execute_enter_mode(Mode::Normal, buffer, runtime)
+                         .await?;
+                 }
+--- a/src/editor.rs
++++ b/src/editor.rs
+@@ -1027,6 +1027,9 @@
+     vimlet: bool,
+     buffer_id: BufferId,
+     base_revision: u64,
++    /// The mouse moved the insertion to a new place, and the events start there, in Insert
++    /// mode.
++    inserting: bool,
+     events: Vec<Event>,
+     repeat_recipe: Option<PendingSemanticRecipe>,
+ }
+@@ -12238,6 +12241,9 @@
+                 semantic_can_start,
+             );
+         }
++        if self.mouse_selection.returns_to_insert() {
++            action = action.map(|action| self.command_on_inserting_selection(action));
++        }
+         drop(resolve_span);
+         let navigation_action = action.as_ref().is_some_and(KeyAction::is_navigation);
+         if let Some(action) = action {
+@@ -12617,13 +12623,7 @@
+             if !semantic_can_start {
+                 return;
+             }
+-            self.pending_semantic_change = Some(PendingSemanticChange {
+-                vimlet: false,
+-                buffer_id: self.current_buffer().id(),
+-                base_revision: self.current_buffer().revision(),
+-                events: Vec::new(),
+-                repeat_recipe: None,
+-            });
++            self.begin_semantic_change(/*inserting*/ false);
+         }
+ 
+         if let Some(change) = &mut self.pending_semantic_change {
+@@ -12631,6 +12631,17 @@
+         }
+     }
+ 
++    fn begin_semantic_change(&mut self, inserting: bool) {
++        self.pending_semantic_change = Some(PendingSemanticChange {
++            vimlet: false,
++            buffer_id: self.current_buffer().id(),
++            base_revision: self.current_buffer().revision(),
++            inserting,
++            events: Vec::new(),
++            repeat_recipe: None,
++        });
++    }
++
+     fn record_macro_event(&mut self, event: &Event) {
+         if let Some(key) = Self::file_macro_key(event) {
+             if let Err(error) = self.file_vim.session.record_key(&key) {
+@@ -12686,27 +12697,39 @@
+             .pending_semantic_change
+             .take()
+             .expect("completed semantic change must exist");
+-        if self.current_buffer().revision() != change.base_revision && !change.events.is_empty() {
+-            if change.vimlet {
+-                return;
+-            }
+-            self.file_vim
+-                .session
+-                .record_host_change(file_vim::REPEAT_HOST_CHANGE);
+-            self.file_vim.forget_repeat_register();
+-            self.last_semantic_change = Some(if let Some(mut recipe) = change.repeat_recipe {
+-                recipe.steps.extend(
+-                    change
+-                        .events
+-                        .into_iter()
+-                        .skip(recipe.consumed_events)
+-                        .map(SemanticChangeStep::Input),
+-                );
+-                SemanticChange::Recipe(recipe.steps)
+-            } else {
+-                SemanticChange::Input(change.events)
++        self.keep_semantic_change(change);
++    }
++
++    /// Lets dot repeat `change`, unless it changed nothing or Vimlet has recorded it.
++    fn keep_semantic_change(&mut self, change: PendingSemanticChange) {
++        if self.current_buffer().revision() == change.base_revision
++            || change.events.is_empty()
++            || change.vimlet
++        {
++            return;
++        }
++        self.file_vim
++            .session
++            .record_host_change(file_vim::REPEAT_HOST_CHANGE);
++        self.file_vim.forget_repeat_register();
++        let (mut steps, consumed_events) = change
++            .repeat_recipe
++            .map_or_else(Default::default, |recipe| {
++                (recipe.steps, recipe.consumed_events)
+             });
++        if change.inserting {
++            steps.insert(
++                0,
++                SemanticChangeStep::Action(Action::EnterMode(Mode::Insert)),
++            );
+         }
++        let events = change.events.into_iter().skip(consumed_events);
++        self.last_semantic_change = Some(if steps.is_empty() {
++            SemanticChange::Input(events.collect())
++        } else {
++            steps.extend(events.map(SemanticChangeStep::Input));
++            SemanticChange::Recipe(steps)
++        });
+     }
+ 
+     fn advance_semantic_change_past_history(&mut self, previous_revision: u64) {
+@@ -18857,7 +18880,12 @@
+                 focused.cy = cursor.y.saturating_sub(cursor.vtop);
+                 focused.cx = cursor.x;
+                 self.refresh_cursor_goal();
+-                return self.execute_enter_mode(Mode::Insert, buffer, runtime).await;
++                let quit = self
++                    .execute_enter_mode(Mode::Insert, buffer, runtime)
++                    .await?;
++                self.repeat_command_on_inserting_selection();
++                self.record_insertion_anew();
++                return Ok(quit);
+             }
+             Ok(false)
+         })
