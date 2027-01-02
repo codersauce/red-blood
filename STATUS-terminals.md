@@ -1,12 +1,22 @@
 # Where the terminals stand
 
-For a session that starts fresh. Session Port terminals, branch `terminals`. Last updated 2026-12-31. The plan and the list of C functions are in `TERMINALS.md`.
+For a session that starts fresh. Session Port terminals, branch `terminals`. Last updated 2027-01-02. The plan and the list of C functions are in `TERMINALS.md`.
 
 ## Helix mode: what the review left open
 
 From the review of `with-helix` against Rust red (881ac1915) on 2026-12-31. The repairs are in `helix-repairs`, one commit each. Nothing below is known to lose text or to end red. Line numbers are from a6a37622.
 
 **Next:** new random keys with `compare-keys --helix`. The repair of 8 is on the branch `helix-changed-files`, all others are on `helix-repairs`.
+
+**Where Helix mode has another default or path than Vim mode,** compared with Rust red (624916cf) on 2027-01-02. Different and repaired:
+
+- **Defaults:** `wrap` and `scrolloff`, if the config doesn't set them (`helix-view-defaults`).
+- **Windows at the cursor,** such as hover help and diagnostics, used the column that only Vim mode remembers (`helix-cursor-places`, like the rest of this list). So did the column that a plugin asks for.
+- **The guide** was told Vim's keys, its undo didn't bring Helix selections back, and it ended typing the Vim way. After an edit of the guide in the middle of an insertion and the guide's undo, the next `u` then ended red (a failed assertion in `edit/replace_range.blood`, seen in the test without the repair).
+
+The same: the cursor's shape, key hints, prompts and their completion, the command palette, pickers, the mouse, windows, Markdown, suggestions, signature help, snippets and undo. Some of that is only read, not played. Neither program can change the mode while it runs, and the settings have no entry for it.
+
+**`tools/compare-starts RUST PORT`** starts both finished programs with an empty home and only the line for the mode, and compares the screens, the cursor's place and shape, and the saved text. 14 scenes, all the same at 9f7f83b6. With a program from before the repair of the defaults, the two scenes that were played differ from the first screen on.
 
 **Measured:**
 
