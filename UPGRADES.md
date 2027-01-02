@@ -61,7 +61,7 @@ What we learned from each new version, so that the next evaluation can start her
 
 Two parts of the measurement are missing, because the disk got too full: short repeated runs of `blood test` after a comment or no change, and `blood test --list`.
 
-**The finished program is as fast as before.** `tools/time-red` played 32 scenarios with both builds in turns, 5 rounds each: 1.00 in time and 1.01 in instructions over all of them, where more than 1 means that 0.0.30 is better. Saving the session twice with 60 MB of text took longer with 0.0.30 in all 5 rounds (0.85 in time, from 0.80 to 0.98), with the same number of instructions. That's being repeated.
+**The finished program is as fast as before.** `tools/time-red` played 32 scenarios with both builds in turns, 5 rounds each: 1.00 in time and 1.01 in instructions over all of them, where more than 1 means that 0.0.30 is better. Saving the session twice with 60 MB of text took longer with 0.0.30 in all 5 rounds (0.85 in time, from 0.80 to 0.98), with the same number of instructions. Over 20 more rounds it was the same (0.99, from 0.88 to 1.18), so that was chance.
 
 ### What changes without a word from the compiler
 
