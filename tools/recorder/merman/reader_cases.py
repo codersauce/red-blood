@@ -110,3 +110,14 @@ cases("architecture_line", "architecture", "architecture-beta\nservice a(server)
 cases("architecture_groups", "architecture", "architecture-beta\ngroup g(cloud)[G]\nservice a(server)[A] in g\nservice b(disk)[B]\n", [
     "a{group}:R -[reads]-> L:b", "a{group}:R --> L:b", "a:R -[reads]- L:b",
 ])
+
+# A text that doesn't fit on its line stands below the drawing, and can take several lines there.
+LONG = "reads and writes all of the orders, and sends a message for each of them"
+for width in (100, 60, 40):
+    case(f"architecture_long_text_{width}", "architecture",
+         f"architecture-beta\nservice a(server)[A]\nservice b(disk)[B]\na:R -[{LONG}]-> L:b", width)
+    case(f"c4_long_text_{width}", "c4", f'C4Context\nPerson(a, "A")\nSystem(b, "B")\nSystem(c, "C")\nRel(a, b, "{LONG}", "HTTPS")\nRel(b, c, "{LONG}")', width)
+cases("xychart_semicolon", "xychart", "xychart-beta\n", [
+    "accDescr: a; b\nx-axis [a, b]\nbar [1, 2]", "accTitle : a; bar [3, 4]\nbar [1, 2]", "  accTitle: a; b;\nbar [1, 2]; line [2, 1]",
+    "title One; accTitle: a; b\nbar [1, 2]", "ACCTITLE: a; b\nbar [1, 2]",
+])
