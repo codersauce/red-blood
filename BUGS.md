@@ -15,14 +15,14 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **Other ways in:** in a test, 41 of red's actions leave the same state when they run while typing, such as opening a file or starting the tutorial. Which of them a user can start that way hasn't been checked. Opening the result of an inline request while typing and a handoff to the agent's pane end red the same way in a test, but haven't been tried in a finished program.
 - **Rust red** doesn't stop. It goes on typing, but that text is missing in the undo history (read in 624916cf, `record_replace` in `src/undo.rs`).
 - **Status:** tried on 2027-01-02 in a finished program (57acc2cc). Its code for Flare, typing and undo steps is the same as in the twenty-second package. Vim mode isn't affected.
-- **To be repaired** in the twenty-third package. Flare's part is in `package-23`, and the repair for all ways is on `helix-typing-step`.
+- **Repaired** in the twenty-third package, for all ways: `resume_felix_insertion` in `red/editor/insert_keys/stop.blood`. Tests: `red/editor/felix/typing_step_tests.blood`.
 
 ### The port with Helix mode (up to the twenty-second package): a key can stop red for minutes with a huge number of selections
 
 - **Where:** four sorts in `pkg/felix_core` were written by hand, and their time grows with the square of the number of entries. They're behind every new set of selections, `:sort`, `&` and changes of surrounding pairs. Rust red uses its standard library.
 - **How bad it is:** in a random sequence with a text of 1.6 MB at the end, one `C` took 124 s. Rust red needs 3 s. In a small test, `:sort` with 100,000 selections wasn't done after 30 s. Nothing gets lost, and red goes on afterwards.
 - **Status:** tried on 2027-01-02 in finished programs (9bbe2f81 and Rust red 0.18.1). The twenty-second package has the same sorts.
-- **Repaired** on `helix-many-selections` (227f1bd2): the same `C` takes 5 s, and the text is the same as in Rust red. Test: `pkg/felix_core/many_selections_tests.blood`.
+- **Repaired** in the twenty-third package: the same `C` takes 5 s, and the text is the same as in Rust red. Test: `pkg/felix_core/many_selections_tests.blood`.
 
 ### The port with Helix mode (`main` since b878aac4): after going to another undo branch, a crash loses what was typed since the last snapshot
 
