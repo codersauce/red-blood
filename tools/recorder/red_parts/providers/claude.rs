@@ -1,6 +1,6 @@
 //! Random conversations between an editor, red's Claude backend and a stand-in for Claude Code, step by step.
 //!
-//! Each line of `claude_sessions.jsonl` is `{"sensitive": …, "model": …, "steps": [{"do": …, "frames": …, "events": …, "asks": …, "stale": …}]}`.
+//! Each line of `claude_sessions.jsonl` and `claude_answered_sessions.jsonl` is `{"sensitive": …, "model": …, "steps": [{"do": …, "frames": …, "events": …, "asks": …, "stale": …}]}`.
 //! `do` is `["command", …]`, `["message", …]` from Claude, or `["answer", number, …]` to an editor tool. The rest is what red
 //! did about it, as in the recordings of Codex. `WORK` stands for the folder that `folders` makes, `SESSION` for the
 //! conversation's id, and red's own requests are `red-1`, `red-2` and so on.

@@ -105,6 +105,16 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **Status:** tried on 2026-12-29 with the finished fourteenth package and 881ac1915, both the same.
 - **Repaired in the port** on `edits-while-typing`: in Insert mode, the cursor stays with its text, and so does the start of the insertion. Ctrl-U then deletes what was typed, before and after such an edit, and nothing older. Outside of Insert mode, since `selection-after-reload`: after a reload, a formatter or trimming, cursor, running selection and window follow the text. After an agent's or a server's edit, they're as in Rust red 881ac1915. Tests: `outside_edits_tests.blood`, `outside_edits_random_tests.blood` and `edits_while_typing_tests.blood` in `red/editor/edit`.
 
+### red 0.18.1 and the port: after a selection with the mouse in Insert mode, `.` runs the typed text as commands
+
+- **What happens:** in Insert mode you double-click a word, or drag over some text. Escape ends the selection, and you're back in Insert mode. You type something and press Escape. Now `.` doesn't insert that text again, it runs its letters as commands. After `dd`, the line is gone. Other texts can change, yank or record something.
+- **What's right:** the text that you type goes into the file as it should. A single click does no harm. `ZQ` doesn't quit.
+- **In Neovim** (0.12.1, tried with `i`, Ctrl-o, `v`, Escape, `dd`, Escape, `.`), `.` inserts the text again.
+- **Where:** `record_semantic_change_event` in `src/editor.rs:12595`, and in the port `red/editor/repeat/record.blood`. It collects the keys of a change from its start. The selection ends the insertion, and after Escape a new change starts when Insert mode is already on. So the key that started Insert mode is missing, and `.` plays the letters in Normal mode.
+- **Way out:** `u` takes the change back. Or press Escape twice after the selection, and then `i` again.
+- **Related:** in both reds, Ctrl-o, `v` and Escape in Insert mode end in Normal mode, in Neovim in Insert mode.
+- **Status:** tried on 2027-01-01 in the finished twenty-first package and in Rust red 0.18.1, both alike. Found with seed 8721 of `tools/compare-keys --more`. There, `q b` was typed, and `.` started to record a macro in Rust red. Open in both.
+
 ### red 881ac1915 and the port: after a key to another file in Insert mode, Ctrl-U can delete older text there
 
 - **Where:** `insertion_stop` in `src/editor/insert_keys.rs` and `red/editor/insert_keys/stop.blood`. It keeps the place where the insertion started in the old file.
@@ -774,6 +784,16 @@ On a drive that doesn't number its files, red asks before it repairs a file that
 - **Fix:** at the start, leave out a package that can't be read, and say so in a message that names it. Don't read the manifests of disabled ones there.
 - **Fixed in red** with 3e11bc81d (#588). Two gaps are left there: if the installation record itself is broken, `red plugin install` fails, although the message says to install the package again. Only `red plugin remove` helps. And `red plugin update --all` skips a damaged package without a word.
 - **The port** does what the newer red does, with recordings from it, also in the two gaps. Found by Ada in the review `plugins-review-session-data`.
+
+### red 0.18.1 and the port: a detached session that can't start on a full disk doesn't say why
+
+- **Where:** `bind_session` in `src/session_ipc/endpoint.rs`, and `wait_for_detached_owner` in `red/detach/owner.blood`. The session's process ends with "No space left on device", but its output goes to `/dev/null`.
+- **What happens:** on a full disk, `red --detach=work text` waits, and then only says "detached owner did not create its socket; run red --self-check". The self-check is about something else. No text is lost.
+- **Only the port up to the seventeenth package:** the same happens with the name of a session that was ended with `kill`, as `red --stop` suggests on a full disk. Rust red starts there, because it takes the old folder again. The port wanted a new folder for crash recovery, and `claim_session` in `red/startup.blood` only went on without one in a normal window.
+- **Also:** without a terminal, `--attach` to a session that's gone says "/dev/tty: Unknown error: 6" in the port, because it looks for the terminal first. Rust red says "Connection refused (os error 61)", and so does the port in a terminal.
+- **Way out:** make room, then start it again.
+- **Status:** tried by Port catch-up on macOS on 2026-12-30, with the published 0.18.1 and the port at 82cb54f2 and 08b3ac91.
+- **Fix:** since the eighteenth package, the port starts with the name of a killed session. A new name still fails there as in Rust red, and the message stays as it is until Rust red has a better one.
 
 ### The port: after dismissing the warning about crash recovery, only a hint about older text is left
 
@@ -1468,7 +1488,6 @@ None of them loses work, and the port does the same unless noted.
 | `src/undo.rs:157`, marks of a selection | After `gq` over several lines, the range has a line too many: `Vjgq` makes one line of two, and then `gvd` or `:'<,'>` also takes the line below, which nobody selected. In Neovim it's only the joined line. Confirmed with 881ac1915 and Neovim 0.12.2. **The port** does the same, also in the fourteenth package. After `u` it's right since the seventeenth package. |
 | `src/editor/file_vim`, the last line of a file | `dd` or `Vd` on the last line also takes the line break before it, so the file ends without one. In `one` and `two`, `Gdd` and `:w` leave `one` without a line break, Neovim leaves one. Confirmed with 881ac1915 and Neovim 0.12.2. The port does the same as red. |
 | `src/editor/file_vim`, `V` in Visual mode | `V` after `v` doesn't take whole lines: `vlVd` deletes two characters, in Neovim the line. Confirmed with 881ac1915 and Neovim 0.12.2. The port does the same as red. |
-| `src/editor.rs`, `join_line_range` | After `gJ` over a selection, `gv` selects what was selected before that, or says "last visual selection is not set". Joining forgets the selection before Visual mode ends. After `J`, which goes through vimlet, `gv` works, as in Neovim. The port keeps the selection after both, so `:'<,'>` after `gJ` changes other lines, too. |
 | `src/editor.rs`, `join_line_range` | `:join` over an empty line leaves a space at the end, as after `:2,4j` with two empty lines. If the first line is empty, there's a space at the start. Neovim leaves none, and neither does red's own `J`. The port leaves none. |
 | vimlet's `engine/put.rs`, join | `J` in Visual mode with only one line selected does nothing. Neovim joins at least two lines (`:help v_J`), and so does red's own `gJ`. The port does the same as red for both. |
 | vimlet's `engine/put.rs`, join, and `src/undo.rs:157` | After `J`, marks inside the joined lines move to the start or the end of the joined line, because vimlet replaces all of it at once. So `gv` selects the whole line, even if only a few characters were selected, and `gvd` or `gv~` changes all of it. Shortest: `one two` and an indented `three four`, then `wvjJ`, Escape, `gvd`. red deletes the whole line, Neovim leaves `one hree four`. It's the same if the selection was made earlier and `J` comes from the line above, and after undo and redo. `` `a `` jumps to the end of the line. Confirmed with 881ac1915 and Neovim 0.12.2. **The port** did the same up to the fifteenth package, also after `gJ`. Since the seventeenth, both ends of a selection stay on their text, as in Neovim, because following Rust red would delete text that nobody selected (decided by the first session, 2026-12-29). Ordinary marks stay as in Rust red. |

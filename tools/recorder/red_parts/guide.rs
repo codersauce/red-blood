@@ -316,6 +316,7 @@ fn exchange(random: &mut Random) -> (Exchange, Value) {
     let fact = |random: &mut Random| Fact {
         done: random.below(3) > 0, already: random.below(5) == 0, text: text(random), told: some(random, 3, |_| "Told instead, line 12 of a.rs".into()),
         key: some(random, 2, |r| ["Ctrl-w L", ":terminal, Ctrl-w H", "u"][r.below(3)].into()),
+        searching: false,
     };
     let long = random.below(8) == 0;
     let one = Exchange {

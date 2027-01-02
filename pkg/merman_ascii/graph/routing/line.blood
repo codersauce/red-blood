@@ -1,0 +1,234 @@
+// Finds a place for one line: simple shapes first, then a search, and if nothing fits, other lines have to move.
+// Ported from merman-ascii-graph-0.13.1/src/graph/routing.rs.
+namespace merman_ascii
+
+/// What's known so far about the place for a line.
+pub struct LineSearch {
+    pub owner: RouteOwner
+    pub forward: Option<StepDirection>
+    pub selected: Option<ScoredPlan> = .None
+    /// The line keeps to the way of its branch, which nothing may shorten.
+    pub keeps_branch: bool = false
+    /// The label of a line from a box to itself waits for the other ones there.
+    pub defers_labels: bool = false
+    pub needs_search: bool = false
+    pub is_independent: bool = false
+}
+
+pub fn LineSearch.is_loop(line: LineSearch) -> bool { line.owner.from == line.owner.to }
+
+/// Whether the plan so far could be better.
+pub fn LineSearch.could_improve(line: LineSearch, defers_labels: bool) -> bool {
+    let .Some(found) = line.selected else { return false }
+    found.needs_search(line.forward, defers_labels)
+}
+
+pub fn ScenePass.place_line(
+    mut pass: ScenePass,
+    input: RoutingInput,
+    layout: RoutedLayout,
+    move owner: RouteOwner,
+    move branch: Option<AllocatedBranch>,
+    mut work: RoutingWork,
+    mut budget: merman_model.GraphPlanningBudget,
+    mut ledger: merman_model.ResourceLedger
+) fails { merman_model.AsciiError } {
+    let forward = input.forward_direction(layout, owner, mut ledger)?
+    let is_independent = input.independent_incidents[owner.edge]
+    let line = LineSearch { owner: move owner, forward, is_independent }
+    line.try_shapes(move branch, pass.scene, input, layout, mut work, mut ledger)?
+    pass.account(mut budget, ledger)
+    line.defers_labels = line.is_loop() && line.owner.from < layout.box_count && !line.owner.labels.has_ends()
+    line.needs_search = line.selected.is_none()
+        || ((pass.is_quality || is_independent) && !line.keeps_branch && line.could_improve(line.defers_labels))
+    if line.needs_search || !line.defers_labels {
+        pass.settle_loops(mut line, input, layout, mut work, mut ledger)?
+    }
+    if line.needs_search && !pass.is_quality && line.selected.is_none() {
+        if pass.unblock(mut line, input, layout, mut work, mut budget, mut ledger)? { return }
+    }
+    if line.needs_search { pass.search(mut line, input, layout, mut work, mut budget, mut ledger)? }
+    if line.needs_search && !pass.is_quality && work.is_collecting {
+        let blockers = work.take_blockers() ?? []
+        if line.selected.is_none() && !line.is_loop() {
+            if pass.repair(line.owner, blockers, input, layout, mut work, mut budget, mut ledger)? { return }
+        }
+    }
+    if !line.keeps_branch && line.could_improve(line.defers_labels) { pass.quality_requested = true }
+    let .Some(found) = line.selected else { fail input.exhausted(line.owner.edge) }
+    let route = pass.scene.routes.len()
+    pass.scene.append_plan(input, layout, found.plan.clone(), line.owner.clone(), mut work, mut ledger)?
+    if !line.defers_labels { return pass.scene.allocate_labels(input, layout, route, mut work, mut ledger)? }
+    if pass.waiting_loops.is_none() { pass.waiting_loops = .Some(route) }
+}
+
+/// Loops, the way of the branch, and simple shapes.
+pub fn LineSearch.try_shapes(
+    mut line: LineSearch,
+    move branch: Option<AllocatedBranch>,
+    scene: SceneOccupancy,
+    input: RoutingInput,
+    layout: RoutedLayout,
+    mut work: RoutingWork,
+    mut ledger: merman_model.ResourceLedger
+) fails { merman_model.AsciiError } {
+    let loops = plan_self_loops(input, layout, line.owner, mut ledger)?
+    line.owner.boundary_groups = input.boundary_groups(line.owner.edge, mut ledger)?
+    line.selected = scene.best_loop(move loops, input, layout, line.owner, mut work, mut ledger)?
+    if branch is .Some(way) {
+        line.owner.branch = .Some(way.clone())
+        let found = scene.plan_branch(input, layout, line.owner, way, mut work, mut ledger)?
+        if found.is_some() {
+            line.selected = move found
+            line.keeps_branch = true
+            return
+        }
+        line.owner.branch = .None
+    }
+    if line.is_loop() && line.selected.is_some() { return }
+    let direct = scene.plan_direct_route(input, layout, line.owner, mut work, mut ledger)?
+    line.keep_better(move direct)
+}
+
+pub fn SceneOccupancy.best_loop(
+    scene: SceneOccupancy,
+    move loops: Vec<RoutePlan>,
+    input: RoutingInput,
+    layout: RoutedLayout,
+    owner: RouteOwner,
+    mut work: RoutingWork,
+    mut ledger: merman_model.ResourceLedger
+) -> Option<ScoredPlan> fails { merman_model.AsciiError } {
+    let best: Option<ScoredPlan> = .None
+    for plan in loops {
+        let admitted = scene.admit_candidate(input, layout, plan.clone(), owner, mut work, mut ledger)?
+        let .Some(found) = admitted else { continue }
+        if best is .Some(known) && found.score >= known.score { continue }
+        best = .Some(move found)
+    }
+    move best
+}
+
+/// Keeps the new plan only if it's better than the one so far.
+pub fn LineSearch.keep_better(mut line: LineSearch, move found: Option<ScoredPlan>) {
+    if found.is_none() { return }
+    if line.selected is .Some(known) && found is .Some(plan) {
+        if !RouteRank.of(plan, line.forward).is_better(RouteRank.of(known, line.forward)) { return }
+    }
+    line.selected = move found
+}
+
+/// Labels of loops that wait get their place now, so the plan so far may not fit any more.
+priv fn ScenePass.settle_loops(
+    mut pass: ScenePass,
+    mut line: LineSearch,
+    input: RoutingInput,
+    layout: RoutedLayout,
+    mut work: RoutingWork,
+    mut ledger: merman_model.ResourceLedger
+) fails { merman_model.AsciiError } {
+    if pass.waiting_loops.is_none() { return }
+    pass.label_waiting_loops(input, layout, mut work, mut ledger)?
+    let .Some(found) = line.selected else { return }
+    let plan = found.plan.clone()
+    line.selected = pass.scene.admit_candidate(input, layout, move plan, line.owner, mut work, mut ledger)?
+    if line.selected.is_none() { line.needs_search = true }
+}
+
+/// Finds out what is in the way. True if other lines moved and this one has its place.
+priv fn ScenePass.unblock(
+    mut pass: ScenePass,
+    mut line: LineSearch,
+    input: RoutingInput,
+    layout: RoutedLayout,
+    mut work: RoutingWork,
+    mut budget: merman_model.GraphPlanningBudget,
+    mut ledger: merman_model.ResourceLedger
+) -> bool fails { merman_model.AsciiError } {
+    work.begin_collecting(mut ledger)?
+    pass.scene.plan_direct_route(input, layout, line.owner, mut work, mut ledger)?
+    let blockers = work.take_blockers() ?? []
+    if !blockers.is_empty() && !line.is_loop() {
+        let found = pass.scene.search_undisplaced(input, layout, line.owner, mut work, mut budget, mut ledger)?
+        if found.is_some() {
+            line.selected = move found
+            line.defers_labels = false
+            line.needs_search = line.is_independent && line.could_improve(false)
+        } else if pass.repair(line.owner, blockers, input, layout, mut work, mut budget, mut ledger)? {
+            return true
+        }
+    }
+    if line.needs_search && line.selected.is_none() { work.begin_collecting(mut ledger)? }
+    false
+}
+
+/// A blocked straight way needn't move another line. Half of what's left goes to a search that moves nothing.
+priv fn SceneOccupancy.search_undisplaced(
+    scene: SceneOccupancy,
+    input: RoutingInput,
+    layout: RoutedLayout,
+    owner: RouteOwner,
+    mut work: RoutingWork,
+    mut budget: merman_model.GraphPlanningBudget,
+    mut ledger: merman_model.ResourceLedger
+) -> Option<ScoredPlan> fails { merman_model.AsciiError } {
+    let share = std.num.min(budget.allocation.work, ledger.remaining_planning_work() ?? std.u64.MAX) / 2
+    if share == 0 { return .None }
+    let before = ledger.limit_planning_work(share)
+    let found = try scene.find_route(input, layout, owner, .None, false, mut budget.allocation, mut work, mut ledger)
+    ledger.planning_work_end = before
+    match found {
+        .Ok(plan) => move plan,
+        .Err(err) => if err == .PlanningWorkAllowanceExhausted { .None } else { fail move err },
+    }
+}
+
+/// Looks for a way, or for a better one. In that case half of what's left stays for the rest of the drawing.
+priv fn ScenePass.search(
+    pass: ScenePass,
+    mut line: LineSearch,
+    input: RoutingInput,
+    layout: RoutedLayout,
+    mut work: RoutingWork,
+    mut budget: merman_model.GraphPlanningBudget,
+    mut ledger: merman_model.ResourceLedger
+) fails { merman_model.AsciiError } {
+    let before = ledger.planning_work_end
+    let incumbent: Option<RouteRank> = .None
+    if line.selected is .Some(known) {
+        incumbent = .Some(RouteRank.of(known, line.forward))
+        if ledger.remaining_planning_work() is .Some(left) {
+            if left / 2 == 0 { return }
+            ledger.limit_planning_work(left / 2)
+        }
+    }
+    let is_optional = incumbent.is_some()
+    let kind: merman_model.SearchKind = if pass.is_quality {
+        if is_optional { .QualityImprovement } else { .Quality }
+    } else {
+        if is_optional { .Allocation } else { .Feasibility }
+    }
+    let allowance = budget.remaining(kind)
+    let start = allowance
+    let result = try pass.scene.find_route(
+        input,
+        layout,
+        line.owner,
+        move incumbent,
+        false,
+        mut allowance,
+        mut work,
+        mut ledger,
+    )
+    budget.debit(kind, start.expansions - allowance.expansions, start.work - allowance.work)
+    ledger.planning_work_end = before
+    let found: Option<ScoredPlan> = match result {
+        .Ok(plan) => move plan,
+        .Err(err) => {
+            if is_optional && err == .PlanningWorkAllowanceExhausted { .None } else { fail move err }
+        },
+    }
+    if found.is_none() { return }
+    line.selected = move found
+    line.defers_labels = false
+}

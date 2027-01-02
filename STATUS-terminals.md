@@ -6,11 +6,11 @@ For a session that starts fresh. Session Port terminals, branch `terminals`. Las
 
 From the review of `with-helix` against Rust red (881ac1915) on 2026-12-31. The repairs are in `helix-repairs`, one commit each. Nothing below is known to lose text or to end red. Line numbers are from a6a37622.
 
-**Next, in this order:** moving in big files (1), the folders of PATH (12), `Space g` (8).
+**Next:** new random keys with `compare-keys --helix`. The repair of 8 is on the branch `helix-changed-files`, all others are on `helix-repairs`.
 
 **Measured:**
 
-1. Every key gets slower with the size of the file. With 20 MB, `l` takes 4.2 ms (Rust red 0.5) and `j` 3.8 ms (0.7). Typing is faster than in Rust red, 3.8 against 9.2 ms. With 1 MB all of them stay under 3 ms. Probable cause, only read: each key copies the whole text (`red/editor/felix/apply.blood` 101, `plan_apply.blood` 155).
+1. Every key gets slower with the size of the file. With 20 MB, `l` takes 4.2 ms (Rust red 0.5) and `j` 3.8 ms (0.7). Typing is faster than in Rust red, 3.8 against 9.2 ms. With 1 MB all of them stay under 3 ms. **Repaired for moves, not yet measured in the finished program:** each key copied the whole text twice. Now it only gets copied when typing starts, and when something keeps it. In a test without a screen, `l` in 20 MB went from 0.7 to 0.01 ms.
 
 **Only read, not tried, with another result than Rust red:**
 
@@ -20,17 +20,28 @@ From the review of `with-helix` against Rust red (881ac1915) on 2026-12-31. The 
 5. The patterns `a)|(b`, `(?x)foo # note` and `\0`.
 6. `Ctrl-a` on `0x+ff`.
 7. A paste or replacement above 64 MiB is refused (`pkg/felix_core/command_context.blood` 5 and 191).
-8. `Space g` doesn't cancel older scans, and one of several quick requests can get lost (`felix/git_workers.blood` 118).
+8. **Repaired:** `Space g` a second time waited for the scan before, up to 30 s in a slow repository, and of more than four waiting ones the newest got lost. Now only the last one counts, and Git stops for the others.
 9. A completion list that's open and filtered, and then a second request: Rust red keeps the first request's place in the text, the port takes the new one. That only matters for an answer without a range of its own.
 
 **Only read, slow in extreme cases:**
 
 10. `:sort` and edits with very many selections take quadratic time (`command_typed.blood` 51, `command_surround.blood` 92, `felix_core.blood` 282). `:sort -i` with 20,000 selections finished in the finished program, with the same result.
 11. So do `mm`, `mim`, `mam`, `mdm` and `mrm` with very many cursors (`felix/visual.blood` 123), and the dot with a huge count builds all its steps in memory first (`repeat.blood` 92).
-12. The prompt for shell commands reads all folders of PATH for each key, Rust red once (`felix/shell_complete.blood` 108).
+12. **Repaired:** the prompt for shell commands read all folders of PATH for each key. Now it does so once per start, as in Rust red. Links that lead nowhere or to a folder count as programs there, so now they do here too.
 13. In Vim mode, two windows on the same text compute their colors twice (`rendering/colors.blood` 59), and the Helix keys are parsed at every start.
 
 **The same as in Rust red:** what's yanked in Helix mode is gone after `--resume`. Tried on 2026-12-31 with `y`, `d`, `c`, a named register and several selections: the session's `registers` stay empty. Yanks from Vim mode are kept. `:+5` goes to line 5 and `gf` finds a name next to a file that was opened without a folder, both only read, with a small test of the library calls.
+
+**Crashes in Helix mode:** `tools/crash-red --helix` (branch `crash-helix`, 1453d283) ends red at a random place while it edits two files, with many selections, shell commands and steps through the history, and then compares what `--resume` brings back. With the finished program of 8add11ce, all 200 random runs passed on 2027-01-01. With a port that saves one action too late, 11 of 24 runs noticed it. In 4 of the 200, `--resume` was killed too: red then shows its last snapshot and says that later edits are missing. Not covered: big files, two reds on one file, and a crash of the whole computer.
+
+**Random runs with split windows** (17 seeds of Port speed, and 1080 and 3030 of `compare-keys --helix`), looked at on 2026-12-31. The text is the same after every key in all 19. What differed:
+
+- **1105, 1142, 1252, 1255, 215 and 256, repaired:** after an edit that changes nothing, such as `<` on a line without indentation, Rust red still moves the other windows of the file into their bounds. The port left them alone.
+- **149, 176, 200 and 1020 depend on the clock,** not on the port. After `r` over a large part of the file, the other window's cursor follows a comparison of the old and new text, which both programs stop after 250 ms. With the limit used up, 149 and 176 are the same as in Rust red's recording. 1020 was never different here. In 200, three steps remain, with the same cause as the next point.
+- **81, 183, 1236, 1264 and 3030, open:** one or a few rows of scrolling. If the last line doesn't fit into the window, one step scrolls until its end shows, and another scrolls back for `scrolloff`. They undo each other, so the last one wins. After a key in Helix mode, that's the first of them in Rust red (`felix.rs` 2055 to 2085) and the second in the port, which also settles the view before every frame. A repair would have to change that for all modes.
+- **1080, stays:** a slip in Rust red. If the window starts inside a wrapped line that has a tab in its hidden rows, a click behind the end of the line's last row puts the cursor on the last letter. Everywhere else, and always in the port, it goes behind it. So a letter typed with `i` lands one place further left in Rust red. The changes of columns of the hidden rows stay in the list for the first visible one (`display_layout.rs` 1228 to 1246). Tried with one line of 306 letters in a window of one row, 57 columns wide: with a tab in the second row, Rust red makes `enXd` out of `end`, without it `endX`. The port always gives `endX`.
+- **249 and 1048, open:** the color of a `}` and of another word in a Bash file. The cause isn't known.
+- **213:** only slow in the player.
 
 ## Flare and the terminals
 

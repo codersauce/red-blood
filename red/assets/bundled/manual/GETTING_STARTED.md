@@ -815,8 +815,34 @@ theme. You can keep working while it moves. Your saved theme does not change.
 Pictures stay whole, and blood flows behind them. Like Red's themes, it needs a
 terminal with true color.
 
-With `reduced_motion = true` under `[agent]`, and in Revide and detached
-sessions, only the theme changes.
+While blood mode is on, a few moments bleed too:
+
+- Deleted text turns red and falls off the page. Undo brings it back as usual.
+- A new error drips. When you fix it, the blood returns and the wound closes.
+- Saving a file makes the cursor beat twice.
+
+Letters that you delete one by one while typing don't bleed, and errors wait
+until you leave insert mode. Red skips these moments over SSH, and pauses them
+for a few seconds when the terminal can't keep up.
+
+The first `.blood` file that you open bleeds once by itself, without `:blood`. The
+blood is always calm there and flows back on its own. Your theme stays. This
+doesn't happen when motion is turned off, or in a terminal over SSH.
+
+**Flashing red:** by default, blood mode flashes red quickly over large parts of
+the window. That can be dangerous for people with photosensitive epilepsy. This
+setting makes it calmer, in Red and in Revide, after a restart:
+
+```toml
+calm_blood = true
+```
+
+Calm blood shows fewer drops, and leaves trails that dry slowly. It flashes much
+less, but it is still a lot of red and a lot of movement. For no movement, set
+`reduced_motion = true` under `[agent]` or turn off animations in Revide. Then
+only the theme changes. Detached sessions never show the movement.
+
+Revide paints all of this as a glossy liquid.
 
 ## Plugins and themes
 

@@ -1,0 +1,148 @@
+// Places the boxes and frames inside one frame in that frame's own direction, as if they were a graph by themselves.
+// Ported from merman-ascii-graph-0.13.1/src/graph/layout/groups/placement/local_direction.rs.
+namespace merman_ascii
+
+priv const NODE_GRID_SPAN: u64 = 3
+
+pub fn apply_subgraph_direction_override(
+    graph: AsciiGraph,
+    topology: GraphGroupTopology,
+    group: u64,
+    own: GraphDirection,
+    followers: Vec<u64>,
+    mut placements: Vec<GridCoord>,
+    mut ledger: merman_model.ResourceLedger
+) fails { merman_model.AsciiError } {
+    ledger.charge_layout_work(graph.groups[group].nodes.len())?
+    let members = group_placement_members(graph, topology, group, followers, mut ledger)?
+    if members.len() < 2 { return }
+    let direction = own.before_root_output_transform(graph.direction)
+    let inside = build_group_override_graph(graph, topology, members, direction, mut ledger)?
+    let areas: Vec<RawBounds> = []
+    for member in members {
+        // Once for its place and once for its size.
+        ledger.charge_layout_work(member.node_indices.len() * 2)?
+        if member_grid_bounds(member.node_indices, placements) is .Some(area) { areas.push(area) }
+    }
+    let start = areas[0]
+    for area in areas { start.include(area) }
+
+    let ranked = rank_levels(inside, GraphGroupTopology.try_new(inside, mut ledger)?, .None, mut ledger)?
+    let local = place_ranked_nodes(ranked, direction, mut ledger)?
+    mirror_local_placements(mut local, direction, mut ledger)?
+    reserve_member_spans(mut local, areas, mut ledger)?
+    for index in 0..members.len() {
+        let inside_member = members[index].node_indices
+        ledger.charge_layout_work(inside_member.len())?
+        // An earlier member can have moved these boxes, if two frames list them.
+        let .Some(area) = member_grid_bounds(inside_member, placements) else { continue }
+        let dx = start.x + local[index].x.to_i64() - area.x
+        let dy = start.y + local[index].y.to_i64() - area.y
+        if dx == 0 && dy == 0 { continue }
+        ledger.charge_layout_work(inside_member.len())?
+        shift_member_indices(mut placements, inside_member, dx, dy)
+    }
+}
+
+/// Every member as a plain box, and the lines between two different members.
+priv fn build_group_override_graph(
+    graph: AsciiGraph,
+    topology: GraphGroupTopology,
+    members: Vec<GroupPlacementMember>,
+    direction: GraphDirection,
+    mut ledger: merman_model.ResourceLedger
+) -> AsciiGraph fails { merman_model.AsciiError } {
+    let endpoint_to_member: Map<GraphEndpointIndex, u64> = Map.new()
+    for index in 0..members.len() {
+        ledger.charge_layout_work(members[index].node_indices.len() + 3)?
+        endpoint_to_member.insert(members[index].endpoint, index)
+        for node in members[index].node_indices {
+            if endpoint_to_member.get_view(.Node(node)).is_none() { endpoint_to_member.insert(.Node(node), index) }
+        }
+    }
+    let nodes: Vec<AsciiGraphNode> = []
+    for index in 0..members.len() {
+        let beside = override_member_constraint(graph, topology, members, endpoint_to_member, index, mut ledger)?
+        nodes.push(AsciiGraphNode {
+            id: members[index].id.clone(),
+            label: GraphLabel { lines: [], line_widths: [], width: 0 },
+            shape: .Rect,
+            side_constraint: move beside,
+        })
+    }
+    ledger.charge_layout_work(graph.edges.len())?
+    let edges: Vec<AsciiGraphEdge> = []
+    for edge in graph.edges {
+        let .Some(from_end) = topology.endpoint_index(edge.from) else { continue }
+        let .Some(to_end) = topology.endpoint_index(edge.to) else { continue }
+        let .Some(from) = endpoint_to_member.get_view(from_end) else { continue }
+        let .Some(to) = endpoint_to_member.get_view(to_end) else { continue }
+        if from == to { continue }
+        edges.push(AsciiGraphEdge {
+            from: members[from].id.clone(),
+            to: members[to].id.clone(),
+            label: .None,
+            stroke: .Normal,
+            start_marker: .Open,
+            end_marker: .Point,
+            length: edge.length,
+        })
+    }
+    AsciiGraph { direction, nodes: move nodes, edges: move edges, groups: [], root_policy: graph.root_policy }
+}
+
+/// Makes room for members that are bigger than one box, because they are frames.
+priv fn reserve_member_spans(
+    mut local: Vec<GridCoord>,
+    areas: Vec<RawBounds>,
+    mut ledger: merman_model.ResourceLedger
+) fails { merman_model.AsciiError } {
+    for horizontal in [true, false] {
+        ledger.charge_layout_work(local.len() * 2)?
+        ledger.charge_sort_work(local.len())?
+        let order: Vec<u64> = []
+        for index in 0..local.len() { order.push(index) }
+        order.sort_by { a, b =>
+            let by_place = if horizontal { local[a].x.cmp(local[b].x) } else { local[a].y.cmp(local[b].y) }
+            if by_place != .Equal { return by_place }
+            a.cmp(b)
+        }
+        let previous: Option<u64> = .None
+        let previous_extra: u64 = 0
+        let extra: u64 = 0
+        for index in order {
+            let at = if horizontal { local[index].x } else { local[index].y }
+            if previous != .Some(at) {
+                extra += previous_extra
+                previous_extra = 0
+                previous = .Some(at)
+            }
+            let area = areas[index]
+            let span = (if horizontal { area.right - area.x } else { area.bottom - area.y }).to_u64() + 1
+            previous_extra = std.num.max(previous_extra, span.saturating_sub(NODE_GRID_SPAN))
+            if horizontal { local[index].x = at + extra } else { local[index].y = at + extra }
+        }
+    }
+}
+
+priv fn mirror_local_placements(
+    mut placements: Vec<GridCoord>,
+    direction: GraphDirection,
+    mut ledger: merman_model.ResourceLedger
+) fails { merman_model.AsciiError } {
+    if direction.canonical() == direction || placements.is_empty() { return }
+    ledger.charge_layout_work(placements.len() * 2)?
+    let first = placements[0]
+    let last = placements[0]
+    for at in placements {
+        first = GridCoord { x: std.num.min(first.x, at.x), y: std.num.min(first.y, at.y) }
+        last = GridCoord { x: std.num.max(last.x, at.x), y: std.num.max(last.y, at.y) }
+    }
+    for index in 0..placements.len() {
+        if direction == .RightLeft {
+            placements[index].x = first.x + last.x - placements[index].x
+        } else {
+            placements[index].y = first.y + last.y - placements[index].y
+        }
+    }
+}

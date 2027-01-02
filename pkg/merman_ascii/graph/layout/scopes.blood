@@ -1,0 +1,242 @@
+// The lines of a graph, each between two things that stand directly in the same frame.
+// Ported from merman-ascii-graph-0.13.1/src/graph/layout/feedback.rs.
+namespace merman_ascii
+
+/// Where a box or frame is.
+@derive(Copy)
+pub struct EndpointBounds {
+    pub x: u64
+    pub y: u64
+    pub right: u64
+    pub bottom: u64
+}
+
+pub fn EndpointBounds.of(node: NodeLayout) -> EndpointBounds {
+    EndpointBounds { x: node.x, y: node.y, right: node.right(), bottom: node.bottom() }
+}
+
+pub fn EndpointBounds.of_frame(group: GroupLayout) -> EndpointBounds {
+    let right = group.x + group.width - 1
+    EndpointBounds { x: group.x, y: group.y, right, bottom: group.y + group.height - 1 }
+}
+
+pub fn EndpointBounds.include(mut area: EndpointBounds, other: EndpointBounds) {
+    area.x = std.num.min(area.x, other.x)
+    area.y = std.num.min(area.y, other.y)
+    area.right = std.num.max(area.right, other.right)
+    area.bottom = std.num.max(area.bottom, other.bottom)
+}
+
+/// The free cells between both.
+pub fn EndpointBounds.gap_x(area: EndpointBounds, other: EndpointBounds) -> u64 {
+    std.num.max(area.x, other.x).saturating_sub(std.num.min(area.right, other.right)).saturating_sub(1)
+}
+
+pub fn EndpointBounds.gap_y(area: EndpointBounds, other: EndpointBounds) -> u64 {
+    std.num.max(area.y, other.y).saturating_sub(std.num.min(area.bottom, other.bottom)).saturating_sub(1)
+}
+
+pub fn EndpointBounds.center(area: EndpointBounds, horizontal: bool) -> u64 {
+    if horizontal { area.x + (area.right - area.x) / 2 } else { area.y + (area.bottom - area.y) / 2 }
+}
+
+@derive(Copy)
+pub struct ScopedEdge {
+    pub source_edge_index: u64
+    pub from: u64
+    pub to: u64
+    /// The frame that both stand in, or None for the drawing itself.
+    pub scope: Option<u64>
+}
+
+/// All boxes, then all frames.
+pub struct ScopeGraph {
+    pub ids: Vec<str>
+    pub parents: Vec<Option<u64>>
+    pub edges: Vec<ScopedEdge>
+    priv outgoing: Vec<Vec<u64>>
+    priv incoming: Vec<Vec<u64>>
+}
+
+pub fn ScopeGraph.try_new(
+    graph: AsciiGraph,
+    topology: GraphGroupTopology,
+    mut ledger: merman_model.ResourceLedger
+) -> ScopeGraph fails { merman_model.AsciiError } {
+    let boxes = graph.nodes.len()
+    let count = boxes + graph.groups.len()
+    ledger.charge_layout_work_product(count, 5)?
+    let scoped = ScopeGraph { ids: [], parents: [], edges: [], outgoing: [], incoming: [] }
+    let indices: Map<str, u64> = Map.new()
+    for node in graph.nodes {
+        ledger.charge_layout_work(node.id.len())?
+        if !indices.contains(node.id) { indices.insert(node.id.clone(), scoped.ids.len()) }
+        scoped.ids.push(node.id.clone())
+        scoped.parents.push(frame_entry(topology.direct_node_group_index(node.id), boxes))
+    }
+    for index in 0..graph.groups.len() {
+        let id = graph.groups[index].id
+        ledger.charge_layout_work(id.len())?
+        indices.insert(id.clone(), scoped.ids.len())
+        scoped.ids.push(id.clone())
+        scoped.parents.push(frame_entry(topology.parent_group_index(index), boxes))
+    }
+    for _ in 0..count {
+        scoped.outgoing.push([])
+        scoped.incoming.push([])
+    }
+    let depths = scoped.depths(graph.groups.len(), mut ledger)?
+    for index in 0..graph.edges.len() {
+        ledger.charge_layout_work(1)?
+        let edge = graph.edges[index]
+        if !edge.stroke.is_visible() { continue }
+        let .Some(own_from) = indices.get_view(edge.from) else { continue }
+        let .Some(own_to) = indices.get_view(edge.to) else { continue }
+        let (from, to) = scoped.lift_to_common_scope(own_from, own_to, depths, mut ledger)?
+        // A line from a frame to something inside it.
+        if from == to && own_from != own_to { continue }
+        let scope: Option<u64> = if scoped.parents[from] is .Some(parent) { .Some(parent - boxes) } else { .None }
+        scoped.outgoing[from].push(to)
+        scoped.incoming[to].push(from)
+        scoped.edges.push(ScopedEdge { source_edge_index: index, from, to, scope })
+    }
+    move scoped
+}
+
+priv fn frame_entry(group: Option<u64>, boxes: u64) -> Option<u64> {
+    if group is .Some(index) { .Some(index + boxes) } else { .None }
+}
+
+/// How many frames are around each entry.
+priv fn ScopeGraph.depths(
+    scoped: ScopeGraph,
+    group_count: u64,
+    mut ledger: merman_model.ResourceLedger
+) -> Vec<u64> fails { merman_model.AsciiError } {
+    let depths: Vec<u64> = []
+    for index in 0..scoped.ids.len() {
+        let depth: u64 = 0
+        let current = index
+        while scoped.parents[current] is .Some(parent) {
+            ledger.charge_layout_work(1)?
+            depth += 1
+            ledger.check_nesting_depth(depth)?
+            if depth > group_count { fail invalid_group_membership() }
+            current = parent
+        }
+        depths.push(depth)
+    }
+    move depths
+}
+
+/// The outermost frames around both ends that don't hold the other end as well.
+priv fn ScopeGraph.lift_to_common_scope(
+    scoped: ScopeGraph,
+    own_from: u64,
+    own_to: u64,
+    depths: Vec<u64>,
+    mut ledger: merman_model.ResourceLedger
+) -> (u64, u64) fails { merman_model.AsciiError } {
+    let from = own_from
+    let to = own_to
+    while scoped.parents[from] != scoped.parents[to] {
+        ledger.charge_layout_work(1)?
+        if depths[from] >= depths[to] {
+            from = scoped.parents[from] ?? from
+        } else {
+            to = scoped.parents[to] ?? to
+        }
+    }
+    (from, to)
+}
+
+/// Where each entry is in this layout.
+pub fn ScopeGraph.endpoint_bounds(
+    scoped: ScopeGraph,
+    layout: GraphLayout,
+    mut ledger: merman_model.ResourceLedger
+) -> Vec<Option<EndpointBounds>> fails { merman_model.AsciiError } {
+    ledger.charge_layout_work(layout.nodes.len() + layout.groups.len())?
+    let by_id: Map<str, EndpointBounds> = Map.new()
+    for group in layout.groups {
+        ledger.charge_layout_work(group.id.len())?
+        if !by_id.contains(group.id) { by_id.insert(group.id.clone(), EndpointBounds.of_frame(group)) }
+    }
+    for node in layout.nodes {
+        ledger.charge_layout_work(node.id.len())?
+        if !by_id.contains(node.id) { by_id.insert(node.id.clone(), EndpointBounds.of(node)) }
+    }
+    ledger.charge_layout_work(scoped.ids.len())?
+    let bounds: Vec<Option<EndpointBounds>> = []
+    for id in scoped.ids {
+        ledger.charge_layout_work(id.len())?
+        bounds.push(by_id.get_cloned(id))
+    }
+    move bounds
+}
+
+/// Entries that reach each other in both directions are one component. The second list has the size of each.
+pub fn ScopeGraph.components(
+    scoped: ScopeGraph,
+    mut ledger: merman_model.ResourceLedger
+) -> (Vec<u64>, Vec<u64>) fails { merman_model.AsciiError } {
+    let count = scoped.ids.len()
+    ledger.charge_layout_work_product(count, 4)?
+    let order = scoped.finishing_order(mut ledger)?
+    let components = Vec.filled(count, std.u64.MAX)
+    let sizes: Vec<u64> = []
+    let pending: Vec<u64> = []
+    for turn in 0..count {
+        let start = order[count - 1 - turn]
+        if components[start] != std.u64.MAX { continue }
+        let component = sizes.len()
+        let size: u64 = 0
+        components[start] = component
+        pending.push(start)
+        while !pending.is_empty() {
+            let node = pending[pending.len() - 1]
+            pending.truncate(pending.len() - 1)
+            ledger.charge_layout_work(1)?
+            size += 1
+            for source in scoped.incoming[node] {
+                ledger.charge_layout_work(1)?
+                if components[source] != std.u64.MAX { continue }
+                components[source] = component
+                pending.push(source)
+            }
+        }
+        sizes.push(size)
+    }
+    (move components, move sizes)
+}
+
+/// Each entry after all others that it leads to for the first time.
+priv fn ScopeGraph.finishing_order(
+    scoped: ScopeGraph,
+    mut ledger: merman_model.ResourceLedger
+) -> Vec<u64> fails { merman_model.AsciiError } {
+    let visited = Vec.filled(scoped.ids.len(), false)
+    let order: Vec<u64> = []
+    let stack: Vec<(u64, u64)> = []
+    for start in 0..scoped.ids.len() {
+        if visited[start] { continue }
+        visited[start] = true
+        stack.push((start, 0))
+        while !stack.is_empty() {
+            ledger.charge_layout_work(1)?
+            let top = stack.len() - 1
+            let (node, next) = stack[top]
+            if next == scoped.outgoing[node].len() {
+                order.push(node)
+                stack.truncate(top)
+                continue
+            }
+            stack[top] = (node, next + 1)
+            let target = scoped.outgoing[node][next]
+            if visited[target] { continue }
+            visited[target] = true
+            stack.push((target, 0))
+        }
+    }
+    move order
+}

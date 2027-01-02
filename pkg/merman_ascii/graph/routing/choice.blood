@@ -1,0 +1,128 @@
+// Decides which of two plans for a line is better, and whether a plan fits the drawing.
+// Ported from merman-ascii-graph-0.13.1/src/graph/routing.rs.
+namespace merman_ascii
+
+/// How good a plan is. Lines between frames also prefer the diagram's direction.
+@derive(Show)
+pub struct RouteRank {
+    pub score: RouteCandidateScore
+    pub is_sideways: bool
+}
+
+pub fn RouteRank.of(found: ScoredPlan, forward: Option<StepDirection>) -> RouteRank {
+    RouteRank { score: found.score, is_sideways: !follows_direction(found.plan.attachments, forward) }
+}
+
+pub fn RouteRank.is_better(rank: RouteRank, other: RouteRank) -> bool {
+    let own = rank.score
+    let theirs = other.score
+    if own.target_port_reuse != theirs.target_port_reuse { return own.target_port_reuse < theirs.target_port_reuse }
+    if own.source_port_reuse != theirs.source_port_reuse { return own.source_port_reuse < theirs.source_port_reuse }
+    if rank.is_sideways != other.is_sideways { return other.is_sideways }
+    own < theirs
+}
+
+/// True if the line has no direction to prefer.
+pub fn follows_direction(ends: Option<NodeAttachments>, forward: Option<StepDirection>) -> bool {
+    let .Some(way) = forward else { return true }
+    let .Some(known) = ends else { return false }
+    known.start.outward == way && known.end.outward == way.opposite()
+}
+
+/// The way that a line should leave its box, if the diagram or its ends say so.
+pub fn RoutingInput.forward_direction(
+    input: RoutingInput,
+    layout: RoutedLayout,
+    owner: RouteOwner,
+    mut ledger: merman_model.ResourceLedger
+) -> Option<StepDirection> fails { merman_model.AsciiError } {
+    let edge = input.edges[owner.edge]
+    if edge.source_port is .Some(source) && edge.target_port is .Some(target) {
+        return match (source.side, target.side) {
+            (.Right, .Left) => .Some(.Right),
+            (.Left, .Right) => .Some(.Left),
+            (.Bottom, .Top) => .Some(.Down),
+            (.Top, .Bottom) => .Some(.Up),
+            _ => .None,
+        }
+    }
+    let .Some(direction) = input.compound_direction(layout, owner.from, owner.to, mut ledger)? else { return .None }
+    let from = layout.ends[owner.from]
+    let to = layout.ends[owner.to]
+    // Only if there's room between them that way.
+    match direction {
+        .LeftRight if from.right() < to.x => .Some(.Right),
+        .RightLeft if to.right() < from.x => .Some(.Left),
+        .TopDown if from.bottom() < to.y => .Some(.Down),
+        .BottomTop if to.bottom() < from.y => .Some(.Up),
+        _ => .None,
+    }
+}
+
+/// The direction of the innermost frame around both ends. None for a flowchart without frames.
+pub fn RoutingInput.compound_direction(
+    input: RoutingInput,
+    layout: RoutedLayout,
+    from: u64,
+    to: u64,
+    mut ledger: merman_model.ResourceLedger
+) -> Option<GraphDirection> fails { merman_model.AsciiError } {
+    if !input.is_flowchart || layout.groups.is_empty() || from == to { return .None }
+    ledger.charge_layout_work(layout.groups.len())?
+    let common: Option<u64> = .None
+    for index in 0..layout.groups.len() {
+        let group = layout.groups[index]
+        if group.kind != .Container { continue }
+        if !group_contains_node(group, layout.ends[from]) { continue }
+        if !group_contains_node(group, layout.ends[to]) { continue }
+        if common is .Some(outer) && !layout.groups[outer].covers(group) { continue }
+        common = .Some(index)
+    }
+    let .Some(found) = common else { return .Some(input.direction.canonical()) }
+    for index in 0..input.group_ids.len() {
+        ledger.charge_layout_work(1)?
+        if input.group_ids[index] != layout.groups[found].id { continue }
+        let own = input.group_directions[index]?
+        return .Some(own.before_root_output_transform(input.direction))
+    }
+    .None
+}
+
+priv fn GroupLayout.covers(outer: GroupLayout, inner: GroupLayout) -> bool {
+    outer.x <= inner.x && inner.right() <= outer.right() && outer.y <= inner.y && inner.bottom() <= outer.bottom()
+}
+
+/// Whether a search could find something better than this plan.
+pub fn ScoredPlan.needs_search(found: ScoredPlan, forward: Option<StepDirection>, defers_labels: bool) -> bool {
+    found.score.has_congestion()
+        || (!defers_labels && found.score.scene_growth != 0)
+        || !follows_direction(found.plan.attachments, forward)
+}
+
+/// Ties the plan to its boxes, adds its signs and the labels at its ends, and checks all of it. None if it doesn't fit.
+pub fn SceneOccupancy.admit_candidate(
+    scene: SceneOccupancy,
+    input: RoutingInput,
+    layout: RoutedLayout,
+    move plan: RoutePlan,
+    owner: RouteOwner,
+    mut work: RoutingWork,
+    mut ledger: merman_model.ResourceLedger
+) -> Option<ScoredPlan> fails { merman_model.AsciiError } {
+    let edge = input.edges[owner.edge]
+    if plan.labels.is_empty() && edge.label is .Some(label) {
+        ledger.charge_layout_work(label.measure_work)?
+        if label.width > 0 { return .None }
+    }
+    let from = EndpointGeometry.for_request(input, layout, owner, .Start, mut ledger)?
+    let to = EndpointGeometry.for_request(input, layout, owner, .End, mut ledger)?
+    if !plan.resolve_endpoint_attachments(layout, from, to, input.charset, mut ledger)? { return .None }
+    let geometry = CompoundRouteGeometry.new(layout.groups, layout.ends[owner.from], layout.ends[owner.to])
+    if !geometry.endpoints_allow_plan(layout.groups, plan, mut ledger)? { return .None }
+    plan.markers = [edge.start_marker.clone(), edge.end_marker.clone()]
+    let has_wide_sign = plan.markers[0] is .Terminal { .. } || plan.markers[1] is .Terminal { .. }
+    if owner.branch.is_some() && (owner.labels.has_ends() || has_wide_sign) { return .None }
+    if !plan.prepare_terminal_markers(input, mut ledger)? { return .None }
+    plan.append_endpoint_labels(owner.labels, mut ledger)?
+    scene.admit_route(layout, move plan, owner, mut work, mut ledger)?
+}

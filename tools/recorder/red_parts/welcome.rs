@@ -32,7 +32,7 @@ pub fn run(folder: &Path) -> anyhow::Result<()> {
 }
 
 fn notes(random: &mut Random) -> ReleaseNotes {
-    let version = ["0.5.0", "0.17.0", "0.6.0"][random.below(3)];
+    let version = ["0.5.0", "0.18.1", "0.6.0"][random.below(3)];
     ReleaseNotes {
         version: version.into(), markdown: NOTES[random.below(NOTES.len())].into(),
         release_url: format!("https://example.com/releases/v{version}"), published_at: some(random, 2, |_| "June 1, 2026".to_string()),
