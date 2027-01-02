@@ -29,29 +29,24 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **Where:** `Buffer.choose_redo_node` in `red/text/buffer/history.blood`, called by `navigate_felix_history` in `red/editor/felix/navigation.blood`. It chooses the branch for the next redo, but the journal doesn't learn of the choice.
 - **How it happens:** in Helix mode, with `base ba`, type `i`, `A`, Escape, `u`, `i`, `B`, Escape and Alt-u. Alt-U, `:earlier` and `:later` do the same if they lead into another branch.
 - **What's lost:** after a crash, everything typed since the last snapshot, in all open files. The recovery redoes the wrong branch, notices it (`wrong history target`) and sets the journal aside. A copy stays in `failed-journals`, but red doesn't bring anything back from it.
-- **Status:** tried on 2026-12-31 with `kill -9` and `red --resume` (a6a37622). Rust red has no journal, so only the last snapshot counts there. Vim mode doesn't use this function, and no installed package has Helix mode yet.
-- **Repaired** on `undo-branch-steps`, for the twentieth package. Test: the random actions in `red/editor/session/replay_journal_tests.blood`, which fail without the repair. A real crash with the repair hasn't been tried yet.
+- **Status:** tried on 2026-12-31 with `kill -9` and `red --resume` (a6a37622). Rust red has no journal, so only the last snapshot counts there. Vim mode doesn't use this function.
+- **Repaired** since the twentieth package, the first one with Helix mode. Test: the random actions in `red/editor/session/replay_journal_tests.blood`, which fail without the repair. A real crash with the repair hasn't been tried yet.
 
-### The port with Helix mode (`main` since b878aac4): after a completion, the next letters land inside the word
+### The port with Helix mode: after a completion, the next letters landed inside the word. Repaired since the twentieth package
 
-- **Where:** `apply_felix_completion` in `red/editor/felix/completion.blood`. It puts the old selection back after the edits, so the selection doesn't move along with them. Rust red sets it before the edits (`src/editor/felix.rs:2251`).
-- **How it happens:** in Helix mode, with `foobar` in the first line, type `fo` in the second, accept `foobar` and type `(`. That gives `fo(obar` instead of `foobar(`. Words from open files are affected too, and they're on by default. Snippets aren't.
-- **It can end red:** if the completion makes the last line shorter, the selection is behind the end of the text, and the next step stops at an assert in `pkg/rope/convert.blood`.
-- **Status:** tried on 2026-12-31 in the finished program against Rust red (a6a37622). The end of red was only tried in a small test (6409fdd7). Vim mode doesn't use this function, and no installed package has Helix mode yet.
-- **To be repaired** before the twentieth package.
+- **What happened:** with `foobar` in the first line, `fo`, the completion and `(` gave `fo(obar` instead of `foobar(`. If the completion made the last line shorter, the next step could end red. No package with Helix mode was ever installed with this.
+- **Repaired** in `apply_felix_completion` in `red/editor/felix/completion.blood` (52c5ee99): the selection moves along with the edits, as in Rust red. Test: `red/editor/felix/completion_tests.blood`.
 
-### red 881ac1915 and the port, in Helix mode: a click into another window while typing ends red
+### red 881ac1915, in Helix mode: a click into another window while typing ends red. In the port, repaired since the twentieth package
 
-- **How it happens:** in Helix mode, open two files side by side, type `i` and a letter, click into the other file and type another letter.
-- **Where:** the click changes the window, but not the mode, and no undo step is open in the other file. Rust red panics in `src/buffer/history.rs:42`, and the port stops at the assert in `red/editor/edit/replace_range.blood:65`. The cause is only read.
-- **Status:** tried on 2026-12-31 in both finished programs (port a6a37622). What `--resume` brings back after it is still open. Way out: Escape before the click.
-- **To be repaired** in the port before the twentieth package. No installed package has Helix mode yet.
+- **How it happens:** open two files side by side, type `i` and a letter, click into the other file and type another letter. No undo step is open there, and Rust red panics in `src/buffer/history.rs:42`. Tried on 2026-12-31. Way out: Escape before the click.
+- **Repaired in the port** in `follow_insertion` in `red/editor/insert_keys/stop.blood` (6e02617c): the other file gets an undo step of its own. Test: `red/editor/felix/other_file_tests.blood`. No package with Helix mode was ever installed with this.
 
-### The port with Helix mode (`main` since b878aac4): `s`, `K` and `*` find wrong places, and `:earlier` with a huge number hangs
+### The port with Helix mode: `s`, `K` and `*` found wrong places, and `:earlier` with a huge number hung. Repaired since the twentieth package
 
-- **`$`, `\b`, `\B` and `\z`** match at the end of each selection, as if the text ended there (`query_apply` in `pkg/felix_core/search.blood`). With `foo` and `foobar` in two lines, `%`, `s`, `foo`, Enter, `K`, `^foo$`, Enter and `d` also delete the `foo` of `foobar`. In Rust red, only the first line gets deleted.
-- **`:earlier 99999999999`** goes through each of these steps, although nothing is left to undo (`red/editor/felix/dispatch.blood:171`). Rust red stops at once.
-- **Status:** tried on 2026-12-31 in the finished program (a6a37622) against Rust red. **To be repaired** before the twentieth package.
+- **Search:** `$`, `\b`, `\B` and `\z` matched at the end of each selection, as if the text ended there. Repaired in `find_in_span` in `pkg/felix_core/search.blood` (cd385f85). Test: `pkg/felix_core/search_tests.blood`.
+- **`:earlier 99999999999`** went on although no step was left. Repaired in `red/editor/felix/dispatch.blood` (075d8da8). Test: "helix earlier and later take as many steps as there are, and no more" in `red/editor/felix/editor_tests.blood`.
+- No package with Helix mode was ever installed with these.
 
 ### The port with Mermaid diagrams (`main` since b878aac4): a short diagram in a Markdown file can end red or fill the memory
 
@@ -98,7 +93,7 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 - **After a reload,** the letters go to the right place, but the cursor is drawn at its old one until the next key. **While you type,** a reload that changes your own line moves the insertion to the end of that line.
 - **What's lost:** nothing, `u` brings everything back.
 - **Status:** tried on 2026-12-31 in a test with 36 cases, on the nineteenth package joined with `main`. For `main` itself, only read in the code: it replaces the text there in the same way. In Rust red 881ac1915, a formatter replaces the whole text, too (read, not tried).
-- **Repaired** on `with-helix`, for the twentieth package. Test: `red/editor/felix/outside_edits_tests.blood`. No installed package has Helix mode yet.
+- **Repaired** since the twentieth package, the first one with Helix mode. Test: `red/editor/felix/outside_edits_tests.blood`.
 
 ### red 881ac1915 and the port: after `VjI`, a click into another file in Insert mode types into that file
 
