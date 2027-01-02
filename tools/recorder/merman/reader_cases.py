@@ -208,3 +208,7 @@ cases("class_words", "class", "classDiagram\n", [
     "A B : +run()", "namespace One Two {\nclass A\n}", "class A\tB", "class Größe Zwei", "A --> B\nclassDef red fill:#f00", "<<interface>> A B",
 ])
 cases("state_direction", "state", "stateDiagram-v2\n", ["direction LR;\na --> b", "direction lr\na --> b", "direction LR %% text\na --> b", "direction LRx\na --> b", "state F {\ndirection LR;\na --> b\n}", "direction  RL\na --> b", "Direction LR\na --> b"])
+# As many actors as the editor's 8,192 bytes allow, the last name first. The text form lists them by name.
+letters = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+names = [a + b for a in letters for b in letters][:900][::-1]
+cases("sequence_many_actors", "sequence", "sequenceDiagram\n", ["\n".join(";".join(f"actor {name}" for name in names[at:at + 8]) for at in range(0, len(names), 8))])
