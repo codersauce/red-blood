@@ -180,3 +180,16 @@ cases("class_types", "class", "classDiagram\n", [
 cases("block_flag", "block", "block-beta\n", [
     'a>"Text"]', 'columns 3\na>"Text"]:2 b', 'a>"One"] b\na --> b', 'a>"One"]-->b', "a>One]", 'a["x"] b>"]>"] c', 'block\na>"One"]\nend', 'a b\na-->b>"Two"]',
 ])
+# Lines of a block diagram: boxes with a shape on both sides of an arrow, all arrows, widths, and lines that go on below.
+cases("block_line", "block", "block-beta\n", [
+    'a["One"] --> b["Two"]', 'a("One") -- "text" --> b{"Two"}', "a b --> c", "a --> b --> c", "a --> b c", "a-->b", "a --> b:2", "a:2 --> b", "a:2 b:1\na --> b", "a o--o b", "a x--x b", "a <--> b", "a --- b", "a === b",
+    "a ==> b", "a -.-> b", "a -.- b", "a -..-> b", "a ----> b", "a ~~~ b", 'a == "text" ==> b', 'a -. "text" .-> b', 'a -- "x" --- b', "a -->|text| b", "a -- text --> b", "a --> b\na --> b", "a\n--> b", 'a\n["One"]', "a:2\nb",
+    'a["One"]\na["Two"]', 'a["One"]\na', 'a\na("One")', "a[One]", 'a["One', 'a["One"', 'a[/"One"/] b[\\"Two"\\] c[/"Three"\\] d[\\"Four"/]', 'a[/"One"] b(("Two")) c((("Three")))', 'a["`**One**`"]',
+    "größe --> b", "a.b --> c_d", "a, b", "a=b", "end", "a end", "ended", "a\nend\nb", 'a["One"]b["Two"]', "a;b", "a --> b %% text", "a %% text\nb",
+])
+cases("block_parts", "block", "block-beta\n", [
+    "block\na\nend", "block:g\na b\nend", "block:g:2\na b\nend\nc", 'block:g["Title"]\na\nend', "block:g\na\nend\nblock:g\nb\nend", "block:g\na", "block:g a b end c", "block\ncolumns 1\na b\nend\nc", "block:g\nblock:h\na\nend\nend\ng --> a",
+    "columns 2\na b c", "columns auto\na b", "columns\na", "columns x", "columns 2 a b c", "columns 1\ncolumns 2\na b c", "a columns 2 b c", "space a", "space:2 a", "a space b", "a space:3 b\na --> b", "space:x", "spaceship", "a\nspace\nb", "space:0 a",
+    'a<["Text"]>(right) b', 'a<["Text"]>(up, down)', 'a<["Text"]>(wrong)', 'a<["Text"]>()', 'a<["Text"]>(x)\nb --> a', "a\nclassDef red fill:#f00\nclass a red", "a\nclass a,b red", "a\nclass b red\nb", "a\nstyle a fill:#f00", "a\nstyle b fill:#f00",
+    "a\nclassDef re-d fill:#f00", "a\nclass", "a\nstyle", "title One\na", "a:", "a:x", ": a", "a:1.5", "a -->", "--> a", "a --> end",
+])
