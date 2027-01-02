@@ -163,3 +163,12 @@ cases("state_texts", "state", "stateDiagram-v2\n", [
     'A : one\nstate "Two" as A\nA --> B', "state F {\na --> b\n}\nF : text", "F : text\nstate F {\na --> b\n}", "F : one\nF : two\nstate F {\na --> b\n}", "state F {\na --> b\n}\nF : one\nF : two",
     "state A {\n}\nA : text", "A :\nA --> B", "A : \nA : text\nA --> B",
 ])
+# A class that is named several times, with a type or a label that comes late.
+cases("class_named_again", "class", "classDiagram\n", [
+    "class A\nclass A~T~", "class A~T~\nclass A", "A --> B\nclass A~T~", 'class A["One"]\nclass A["Two"]', 'class A["One"]\nclass A', 'A --> B\nclass A["One"]', 'class A~T~["One"]', 'class A~T~\nclass A["One"]',
+    'class A["A"]\nclass A["B"]', "class A~T~\nclass A~U~", 'class A["One"]\nclass A["A"]', "A~T~ --> B\nA : id", "A : id\nA~T~ --> B", 'class A["One"] {\n  id\n}\nclass A["Two"] {\n  name\n}', "class A~List~T~~\nclass A",
+])
+cases("git_merge", "git_graph", "gitGraph\n", [
+    "commit\nmerge main", "commit\nbranch b\nmerge main", "commit\nbranch b\ncommit\nmerge b", "commit\nbranch b\nmerge b", "commit\nbranch b\ncheckout main\nmerge b", "branch b\nmerge main", "branch b\ncommit\nmerge main",
+    "commit\nbranch b\nbranch c\nmerge b", "merge main", "commit\nmerge x", 'commit id: "a"\nbranch b\ncommit\ncheckout main\nmerge b id: "a"', "commit\nbranch b\ncommit\ncheckout main\nmerge b\nmerge b",
+])
