@@ -6,6 +6,17 @@ Bugs in red, vimlet, Rust libraries and Blood that came up during the port. Noth
 
 ## Can lose work, hang or crash the installed red
 
+### The port with Helix mode (up to the twenty-second package): after an edit by Flare while typing, the next key ends red
+
+- **How it happens:** in Helix mode, type `i` and some text, ask Flare to edit the file without pressing Escape first, and close Flare. The next letter, Enter, `u`, `U` or `.` ends red, also after a click into another window. Backspace does too if the edit was kept. It happens with and without Flare's own undo. Escape, a paste and the click itself don't end red, but a paste can land in the wrong place.
+- **Way out:** press Escape before asking Flare. If Flare has already edited, press Escape before anything else.
+- **Where:** the edit ends typing the Vim way, which closes the undo step. Helix mode has a session of its own that stays in Insert, so the next key edits without a step and stops at the assert in `red/editor/edit/replace_range.blood:65`.
+- **What's lost:** only the key that ended red. In all 13 cases, `red --resume` brought back the typed text and Flare's change, and typing and undo worked afterwards.
+- **Other ways in:** in a test, 41 of red's actions leave the same state when they run while typing, such as opening a file or starting the tutorial. Which of them a user can start that way hasn't been checked. Opening the result of an inline request and handing it to the agent's pane end typing in the same way, but that's only read.
+- **Rust red** doesn't stop. It goes on typing, but that text is missing in the undo history (read in 624916cf, `record_replace` in `src/undo.rs`).
+- **Status:** tried on 2027-01-02 in a finished program (57acc2cc). Its code for Flare, typing and undo steps is the same as in the twenty-second package. Vim mode isn't affected.
+- **To be repaired** in the twenty-third package. Flare's part is in `package-23`, and the repair for all ways is on `helix-typing-step`.
+
 ### The port with Helix mode (`main` since b878aac4): after going to another undo branch, a crash loses what was typed since the last snapshot
 
 - **Where:** `Buffer.choose_redo_node` in `red/text/buffer/history.blood`, called by `navigate_felix_history` in `red/editor/felix/navigation.blood`. It chooses the branch for the next redo, but the journal doesn't learn of the choice.
