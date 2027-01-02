@@ -177,3 +177,6 @@ cases("class_types", "class", "classDiagram\n", [
     "class A {\n  +List~List~int~~ rows\n  -Map~String, List~Int~~ table\n}", "A : +find(Map~K, V~ m) List~T~", "A : +get~T~(id) T", "A : ~List~int~ rows", "class A~Map~K,V~~", 'class A~T[]~["Rows"]', "class A~T[]~",
     "A : List~T rows", "A : a~b~c~d", "class A~List~T~~ {\n  id\n}", "A~List~T~~ --> B", "A : Box~List~String~[]~ boxes", "A : f(a~, b~)", "class A~T~:::red", "class A~T~ {\n}", "A : +Option~&str~ name",
 ])
+cases("block_flag", "block", "block-beta\n", [
+    'a>"Text"]', 'columns 3\na>"Text"]:2 b', 'a>"One"] b\na --> b', 'a>"One"]-->b', "a>One]", 'a["x"] b>"]>"] c', 'block\na>"One"]\nend', 'a b\na-->b>"Two"]',
+])
