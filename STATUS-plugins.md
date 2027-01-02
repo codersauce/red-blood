@@ -4,6 +4,8 @@ In `~/code/red-port.plugins`. The first session owns `STATUS.md`, `main` and all
 
 **Files I'm changing** (`mermaid-readers`): `pkg/merman`, `pkg/merman_ascii`, `pkg/merman_parse`, `tools/recorder/merman` and the Mermaid entry in `BUGS.md`.
 
+**For a later package: `mermaid-sorts` 54f1d3ed,** on top of `mermaid-readers`. The actors in the text form of a sequence diagram are sorted by Blood's own sort, with a recording of 900 actors. Checked so far: the 68 tests of `pkg/merman*`. Not run: `red/ui`, `red/plugin` and the recordings of the editor.
+
 **Ready to merge: `mermaid-readers` 289d30a3,** from 7e441772. Checked on exactly this commit: all tests of `pkg/merman*` (68), `red/ui` (457) and `red/plugin` (743), and all recordings of the editor with `--all` and `--plugins`. The only differences there are the known ones: 253 recordings with terminals, and step 67 of `indent_guides_dashboard_lua`. The most memory was 2.6 GB for the tests and 14.0 GB for building the player. Of 7,600 ordinary diagrams, 7,397 are the same as merman's.
 
 Five places where Rust red draws an ordinary diagram and the port doesn't, or draws another one:
