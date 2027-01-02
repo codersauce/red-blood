@@ -16,7 +16,7 @@ From the review of `with-helix` against Rust red (881ac1915) on 2026-12-31. The 
 
 The same: the cursor's shape, key hints, prompts and their completion, the command palette, pickers, the mouse, windows, Markdown, suggestions, signature help, snippets and undo. Some of that is only read, not played. Neither program can change the mode while it runs, and the settings have no entry for it.
 
-**`tools/compare-starts RUST PORT`** starts both finished programs with an empty home and only the line for the mode, and compares the screens, the cursor's place and shape, and the saved text. 14 scenes, all the same at 9f7f83b6. With a program from before the repair of the defaults, the two scenes that were played differ from the first screen on.
+**`tools/compare-starts RUST PORT`** starts both finished programs with an empty home and only the line for the mode, and compares the screens, the cursor's place and shape, and the saved text. 14 scenes, all the same at 9f7f83b6. With a program from before the repair of the defaults, "helix, moves" differs from the first screen on.
 
 **Measured:**
 
