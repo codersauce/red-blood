@@ -67,7 +67,7 @@ Two parts of the measurement are missing, because the disk got too full: short r
 
 | Change | What it means for us |
 |---|---|
-| With an empty cache, `blood test` refuses tests that use helpers of another package, until `blood check` has run once | 0.0.28 runs them right away. Tried with `red/ui`. `tools/test-parts`, `tools/check-linux` and `tools/linux/check` check first anyway, and `PORTING.md` asks for it. `tools/real-servers` and the workflow `terminal-tests.yml` do it now. Not tried in 0.0.29. |
+| With an empty cache, `blood test` refuses tests that use helpers of another package, until `blood check` has run once | 0.0.28 runs them right away. Tried with `red/ui`. `tools/test-parts`, `tools/check-linux` and `tools/linux/check` check first anyway, and `PORTING.md` asks for it. `tools/real-servers` does it now. The workflow `terminal-tests.yml` needs it too, and that change waits for the user's yes (branch `terminal-tests-check`). Not tried in 0.0.29. |
 | A store from 0.0.28 can't be opened, and neither can 0.0.28 open one from 0.0.30. The message is `store recovery failed: DiskFault.Corrupt` | Nothing is damaged, and a new store is made where there's none. Only `tools/test-parts` uses one. It has the version in its name now (`.blood/store-0.0.30`), so the older one can go once nobody needs the older version: it takes over 10 GB. |
 | `zip` checks the names in an archive by itself (0.0.29) | We only use it on Windows, which we don't build for. |
 | `regex` and `watch` are largely rewritten (0.0.29) | Nothing found: see the table above. |
