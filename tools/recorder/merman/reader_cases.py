@@ -133,3 +133,10 @@ cases("state_alone", "state", "stateDiagram-v2\n", [
     "state c", "state c\nA --> B", "state B\nstate A\nA --> B", "A --> B\nstate c\nB --> c", "state c:::x\nA --> B", "state F {\nstate c\nA --> c\n}",
     "state F {\nA\n}\nstate F\nF --> B", "state c %% x\nA --> B", "state c;\nA --> B", 'state "Long" as c\nA --> B', "state c\nc : text\nA --> c",
 ])
+# States that are called like the regions and notes for which the port makes up a name.
+TWICE = "state G {\nc --> z\n}\nstate G {\nd --> w\n}"
+cases("state_made_up_name", "state", "stateDiagram-v2\n", [
+    f"state F__div_1 {{\nstate F {{\na --> x\n--\nb --> y\n{TWICE}\n}}\n}}", f"state F__div_2 {{\nstate F {{\na --> x\n--\nb --> y\n{TWICE}\n}}\n}}",
+    f"state F {{\nstate F__div_1 {{\na --> x\n}}\n--\n{TWICE}\n}}", "state F {\na --> F__div_2\n--\nb --> F__div_1\n}",
+    f"state a----note-0 {{\na --> b\nnote right of a: Text\n{TWICE}\n}}", f"state a----parent {{\na --> b\nnote right of a: Text\n{TWICE}\n}}",
+])
