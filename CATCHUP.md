@@ -413,7 +413,7 @@ Still to do: a review, and checks with a real shell.
 
 | | Commit | What it changes | Does the port need it? | Size | Who | Recordings that change |
 |---|---|---|---|---|---|---|
-| M1 | 4dc3eb854 (#627) | The first Alt-o in a Markdown file no longer fails on a busy computer, because the time limit leaves out compiling a query. | **No.** It's Helix mode, which the port leaves out. | 9 | – | none |
+| M1 | 4dc3eb854 (#627) | The first Alt-o in a Markdown file no longer fails on a busy computer, because the time limit leaves out compiling a query. | Yes, since the port has Helix mode. | 9 | `red/syntax/textobjects/felix/` | done on `after-next-package` |
 | M2 | 7a61be724 (#626) | Git status, its picker and the Git plugin leave out folders whose repository is in another place. | **No.** `APPLIES` in `src/git_scope.rs` is only true on Windows and in Rust's tests. Elsewhere the arguments of Git stay the same. | about 700 | – | none |
 | M3 | a7c22aee3 (#628) | A test of the terminals waits for a new prompt. | **No,** a test. Whoever ports that test takes the newer one. | 0 | Port terminals | none |
 | M4 | 5c2cefd65 (#629) | Red starts on Linux with glibc 2.34 again. `hypotf` needs 2.35 and `atan2f` 2.43 if the build machine is newer. | **To check when packaging.** `red/blood_mode` calls `std.f32.hypot` and `std.f32.atan2`. I haven't checked where Blood takes them from on Linux. `objdump -T` on the release build shows which glibc it needs. | 10 | Port plugins, with the packaging | none |
@@ -505,7 +505,7 @@ Decided by the user on 2026-12-27: tag `v0.18.0`, commit 1e992cf47c84bbd5d000643
 
 | Commit | What | State |
 |---|---|---|
-| 4dc3eb854 (#627), M1 | Helix: compiling a query doesn't count as its time | Doesn't concern the port |
+| 4dc3eb854 (#627), M1 | Helix: compiling a query doesn't count as its time | Done, since the port has Helix mode |
 | 7a61be724 (#626), M2 | Git status on Windows | Doesn't concern the port. `APPLIES` in `src/git_scope.rs` is only true on Windows and in tests |
 | a7c22aee3 (#628), M3 | A test of the terminals | Nothing to do |
 | 5c2cefd65 (#629), M4 | Starts with glibc 2.34 | Done in its own way: `tools/linux/needed-glibc` fails above 2.34 |
@@ -631,7 +631,7 @@ The details are in the tables for 0.18.0 and 0.18.1 below.
 | **In the port** | #630, #631, #632, #634, #635, #636, #637, #638, #639, #640, #642, #643, #648, #651, #652, #654, #655, #660, #661 |
 | **In the port, with something left** | #649, #653, #662 (next table) |
 | **Done since** | #650, parts D and E: Claude Code's rules for `Bash` hold in red's terminals (question 9) |
-| **Doesn't concern the port** | #626 (Windows), #627 (Helix), #633 and #657 (Revide), #656 (a library that the port doesn't have) |
+| **Doesn't concern the port** | #626 (Windows), #633 and #657 (Revide), #656 (a library that the port doesn't have) |
 | **Only tests, CI and packages** | #628, #629 (the port has its own check for glibc), #644, #646, #647, #658, dc4728fba, 1e992cf47, ac4251b39 |
 | **Version and texts** | d97aaeb26, d5d1ec8ee, #659: come with the pin |
 
@@ -690,7 +690,7 @@ The rows are counted without `calm_blood` and the configurations' names. "Flare"
 **Mermaid and Helix between the two pins,** as work of their own, since both are in the port now:
 
 - **Mermaid:** nothing changed in red.
-- **Helix:** one change, #627 (4dc3eb854). Compiling a query for a language no longer counts against the time that a structural command may take, so the first one in a large language doesn't fail with "Syntax query exceeded its time budget". In the port, that's `red/syntax/textobjects/felix/structure.blood` and `layers.blood`. Not compared yet.
+- **Helix:** one change, #627 (4dc3eb854). Compiling a query for a language no longer counts against the time that a structural command may take, so the first one in a large language doesn't fail on a busy computer. The port had the same gap in `red/syntax/textobjects/felix/layers.blood`, and it's closed there. It was smaller than in red, because the port keeps one compiled query for the coloring and for Helix mode, and the coloring usually needs it first.
 
 ### 4. What goes with the pin
 
