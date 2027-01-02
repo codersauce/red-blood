@@ -1,43 +1,30 @@
 # The fifth port session: catching up with red
 
-Port core owns `STATUS.md`, `main` and all merges. Last updated 2027-01-01. What each change of red means for the port is in `CATCHUP.md`. Older notes are in this file's history: Flare, the terminals, the branches of the packages 10 to 18.
+Port core owns `STATUS.md`, `main` and all merges. Last updated 2027-01-02. What each change of red means for the port is in `CATCHUP.md`. Older notes are in this file's history: Flare, the terminals, the branches of the packages 10 to 18.
 
-**In `main`:** the pin on red 881ac1915, and everything of mine up to the twenty-first package (b86f8c36, PR 62).
+**In `main`:** the pin on red 0.18.1, and everything of mine up to the twenty-second package (f943fc22, PR 63).
 
-**Ready to merge:** nothing of its own. The pin to red 0.18.1 is part of `next-package`, which Port core prepares.
+**Ready to merge:** `enter-moves-other-window` (0b24b22c), one entry in `BUGS.md`. `after-next-package` (9e5018be) has the repair of red's #627 in Helix mode, which is in `package-23` already, and entries in `BUGS.md`.
 
 ## Now, in this order
 
-The user said yes to questions 9 to 14, 16 and 18 in `QUESTIONS.md`.
+1. **The complete round of `package-23`,** on 9bbe2f81. Port core released it on 2027-01-02. It waits for room on the second Mac, and Port core writes when there is some.
+   - **To start it:** `python3 ~/port/big/.jobs/round24/start.py COMMIT` on the second Mac. Local copies of the scripts are in `.jobs/after-selections/.jobs/round24`. What needs the finished program waits for the package by itself.
+   - **New:** every step watches the free space and writes its lowest value into `lowest.tsv`. Also new are `check-early-end`, `compare-starts`, and random Helix keys from seed 9000 on. The tests of the snapshots run alone first, because they needed more than twice as much memory as before.
+   - **Small differences in Helix mode** (the cursor one column further right, one row of scrolling): only collect them, and send the seeds to Port terminals.
+2. **Waiting for the user:** whether the port repairs `.` after a mouse selection in Insert mode now (`BUGS.md`). Rust red gets its own repair.
+3. **The complete round on Linux arm64 with Flare.** Port core says when. The trial for a program's last output (#653) with a held up worker is ready for it.
 
-1. **The twenty-second package, `next-package`:** red 0.18.1, Helix's changed files, Mermaid, `crash-helix` and `declare-libc`. The finished program and the round are from 9c9e8eaf. After that, only tests changed.
-   - **Passed:** all recordings, all crash tests that don't need Rust red, and every check of the finished program. 620 checks of `check-sessions` with 13 older packages in both directions are among them, and a trial of the new field `stopped` between the twenty-first package and this one.
-   - **Repaired, both only in tests:** the count of recordings in `suite_tests.blood` was old (6295190b). The diagrams that should keep the worker busy were above merman's own limit, so they ended at once (7e441772). Both passed afterwards.
-   - **One recording with plugins still differs,** the same as before: `indent_guides_dashboard_lua`.
-   - **Missing, because the other side has to be Rust red 0.18.1:** `compare-sessions`, `crash-red` with 200 crashes, `compare-keys` from 8500 on, `record-author`, `compare-purge`, `compare-packs` and `time-plugins`. The last three ran against the old pin by mistake, so those results don't count, and `record-author` refused to start with it.
-2. **The rounds on the nineteenth to twenty-first package** are through. All three are in `main`.
-3. **The 12 open seeds** of the comparison with Rust red. Eight are explained, all of them known differences or known mistakes of Rust red:
-   - **8323, 8342, 8457, 8396:** after `gc` or `gJ` over a selection, Rust red loses a `q` or `@` (`BUGS.md`).
-   - **8402:** `'>` after two undos goes to the selection from before, as in Neovim (`PLAN.md`).
-   - **8232:** the last line is taller than the window (`PLAN.md`).
-   - **8480:** an edit that changes nothing leaves the other windows alone (`PLAN.md`).
-   - **8491:** `.` after `V j J` is an error in Rust red (`BUGS.md`).
-   - **8306, 8454, 8253, 8369** ran out of time while they were shortened. They're running once more, with a `compare-keys` that keeps what it has after each round.
-   - **8204, a correction:** only its first difference was shown, the window's first line. What comes after it wasn't looked at.
-4. **The pin to red 0.18.1** (questions 10 and 11): `pin-red-0181`, on top of `claude-rules-hold`. The plan is in its `CATCHUP.md`, "The pin to 0.18.1: what it takes".
-   - **In:** the version, manuals, change log, stories, and all changed recordings, one commit per reason. New ones, too: 91 sessions in `editing`, 20 in `lib`, 13 in `found`, 10 with Flare, and 320 conversations with Claude Code.
-   - **Passed:** every package outside the editor, all recordings of the editor, and Flare's.
-   - **A program's last output** (#653) had a small gap in the port, too. Closed at a20738ab.
-   - **Question 18, yes on 2026-12-31:** the last step of 6 of red's own sessions, `gv` after a join, is compared with Neovim's selection, and all steps before it with red (868dc2ce). The port plays all six without a difference.
-   - **The format of detached sessions changes:** the last picture has a new field, `stopped`, as in red (#637). Old and new packages understand each other. `check-sessions` has a new check for that, a running session with unsaved text across an update.
-   - **All of the editor's tests pass:** 912 at cd09ff4f, with two corrected counts in f8a19c6b, and 928 at f8a19c6b.
-   - **Only on Linux:** the gap of #653 can't happen on macOS. A trial with a held up worker is ready for the Linux round.
-   - **Missing:** only what's listed under 1.
-5. **The complete round on Linux arm64 with Flare,** after the pin.
+**The round of the twenty-second package** is through, also against Rust red 0.18.1. All seeds that were open are explained:
+- **8306:** `gv` after undos takes one line, as in Neovim (`PLAN.md`). **8369:** the same kind.
+- **8454:** Enter moves another window's view in Rust red (`enter-moves-other-window`).
+- **8565:** a small mistake in both reds after a far jump in a wrapped line (`BUGS.md` on `after-next-package`). Why the port differs in that one run isn't known.
+- **8721:** `.` after a mouse selection, a mistake in both reds (`BUGS.md`).
+- **8253** can't be played by the recorder. Not looked at any further.
 
 ## Files I'm changing
 
-- **`pin-red-0181`, until `next-package` is in `main`:** all recordings in `red/**/fixtures`, `tools/recorder/`, `tools/{compare-keys,compare-terminals,check-sessions}`, `red/assets/bundled`, `red/detach/`, `red/session/{session_ipc,messages}.blood`, `red/editor/recordings/`, `red/terminal/{session,session_output,emulator,layers}.blood`, `red/terminal/programs/{inspection,scripted}.blood`, and one place each in `red/editor/{selection,terminals/keys}.blood`
+None of the program's at the moment.
 
 **Hands off:** `red/editor/edit`, and everything of Mermaid and Helix.
 
@@ -45,4 +32,5 @@ The user said yes to questions 9 to 14, 16 and 18 in `QUESTIONS.md`.
 
 - **`compare-packs` stays as it is:** treating `red-blood` and `red` as the same folder would loosen a comparison, which needs the user's yes.
 - **`compare-keys` stops a recording after five seconds.** Seeds 132, 8112 and 8206 only differ because of that.
-- **Not tried yet:** red's change to Helix between the two pins (#627), and whether the programs of language servers and plugins stop when a detached owner is ended with `kill`.
+- **A finished red has one row more than the recorder,** the file bar on top. Whoever plays a recording's mouse steps in it has to go one row lower.
+- **Not tried yet:** whether the programs of language servers and plugins stop when a detached owner is ended with `kill`.
